@@ -133,10 +133,21 @@ last, but Unity Catalog doesn't vary it: they last the vendor's default, and car
 
 Recipients can read a table or volume only where Unity Catalog vends temporary credentials, which
 expire, for its storage. One on a local `file:` path, or on storage that is served with static keys,
-can be put in a share and is listed, but the requests that read it fail. The same goes for one on
-[S3-compatible storage](s3-compatible.md), even when its credentials are temporary. Those
-credentials come with settings of the external location, such as its endpoint, and OpenSharing
-can't pass such settings on to a recipient yet.
+can be put in a share and is listed, but the requests that read it fail.
+
+On [S3-compatible storage](s3-compatible.md), that takes an `s3_compatible_access_key` credential
+with a `role_arn`, for which Unity Catalog vends short-lived STS sessions. Recipients get them with
+the external location's endpoint and path style, and the bucket's region, which Unity Catalog asks
+the storage for. A credential without a role would hand out its key pair itself, which doesn't
+expire, so a table or volume stored with one can't be read through a share, nor can one whose
+location gives clients only its endpoint.
+
+!!! warning
+    A session is narrowed to the shared table's or volume's location by a session policy, which
+    the storage must enforce (see [What clients receive](s3-compatible.md#what-clients-receive)).
+    On storage that doesn't, a recipient gets the role's whole access to the storage, or the key's
+    on storage that ignores the role, and so reaches more than the share holds. Share from such
+    storage only what that access is limited to.
 
 ## Database
 

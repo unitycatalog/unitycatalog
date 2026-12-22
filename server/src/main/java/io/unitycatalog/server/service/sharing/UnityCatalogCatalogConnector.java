@@ -36,7 +36,9 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -227,10 +229,11 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     TemporaryCredentials minted =
         credentialVendor.vendCredential(
             assetLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
-    // A client must not use credentials whose location settings it does not support, and
-    // OpenSharing supports none yet, such as S3-compatible storage's. Checked before the keys,
-    // since such a vend may carry none.
-    if (minted.getExternalLocationSettings() != null) {
+    ExternalLocationSettings settings = minted.getExternalLocationSettings();
+    S3CompatibleSettings s3Compatible = settings == null ? null : settings.getS3Compatible();
+    // A client must not use credentials whose location settings it does not know, such as settings
+    // added after this connector. Checked before the keys, since such a vend may carry none.
+    if (settings != null && s3Compatible == null) {
       throw new CatalogException(
           "OpenSharing does not support the storage of '" + asset.fullName() + "' yet");
     }
@@ -242,9 +245,47 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
           "Unity Catalog vended no credentials for '" + asset.fullName() + "'");
     }
     String location = requested != null ? requested : storageLocation;
+    if (s3Compatible != null) {
+      return List.of(s3CompatibleCredentials(asset, location, minted, s3Compatible));
+    }
     AwsCredentials aws = minted.getAwsTempCredentials();
     String region = aws == null ? null : awsRegion(assetLocation);
     return List.of(credentials(location, minted, region));
+  }
+
+  /**
+   * Credentials for S3-compatible storage, with its location's endpoint and path style and the
+   * region UC signs for, which UC asks the storage for. Only credentials with a session token, as
+   * the STS sessions of a credential with a role have, are shared: without a role, UC vends the
+   * credential's key pair itself, which never expires whatever lifetime it is vended with, so it
+   * must not reach recipients.
+   */
+  private static StorageCredentials s3CompatibleCredentials(
+      Asset asset, String location, TemporaryCredentials minted, S3CompatibleSettings settings) {
+    AwsCredentials aws = minted.getAwsTempCredentials();
+    if (aws == null || aws.getSessionToken() == null || aws.getSessionToken().isBlank()) {
+      throw new CatalogException(
+          "Unity Catalog vends a key pair, not a temporary session, for the storage of '"
+              + asset.fullName()
+              + "'");
+    }
+    if (settings.getEndpoint() == null || settings.getEndpoint().isBlank()) {
+      throw new CatalogException(
+          "the S3-compatible storage of '" + asset.fullName() + "' has no endpoint");
+    }
+    // UC reports a region with each vend; the default only covers a vend without one.
+    String region =
+        settings.getRegion() == null || settings.getRegion().isBlank()
+            ? S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION
+            : settings.getRegion();
+    StorageCredentials session = credentials(location, minted, region);
+    Map<String, String> values = new LinkedHashMap<>(session.credentials());
+    values.put(StorageCredentials.ENDPOINT, settings.getEndpoint());
+    values.put(
+        StorageCredentials.PATH_STYLE_ACCESS,
+        String.valueOf(Boolean.TRUE.equals(settings.getPathStyleAccess())));
+    return new StorageCredentials(
+        session.prefix(), session.provider(), values, session.expiration());
   }
 
   /**

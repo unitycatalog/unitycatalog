@@ -592,27 +592,76 @@ public class UnityCatalogCatalogConnectorTest {
         .hasMessageContaining("expiration");
   }
 
-  /** Whether the vend carries keys or, in endpoint-only mode, only the location's settings. */
+  /** An STS session, with the endpoint, region and path style of the external location. */
   @Test
-  public void s3CompatibleCredentialsAreRefused() {
+  public void s3CompatibleSessionsCarryTheLocationSettings() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(s3CompatibleSession(s3CompatibleSettings("eu-central-1")));
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsExactlyInAnyOrderEntriesOf(
+            Map.of(
+                StorageCredentials.ACCESS_KEY_ID, "AKIA123",
+                StorageCredentials.SECRET_ACCESS_KEY, "secret",
+                StorageCredentials.SESSION_TOKEN, "token",
+                StorageCredentials.REGION, "eu-central-1",
+                StorageCredentials.ENDPOINT, "https://storage.example.com",
+                StorageCredentials.PATH_STYLE_ACCESS, "true"));
+    // The region is the one UC reports with the vend, not one looked up from AWS.
+    verify(regions, never()).getAwsRegion(any());
+    // OpenSharing hands them to a recipient as an S3-compatible store's.
+    io.opensharing.asset.table.TemporaryCredentials.AwsTempCredentials sent =
+        io.opensharing.asset.table.TemporaryCredentials.mint(
+                connector, read(TABLE_ID.toString(), ORDERS_LOCATION), auth())
+            .awsTempCredentials();
+    assertThat(sent.s3Endpoint()).isEqualTo("https://storage.example.com");
+    assertThat(sent.s3Region()).isEqualTo("eu-central-1");
+    assertThat(sent.s3PathStyleAccess()).isTrue();
+  }
+
+  /** UC reports a region with each vend; a vend without one gets UC's default. */
+  @Test
+  public void s3CompatibleStorageWithoutARegionGetsTheDefaultOne() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(s3CompatibleSession(s3CompatibleSettings(null)));
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsEntry(StorageCredentials.REGION, S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION);
+  }
+
+  /**
+   * A credential without a role vends its key pair, which never expires whatever lifetime it comes
+   * with, and in endpoint-only mode only the location's settings: neither reaches a recipient.
+   */
+  @Test
+  public void s3CompatibleKeyPairsAndSettingsWithoutKeysAreRefused() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
             .awsTempCredentials(
                 new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
-            .externalLocationSettings(s3CompatibleSettings())
+            .externalLocationSettings(s3CompatibleSettings("eu-central-1"))
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("does not support the storage");
+        .hasMessageContaining("key pair");
 
     vend(
         new TemporaryCredentials()
-            .externalLocationSettings(s3CompatibleSettings())
+            .externalLocationSettings(s3CompatibleSettings("eu-central-1"))
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("does not support the storage");
+        .hasMessageContaining("vended no credentials");
+  }
+
+  private static TemporaryCredentials s3CompatibleSession(ExternalLocationSettings settings) {
+    return new TemporaryCredentials()
+        .awsTempCredentials(
+            new AwsCredentials()
+                .accessKeyId("AKIA123")
+                .secretAccessKey("secret")
+                .sessionToken("token"))
+        .externalLocationSettings(settings)
+        .expirationTime(EXPIRATION.toEpochMilli());
   }
 
   /** Settings of a kind added after this connector are refused too. */
@@ -630,12 +679,12 @@ public class UnityCatalogCatalogConnectorTest {
         .hasMessageContaining("does not support the storage");
   }
 
-  private static ExternalLocationSettings s3CompatibleSettings() {
+  private static ExternalLocationSettings s3CompatibleSettings(String region) {
     return new ExternalLocationSettings()
         .s3Compatible(
             new S3CompatibleSettings()
                 .endpoint("https://storage.example.com")
-                .region("us-east-1")
+                .region(region)
                 .pathStyleAccess(true));
   }
 
