@@ -37,6 +37,17 @@ class KnowledgeTokenizerTest {
   }
 
   @Test
+  void splits_korean_words_joined_by_an_interpunct() {
+    // U+00B7 is the standard interpunct; Korean text also uses the letter U+318D for it.
+    for (String text : List.of("매출·환불", "매출ㆍ환불")) {
+      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.tokens(text));
+      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.queryTokens(text));
+    }
+    // In old Hangul spelled with conjoining letters, the same vowel (U+119E) is part of the word.
+    assertEquals(List.of("ᄒᆞᆫ글"), KnowledgeTokenizer.tokens("ᄒᆞᆫ글"));
+  }
+
+  @Test
   void preserves_duplicates_and_drops_long_tokens() {
     assertEquals(List.of("net", "net"), KnowledgeTokenizer.tokens("net net"));
     assertEquals(
