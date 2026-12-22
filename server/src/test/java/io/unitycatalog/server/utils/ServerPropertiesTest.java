@@ -2,6 +2,8 @@ package io.unitycatalog.server.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.TableType;
@@ -9,9 +11,11 @@ import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -591,6 +595,28 @@ public class ServerPropertiesTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(file.toString())
         .hasCauseInstanceOf(IOException.class);
+  }
+
+  @Test
+  public void testFileInFolderThatCannotBeSearchedIsRefused(@TempDir Path dir) throws IOException {
+    assumeTrue(
+        dir.getFileSystem().supportedFileAttributeViews().contains("posix"),
+        "needs POSIX permissions");
+    Path folder = Files.createDirectory(dir.resolve("conf"));
+    Path file = Files.writeString(folder.resolve("server.properties"), "server.env=test\n");
+    Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rw-------"));
+    try {
+      // Without search permission on the folder the file cannot be looked up, so File.exists()
+      // returns false although the file is there.
+      assumeFalse(Files.isReadable(file), "the folder is still searchable, e.g. as root");
+
+      assertThatThrownBy(() -> new ServerProperties(file.toString(), Map.of()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining(file.toString())
+          .hasCauseInstanceOf(AccessDeniedException.class);
+    } finally {
+      Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
+    }
   }
 
   @Test
