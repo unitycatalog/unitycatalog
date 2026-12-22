@@ -11,14 +11,20 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateStagingTable;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.Dependency;
 import io.unitycatalog.server.model.DependencyList;
+import io.unitycatalog.server.model.SchemaInfo;
+import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.model.TableDependency;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
@@ -26,6 +32,8 @@ import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -39,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -81,7 +90,7 @@ class TableRepositoryTest {
             .name("source")
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA)
-            .storageLocation(tempDir.toUri().toString())
+            .storageLocation(tempDir.resolve("source").toUri().toString())
             .columns(COLUMNS));
     tables.createTable(
         new CreateTable()
@@ -101,6 +110,55 @@ class TableRepositoryTest {
   @AfterEach
   void tearDown() {
     requestContext.close();
+  }
+
+  /**
+   * A staging table ID resolves to its catalog and schema while it is uncommitted and while the
+   * table created from it exists, but not once that table is dropped.
+   */
+  @Test
+  void stagingTableIdResolvesOnlyWhileItsTableExists() {
+    CatalogInfo catalog =
+        repositories
+            .getCatalogRepository()
+            .addCatalog(
+                new CreateCatalog().name("m").storageRoot(tempDir.resolve("m").toUri().toString()));
+    SchemaInfo schema =
+        repositories
+            .getSchemaRepository()
+            .createSchema(new CreateSchema().catalogName("m").name("s"));
+    StagingTableInfo staging =
+        repositories
+            .getStagingTableRepository()
+            .createStagingTable(
+                new CreateStagingTable().catalogName("m").schemaName("s").name("t"),
+                StorageLimits.Extent.MANAGED_DELTA_TABLE);
+    UUID id = UUID.fromString(staging.getId());
+    Pair<UUID, UUID> catalogAndSchemaIds =
+        Pair.of(UUID.fromString(catalog.getId()), UUID.fromString(schema.getSchemaId()));
+    TableRepository tables = repositories.getTableRepository();
+    assertThat(tables.getCatalogSchemaIdsByTableOrStagingTableId(id))
+        .isEqualTo(catalogAndSchemaIds);
+
+    tables.createTable(
+        new CreateTable()
+            .catalogName("m")
+            .schemaName("s")
+            .name("t")
+            .tableType(TableType.MANAGED)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(staging.getStagingLocation())
+            .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId()))
+            .columns(COLUMNS));
+    assertThat(tables.getCatalogSchemaIdsByTableOrStagingTableId(id))
+        .isEqualTo(catalogAndSchemaIds);
+
+    tables.deleteTable("m.s.t");
+    assertThatThrownBy(() -> tables.getCatalogSchemaIdsByTableOrStagingTableId(id))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Neither table nor staging table found with id: " + id)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.TABLE_NOT_FOUND);
   }
 
   /**

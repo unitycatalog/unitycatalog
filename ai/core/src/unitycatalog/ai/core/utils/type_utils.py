@@ -2,7 +2,8 @@ import base64
 import datetime
 import decimal
 import json
-from typing import Any, Dict, get_args, get_origin
+from types import UnionType
+from typing import Any, Dict, Union, get_args, get_origin
 
 from unitycatalog.ai.core.types import Variant
 
@@ -262,19 +263,36 @@ def python_type_to_sql_type(py_type: Any) -> str:
             raise ValueError(f"Unsupported Python type: typing.Dict requires key and value types.")
 
         key_type, value_type = get_args(py_type)
+        if get_origin(key_type) in (Union, UnionType) and type(None) in get_args(key_type):
+            raise ValueError(f"Unsupported Python type: {py_type}. MAP keys cannot be NULL.")
         key_sql_type = python_type_to_sql_type(key_type)
         value_sql_type = python_type_to_sql_type(value_type)
         return f"MAP<{key_sql_type}, {value_sql_type}>"
 
     elif origin in (list, tuple):
-        if not get_args(py_type):
+        args = get_args(py_type)
+        if not args:
             raise ValueError(
                 f"Unsupported Python type: typing.List or typing.Tuple requires an element type."
             )
+        if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+            args = args[:1]
+        if len(args) != 1:
+            raise ValueError(
+                f"Unsupported Python type: {py_type}. Expected List[T], Tuple[T] or "
+                "Tuple[T, ...]; a list or tuple annotation with more than one "
+                "element type is not supported."
+            )
 
-        (element_type,) = get_args(py_type)
-        element_sql_type = python_type_to_sql_type(element_type)
+        element_sql_type = python_type_to_sql_type(args[0])
         return f"ARRAY<{element_sql_type}>"
+
+    elif origin in (Union, UnionType):
+        # An element or value that can be None, such as Optional[int] in List[Optional[int]],
+        # since SQL arrays and maps can hold NULL.
+        non_none_types = [t for t in get_args(py_type) if t is not type(None)]
+        if len(non_none_types) == 1:
+            return python_type_to_sql_type(non_none_types[0])
 
     if sql_type := PYTHON_TO_SQL_TYPE_MAPPING.get(py_type):
         return sql_type
