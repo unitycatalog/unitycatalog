@@ -37,6 +37,7 @@ import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.ExternalLocationInfo;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
+import io.unitycatalog.client.model.GenerateTemporaryTableCredential;
 import io.unitycatalog.client.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.PermissionsChange;
@@ -45,6 +46,7 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
+import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.client.model.UpdatePermissions;
@@ -62,11 +64,13 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialGenerator;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -439,6 +443,105 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
     testPathCredentials(
         List.of(TEST_EXTERNAL_LOCATION_URL),
         List.of(new TestCase(locationOwnerTempCredsApi, Set.of())));
+  }
+
+  @Test
+  @SneakyThrows
+  public void testManagedTablePathCredentialsDeniedForEveryone() {
+    grantPermissions(
+        "admin",
+        SecurableType.EXTERNAL_LOCATION,
+        TEST_EXTERNAL_LOCATION_NAME,
+        Privileges.CREATE_MANAGED_STORAGE);
+    String managedRoot = TEST_EXTERNAL_LOCATION_URL + "/managed";
+    SchemaInfo managedSchema =
+        new SchemasApi(adminApiClient)
+            .createSchema(
+                new CreateSchema()
+                    .catalogName(CATALOG_NAME)
+                    .name("managed_table_schema")
+                    .storageRoot(managedRoot));
+    String managedSchemaFullName = CATALOG_NAME + "." + managedSchema.getName();
+    grantPermissions(
+        TABLE_VOLUME_OWNER_EMAIL,
+        SecurableType.SCHEMA,
+        managedSchemaFullName,
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+
+    TablesApi ownerTables = new TablesApi(tableVolumeCreatorApiClient);
+    StagingTableInfo staging =
+        ownerTables.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(managedSchema.getName())
+                .name("managed_table"));
+    TableInfo table =
+        ownerTables.createTable(
+            new CreateTable()
+                .name("managed_table")
+                .catalogName(CATALOG_NAME)
+                .schemaName(managedSchema.getName())
+                .columns(
+                    List.of(
+                        new ColumnInfo()
+                            .name("id")
+                            .typeText("INTEGER")
+                            .typeJson(
+                                "{\"name\":\"id\",\"type\":\"integer\","
+                                    + "\"nullable\":false,\"metadata\":{}}")
+                            .typeName(ColumnTypeName.INT)
+                            .position(0)
+                            .nullable(false)))
+                .tableType(TableType.MANAGED)
+                .storageLocation(staging.getStagingLocation())
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
+    assertThat(table.getTableType()).isEqualTo(TableType.MANAGED);
+
+    TemporaryCredentialsApi readWriteTempCredsApi =
+        createTempCredApiForNewUser(READWRITE_EMAIL, List.of());
+    grantPermissions(READWRITE_EMAIL, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(
+        READWRITE_EMAIL, SecurableType.SCHEMA, managedSchemaFullName, Privileges.USE_SCHEMA);
+    grantPermissions(
+        READWRITE_EMAIL,
+        SecurableType.TABLE,
+        managedSchemaFullName + ".managed_table",
+        Privileges.SELECT,
+        Privileges.MODIFY);
+
+    TemporaryCredentialsApi tableOwnerTempCredsApi =
+        new TemporaryCredentialsApi(tableVolumeCreatorApiClient);
+    List<String> managedTablePaths =
+        List.of(
+            table.getStorageLocation(),
+            table.getStorageLocation() + "/_delta_log",
+            managedSchema.getStorageLocation(),
+            table.getStorageLocation().replace("__unitystorage", "%5F%5Funitystorage"));
+    clearInvocations(mockCloudCredentialVendor);
+    for (TemporaryCredentialsApi api :
+        List.of(
+            tableOwnerTempCredsApi,
+            readWriteTempCredsApi,
+            locationOwnerTempCredsApi,
+            adminTempCredsApi)) {
+      for (String path : managedTablePaths) {
+        for (PathOperation operation : List.of(PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE)) {
+          testPermissionDenied(api, path, operation);
+        }
+      }
+    }
+    verify(mockCloudCredentialVendor, never()).vendCredential(any());
+
+    for (TemporaryCredentialsApi api : List.of(tableOwnerTempCredsApi, readWriteTempCredsApi)) {
+      TemporaryCredentials credentials =
+          api.generateTemporaryTableCredentials(
+              new GenerateTemporaryTableCredential()
+                  .tableId(table.getTableId())
+                  .operation(TableOperation.READ_WRITE));
+      assertValidTemporaryCredentials(credentials);
+    }
   }
 
   @ParameterizedTest
