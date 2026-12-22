@@ -277,18 +277,36 @@ public class DeltaKernelUtilsTest {
   }
 
   @Test
-  public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(
-      @TempDir Path tempDir) {
+  public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(@TempDir Path tempDir)
+      throws IOException {
     String tablePath = tempDir.resolve("external").toUri().toString();
-    // Kernel does not know this property, so it cannot create a table with it.
-    Map<String, String> properties = Map.of("delta.unknownToKernel", "true");
-    assertThatThrownBy(() -> createExternalTable(tablePath, properties))
-        .hasCauseInstanceOf(UnknownConfigurationException.class);
+    // Kernel does not know the first property, and the other two are for managed tables, so a
+    // table cannot be created with any of them.
+    Map<String, Class<? extends Exception>> rejected =
+        Map.of(
+            "delta.unknownToKernel", UnknownConfigurationException.class,
+            "io.unitycatalog.tableId", CliException.class,
+            "delta.feature.catalogManaged", CliException.class);
+    rejected.forEach(
+        (key, cause) -> {
+          assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+              .hasCauseInstanceOf(cause)
+              .hasStackTraceContaining(key);
+          assertThat(tempDir.resolve("external")).doesNotExist();
+        });
 
-    // A table that is already there can have it, and table create registers that table.
+    // A table that is already there is only registered, whatever the properties.
     createExternalTable(tablePath, null);
-    assertThatThrownBy(() -> createExternalTable(tablePath, properties))
-        .hasCauseInstanceOf(TableAlreadyExistsException.class);
+    Path log = tempDir.resolve("external").resolve("_delta_log");
+    Path commit = log.resolve("00000000000000000000.json");
+    String commitBefore = Files.readString(commit);
+    for (String key : rejected.keySet()) {
+      assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+          .hasCauseInstanceOf(TableAlreadyExistsException.class);
+    }
+    // The log of the table that is already there is left as it was.
+    assertThat(commit).hasContent(commitBefore);
+    assertThat(log).isDirectoryNotContaining("glob:**/*1.json");
   }
 
   private static void createExternalTable(String tablePath, Map<String, String> properties) {

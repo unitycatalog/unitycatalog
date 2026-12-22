@@ -126,9 +126,18 @@ public class DeltaKernelUtils {
             TableManager.buildCreateTableTransaction(
                 toKernelPath(tablePath), tableSchema, ENGINE_INFO);
         if (userProperties != null) {
-          // Reports a table already at the path, which table create only registers, before Kernel
-          // checks the properties: that table can have delta.* properties Kernel does not know.
+          // withTableProperties rejects a delta.* key Kernel does not know, and build() is what
+          // looks for a table at the path. Build once without the properties and discard the
+          // result, so that a table already there is reported first: table create only registers
+          // it, and it may use delta.* properties Kernel does not know.
           txBuilder.build(engine);
+          // These mark a catalog-managed table, which an external table never is.
+          for (String key :
+              List.of(UCCatalogManagedClient.UC_TABLE_ID_KEY, "delta.feature.catalogManaged")) {
+            if (userProperties.containsKey(key)) {
+              throw new CliException("Property '" + key + "' cannot be set on an external table");
+            }
+          }
           // Engines read properties such as delta.appendOnly from the Delta log, not Unity Catalog.
           txBuilder.withTableProperties(userProperties);
         }
