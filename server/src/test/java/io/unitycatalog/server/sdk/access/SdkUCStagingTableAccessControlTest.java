@@ -82,6 +82,12 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
   }
 
   @Override
+  protected void assertErrorInSurfaceFormat(
+      Executable executable, ErrorCode errorCode, String containsMessage) {
+    TestUtils.assertApiException(executable, errorCode, containsMessage);
+  }
+
+  @Override
   protected void fetchTempCreds(ServerConfig config, String tableId) throws Exception {
     new TemporaryCredentialsApi(TestUtils.createApiClient(config))
         .generateTemporaryTableCredentials(

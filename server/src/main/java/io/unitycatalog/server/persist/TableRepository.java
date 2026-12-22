@@ -1058,15 +1058,13 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    TableInfo result =
+    return recordIfCreated(
         persistTable(
             createTable,
             Optional.empty(),
             Optional.of(metadataLocation),
             Optional.of(storage),
-            (session, dao, tableInfo) -> tableInfo);
-    tableMetrics.recordTableCreated();
-    return result;
+            (session, dao, tableInfo) -> tableInfo));
   }
 
   /**
@@ -1120,14 +1118,19 @@ public class TableRepository {
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
       CreateResultMapper<T> mapper) {
-    T result =
+    return recordIfCreated(
         persistTable(
-            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper);
-    tableMetrics.recordTableCreated();
-    return result;
+            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper));
   }
 
-  private <T> T persistTable(
+  private <T> T recordIfCreated(Persisted<T> persisted) {
+    if (!persisted.isReplay()) {
+      tableMetrics.recordTableCreated();
+    }
+    return persisted.result();
+  }
+
+  private <T> Persisted<T> persistTable(
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
@@ -1173,6 +1176,16 @@ public class TableRepository {
           TableInfoDAO existingTable =
               findBySchemaIdAndName(session, schemaId, createTable.getName());
           if (existingTable != null) {
+            if (registrationStorage.isEmpty()
+                && isCommittedStagedCreate(
+                    session, callerId, createTable, schemaId, existingTable)) {
+              return new Persisted<>(
+                  mapper.apply(
+                      session,
+                      existingTable,
+                      toTableInfoWithProperties(session, existingTable, catalogName, schemaName)),
+                  /* isReplay= */ true);
+            }
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
@@ -1315,7 +1328,8 @@ public class TableRepository {
             tableInfo.setViewDependencies(
                 new DependencyList().dependencies(DependencyDAO.toDependencyList(depDAOs)));
           }
-          return mapper.apply(session, tableInfoDAO, tableInfo);
+          return new Persisted<>(
+              mapper.apply(session, tableInfoDAO, tableInfo), /* isReplay= */ false);
         },
         "Error creating table: " + fullName,
         /* readOnly= */ false,
@@ -1325,6 +1339,51 @@ public class TableRepository {
   @FunctionalInterface
   private interface CreateResultMapper<T> {
     T apply(Session session, TableInfoDAO dao, TableInfo tableInfo);
+  }
+
+  /** A create's result, and whether it repeated an earlier create instead of writing a table. */
+  private record Persisted<T>(T result, boolean isReplay) {}
+
+  /**
+   * Whether a staged managed Delta create repeats the caller's own earlier create of {@code
+   * existing}, as when a client resends a create whose response it never got. A staging id is
+   * committed once and only by its creator, so a committed staging row at the requested location,
+   * staged for this name and carrying the existing table's id (which the request's {@link
+   * TableProperties#UC_TABLE_ID} must also name) identifies that create. Iceberg creates are left
+   * out: the Iceberg REST commit writes a new metadata file before reaching this point.
+   */
+  private boolean isCommittedStagedCreate(
+      Session session,
+      String callerId,
+      CreateTable createTable,
+      UUID schemaId,
+      TableInfoDAO existing) {
+    if (createTable.getTableType() != TableType.MANAGED
+        || createTable.getDataSourceFormat() != DataSourceFormat.DELTA
+        || createTable.getStorageLocation() == null) {
+      return false;
+    }
+    String tableId = existing.getId().toString();
+    Map<String, String> properties =
+        Optional.ofNullable(createTable.getProperties()).orElse(Map.of());
+    return tableId.equals(properties.get(TableProperties.UC_TABLE_ID))
+        && repositories
+            .getStagingTableRepository()
+            .isCommittedAs(
+                session,
+                callerId,
+                NormalizedURL.from(createTable.getStorageLocation()),
+                schemaId,
+                createTable.getName(),
+                existing.getId());
+  }
+
+  private static TableInfo toTableInfoWithProperties(
+      Session session, TableInfoDAO dao, String catalogName, String schemaName) {
+    TableInfo tableInfo = dao.toTableInfo(true, catalogName, schemaName);
+    RepositoryUtils.attachProperties(
+        tableInfo, TableInfo::setProperties, tableInfo.getTableId(), Constants.TABLE, session);
+    return tableInfo;
   }
 
   private void validateMetricView(Session session, CreateTable createTable) {
