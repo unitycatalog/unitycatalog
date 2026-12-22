@@ -169,6 +169,26 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
     assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
   }
 
+  /** Properties the database cannot store are a 400 on update, and leave the view unchanged. */
+  @Test
+  public void testUpdateViewRejectsUnstorableProperties() throws Exception {
+    createSourceTable();
+    TableInfo created =
+        tableOperations.createTable(validViewRequest().properties(Map.of("a", "b")));
+
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "PATCH",
+              "/api/2.1/unity-catalog/tables/" + VIEW_FULL_NAME,
+              Optional.of("{\"properties\":" + unstorable.json() + "}")),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(created);
+    }
+  }
+
   @Test
   public void testUpdateViewDefinitionReplacesDependencies() throws Exception {
     createSourceTable();

@@ -1,6 +1,7 @@
 package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -66,6 +67,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -108,6 +110,40 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   protected TableOperations createTableOperations(ServerConfig serverConfig) {
     // Needed by the non-Delta guard test to plant a parquet EXTERNAL row.
     return new SdkTableOperations(TestUtils.createApiClient(serverConfig));
+  }
+
+  @Test
+  public void testRejectNullProtocolFeatures() throws Exception {
+    for (Handle h :
+        List.of(
+            createDeltaManaged("bad_features", Map.of()),
+            createDeltaExternal("bad_features_ext"))) {
+      var before =
+          deltaTablesApi
+              .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+              .getMetadata();
+      List<String> features = Arrays.asList(TableFeature.DELETION_VECTORS.specName(), null);
+      assertAll(
+          () ->
+              assertInvalidFeature(
+                  h, managedProtocol().readerFeatures(features), "reader-features"),
+          () ->
+              assertInvalidFeature(
+                  h, managedProtocol().writerFeatures(features), "writer-features"));
+      var after =
+          deltaTablesApi
+              .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+              .getMetadata();
+      assertThat(after.getProperties()).isEqualTo(before.getProperties());
+      assertThat(after.getEtag()).isEqualTo(h.etag());
+    }
+  }
+
+  private void assertInvalidFeature(Handle h, DeltaProtocol protocol, String field) {
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaSetProtocolUpdate().protocol(protocol)),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "protocol." + field + " must not contain null.");
   }
 
   @Test
@@ -1611,6 +1647,39 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertThat(after).containsEntry("k", "v").doesNotContainKey("drop_me");
   }
 
+  /**
+   * A set-properties update the database cannot store is a 400, and a storable update or removal
+   * sent with it is not applied either. The null-value case is covered on the UC REST paths.
+   */
+  @Test
+  public void testSetPropertiesRejectsUnstorableProperties() throws Exception {
+    Handle created = createDeltaExternal("tbl_unstorable_props");
+    Handle h =
+        created.withEtag(
+            updateTable(
+                    created,
+                    new DeltaSetPropertiesUpdate().updates(Map.of("kept", "v", "removed", "v")))
+                .getMetadata()
+                .getEtag());
+    Map<String, String> before = loadProperties(h.name());
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> updates = unstorable.properties();
+      if (updates.containsValue(null)) {
+        continue;
+      }
+      updates.put("kept", "changed");
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h,
+                  new DeltaSetPropertiesUpdate().updates(updates),
+                  new DeltaRemovePropertiesUpdate().removals(List.of("removed"))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          unstorable.message());
+      assertThat(loadProperties(h.name())).isEqualTo(before);
+    }
+  }
+
   @Test
   public void testProtectedPropertiesOfExternalTableCanBeChanged() throws Exception {
     Handle external = createDeltaExternal("tbl_protected_props_external");
@@ -1658,6 +1727,28 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
         () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json"))),
         DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
         "Commit version must be the next version after the latest commit 0, but got 2");
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
+  }
+
+  /** Without its staging table row, the first commit must still be version 1. */
+  @Test
+  public void testFirstCommitWithoutStagingTableMustBeVersionOne() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_no_staging", Map.of());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("DELETE FROM StagingTableDAO WHERE id = :tableId")
+          .setParameter("tableId", h.tableId())
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(5L, "00000005.json"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "Commit version must be the next version after the latest commit 0, but got 5");
     DeltaLoadTableResponse r =
         updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
     assertThat(r.getLatestTableVersion()).isEqualTo(1L);
