@@ -178,8 +178,8 @@ public class ExternalLocationRepository {
    * @return The created external location
    * @throws BaseException with EXTERNAL_LOCATION_ALREADY_EXISTS if the name is taken
    * @throws BaseException with NOT_FOUND if the credential doesn't exist
-   * @throws BaseException with INVALID_ARGUMENT if the name, URL or settings are invalid, or the
-   *     URL overlaps another external location or managed storage
+   * @throws BaseException with INVALID_ARGUMENT if the name, URL, credential name or settings are
+   *     invalid, or the URL overlaps another external location or managed storage
    * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
    *     database's lock timeout
    * @throws BaseException with INTERNAL if the server has not initialized the metastore
@@ -187,6 +187,8 @@ public class ExternalLocationRepository {
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
     ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
+    ValidationUtils.checkArgument(
+        createExternalLocation.getCredentialName() != null, "credential_name is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
