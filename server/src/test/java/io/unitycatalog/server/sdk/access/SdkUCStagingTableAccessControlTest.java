@@ -13,6 +13,7 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
@@ -72,6 +73,12 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
   @Override
   protected void assertDeniedInSurfaceFormat(Executable executable, String containsMessage) {
     TestUtils.assertPermissionDenied(executable, containsMessage);
+  }
+
+  @Override
+  protected void assertInvalidArgumentInSurfaceFormat(
+      Executable executable, String containsMessage) {
+    TestUtils.assertApiException(executable, ErrorCode.INVALID_ARGUMENT, containsMessage);
   }
 
   @Override

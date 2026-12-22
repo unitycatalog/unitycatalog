@@ -27,6 +27,7 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
+  private static final String CATALOGS_PATH = "/api/2.1/unity-catalog/catalogs";
   private static final String CREDENTIALS_PATH = "/api/2.1/unity-catalog/credentials";
   private static final String CREDENTIAL_PATCH_PATH = CREDENTIALS_PATH + "/test_cred";
   private static final String AUTH_TOKENS_PATH = "/api/1.0/unity-control/auth/tokens";
@@ -151,13 +152,13 @@ public class MalformedRequestBodyTest extends BaseServerTest {
             new Case(
                 Surface.UC,
                 HttpMethod.POST,
-                CREDENTIALS_PATH,
-                "{\"name\":\"c\",\"purpose\":\"STORAGE\",\"name\":\"d\"}",
+                CATALOGS_PATH,
+                "{\"name\":\"first_cat\",\"name\":\"second_cat\"}",
                 MSG_INVALID_JSON),
             new Case(
                 Surface.UC,
                 HttpMethod.POST,
-                "/api/2.1/unity-catalog/catalogs",
+                CATALOGS_PATH,
                 "{\"name\":\"c\",\"properties\":{\"k\":\"v1\",\"k\":\"v2\"}}",
                 MSG_INVALID_JSON),
             new Case(
@@ -221,35 +222,28 @@ public class MalformedRequestBodyTest extends BaseServerTest {
         }
       }
     }
-  }
 
-  @Test
-  public void rejectsRepeatedJsonKeysOnUcBodies() throws Exception {
-    String path = "/api/2.1/unity-catalog/catalogs";
-    AggregatedHttpResponse resp = post(path, "{\"name\":\"first_cat\",\"name\":\"second_cat\"}");
-
-    assertThat(resp.status().code()).as("body=%s", resp.contentUtf8()).isEqualTo(400);
-    JsonNode json = MAPPER.readTree(resp.contentUtf8());
-    assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
-    assertThat(json.get("message").asText()).isEqualTo(MSG_INVALID_JSON);
-    // Neither value was persisted.
+    // The repeated-key catalog row persisted neither value.
     for (String name : List.of("first_cat", "second_cat")) {
-      assertThat(client.get(path + "/" + name).aggregate().join().status().code()).isEqualTo(404);
+      assertThat(client.get(CATALOGS_PATH + "/" + name).aggregate().join().status().code())
+          .as("catalog %s", name)
+          .isEqualTo(404);
     }
 
     // The same key in different objects stays valid.
-    AggregatedHttpResponse ok =
-        post(path, "{\"name\":\"valid_cat\",\"properties\":{\"name\":\"v\"}}");
-    assertThat(ok.status().code()).as("body=%s", ok.contentUtf8()).isEqualTo(200);
-  }
-
-  private AggregatedHttpResponse post(String path, String body) {
-    RequestHeaders headers =
+    RequestHeaders validHeaders =
         RequestHeaders.builder()
             .method(HttpMethod.POST)
-            .path(path)
+            .path(CATALOGS_PATH)
             .contentType(MediaType.JSON)
             .build();
-    return client.execute(headers, HttpData.ofUtf8(body)).aggregate().join();
+    AggregatedHttpResponse valid =
+        client
+            .execute(
+                validHeaders,
+                HttpData.ofUtf8("{\"name\":\"valid_cat\",\"properties\":{\"name\":\"v\"}}"))
+            .aggregate()
+            .join();
+    assertThat(valid.status().code()).as("body=%s", valid.contentUtf8()).isEqualTo(200);
   }
 }
