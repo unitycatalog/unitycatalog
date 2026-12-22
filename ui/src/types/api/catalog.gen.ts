@@ -204,7 +204,10 @@ export interface paths {
      * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
      *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
      *     Delta tables change them through the UC Delta API. View definition and dependencies apply
-     *     only to views. The server supports owner and `new_name` updates and rejects other fields.
+     *     only to views.
+     *     An empty properties map or columns list counts as omitted.
+     *     Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+     *     Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
      */
     patch: operations['updateTable'];
     trace?: never;
@@ -588,7 +591,7 @@ export interface paths {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -731,21 +734,23 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
-     *     `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
-     *     merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
-     *     out `role_arn` removes it. Either one can change the credential's type only while no
-     *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
-     *     without either, such as of the name or comment, keep the stored credential.
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
+     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
+     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
+     *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
      *
-     *     A `gcp_service_account_key` credential cannot change its type or private key through this
-     *     endpoint. Its name and comment can still be updated.
+     *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
+     *     allowed only while no external location uses the credential. A disallowed type change
+     *     fails with `INVALID_ARGUMENT`.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
      *     including for tables and volumes other principals own. The server itself connects to that
-     *     endpoint.
+     *     endpoint. Replacing the GCP key changes the identity used for every path under the
+     *     credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -877,7 +882,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
-    /** @description A map of key-value properties attached to the securable. */
+    /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
     SecurablePropertiesMap: {
       [key: string]: string;
     };
@@ -896,7 +901,11 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1051,7 +1060,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1148,6 +1161,11 @@ export interface components {
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
        */
       storage_root?: string;
     };
@@ -1213,7 +1231,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1292,10 +1317,7 @@ export interface components {
       new_name?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
-      /** @description A map of key-value properties attached to the securable. */
-      properties?: {
-        [key: string]: string;
-      };
+      properties?: components['schemas']['SecurablePropertiesMap'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns?: components['schemas']['ColumnInfo'][];
       /** @description Definition text for the view. */
@@ -1642,7 +1664,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1707,7 +1732,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
@@ -1789,6 +1814,7 @@ export interface components {
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1801,7 +1827,7 @@ export interface components {
       role_arn: components['schemas']['AwsIamRoleArn'];
       /** @description The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role. */
       unity_catalog_iam_arn?: string;
-      /** @description The external ID used in role assumption to prevent confused deputy problem. */
+      /** @description The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it. */
       external_id?: string;
     };
     /**
@@ -1857,13 +1883,17 @@ export interface components {
      */
     S3CompatibleStsEndpoint: string;
     /**
-     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
-     *     storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
-     *     Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
-     *     `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
-     *     storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
-     *     requested path and privilege. AssumeRole is signed with the region the server detects for
-     *     the requested path's bucket.
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+     *     Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+     *     `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+     *     such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+     *     AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+     *     `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+     *     resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+     *     `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+     *     Catalog vends the resulting short-lived credentials scoped to the requested path and
+     *     privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+     *     AssumeRole is signed with the region the server detects for the requested path's bucket.
      */
     S3CompatibleRoleArn: string;
     /**
@@ -1930,8 +1960,8 @@ export interface components {
      * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
      *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
      *     locations must be `gs://` paths. The server stores `private_key` encrypted with
-     *     `server.credential-encryption-key`, so it cannot create one without that key. It checks the
-     *     fields and that the private key parses, not that Google accepts the key.
+     *     `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+     *     checks the fields and that the private key parses, not that Google accepts the key.
      */
     GcpServiceAccountKeyRequest: {
       email: components['schemas']['GcpServiceAccountEmail'];
@@ -1992,7 +2022,11 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -2002,7 +2036,11 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
@@ -2135,7 +2173,7 @@ export interface components {
       converted_delta_version: number;
       /**
        * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
        */
       converted_delta_timestamp: string;
@@ -3379,7 +3417,7 @@ export interface operations {
       };
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3404,7 +3442,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3992,6 +4030,8 @@ export enum SecurableType {
   registered_model = 'registered_model',
   external_location = 'external_location',
   credential = 'credential',
+  share = 'share',
+  recipient = 'recipient',
 }
 export enum Privilege {
   // CREATE CATALOG: Enables users to create new catalogs in a metastore.
@@ -4042,6 +4082,14 @@ export enum Privilege {
   CREATE_MODEL_VERSION = 'CREATE MODEL VERSION',
   // READ METADATA: Permits reading full metadata and grants without data access or permission changes.
   READ_METADATA = 'READ METADATA',
+  // CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.
+  CREATE_SHARE = 'CREATE SHARE',
+  // USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.
+  USE_SHARE = 'USE SHARE',
+  // CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.
+  CREATE_RECIPIENT = 'CREATE RECIPIENT',
+  // USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.
+  USE_RECIPIENT = 'USE RECIPIENT',
 }
 export enum CredentialPurpose {
   STORAGE = 'STORAGE',

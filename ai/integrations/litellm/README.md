@@ -194,7 +194,8 @@ calls to be made, this function will return the state of the conversation histor
 
 Note that the conversation history up until this point (which must start with the initial user input message) is required for this API to function
 correctly. LiteLLM requires the full scope of the history, including both the tool use request and the tool response messages in order to continue
-providing an answer. In the example below, the only history that we have is the original initial user question.
+providing an answer. An earlier assistant message in the history that requests tool calls can omit `content`; it is returned with `content` set to `None`.
+In the example below, the only history that we have is the original initial user question.
 
 ```python
 from unitycatalog.ai.litellm.utils import generate_tool_call_messages

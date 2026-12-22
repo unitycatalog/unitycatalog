@@ -19,6 +19,7 @@ import io.opensharing.catalog.Asset;
 import io.opensharing.catalog.AssetType;
 import io.opensharing.catalog.CloudProvider;
 import io.opensharing.catalog.CredentialRequest;
+import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
@@ -48,12 +49,11 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
-import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
+import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -82,7 +82,8 @@ public class UnityCatalogCatalogConnectorTest {
   private final UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
   // Mocked because the real vendor would call cloud STS, SAS and OAuth endpoints.
   private final StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
-  private final Map<NormalizedURL, S3StorageConfig> s3Buckets = new HashMap<>();
+  // Mocked because discovery calls S3 HeadBucket, which a unit test must not reach.
+  private final S3BucketRegions regions = mock(S3BucketRegions.class);
   private final UnityCatalogCatalogConnector connector;
 
   public UnityCatalogCatalogConnectorTest() {
@@ -92,8 +93,8 @@ public class UnityCatalogCatalogConnectorTest {
     when(repositories.getMetastoreRepository()).thenReturn(metastore);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
+    when(repositories.getS3BucketRegions()).thenReturn(regions);
     ServerProperties properties = mock(ServerProperties.class);
-    when(properties.getS3Configurations()).thenReturn(s3Buckets);
     connector = new UnityCatalogCatalogConnector(repositories, authorizer, properties);
   }
 
@@ -137,7 +138,7 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void tableTheUserMayReadResolves() {
     ordersTable(/* maySelect= */ true);
-    ResolvedAsset resolved = connector.resolveAsset(ORDERS, auth());
+    ResolvedAsset resolved = connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth());
     assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
     assertThat(resolved.catalogAssetId()).isEqualTo(TABLE_ID.toString());
     assertThat(resolved.location().storageLocation()).isEqualTo(ORDERS_LOCATION);
@@ -146,7 +147,7 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void tableTheUserMayNotReadIsDenied() {
     ordersTable(/* maySelect= */ false);
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
   }
 
@@ -161,7 +162,7 @@ public class UnityCatalogCatalogConnectorTest {
     when(authorizer.authorizeAny(PRINCIPAL, TABLE, swapped, Privileges.OWNER, Privileges.SELECT))
         .thenReturn(true);
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
     verify(keyMapper, never()).mapResourceKeys(Map.of(TABLE, ORDERS.fullName()));
@@ -170,7 +171,9 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void malformedTableNameIsBadRequest() {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.TABLE, "sales.orders"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(AssetType.TABLE, "sales.orders"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(IllegalArgumentException.class);
     CredentialRequest malformed =
         new CredentialRequest(
@@ -179,15 +182,17 @@ public class UnityCatalogCatalogConnectorTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  @Test
-  public void schemaIsNotShareable() {
+  @ParameterizedTest
+  @EnumSource(value = AssetType.class, mode = EnumSource.Mode.EXCLUDE, names = "TABLE")
+  public void onlyTablesAreShareable(AssetType type) {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.SCHEMA, "main.sales"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(type, "main.sales.x"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class);
-    CredentialRequest schema =
-        new CredentialRequest(
-            AssetType.SCHEMA, "main.sales", null, null, StorageOperation.READ, null);
-    assertRefused(schema, UnsupportedAssetTypeException.class);
+    CredentialRequest request =
+        new CredentialRequest(type, "main.sales.x", null, null, StorageOperation.READ, null);
+    assertRefused(request, UnsupportedAssetTypeException.class);
   }
 
   /**
@@ -197,14 +202,14 @@ public class UnityCatalogCatalogConnectorTest {
   public void tablesTheConnectorCannotServeAreRefused() {
     ordersTable(/* maySelect= */ true);
     when(tables.getTable(ORDERS.fullName())).thenReturn(orders(null, Map.of()));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("no storage location");
     assertRefused(read(TABLE_ID.toString(), null), UnsupportedAssetTypeException.class);
 
     when(tables.getTable(ORDERS.fullName()))
         .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("unsupported format");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -217,7 +222,7 @@ public class UnityCatalogCatalogConnectorTest {
   public void missingTableOrParentIsAssetNotFound(ErrorCode errorCode) {
     when(tables.getTable(ORDERS.fullName())).thenThrow(new BaseException(errorCode, "not found"));
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(AssetNotFoundException.class);
     assertThatThrownBy(
             () ->
@@ -230,7 +235,7 @@ public class UnityCatalogCatalogConnectorTest {
   public void invalidDataInUnityCatalogIsCatalogFailure() {
     when(tables.getTable(ORDERS.fullName()))
         .thenThrow(new IllegalArgumentException("malformed storage location"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(CatalogException.class)
         .hasCauseInstanceOf(IllegalArgumentException.class);
   }
@@ -241,7 +246,7 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.catalogManaged", "supported"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("catalog-managed");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -253,7 +258,8 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.deletionVectors", "supported"));
-    assertThat(connector.resolveAsset(ORDERS, auth()).fullName()).isEqualTo(ORDERS.fullName());
+    assertThat(connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).fullName())
+        .isEqualTo(ORDERS.fullName());
   }
 
   @Test
@@ -266,10 +272,10 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
-  public void awsCredentialsCarryTheKeysTokenAndConfiguredRegion() {
+  public void awsCredentialsCarryTheKeysTokenAndBucketRegion() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
-    s3Buckets.put(
-        NormalizedURL.from("s3://bucket"), S3StorageConfig.builder().region("us-west-2").build());
+    // The shared lookup answers a configured region first; S3BucketRegionsTest covers that.
+    when(regions.getAwsRegion("bucket")).thenReturn("us-west-2");
     vend(
         new TemporaryCredentials()
             .awsTempCredentials(
@@ -294,7 +300,7 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
-  public void awsCredentialsWithoutSessionTokenOrRegionOmitThem() {
+  public void awsCredentialsWithoutSessionTokenOmitIt() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
@@ -308,8 +314,29 @@ public class UnityCatalogCatalogConnectorTest {
         .containsExactlyInAnyOrderEntriesOf(
             Map.of(
                 StorageCredentials.ACCESS_KEY_ID, "AKIA123",
-                StorageCredentials.SECRET_ACCESS_KEY, "secret"));
+                StorageCredentials.SECRET_ACCESS_KEY, "secret",
+                StorageCredentials.REGION, "us-east-1"));
     assertThat(vended.expiration()).isEqualTo(EXPIRATION);
+  }
+
+  @Test
+  public void failedRegionDiscoveryIsCatalogFailure() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    when(regions.getAwsRegion("bucket"))
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "no such bucket"));
+    vend(awsCredentialsValidFor(EXPIRATION));
+
+    // Credentials without a region cannot be used, so none is returned.
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("region")
+        .hasCauseInstanceOf(BaseException.class);
+  }
+
+  private static TemporaryCredentials awsCredentialsValidFor(Instant expiration) {
+    return new TemporaryCredentials()
+        .awsTempCredentials(new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+        .expirationTime(expiration.toEpochMilli());
   }
 
   @Test
@@ -491,7 +518,13 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void credentialsForAStaleTableIdAreRefused() {
     ordersTable(/* maySelect= */ true);
-    assertRefused(read(UUID.randomUUID().toString(), ORDERS_LOCATION), CatalogException.class);
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
+    // Also when the table that took the name is one the connector can't serve.
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
   }
 
   @Test
@@ -540,6 +573,8 @@ public class UnityCatalogCatalogConnectorTest {
     when(keyMapper.mapResourceKeys(Map.of(TABLE, TABLE_ID.toString())))
         .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, TABLE, TABLE_ID));
     when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
+    // Buckets without a configured region are discovered; the discovery tests override this.
+    when(regions.getAwsRegion("bucket")).thenReturn("us-east-1");
     // The exact privileges of VEND_TABLE_CREDENTIAL for a READ, so a weakened check fails here.
     when(authorizer.authorizeAny(
             PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))

@@ -20,7 +20,8 @@ import org.junit.jupiter.api.Test;
 /**
  * Verifies that malformed request bodies on the UC, AUTH, SCIM, and DELTA surfaces return a fixed
  * client error message without echoing body tokens (such as credential secrets), Jackson parser
- * details, or mapped Java model class names. (Iceberg is covered in {@code
+ * details, or mapped Java model class names. Also verifies that a database failure returns the
+ * repository's fixed message without the SQL or the submitted value. (Iceberg is covered in {@code
  * IcebergRestCatalogTest}.)
  */
 public class MalformedRequestBodyTest extends BaseServerTest {
@@ -66,7 +67,7 @@ public class MalformedRequestBodyTest extends BaseServerTest {
       Surface surface, HttpMethod method, String path, String body, String expectedMessage) {}
 
   @Test
-  public void rejectsMalformedBodiesWithoutLeakingDetails() throws Exception {
+  public void returnsSafeMessagesForRequestFailures() throws Exception {
     List<Case> cases =
         List.of(
             // Credential create/patch payloads containing secrets (issue #2352)
@@ -193,10 +194,10 @@ public class MalformedRequestBodyTest extends BaseServerTest {
         }
       }
     }
+    checkDatabaseErrorDoesNotLeakSqlOrSubmittedValue();
   }
 
-  @Test
-  public void databaseErrorDoesNotLeakSqlOrSubmittedValue() {
+  private void checkDatabaseErrorDoesNotLeakSqlOrSubmittedValue() {
     String body =
         "{\"name\":\"too_long_comment\",\"comment\":\"LEAKME123" + "x".repeat(300) + "\"}";
     RequestHeaders headers =

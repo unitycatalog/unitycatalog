@@ -12,6 +12,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -175,7 +176,7 @@ public class TokenRevocationRepositoryTest {
         .hasMessage("Failed to revoke token")
         .cause()
         .hasMessage("Failed to revoke token")
-        .hasCauseInstanceOf(Exception.class);
+        .hasRootCauseInstanceOf(SQLException.class);
   }
 
   private static Date fromNow(Duration offset) {

@@ -5,6 +5,8 @@ import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 
+import io.opensharing.recipient.RecipientResponse;
+import io.opensharing.share.ShareResponse;
 import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
@@ -322,6 +324,8 @@ public class ResultFilter {
           case SCHEMA -> ((SchemaInfo) item).getSchemaId();
           case CREDENTIAL -> ((CredentialInfo) item).getId();
           case EXTERNAL_LOCATION -> ((ExternalLocationInfo) item).getId();
+          case SHARE -> ((ShareResponse) item).id();
+          case RECIPIENT -> ((RecipientResponse) item).id();
           default -> throw new RuntimeException("Unsupported securable type: " + securableType);
         };
     return UUID.fromString(id);

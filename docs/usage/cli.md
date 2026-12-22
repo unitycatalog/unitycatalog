@@ -67,9 +67,11 @@ configure both roles to make it working.
 
 Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
 stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
-[Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
-location that uses the credential (see [Create an External Location](#create-an-external-location)). For the
-full setup, see [S3-compatible storage](../server/s3-compatible.md).
+[Secrets](../server/configuration.md#secrets); to change the key, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key)).
+The endpoint of the storage is set on the external location that uses the credential (see
+[Create an External Location](#create-an-external-location)). For the full setup, see
+[S3-compatible storage](../server/s3-compatible.md).
 
 ```sh
 bin/uc credential create \
@@ -83,10 +85,11 @@ bin/uc credential create \
 1. `name`: The name of the Credential.
 2. `s3_access_key_id`: The access key id of the storage user.
 3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
-4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
-   short-lived sessions scoped to the requested path. Recommended whenever the storage supports STS; storage that
-   ignores the role, such as MinIO, still needs an ARN-shaped value. Without it, clients get only the endpoint
-   unless the server sets `server.s3-compatible-storage.static-key-vending` to `static-key`.
+4. `s3_role_arn`: _\[Optional\]_ The ARN (or `prn:` role for storage such as Everpure FlashBlade) of the role to
+   assume with STS, which makes the server vend short-lived sessions scoped to the requested path. Recommended
+   whenever the storage supports STS; storage that ignores the role, such as MinIO, still needs an `arn:`
+   value. Without it, clients get only the endpoint unless the server sets
+   `server.s3-compatible-storage.static-key-vending` to `static-key`.
 5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
    `s3_role_arn`. Defaults to the endpoint of the external location.
 
@@ -105,12 +108,22 @@ bin/uc credential create \
 The server stores the `private_key` encrypted, so it needs the key set in the
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
 output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
-instance and keep it as long as the credentials exist. The `private_key` is never returned: `get`
+instance. To change it, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key).
+The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
-locations the stored key takes precedence over the `gcs.*` server settings. To replace a key, create
-a new credential and update each affected external location's `credential_name` to use it.
+locations the stored key takes precedence over the `gcs.*` server settings. To replace the key,
+pass the complete new JSON key file to `credential update`:
+
+```sh
+bin/uc credential update --name my_credential --gcp_service_account_key_file /path/to/new-key.json
+```
+
+The credential keeps its ID, owner, grants and external locations. You cannot change its type.
+Replacing the key also needs `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`, as creating one does. The server
+checks the key file's fields and that the private key parses, but not that Google accepts the key.
 
 When a client asks for access to a path under such a location, the server signs in with the stored
 key and returns a short-lived access token limited to that path. The service account needs
@@ -609,6 +622,7 @@ bin/uc table write \
 
 This is an experimental feature and only `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE` and `STRING` columns are
 supported for writing sample data. Writing to a table with any other column type fails.
+On a partitioned table, the sample rows are spread over a few generated partition values.
 
 ### Delete a Table
 
