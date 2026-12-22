@@ -12,13 +12,19 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpStatus;
+import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.JacksonResponseConverterFunction;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.exception.BaseException;
@@ -89,6 +95,7 @@ import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
+import org.apache.iceberg.rest.responses.LoadCredentialsResponseParser;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -1074,6 +1081,95 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
+  public void stagedCreateOfAManagedTableHandsOutARefreshEndpointThatRenews() {
+    UUID stagingId = UUID.randomUUID();
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
+    when(stagingTableRepository.createStagingTable(any(), any()))
+        .thenReturn(
+            new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
+    when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
+    // What the real repositories answer until the staged create commits: only the staging row
+    // exists.
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: cat.ns.tbl"));
+    when(stagingTableRepository.getUncommittedStagingLocation(stagingId))
+        .thenReturn(NormalizedURL.from(stagingLocation));
+    when(tableConfigService.getTableConfig(any(), any(), any()))
+        .thenAnswer(
+            invocation ->
+                Map.of(
+                    S3FileIOProperties.ACCESS_KEY_ID,
+                    "AKIA",
+                    "client.refresh-credentials-endpoint",
+                    invocation.getArgument(2)));
+    String endpoint =
+        service
+            .createTable(
+                "cat",
+                "ns",
+                CreateTableRequest.builder()
+                    .withName("tbl")
+                    .withSchema(SCHEMA)
+                    .stageCreate()
+                    .build())
+            .config()
+            .get("client.refresh-credentials-endpoint");
+
+    Server server =
+        Server.builder()
+            .http(0)
+            .annotatedService()
+            .pathPrefix("/iceberg")
+            .responseConverters(new JacksonResponseConverterFunction(IcebergObjectMapper.mapper()))
+            .exceptionHandlers(service.exceptionHandler())
+            .build(service)
+            .build();
+    server.start().join();
+    try {
+      AggregatedHttpResponse refresh =
+          WebClient.of("http://127.0.0.1:" + server.activeLocalPort())
+              .get("/iceberg/" + endpoint)
+              .aggregate()
+              .join();
+
+      assertThat(refresh.status()).isEqualTo(HttpStatus.OK);
+      assertThat(LoadCredentialsResponseParser.fromJson(refresh.contentUtf8()).credentials())
+          .singleElement()
+          .satisfies(
+              credential -> {
+                assertThat(credential.prefix()).isEqualTo(stagingLocation);
+                assertThat(credential.config())
+                    .containsEntry("client.refresh-credentials-endpoint", endpoint);
+              });
+      verify(tableConfigService, times(2))
+          .getTableConfig(NormalizedURL.from(stagingLocation), READ_WRITE, endpoint);
+    } finally {
+      server.stop().join();
+    }
+  }
+
+  @Test
+  public void stagedCreateCommitOfAManagedTableChecksItsStagingTableBeforeWritingMetadata() {
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + UUID.randomUUID();
+    BaseException stagedElsewhere =
+        new BaseException(ErrorCode.INVALID_ARGUMENT, "staged elsewhere");
+    when(stagingTableRepository.requireOwnedStagingTable(
+            "cat", "ns", "tbl", NormalizedURL.from(stagingLocation)))
+        .thenThrow(stagedElsewhere);
+    TableMetadata staged =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), stagingLocation, Map.of());
+    UpdateTableRequest commit =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()), staged.changes());
+
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", commit))
+        .isSameAs(stagedElsewhere);
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  @Test
   public void loadTableOfStoredMetadataIcebergRejectsIsAServerError() {
     when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
         .thenReturn(
@@ -1652,7 +1748,7 @@ public class IcebergRestCatalogServiceTest {
     doThrow(rejection)
         .when(tableRepository)
         .validateExternalTableLocation(
-            NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+            "cat", "ns", "tbl", NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
     CreateTableRequest.Builder request =
         CreateTableRequest.builder()
             .withName("tbl")

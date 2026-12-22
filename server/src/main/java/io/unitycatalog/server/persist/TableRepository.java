@@ -136,11 +136,11 @@ public class TableRepository {
           }
 
           LOGGER.debug("Getting storage location of staging table by id: {}", tableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-          if (stagingTableDAO != null) {
+          Optional<StagingTableDAO> stagingTableDAO = findLiveStagingTable(session, tableId);
+          if (stagingTableDAO.isPresent()) {
             // Staging rows always become MANAGED Delta on finalize, so project them as MANAGED.
             return new TableStorageLocationInfo(
-                NormalizedURL.from(stagingTableDAO.getStagingLocation()), TableType.MANAGED);
+                NormalizedURL.from(stagingTableDAO.get().getStagingLocation()), TableType.MANAGED);
           }
           throw new BaseException(
               ErrorCode.TABLE_NOT_FOUND,
@@ -226,12 +226,13 @@ public class TableRepository {
         sessionFactory,
         session -> {
           LOGGER.debug("Getting storage location of staging table by id: {}", stagingTableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, stagingTableId);
-          if (stagingTableDAO == null) {
-            throw new BaseException(
-                ErrorCode.TABLE_NOT_FOUND, "Staging table not found with id: " + stagingTableId);
-          }
-          return NormalizedURL.from(stagingTableDAO.getStagingLocation());
+          return findLiveStagingTable(session, stagingTableId)
+              .map(stagingTableDAO -> NormalizedURL.from(stagingTableDAO.getStagingLocation()))
+              .orElseThrow(
+                  () ->
+                      new BaseException(
+                          ErrorCode.TABLE_NOT_FOUND,
+                          "Staging table not found with id: " + stagingTableId));
         },
         "Failed to get storage location of staging table",
         /* readOnly= */ true);
@@ -263,13 +264,14 @@ public class TableRepository {
             schemaId = tableInfoDAO.getSchemaId();
           } else {
             // Table not found, try to find a staging table instead
-            StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-            if (stagingTableDAO == null) {
-              throw new BaseException(
-                  ErrorCode.TABLE_NOT_FOUND,
-                  "Neither table nor staging table found with id: " + tableId);
-            }
-            schemaId = stagingTableDAO.getSchemaId();
+            schemaId =
+                findLiveStagingTable(session, tableId)
+                    .orElseThrow(
+                        () ->
+                            new BaseException(
+                                ErrorCode.TABLE_NOT_FOUND,
+                                "Neither table nor staging table found with id: " + tableId))
+                    .getSchemaId();
           }
 
           SchemaInfoDAO schemaInfoDAO = session.get(SchemaInfoDAO.class, schemaId);
@@ -282,6 +284,18 @@ public class TableRepository {
         },
         "Failed to get table or staging table by ID",
         /* readOnly= */ true);
+  }
+
+  /**
+   * Finds a staging table by ID. Once committed, a staging row shares its ID and location with the
+   * table it became, so it is skipped after that table is dropped.
+   */
+  private static Optional<StagingTableDAO> findLiveStagingTable(Session session, UUID tableId) {
+    return Optional.ofNullable(session.get(StagingTableDAO.class, tableId))
+        .filter(
+            stagingTableDAO ->
+                !stagingTableDAO.isStageCommitted()
+                    || session.get(TableInfoDAO.class, tableId) != null);
   }
 
   public TableInfo getTable(String fullName) {
@@ -466,7 +480,10 @@ public class TableRepository {
               session, dao, Optional.of(properties.asMap()), catalog, schema, table);
         },
         "Failed to update table " + tableFullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // As in DeltaCommitRepository.postCommit: reads after the table lock must see the commit
+        // that held it, which MySQL's REPEATABLE READ snapshot would hide.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -823,23 +840,41 @@ public class TableRepository {
   }
 
   /**
-   * Checks an external table location as creating the table checks it, without writing anything. An
-   * Iceberg staged create calls this before it prepares the location, and a staged commit before it
-   * writes the first metadata file, so neither leaves files at a location the create rejects.
+   * Checks an external table's name and location as creating the table checks them, without writing
+   * anything. An Iceberg create calls this before it prepares the location, and a staged commit
+   * before it writes the first metadata file, so neither leaves files at a location the create
+   * rejects. The name is checked first and under the storage lock, so a repeated or concurrent
+   * create of the same table reports the name conflict, not an overlap with itself.
    *
-   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created there
+   * @throws BaseException with {@link ErrorCode#TABLE_ALREADY_EXISTS} if the name is taken, or
+   *     {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created at the location
    */
   public void validateExternalTableLocation(
-      NormalizedURL storageLocation, DataSourceFormat dataSourceFormat) {
+      String catalogName,
+      String schemaName,
+      String tableName,
+      NormalizedURL storageLocation,
+      DataSourceFormat dataSourceFormat) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
+          UUID schemaId =
+              repositories
+                  .getSchemaRepository()
+                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+          if (findBySchemaIdAndName(session, schemaId, tableName) != null) {
+            throw new BaseException(
+                ErrorCode.TABLE_ALREADY_EXISTS,
+                "Table already exists: " + schemaName + "." + tableName);
+          }
           validateExternalTableLocation(
               session, storageLocation, storageLocation.toString(), dataSourceFormat);
           return null;
         },
         "Failed to validate external table location",
-        /* readOnly= */ true);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -854,8 +889,7 @@ public class TableRepository {
         !storageLocation.isCloudStorageRoot(),
         "External table storage location must include a non-empty path prefix: %s",
         requestedLocation);
-    ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
-    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+    ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
     repositories
         .getStorageLocationValidator()
         .validateLocation(
@@ -1024,12 +1058,6 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    for (String key : createTable.getProperties().keySet()) {
-      ValidationUtils.checkArgument(
-          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
-          "Iceberg property keys cannot be longer than %s characters.",
-          PropertyDAO.MAX_KEY_LENGTH);
-    }
     TableInfo result =
         persistTable(
             createTable,
@@ -1191,7 +1219,8 @@ public class TableRepository {
               StagingTableDAO stagingTableDAO =
                   repositories
                       .getStagingTableRepository()
-                      .commitStagingTable(session, callerId, storageLocation);
+                      .commitStagingTable(
+                          session, callerId, storageLocation, schemaId, createTable.getName());
               tableUUID = stagingTableDAO.getId();
             }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {

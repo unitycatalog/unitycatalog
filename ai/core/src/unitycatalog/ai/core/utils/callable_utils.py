@@ -696,8 +696,8 @@ def generate_type_hint_error_message(param_name: str, param_hint: Any, exception
             )
         elif origin == tuple:
             return (
-                f"Error in parameter '{param_name}': Tuple type requires specific element types. "
-                f"Please define the types for the tuple elements, e.g., Tuple[int, str]. Original error: {exception}"
+                f"Error in parameter '{param_name}': Tuple type requires a single element type. "
+                f"Please define the element type for the tuple, e.g., Tuple[int, ...]. Original error: {exception}"
             )
         elif origin == dict:
             return (
@@ -711,9 +711,10 @@ def generate_type_hint_error_message(param_name: str, param_hint: Any, exception
 
 
 # Escapes for SQL string literals that Spark SQL and Python's ast.literal_eval
-# both decode back to the original character (\' is an escaped quote; '' is
-# not). Control characters are escaped because a raw newline, carriage return
-# or NUL makes the stored default unparseable with ast.literal_eval.
+# both decode back to the original character. Spark reads both \' and '' as an
+# escaped quote, but ast.literal_eval reads 'it''s' as two adjacent strings, so
+# a quote is written as \'. Control characters are escaped because a raw newline,
+# carriage return or NUL makes the stored default unparseable with ast.literal_eval.
 _SQL_STRING_ESCAPES = {
     **{code: f"\\u{code:04x}" for code in range(0x20)},
     ord("\t"): "\\t",
@@ -834,6 +835,9 @@ def is_valid_default_value(default: Any, type_hint: Any) -> bool:
                 is_valid_default_value(default, arg) for arg in args if arg is not type(None)
             )
         elif isinstance(type_hint, type):
+            # Type checkers accept an int where a float is expected, such as `rate: float = 0`.
+            if type_hint is float and type(default) is int:
+                return True
             return isinstance(default, type_hint)
         else:
             return False
@@ -1454,7 +1458,7 @@ def validate_return_type(func_name: str, type_hints: dict[str, Any]) -> str:
             return_type_hint in (list, tuple, dict)
         ):
             base_msg += (
-                " Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+                " Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
             )
         elif origin in (Union, UnionType) or return_type_hint is Union:
             base_msg += " Union types are not supported in return types."
@@ -1788,6 +1792,8 @@ _NON_LITERAL_TYPE_RE = re.compile(r"\bDecimal\b|\bdatetime\.")
 
 
 def _has_non_finite(value: Any) -> bool:
+    if isinstance(value, complex):
+        return not (math.isfinite(value.real) and math.isfinite(value.imag))
     if isinstance(value, float):
         return not math.isfinite(value)
     if isinstance(value, (list, tuple, set)):

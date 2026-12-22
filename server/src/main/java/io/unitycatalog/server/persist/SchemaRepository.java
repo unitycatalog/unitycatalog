@@ -92,6 +92,7 @@ public class SchemaRepository {
                 .validateSchemaStorageRoot(session, storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
@@ -318,9 +319,10 @@ public class SchemaRepository {
                 ErrorCode.UNIMPLEMENTED,
                 "The location of a namespace cannot be changed or removed: " + fullName);
           }
+          List<PropertyDAO> stored =
+              PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
           Map<String, String> properties = new HashMap<>();
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(property -> properties.put(property.getKey(), property.getValue()));
+          stored.forEach(property -> properties.put(property.getKey(), property.getValue()));
 
           // Split the comment key off the patch once; what is left are plain property changes.
           Map<String, String> propertyUpdates = new HashMap<>(updates);
@@ -342,11 +344,12 @@ public class SchemaRepository {
               key -> (properties.remove(key) != null ? removed : missing).add(key));
           properties.putAll(propertyUpdates);
 
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::remove);
+          // Only the properties this request sets are checked; the others are kept as stored.
+          List<PropertyDAO> replacement =
+              PropertyDAO.from(properties, stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+          stored.forEach(session::remove);
           session.flush();
-          PropertyDAO.from(properties, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::persist);
+          replacement.forEach(session::persist);
           // Changed only after the flush above, so the property rows are always locked first.
           if (setsComment || removesComment) {
             schemaInfoDAO.setComment(comment);
@@ -366,9 +369,12 @@ public class SchemaRepository {
 
   public SchemaInfo updateSchema(
       String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
-    if (updateSchema.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
+    String newName = updateSchema.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    CatalogAndSchemaNames names = splitSchemaFullName(fullName);
+    boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -381,13 +387,12 @@ public class SchemaRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
-          if (updateSchema.getNewName() != null) {
-            String catalogName = splitSchemaFullName(fullName).catalogName();
-            validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
+          if (isRename) {
+            validateSchemaNotExistInCatalog(session, names.catalogName(), newName);
           }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
-              && updateSchema.getNewName() == null
+              && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
@@ -395,15 +400,18 @@ public class SchemaRepository {
           if (updateSchema.getComment() != null) {
             schemaInfoDAO.setComment(updateSchema.getComment());
           }
-          if (updateSchema.getNewName() != null) {
-            schemaInfoDAO.setName(updateSchema.getNewName());
+          if (isRename) {
+            schemaInfoDAO.setName(newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateSchema.getProperties(), stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
@@ -624,6 +632,7 @@ public class SchemaRepository {
     deleted.addAll(deleteChildVolumes(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildFunctions(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildModels(session, schemaId, catalogName, schemaName, force));
+    deleted.addAll(repositories.getStagingTableRepository().deleteStagingTables(session, schemaId));
     PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA).forEach(session::remove);
     deleted.add(
         new DeletedResource(SecurableType.SCHEMA, schemaId.toString(), catalogId.toString()));
