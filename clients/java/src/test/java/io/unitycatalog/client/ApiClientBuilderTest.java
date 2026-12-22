@@ -341,7 +341,7 @@ public class ApiClientBuilderTest {
   public void testPlainHttpRequestDoesNotAskForAnUpgrade() throws Exception {
     List<String> upgradeHeaders = new CopyOnWriteArrayList<>();
     HttpServer server =
-        HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
     server.createContext(
         "/",
         exchange -> {
