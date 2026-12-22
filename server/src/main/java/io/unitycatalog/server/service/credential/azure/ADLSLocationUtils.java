@@ -185,4 +185,24 @@ public class ADLSLocationUtils {
 
     return new ADLSLocationParts(scheme, container, account, accountName, path);
   }
+
+  /**
+   * Returns whether {@code url} is an {@code abfss://} path on a valid Azure Public Cloud ADLS Gen2
+   * DFS host (see {@link #parseDatalakeLocation}). A URL that does not parse returns {@code false}
+   * so the parser's error never leaks a stored URL to a caller.
+   *
+   * @param url a location URL, as given or as stored
+   * @return whether {@code url} is a valid {@code abfss://} ADLS Gen2 DFS path
+   */
+  public static boolean isAbfssDatalakePath(String url) {
+    if (url == null) {
+      return false;
+    }
+    try {
+      ADLSLocationParts parts = parseDatalakeLocation(NormalizedURL.from(url));
+      return "abfss".equals(parts.scheme());
+    } catch (BaseException | IllegalArgumentException e) {
+      return false;
+    }
+  }
 }

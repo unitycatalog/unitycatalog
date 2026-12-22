@@ -12,6 +12,7 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
@@ -342,6 +343,16 @@ class CredentialRepositoryTest {
                         .email("sa@project.iam.gserviceaccount.com")
                         .privateKeyId("key-id")
                         .privateKey(TestUtils.generatePkcs8PrivateKeyPem())));
+    repositoryWithKey(key)
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("d_azure_credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret("azure-secret")));
     // An IAM role holds no secret, so it is never reported.
     repositoryWithKey(key)
         .addCredential(
@@ -352,14 +363,14 @@ class CredentialRepositoryTest {
 
     assertThat(repositoryWithKey(key).findUnreadableSecrets()).isEmpty();
     assertThat(repositoryWithKey(Optional.empty()).findUnreadableSecrets())
-        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential", "d_azure_credential")
         .allSatisfy(
             (name, failure) ->
                 assertThat(failure.getMessage()).contains("no server.credential-encryption-key"));
     assertThat(
             repositoryWithKey(Optional.of(Base64.getEncoder().encodeToString(new byte[32])))
                 .findUnreadableSecrets())
-        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential", "d_azure_credential")
         .allSatisfy(
             (name, failure) -> assertThat(failure.getMessage()).contains("encrypted with key"));
   }
@@ -405,6 +416,16 @@ class CredentialRepositoryTest {
                         .email("sa@project.iam.gserviceaccount.com")
                         .privateKeyId("key-id")
                         .privateKey(privateKey)));
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("azure")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret("azure-secret-value")));
     // Stored with a key the rotated server does not have: left as it is, and reported.
     repositoryWithKey(Optional.of(lostKey))
         .addCredential(
@@ -425,11 +446,14 @@ class CredentialRepositoryTest {
     Map<String, String> before = storedCredentials();
 
     CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
-    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(2);
+    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(3);
     Map<String, String> after = storedCredentials();
     String newKeyId = after.get("s3").split("\"secret_access_key\":\"v1:")[1].substring(0, 8);
     assertThat(after.get("s3")).isNotEqualTo(before.get("s3")).contains("key-id");
     assertThat(after.get("gcp")).contains("\"private_key\":\"v1:" + newKeyId + ":");
+    assertThat(after.get("azure"))
+        .isNotEqualTo(before.get("azure"))
+        .contains("\"client_secret\":\"v1:" + newKeyId + ":");
     assertThat(after.get("lost")).isEqualTo(before.get("lost"));
     assertThat(after.get("broken")).isEqualTo("not json");
     // A second start changes nothing.
@@ -452,6 +476,8 @@ class CredentialRepositoryTest {
           .isEqualTo("value");
       assertThat(newKeyOnly.getCredentialDAO(session, "gcp").getGcpPrivateKey(store))
           .isEqualTo(privateKey);
+      assertThat(newKeyOnly.getCredentialDAO(session, "azure").getAzureClientSecret(store))
+          .isEqualTo("azure-secret-value");
     }
   }
 

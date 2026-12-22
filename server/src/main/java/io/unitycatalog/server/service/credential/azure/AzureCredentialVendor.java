@@ -2,17 +2,25 @@ package io.unitycatalog.server.service.credential.azure;
 
 import com.azure.core.http.HttpClient;
 import com.azure.core.http.netty.NettyAsyncHttpClientBuilder;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AzureServicePrincipalResponse;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -34,6 +42,8 @@ public class AzureCredentialVendor implements AutoCloseable {
   private static final Duration HTTP_CONNECT_TIMEOUT = Duration.ofSeconds(10);
   private static final Duration HTTP_IO_TIMEOUT = Duration.ofSeconds(30);
   private static final Duration CONNECTION_POOL_DISPOSE_TIMEOUT = Duration.ofSeconds(5);
+  private static final int MAX_DYNAMIC_GENERATORS = 1_000;
+  private static final Duration DYNAMIC_GENERATOR_EXPIRE_AFTER_ACCESS = Duration.ofHours(2);
 
   /** Shared Azure HTTP client bundled with the close hook for its underlying connection pool. */
   record SharedHttpClient(HttpClient httpClient, AutoCloseable closeable) implements AutoCloseable {
@@ -49,11 +59,29 @@ public class AzureCredentialVendor implements AutoCloseable {
     }
   }
 
+  /**
+   * Cache key for a DB-backed {@code azure_service_principal} generator. Including both {@code
+   * credentialId} and {@code fingerprint} guarantees separate service clients and cached User
+   * Delegation Keys per credential version, while {@code accountHost} shares one generator across
+   * all containers of the same storage account.
+   */
+  private record DynamicGeneratorKey(UUID credentialId, String fingerprint, String accountHost) {}
+
   private final Map<String, ADLSStorageConfig> adlsConfigurations;
+  private final CredentialSecretStore secretStore;
   // Built-in generators keyed by DFS account host, so all containers of one storage account share
   // one generator and service client.
   private final Map<String, AzureCredentialGenerator.DatalakeCredentialGenerator>
       datalakeGenerators = new ConcurrentHashMap<>();
+  // DB-backed generators keyed by (credentialId, fingerprint, accountHost) in a bounded cache so
+  // deleted or rotated credentials do not accumulate indefinitely.
+  private final Cache<DynamicGeneratorKey, AzureCredentialGenerator.DatalakeCredentialGenerator>
+      dynamicGenerators =
+          Caffeine.newBuilder()
+              .maximumSize(MAX_DYNAMIC_GENERATORS)
+              .expireAfterAccess(DYNAMIC_GENERATOR_EXPIRE_AFTER_ACCESS)
+              .executor(Runnable::run)
+              .build();
   // Custom plugin and test-mode generators keyed by storageBase to preserve per-container plugin
   // scoping.
   private final Map<NormalizedURL, AzureCredentialGenerator> customGenerators =
@@ -67,7 +95,11 @@ public class AzureCredentialVendor implements AutoCloseable {
   private volatile boolean isClosed;
 
   public AzureCredentialVendor(ServerProperties serverProperties) {
-    this(serverProperties, AzureCredentialVendor::createDefaultSharedHttpClient, Clock.systemUTC());
+    this(
+        serverProperties,
+        CredentialSecretStore.from(serverProperties),
+        AzureCredentialVendor::createDefaultSharedHttpClient,
+        Clock.systemUTC());
   }
 
   /**
@@ -77,7 +109,19 @@ public class AzureCredentialVendor implements AutoCloseable {
       ServerProperties serverProperties,
       Supplier<SharedHttpClient> httpClientSupplier,
       Clock clock) {
+    this(serverProperties, CredentialSecretStore.from(serverProperties), httpClientSupplier, clock);
+  }
+
+  /**
+   * Package-private constructor for injecting a test secret store, HTTP client supplier, and clock.
+   */
+  AzureCredentialVendor(
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore,
+      Supplier<SharedHttpClient> httpClientSupplier,
+      Clock clock) {
     this.adlsConfigurations = Map.copyOf(serverProperties.getAdlsConfigurations());
+    this.secretStore = Objects.requireNonNull(secretStore, "secretStore");
     this.httpClientSupplier = Objects.requireNonNull(httpClientSupplier, "httpClientSupplier");
     this.clock = Objects.requireNonNull(clock, "clock");
   }
@@ -103,13 +147,10 @@ public class AzureCredentialVendor implements AutoCloseable {
    */
   public AzureCredential vendAzureCredential(CredentialContext ctx) {
     checkOpen();
-    ctx.getCredentialDAO()
-        .ifPresent(
-            c -> {
-              throw new BaseException(
-                  ErrorCode.UNIMPLEMENTED,
-                  "Storage credential/external location for Azure is not supported yet.");
-            });
+    Optional<CredentialDAO> credentialDAO = ctx.getCredentialDAO();
+    if (credentialDAO.isPresent()) {
+      return vendFromStoredCredential(ctx, credentialDAO.get());
+    }
 
     NormalizedURL storageBase = ctx.getStorageBase();
     ADLSLocationUtils.ADLSLocationParts locParts = ADLSLocationUtils.parseLocation(storageBase);
@@ -137,6 +178,53 @@ public class AzureCredentialVendor implements AutoCloseable {
     return generator.generate(ctx);
   }
 
+  private AzureCredential vendFromStoredCredential(CredentialContext ctx, CredentialDAO dao) {
+    if (dao.getCredentialType() != CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL) {
+      LOGGER.warn(
+          "Storage credential '{}' for '{}' has type {}, expected AZURE_SERVICE_PRINCIPAL.",
+          dao.getName(),
+          ctx.getStorageBase(),
+          dao.getCredentialType());
+      // Do not name the credential: callers requesting temporary credentials may not have read
+      // access to the credential metadata.
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "The storage credential for this location is not an Azure service principal credential."
+              + " Contact the server administrator.");
+    }
+    // Enforce full location, Azure Public Cloud DFS host, and abfss:// scheme validation before
+    // decrypting secrets or allocating the shared HTTP client.
+    List<NormalizedURL> locations = ctx.getLocations();
+    ValidationUtils.checkArgument(
+        locations != null && locations.size() == 1,
+        "Azure credential vending supports exactly one location, got %d.",
+        locations == null ? 0 : locations.size());
+    ADLSLocationUtils.ADLSLocationParts datalakeParts =
+        ADLSLocationUtils.parseDatalakeLocation(locations.get(0));
+    if (!"abfss".equals(datalakeParts.scheme())) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Stored Azure credentials require an abfss:// location.");
+    }
+    String accountHost = datalakeParts.canonicalAccount();
+    DynamicGeneratorKey key =
+        new DynamicGeneratorKey(dao.getId(), dao.getCredentialFingerprint(), accountHost);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        dynamicGenerators.getIfPresent(key);
+    if (generator == null) {
+      generator = getOrCreateDynamicGenerator(key, dao, datalakeParts.canonicalAccountName());
+    }
+    try {
+      return generator.generate(ctx);
+    } catch (BaseException e) {
+      LOGGER.debug(
+          "Cannot vend Azure credentials with storage credential '{}' for host '{}': {}",
+          dao.getName(),
+          accountHost,
+          e.getMessage());
+      throw e;
+    }
+  }
+
   /**
    * Closes the shared Azure HTTP connection pool if it was created and clears cached generators.
    * Callers should drain in-flight vending requests before closing. Subsequent calls to {@link
@@ -151,6 +239,7 @@ public class AzureCredentialVendor implements AutoCloseable {
       sharedHttpClient = null;
     }
     datalakeGenerators.clear();
+    dynamicGenerators.invalidateAll();
     customGenerators.clear();
     if (clientToClose != null) {
       try {
@@ -189,6 +278,61 @@ public class AzureCredentialVendor implements AutoCloseable {
         ignored ->
             new AzureCredentialGenerator.DatalakeCredentialGenerator(
                 config, accountHost, getOrCreateSharedHttpClient().httpClient(), clock));
+  }
+
+  private synchronized AzureCredentialGenerator.DatalakeCredentialGenerator
+      getOrCreateDynamicGenerator(DynamicGeneratorKey key, CredentialDAO dao, String accountName) {
+    checkOpen();
+    AzureCredentialGenerator.DatalakeCredentialGenerator existing =
+        dynamicGenerators.getIfPresent(key);
+    if (existing != null) {
+      return existing;
+    }
+    ADLSStorageConfig config = loadStoredConfig(dao, accountName);
+    LOGGER.debug(
+        "Creating dynamic Azure credential generator for credential {} and host {}",
+        key.credentialId(),
+        key.accountHost());
+    AzureCredentialGenerator.DatalakeCredentialGenerator created;
+    try {
+      created =
+          new AzureCredentialGenerator.DatalakeCredentialGenerator(
+              config, key.accountHost(), getOrCreateSharedHttpClient().httpClient(), clock);
+    } catch (BaseException e) {
+      LOGGER.warn(
+          "Cannot initialize Azure credential generator for storage credential '{}' and host '{}'",
+          dao.getName(),
+          key.accountHost(),
+          e);
+      throw new BaseException(
+          e.getErrorCode(),
+          "The storage credential for this location cannot be used. Contact the server"
+              + " administrator.",
+          e);
+    }
+    dynamicGenerators.put(key, created);
+    return created;
+  }
+
+  private ADLSStorageConfig loadStoredConfig(CredentialDAO dao, String accountName) {
+    try {
+      AzureServicePrincipalResponse sp = dao.getAzureServicePrincipalResponse();
+      String clientSecret = dao.getAzureClientSecret(secretStore);
+      return ADLSStorageConfig.builder()
+          .storageAccountName(accountName)
+          .tenantId(sp.getDirectoryId())
+          .clientId(sp.getApplicationId())
+          .clientSecret(clientSecret)
+          .testMode(false)
+          .build();
+    } catch (BaseException e) {
+      LOGGER.warn("Cannot read the secret of storage credential '{}'", dao.getName(), e);
+      throw new BaseException(
+          e.getErrorCode(),
+          "The storage credential for this location cannot be used. Contact the server"
+              + " administrator.",
+          e);
+    }
   }
 
   /** Caller must hold {@code this} monitor. */

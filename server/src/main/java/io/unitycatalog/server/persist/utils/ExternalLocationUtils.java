@@ -339,7 +339,9 @@ public class ExternalLocationUtils {
     if (hasStorageAlias(
         session,
         url,
-        DATA_SECURABLE_TYPES.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList(),
+        EXTERNAL_LOCATION_AND_DATA_SECURABLE_TYPES.stream()
+            .map(SECURABLE_TYPE_TO_DAO_MAP::get)
+            .toList(),
         true)) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
@@ -611,6 +613,17 @@ public class ExternalLocationUtils {
             .stream()
             .toList();
     if (externalLocationDAOs.isEmpty()) {
+      UriScheme scheme = UriScheme.fromURI(url.toUri());
+      if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+          && hasStorageAlias(
+              session,
+              url,
+              List.of(SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.EXTERNAL_LOCATION)),
+              /* includeSubdir= */ false)) {
+        throw new BaseException(
+            ErrorCode.PERMISSION_DENIED,
+            "Azure path spelling resolves to a different storage resource.");
+      }
       // Not found
       return Optional.empty();
     } else if (externalLocationDAOs.size() > 1) {
