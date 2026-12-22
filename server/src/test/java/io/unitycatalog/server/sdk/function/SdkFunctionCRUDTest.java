@@ -421,11 +421,13 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   @Test
   public void listFetchesParametersByPage() throws ApiException {
     createCommonResources();
-    for (String name : List.of("fn_a", "fn_b", "fn_c")) {
+    createFunction(function("fn_empty"));
+    for (String name : List.of("fn_a", "fn_b")) {
       createFunction(
           function(name)
-              .inputParams(parameters("in_" + name))
-              .returnParams(parameters("out_" + name)));
+              .inputParams(
+                  parameters(parameter("second_" + name, 1), parameter("first_" + name, 0)))
+              .returnParams(parameters(parameter("out_" + name, 0))));
     }
     FunctionsApi api = new FunctionsApi(TestUtils.createApiClient(serverConfig));
     var stats = hibernateConfigurator.getSessionFactory().getStatistics();
@@ -435,13 +437,21 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
       long before = stats.getCollectionFetchCount();
       List<FunctionInfo> functions =
           api.listFunctions(CATALOG_NAME, SCHEMA_NAME, 3, null, false).getFunctions();
-      // One fetch each for input and return parameters, regardless of the number of functions.
+      assertThat(functions)
+          .extracting(FunctionInfo::getName)
+          .containsExactlyInAnyOrder("fn_a", "fn_b", "fn_empty");
+      // One fetch per collection role for up to 100 functions. Hibernate counts only the
+      // collection that starts each batch, not the others loaded with it.
       assertThat(stats.getCollectionFetchCount() - before).isEqualTo(2);
-      assertThat(functions).hasSize(3);
       for (FunctionInfo f : functions) {
+        if (f.getName().equals("fn_empty")) {
+          assertThat(f.getInputParams()).isNull();
+          assertThat(f.getReturnParams()).isNull();
+          continue;
+        }
         assertThat(f.getInputParams().getParameters())
             .extracting(FunctionParameterInfo::getName)
-            .containsExactly("in_" + f.getName());
+            .containsExactly("first_" + f.getName(), "second_" + f.getName());
         assertThat(f.getReturnParams().getParameters())
             .extracting(FunctionParameterInfo::getName)
             .containsExactly("out_" + f.getName());
@@ -451,15 +461,17 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
     }
   }
 
-  private static FunctionParameterInfos parameters(String name) {
-    return new FunctionParameterInfos()
-        .parameters(
-            List.of(
-                new FunctionParameterInfo()
-                    .name(name)
-                    .typeName(ColumnTypeName.INT)
-                    .typeText("int")
-                    .position(0)));
+  private static FunctionParameterInfos parameters(FunctionParameterInfo... params) {
+    return new FunctionParameterInfos().parameters(List.of(params));
+  }
+
+  private static FunctionParameterInfo parameter(String name, int position) {
+    return new FunctionParameterInfo()
+        .name(name)
+        .typeName(ColumnTypeName.INT)
+        .typeText("int")
+        .typeJson("{\"type\":\"integer\"}")
+        .position(position);
   }
 
   @Test

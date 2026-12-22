@@ -87,7 +87,8 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "specific_name")
   private String specificName;
 
-  // listFunctions reads both parameter collections for every function on a page.
+  // Batch both parameter collections at the listFunctions page cap
+  // (100, matching PagedListingHelper.DEFAULT_PAGE_SIZE).
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
   @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 0")
