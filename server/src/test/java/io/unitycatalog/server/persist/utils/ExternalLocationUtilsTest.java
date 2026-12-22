@@ -890,6 +890,48 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void testPathAccessRejectsLiteralKeysOfStoredDotSegments(String bucket) {
+    // S3 and GCS keys have no '..' semantics: the catalog's keys stay under external/a/ even though
+    // its decoded path collapses to external/b/.
+    String external = bucket + "/external";
+    String catalogLocation = external + "/a/%2E%2E/b/__unitystorage/catalogs/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dotted")
+            .storageLocation(catalogLocation)
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+
+    // An escaped spelling of external/a gets a credential scope that covers the catalog's keys.
+    for (String path : List.of(external + "/a", external + "/%61", external + "/%61/%2E%2E")) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
+    }
+    // Siblings that share only a name prefix, and other folders, stay reachable.
+    for (String path : List.of(external + "/%61b", external + "/ab", external + "/c")) {
+      externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
   public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
     NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");

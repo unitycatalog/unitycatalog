@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -1307,9 +1308,34 @@ public class ExternalLocationUtils {
       NormalizedURL identity = storageIdentity(path);
       NormalizedURL storedIdentity = storageIdentity(storedUrl);
       return stillCovers(storedIdentity, identity)
-          || (includeSubdir && stillCovers(identity, storedIdentity));
+          || (includeSubdir && stillCovers(identity, storedIdentity))
+          || ((scheme == UriScheme.S3 || scheme == UriScheme.GS)
+              && literalKeysOverlap(path, storedUrl, includeSubdir));
     }
     return false;
+  }
+
+  /**
+   * S3 and GCS object keys are plain strings with no {@code ..} semantics, and their credential
+   * policies use the decoded key as written. A stored location such as {@code
+   * s3://bucket/a/%2E%2E/b} keeps its keys under {@code a/}, while {@link #storageIdentity} reads
+   * it as {@code b}, so the decoded keys are also compared without collapsing dot segments.
+   */
+  private static boolean literalKeysOverlap(
+      NormalizedURL path, NormalizedURL stored, boolean includeSubdir) {
+    URI uri = path.toUri();
+    URI storedUri = stored.toUri();
+    if (!Objects.equals(uri.getRawAuthority(), storedUri.getRawAuthority())) {
+      return false;
+    }
+    String key = uri.getPath();
+    String storedKey = storedUri.getPath();
+    return isSameOrUnderKey(key, storedKey) || (includeSubdir && isSameOrUnderKey(storedKey, key));
+  }
+
+  /** Whether {@code key} is {@code prefix} or a key under it, as a credential scope matches it. */
+  private static boolean isSameOrUnderKey(String key, String prefix) {
+    return key.equals(prefix) || key.startsWith(prefix.endsWith("/") ? prefix : prefix + "/");
   }
 
   /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */
