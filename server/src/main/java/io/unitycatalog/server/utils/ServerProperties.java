@@ -518,7 +518,7 @@ public class ServerProperties {
               entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
       LOGGER.debug("Server properties loaded successfully: {}", path);
     } catch (NoSuchFileException ex) {
-      LOGGER.debug("Server properties file {} not found; using the defaults", path);
+      LOGGER.warn("Server properties file {} not found; using the defaults", path);
     } catch (IOException ex) {
       // The defaults would start the server with authorization disabled.
       throw new IllegalStateException(
