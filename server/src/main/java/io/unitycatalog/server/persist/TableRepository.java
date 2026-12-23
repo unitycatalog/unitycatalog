@@ -487,11 +487,11 @@ public class TableRepository {
   }
 
   /**
-   * Reject anything other than a {@code MANAGED} or {@code EXTERNAL} Delta table (views, metric
-   * views, parquet tables, etc.) at the Delta REST surface so downstream Delta-shaped reads don't
-   * throw misleading errors, and so update/delete/rename mutations can't touch non-table entries or
-   * commit against a row whose response would fail on the way out. Sibling guard to {@code
-   * DeltaCommitRepository.validateTable}.
+   * Reject non-Delta entries (views, parquet, etc.) at the Delta REST surface so downstream
+   * Delta-shaped reads don't throw misleading errors, and so update-path mutations can't commit
+   * against a row whose response would then fail on the way out. The type is checked as well as the
+   * format because {@code POST /tables} also accepts views and metric views with format DELTA.
+   * Sibling guard to {@code DeltaCommitRepository.validateTable}.
    */
   private static void requireDeltaTable(
       TableInfoDAO dao, String catalog, String schema, String table) {

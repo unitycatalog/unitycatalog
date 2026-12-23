@@ -44,7 +44,6 @@ import io.unitycatalog.client.delta.model.DeltaUpdateSnapshotVersionUpdate;
 import io.unitycatalog.client.delta.model.DeltaUpdateTableRequest;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
-import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.delta.DeltaBaseTableCRUDTestEnv;
@@ -108,7 +107,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
 
   @Override
   protected TableOperations createTableOperations(ServerConfig serverConfig) {
-    // Needed by the non-Delta guard test to plant a parquet EXTERNAL row.
+    // Needed by the non-Delta guard test to plant a Parquet table and views.
     return new SdkTableOperations(TestUtils.createApiClient(serverConfig));
   }
 
@@ -637,49 +636,21 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(props).doesNotContainKey(TableProperties.FEATURE_PREFIX + "catalogManaged");
     }
 
-    // -------- Non-Delta entries (PARQUET table, VIEW, METRIC_VIEW with format=DELTA) --------
-    {
-      TableInfo external =
-          createTestingTable(
-              "tbl_external_parquet",
-              TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.resolve("external").toString()),
-              DataSourceFormat.PARQUET,
-              tableOperations);
-      String externalFullName =
-          String.join(".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, external.getName());
-      TableInfo view =
-          createTestingView(
-              "view_update_delta_fmt",
-              TableType.VIEW,
-              Optional.empty(),
-              DataSourceFormat.DELTA,
-              tableOperations);
-      TableInfo metricView =
-          createTestingView(
-              "metric_view_update_delta_fmt",
-              TableType.METRIC_VIEW,
-              Optional.of(externalFullName),
-              DataSourceFormat.DELTA,
-              tableOperations);
-      for (TableInfo rejected : List.of(external, view, metricView)) {
-        TestUtils.assertDeltaApiException(
-            () ->
-                updateTable(
-                    rejected.getName(),
-                    requestWith(
-                        UUID.fromString(rejected.getTableId()),
-                        new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
-            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-            "Table is not a Delta table");
-        assertThat(
-                tableOperations
-                    .getTable(
-                        String.join(
-                            ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()))
-                    .getProperties())
-            .doesNotContainKey("k");
-      }
+    // -------- non-Delta table or view is rejected before any mutation commits --------
+    for (TableInfo rejected :
+        createNonDeltaEntries(testDirectoryRoot.resolve("external").toString(), tableOperations)) {
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  rejected.getName(),
+                  requestWith(
+                      UUID.fromString(rejected.getTableId()),
+                      new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
+          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+          "Table is not a Delta table");
+      TableInfo stored =
+          tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
+      assertThat(stored.getProperties()).doesNotContainKey("k");
     }
 
     // -------- add-commit on managed Delta (+ version conflict) --------

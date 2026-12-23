@@ -437,38 +437,14 @@ public class SdkLoadTableTest extends BaseServerTest {
       assertThat(response.getMetadata().getColumns().getFields()).isEmpty();
     }
 
-    // -------- Non-Delta entries (PARQUET table, VIEW, METRIC_VIEW with format=DELTA) --------
-    {
-      TableInfo parquet =
-          BaseTableCRUDTestEnv.createTestingTable(
-              "tbl_load_parquet",
-              TableType.EXTERNAL,
-              Optional.of("file:///tmp/uc_test/tbl_load_parquet"),
-              DataSourceFormat.PARQUET,
-              tableOps);
-      String parquetFullName =
-          String.join(".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName());
-      TableInfo view =
-          BaseTableCRUDTestEnv.createTestingView(
-              "view_load_delta_fmt",
-              TableType.VIEW,
-              Optional.empty(),
-              DataSourceFormat.DELTA,
-              tableOps);
-      TableInfo metricView =
-          BaseTableCRUDTestEnv.createTestingView(
-              "metric_view_load_delta_fmt",
-              TableType.METRIC_VIEW,
-              Optional.of(parquetFullName),
-              DataSourceFormat.DELTA,
-              tableOps);
-
-      for (TableInfo rejected : List.of(parquet, view, metricView)) {
-        TestUtils.assertDeltaApiException(
-            () -> loadTable(rejected.getName()),
-            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-            "Table is not a Delta table");
-      }
+    // -------- Non-Delta table or view: rejected --------
+    for (TableInfo rejected :
+        BaseTableCRUDTestEnv.createNonDeltaEntries(
+            "file:///tmp/uc_test/tbl_load_parquet", tableOps)) {
+      TestUtils.assertDeltaApiException(
+          () -> loadTable(rejected.getName()),
+          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+          "Table is not a Delta table");
     }
   }
 

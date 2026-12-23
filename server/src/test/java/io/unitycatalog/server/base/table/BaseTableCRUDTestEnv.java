@@ -15,7 +15,9 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.schema.BaseSchemaScopedTestEnv;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
@@ -130,31 +132,42 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
     return tableOperations.createTable(createTableRequest);
   }
 
+  /**
+   * Creates one of each kind of entry the UC Delta API must reject: a Parquet table at {@code
+   * parquetLocation}, and a view and a metric view of it. Both views have {@code
+   * data_source_format} DELTA, which {@code POST /tables} accepts.
+   */
   @SneakyThrows
-  public static TableInfo createTestingView(
-      String viewName,
-      TableType tableType,
-      Optional<String> dependencyFullName,
-      DataSourceFormat dataSourceFormat,
-      TableOperations tableOperations) {
-    CreateTable createViewRequest =
-        new CreateTable()
-            .name(viewName)
-            .catalogName(TestUtils.CATALOG_NAME)
-            .schemaName(TestUtils.SCHEMA_NAME)
-            .columns(COLUMNS)
-            .properties(TestUtils.PROPERTIES)
-            .comment(TestUtils.COMMENT)
-            .tableType(tableType)
-            .dataSourceFormat(dataSourceFormat)
-            .viewDefinition("SELECT 1");
-    dependencyFullName.ifPresent(
-        dep ->
-            createViewRequest.viewDependencies(
-                new DependencyList()
-                    .dependencies(
-                        List.of(
-                            new Dependency().table(new TableDependency().tableFullName(dep))))));
-    return tableOperations.createTable(createViewRequest);
+  public static List<TableInfo> createNonDeltaEntries(
+      String parquetLocation, TableOperations tableOperations) {
+    TableInfo parquet =
+        createTestingTable(
+            "parquet_source",
+            TableType.EXTERNAL,
+            Optional.of(parquetLocation),
+            DataSourceFormat.PARQUET,
+            tableOperations);
+    String parquetFullName = TestUtils.SCHEMA_FULL_NAME + "." + parquet.getName();
+    DependencyList dependencies =
+        new DependencyList()
+            .dependencies(
+                List.of(
+                    new Dependency().table(new TableDependency().tableFullName(parquetFullName))));
+    List<TableInfo> entries = new ArrayList<>(List.of(parquet));
+    for (TableType viewType : List.of(TableType.VIEW, TableType.METRIC_VIEW)) {
+      entries.add(
+          tableOperations.createTable(
+              new CreateTable()
+                  .name("delta_format_" + viewType.name().toLowerCase(Locale.ROOT))
+                  .catalogName(TestUtils.CATALOG_NAME)
+                  .schemaName(TestUtils.SCHEMA_NAME)
+                  .columns(COLUMNS)
+                  .properties(TestUtils.PROPERTIES)
+                  .tableType(viewType)
+                  .dataSourceFormat(DataSourceFormat.DELTA)
+                  .viewDefinition("SELECT * FROM " + parquetFullName)
+                  .viewDependencies(dependencies)));
+    }
+    return entries;
   }
 }
