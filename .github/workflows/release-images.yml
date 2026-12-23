@@ -1,0 +1,279 @@
+name: Release images
+
+# Run by hand for a release tag. Builds the server and UI images for linux/amd64 and linux/arm64,
+# tests them, and uploads them as OCI archives with their digests. It pushes to no registry and
+# uses no secrets: a release manager publishes the tested archives (see helm/RELEASING.md).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, such as v0.8.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+# bash with pipefail, so a failing command at the start of a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: unitycatalog
+            context: .
+          - image: unitycatalog-ui
+            context: ui
+    steps:
+      - name: Check the tag name
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::The tag must look like vX.Y.Z, got: $TAG"
+            exit 1
+          fi
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Check that version.sbt matches the tag
+        run: |
+          grep -qxF "ThisBuild / version := \"${TAG#v}\"" version.sbt || {
+            echo "::error::version.sbt is not ${TAG#v}: $(cat version.sbt)"
+            exit 1
+          }
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # No build args: the image must not record a mirror or proxy, and GitHub's runners reach
+      # Maven Central and npm directly.
+      - name: Build both platforms into an OCI archive
+        env:
+          IMAGE: ${{ matrix.image }}
+          CONTEXT: ${{ matrix.context }}
+        run: |
+          archive="$RUNNER_TEMP/$IMAGE.oci.tar"
+          docker buildx build --platform linux/amd64,linux/arm64 --output "type=oci,dest=$archive" "$CONTEXT"
+          digest="$(tar -xOf "$archive" index.json | jq -r '.manifests[0].digest')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Unexpected index digest: $digest"; exit 1; }
+          (cd "$RUNNER_TEMP" && sha256sum "$IMAGE.oci.tar" > "$IMAGE.oci.tar.sha256")
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/$IMAGE.digest"
+          git rev-parse HEAD > "$RUNNER_TEMP/$IMAGE.commit"
+          {
+            echo "| Image | Digest | Commit |"
+            echo "|---|---|---|"
+            echo "| \`unitycatalog/$IMAGE:$TAG\` | \`$digest\` | \`$(cat "$RUNNER_TEMP/$IMAGE.commit")\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.image }}-oci
+          path: |
+            ${{ runner.temp }}/${{ matrix.image }}.oci.tar
+            ${{ runner.temp }}/${{ matrix.image }}.oci.tar.sha256
+            ${{ runner.temp }}/${{ matrix.image }}.digest
+            ${{ runner.temp }}/${{ matrix.image }}.commit
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  run-images:
+    name: Run the images on ${{ matrix.platform }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    services:
+      registry:
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: build/sbt-config
+
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-oci"
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      # skopeo keeps the digests, so the images tested here are the archives a release manager publishes.
+      - name: Load the archives into a local registry
+        run: |
+          cd "$RUNNER_TEMP/images"
+          sha256sum -c ./*.sha256
+          command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          for image in unitycatalog unitycatalog-ui; do
+            skopeo copy --all --preserve-digests --dest-tls-verify=false \
+              "oci-archive:$image.oci.tar" "docker://localhost:5000/unitycatalog/$image:$TAG"
+            loaded="$(skopeo inspect --raw --tls-verify=false "docker://localhost:5000/unitycatalog/$image:$TAG" | sha256sum | cut -d' ' -f1)"
+            [ "sha256:$loaded" = "$(cat "$image.digest")" ] || { echo "::error::$image digest changed on load"; exit 1; }
+          done
+
+      - name: Check the image contents
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          for image in unitycatalog unitycatalog-ui; do
+            ref="localhost:5000/unitycatalog/$image:$TAG"
+            skopeo inspect --raw --tls-verify=false "docker://$ref" \
+              | jq -e --arg os "${PLATFORM%/*}" --arg arch "${PLATFORM#*/}" \
+                  'any(.manifests[]; .platform.os == $os and .platform.architecture == $arch)' > /dev/null \
+              || { echo "::error::$image has no $PLATFORM image"; exit 1; }
+            docker pull -q --platform "$PLATFORM" "$ref"
+            # The history records the build args each RUN saw (|N NAME=value ... /bin/sh -c). A URL
+            # there, such as a mirror, would be published with the image.
+            history="$(docker history --no-trunc --format '{{.CreatedBy}}' "$ref")"
+            if grep -oE '\|[0-9]+ .* /bin/sh -c' <<< "$history" | grep -E '=[a-z]+://'; then
+              echo "::error::$image records a URL build arg in its history"
+              exit 1
+            fi
+          done
+          # The server keeps its jars under the cache path of the host it fetched them from. Without a
+          # mirror, build/sbt uses the repositories in build/sbt-config/repositories, where maven-central
+          # is repo1.maven.org.
+          allowed="$(grep -oE 'https://[^/]+' build/sbt-config/repositories | cut -d/ -f3; echo repo1.maven.org)"
+          hosts="$(docker run --rm --entrypoint sh "localhost:5000/unitycatalog/unitycatalog:$TAG" -c 'ls "$HOME/.cache/coursier/v1/https"')"
+          echo "Jar hosts: $hosts"
+          while read -r host; do
+            grep -qxF "$host" <<< "$allowed" || { echo "::error::The server image fetched jars from $host"; exit 1; }
+          done <<< "$hosts"
+          jar="$(docker run --rm --entrypoint sh "localhost:5000/unitycatalog/unitycatalog:$TAG" -c 'ls server/target/unitycatalog-server-*.jar')"
+          [ "$jar" = "server/target/unitycatalog-server-${TAG#v}.jar" ] || { echo "::error::Unexpected server jar: $jar"; exit 1; }
+
+      - name: Start the server and the UI
+        run: |
+          docker run -d --name server -p 8080:8080 "localhost:5000/unitycatalog/unitycatalog:$TAG"
+          docker run -d --name ui -p 3000:3000 "localhost:5000/unitycatalog/unitycatalog-ui:$TAG"
+          for _ in $(seq 60); do
+            curl -sf http://localhost:8080/api/2.1/unity-catalog/catalogs | grep -qF '"name":"unity"' && break
+            sleep 2
+          done
+          curl -sf http://localhost:8080/api/2.1/unity-catalog/catalogs | grep -qF '"name":"unity"' \
+            || { docker logs server; echo "::error::The server did not list the sample catalog"; exit 1; }
+          for _ in $(seq 90); do
+            curl -sf http://localhost:3000/ | grep -qF 'id="root"' && break
+            sleep 2
+          done
+          curl -sf http://localhost:3000/ | grep -qF 'id="root"' \
+            || { docker logs ui; echo "::error::The UI did not serve its page"; exit 1; }
+
+  install-chart:
+    name: Install the chart with the images
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      registry:
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v3.20.0
+
+      - name: Create kind cluster
+        uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+        with:
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          kubectl_version: v1.37.1
+
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-oci"
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Load the images into kind
+        run: |
+          cd "$RUNNER_TEMP/images"
+          sha256sum -c ./*.sha256
+          command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          # kind imports all platforms of an index, so it gets the amd64 manifest alone.
+          for image in unitycatalog unitycatalog-ui; do
+            ref="localhost:5000/unitycatalog/$image"
+            skopeo copy --all --preserve-digests --dest-tls-verify=false "oci-archive:$image.oci.tar" "docker://$ref:$TAG"
+            index="$(skopeo inspect --raw --tls-verify=false "docker://$ref:$TAG")"
+            [ "sha256:$(printf '%s' "$index" | sha256sum | cut -d' ' -f1)" = "$(cat "$image.digest")" ] \
+              || { echo "::error::$image digest changed on load"; exit 1; }
+            amd64="$(jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' <<< "$index")"
+            docker pull -q "$ref@$amd64"
+            docker tag "$ref@$amd64" "unitycatalog/$image:$TAG"
+            kind load docker-image "unitycatalog/$image:$TAG" --name chart-testing
+          done
+
+      # package-chart.sh stamps app version vX.Y.Z, which sets both image tags to the release tag.
+      - name: Install the chart and run helm test
+        run: |
+          helm/package-chart.sh "${TAG#v}" "$RUNNER_TEMP"
+          helm install uc "$RUNNER_TEMP/unitycatalog-chart-${TAG#v}.tgz" --namespace uc --create-namespace \
+            --wait --timeout 600s --set ui.enabled=true \
+            --set server.deployment.image.pullPolicy=Never --set ui.deployment.image.pullPolicy=Never
+          helm test uc --namespace uc --logs
+
+      - name: Call the API through the chart's services
+        run: |
+          kubectl port-forward --namespace uc svc/uc-unitycatalog-server 8080:8080 > /dev/null &
+          kubectl port-forward --namespace uc svc/uc-unitycatalog-ui 3000:3000 > /dev/null &
+          api=http://localhost:8080/api/2.1/unity-catalog
+          for _ in $(seq 30); do curl -sf "$api/catalogs" > /dev/null && break; sleep 1; done
+          for _ in $(seq 30); do curl -sf http://localhost:3000/ > /dev/null && break; sleep 1; done
+          post() { curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' -d "$2" "$api/$1" > /dev/null; }
+          post catalogs '{"name": "release_check"}'
+          post schemas '{"name": "s1", "catalog_name": "release_check"}'
+          post tables '{"name": "t1", "catalog_name": "release_check", "schema_name": "s1",
+            "table_type": "EXTERNAL", "data_source_format": "DELTA", "storage_location": "file:///tmp/release_check/t1",
+            "columns": [{"name": "id", "type_name": "LONG", "type_text": "bigint", "position": 0, "nullable": true,
+            "type_json": "{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}"}]}'
+          curl -sf "$api/tables/release_check.s1.t1" | jq -e '.columns[0].name == "id"' > /dev/null
+          curl -sf "$api/iceberg/v1/catalogs/release_check/namespaces" | jq -e '.namespaces == [["s1"]]' > /dev/null
+          # The UI forwards API requests to the server.
+          curl -sf http://localhost:3000/api/2.1/unity-catalog/catalogs | jq -e 'any(.catalogs[]; .name == "release_check")' > /dev/null
+          for path in tables/release_check.s1.t1 schemas/release_check.s1 catalogs/release_check; do
+            curl -sf -X DELETE "$api/$path" > /dev/null
+          done

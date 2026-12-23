@@ -56,6 +56,10 @@ jobs:
           # upgrade test installs its chart and server first.
           fetch-depth: 2
 
+      - name: Test the release runbook
+        if: matrix.db == 'file'
+        run: python3 -m unittest discover -s helm/tests
+
       - name: Set up Helm
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
