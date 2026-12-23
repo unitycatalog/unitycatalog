@@ -641,7 +641,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
         createNonDeltaEntries(testDirectoryRoot.resolve("external").toString(), tableOperations)) {
       UUID tableId = UUID.fromString(rejected.getTableId());
       DeltaSetPropertiesUpdate setKv = new DeltaSetPropertiesUpdate().updates(Map.of("k", "v"));
-      // The format is checked before the UUID and etag requirements.
+      // The table type and format are checked before the UUID and etag requirements.
       for (DeltaUpdateTableRequest request :
           List.of(
               requestWith(tableId, setKv),
@@ -652,7 +652,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
         TestUtils.assertDeltaApiException(
             () -> updateTable(rejected.getName(), request),
             DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-            "Table is not a Delta table");
+            "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
       }
       TableInfo stored =
           tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());

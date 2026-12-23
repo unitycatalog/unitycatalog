@@ -94,7 +94,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                     rejected.getName(),
                     new DeltaRenameTableRequest().newName(newName)),
             DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-            "Table is not a Delta table");
+            "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
       }
       TableInfo stored =
           tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());

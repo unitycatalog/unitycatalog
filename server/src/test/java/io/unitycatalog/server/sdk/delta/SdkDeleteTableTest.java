@@ -98,7 +98,7 @@ public class SdkDeleteTableTest extends BaseServerTest {
               deltaTablesApi.deleteTable(
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()),
           DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+          "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
       TableInfo stored = tableOps.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
       assertThat(stored.getTableId()).isEqualTo(rejected.getTableId());
     }

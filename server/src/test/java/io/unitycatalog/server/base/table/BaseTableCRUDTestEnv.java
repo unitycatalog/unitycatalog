@@ -15,9 +15,7 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.schema.BaseSchemaScopedTestEnv;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
@@ -133,11 +131,10 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
   }
 
   /**
-   * Creates one of each kind of entry the UC Delta API must reject: a Parquet table at {@code
-   * parquetLocation}, and a view and a metric view of it. Both views have {@code
-   * data_source_format} DELTA, which the UC REST {@code POST /tables} accepts.
+   * Creates entries the UC Delta API must reject: a Parquet table at {@code parquetLocation}, a
+   * view of it with no {@code data_source_format}, and a view and a metric view of it with format
+   * DELTA, which the UC REST {@code POST /tables} accepts.
    */
-  @SneakyThrows
   public static List<TableInfo> createNonDeltaEntries(
       String parquetLocation, TableOperations tableOperations) {
     TableInfo parquet =
@@ -147,38 +144,47 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
             Optional.of(parquetLocation),
             DataSourceFormat.PARQUET,
             tableOperations);
-    String parquetFullName = TestUtils.SCHEMA_FULL_NAME + "." + parquet.getName();
-    DependencyList dependencies =
-        new DependencyList()
-            .dependencies(
-                List.of(
-                    new Dependency().table(new TableDependency().tableFullName(parquetFullName))));
-    List<TableInfo> entries = new ArrayList<>(List.of(parquet));
-    for (TableType viewType : List.of(TableType.VIEW, TableType.METRIC_VIEW)) {
-      String viewName = "delta_format_" + viewType.name().toLowerCase(Locale.ROOT);
-      String viewDefinition =
-          viewType == TableType.VIEW
-              ? "SELECT * FROM " + parquetFullName
-              : "version: \"0.1\"\nsource: "
-                  + parquetFullName
-                  + "\nmeasures:\n  - name: row_count\n    expr: count(*)";
-      tableOperations.createTable(
-          new CreateTable()
-              .name(viewName)
-              .catalogName(TestUtils.CATALOG_NAME)
-              .schemaName(TestUtils.SCHEMA_NAME)
-              .columns(COLUMNS)
-              .properties(TestUtils.PROPERTIES)
-              .tableType(viewType)
-              .dataSourceFormat(DataSourceFormat.DELTA)
-              .viewDefinition(viewDefinition)
-              .viewDependencies(dependencies));
-      // Read back: a view stored without the format would be rejected for its format alone.
-      TableInfo view = tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + viewName);
-      assertThat(view.getDataSourceFormat()).isEqualTo(DataSourceFormat.DELTA);
-      assertThat(view.getTableType()).isEqualTo(viewType);
-      entries.add(view);
-    }
-    return entries;
+    return List.of(
+        parquet,
+        createTestingView("no_format_view", TableType.VIEW, null, parquet, tableOperations),
+        createTestingView(
+            "delta_format_view", TableType.VIEW, DataSourceFormat.DELTA, parquet, tableOperations),
+        createTestingView(
+            "delta_format_metric_view",
+            TableType.METRIC_VIEW,
+            DataSourceFormat.DELTA,
+            parquet,
+            tableOperations));
+  }
+
+  @SneakyThrows
+  private static TableInfo createTestingView(
+      String viewName,
+      TableType viewType,
+      DataSourceFormat dataSourceFormat,
+      TableInfo source,
+      TableOperations tableOperations) {
+    String sourceFullName = TestUtils.SCHEMA_FULL_NAME + "." + source.getName();
+    tableOperations.createTable(
+        new CreateTable()
+            .name(viewName)
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(COLUMNS)
+            .properties(TestUtils.PROPERTIES)
+            .tableType(viewType)
+            .dataSourceFormat(dataSourceFormat)
+            .viewDefinition("SELECT * FROM " + sourceFullName)
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(new TableDependency().tableFullName(sourceFullName))))));
+    // Read back: the stored type and format are what the UC Delta API rejects it for.
+    TableInfo view = tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + viewName);
+    assertThat(view.getTableType()).isEqualTo(viewType);
+    assertThat(view.getDataSourceFormat()).isEqualTo(dataSourceFormat);
+    return view;
   }
 }
