@@ -17,6 +17,8 @@ import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.InvalidKeySpecException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -167,6 +169,7 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
             .withSubject(securityContext.getServiceName())
             .withIssuer(securityContext.getLocalIssuer())
             .withIssuedAt(new Date())
+            .withExpiresAt(Date.from(Instant.now().plus(Duration.ofHours(1))))
             .withJWTId(UUID.randomUUID().toString())
             .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
             .withClaim(JwtClaim.SUBJECT.key(), "missing@localhost")
@@ -194,6 +197,7 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
             .withSubject(securityContext.getServiceName())
             .withIssuer(securityContext.getLocalIssuer())
             .withIssuedAt(new Date())
+            .withExpiresAt(Date.from(Instant.now().plus(Duration.ofHours(1))))
             .withJWTId(UUID.randomUUID().toString())
             .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
             .withClaim(JwtClaim.SUBJECT.key(), "test@localhost")
@@ -235,6 +239,13 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
     assertThat(responseJsonInfo).isNotNull();
     assertThat(responseJsonInfo.get("name").asText()).isEqualTo("Test User Updated");
     assertThat(responseJsonInfo.get("external_id").asText()).isEqualTo("123");
+
+    // Test pinning a user to an issuer
+    responseJsonInfo =
+        executeCliCommand(
+            serverConfig,
+            List.of("user", "update", "--id", id, "--issuer", "https://tenant.example.com"));
+    assertThat(responseJsonInfo.get("issuer").asText()).isEqualTo("https://tenant.example.com");
 
     // Test getting a user
     List<String> argsGetUser = List.of("user", "get", "--id", id);
