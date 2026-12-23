@@ -1,0 +1,1 @@
++ column uc_users.link_claim type=character varying size=16 nullable=YES default=null

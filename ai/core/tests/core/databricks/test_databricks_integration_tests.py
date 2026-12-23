@@ -15,6 +15,7 @@ from tests.core.databricks.function_definitions import (
     function_with_decimal_input,
     function_with_interval_input,
     function_with_map_input,
+    function_with_nested_binary_input,
     function_with_string_input,
     function_with_struct_input,
     function_with_table_output,
@@ -72,6 +73,7 @@ SCHEMA = os.environ.get("SCHEMA", "ucai_core_test")
         function_with_timestamp_input,
         function_with_date_input,
         function_with_map_input,
+        function_with_nested_binary_input,
         function_with_decimal_input,
         function_with_table_output,
     ],
@@ -100,6 +102,7 @@ def test_create_and_execute_function(
         function_with_timestamp_input,
         function_with_date_input,
         function_with_map_input,
+        function_with_nested_binary_input,
         function_with_decimal_input,
         function_with_table_output,
     ],
@@ -308,8 +311,8 @@ def test_function_with_dict_of_string_to_int_return(client: DatabricksFunctionCl
         client, func=func_returning_map, schema=SCHEMA
     ) as func_obj:
         result = client.execute_function(func_obj.full_function_name, {"a": 3})
-        # result wrapped as string is due to sql statement execution response parsing
-        assert result.value == "{'key_0': 0, 'key_1': 1, 'key_2': 2}"
+        # A MAP result is returned as its JSON text.
+        assert result.value == '{"key_0": 0, "key_1": 1, "key_2": 2}'
 
 
 @retry_flaky_test()
