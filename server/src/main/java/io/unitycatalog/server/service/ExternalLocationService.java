@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -43,12 +44,16 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
     this.metastoreRepository = repositories.getMetastoreRepository();
   }
 
+  // #credential == null applies only when credential_name is absent.
+  // Unknown names fail with NOT_FOUND during resource-key resolution.
+  // ExternalLocationRepository.addExternalLocation must reject omission with INVALID_ARGUMENT.
   @Post("")
   @AuthorizeExpression(
       """
       #authorize(#principal, #metastore, OWNER) ||
       (#authorize(#principal, #metastore, CREATE_EXTERNAL_LOCATION) &&
-       #authorizeAny(#principal, #credential, OWNER, CREATE_EXTERNAL_LOCATION))
+       (#credential == null ||
+        #authorizeAny(#principal, #credential, OWNER, CREATE_EXTERNAL_LOCATION)))
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse createExternalLocation(
@@ -89,7 +94,7 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
 
   @Get("/{name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter(isList = false, browse = BROWSE_AUTH_EXPRESSION)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = BROWSE_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getExternalLocation(
       @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,

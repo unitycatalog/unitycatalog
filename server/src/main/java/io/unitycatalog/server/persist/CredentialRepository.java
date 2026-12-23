@@ -4,6 +4,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -21,9 +22,11 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -32,6 +35,10 @@ import org.slf4j.LoggerFactory;
 
 public class CredentialRepository {
   private static final Logger LOGGER = LoggerFactory.getLogger(CredentialRepository.class);
+  // Each attempt waits this long for a row lock, not the database's lock timeout, which can be
+  // forever, so a held lock delays the startup by a few seconds at most.
+  private static final int REENCRYPT_LOCK_TIMEOUT_SECONDS = 2;
+  private static final int REENCRYPT_ATTEMPTS = 3;
   private final Repositories repositories;
   private final SessionFactory sessionFactory;
   private final ServerProperties serverProperties;
@@ -127,12 +134,20 @@ public class CredentialRepository {
   }
 
   public ListCredentialsResponse listCredentials(
-      Optional<Integer> maxResults, Optional<String> pageToken) {
+      Optional<CredentialPurpose> purpose,
+      Optional<Integer> maxResults,
+      Optional<String> pageToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           List<CredentialDAO> daoList =
-              LISTING_HELPER.listEntity(session, maxResults, pageToken, /* parentEntityId= */ null);
+              LISTING_HELPER.listEntity(
+                  session,
+                  maxResults,
+                  pageToken,
+                  /* parentEntityId= */ null,
+                  purpose.map(
+                      p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
           String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
           List<CredentialInfo> results = new ArrayList<>();
           for (CredentialDAO dao : daoList) {
@@ -155,10 +170,20 @@ public class CredentialRepository {
 
   public CredentialInfo updateCredential(
       String name, UpdateCredentialRequest updateCredential, Runnable beforeCommit) {
+    long requestedTypeCount =
+        Stream.of(
+                updateCredential.getAwsIamRole(),
+                updateCredential.getS3CompatibleAccessKey(),
+                updateCredential.getGcpServiceAccountKey())
+            .filter(Objects::nonNull)
+            .count();
     ValidationUtils.checkArgument(
-        updateCredential.getAwsIamRole() == null
-            || updateCredential.getS3CompatibleAccessKey() == null,
-        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+        requestedTypeCount <= 1,
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account_key.");
+    if (updateCredential.getNewName() != null) {
+      ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
+    }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -166,6 +191,20 @@ public class CredentialRepository {
           CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
           if (existingCredential == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
+          }
+
+          // A GCP key can only be used for gs:// paths, so updates cannot switch to or from it.
+          if (requestedTypeCount == 1) {
+            boolean isGcp =
+                existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY;
+            ValidationUtils.checkArgument(
+                isGcp == (updateCredential.getGcpServiceAccountKey() != null),
+                isGcp
+                    ? "Storage credential '%s' is a gcp_service_account_key credential, so"
+                        + " aws_iam_role and s3_compatible_access_key cannot be set on it."
+                    : "Storage credential '%s' is not a gcp_service_account_key credential, so"
+                        + " gcp_service_account_key cannot be set on it.",
+                name);
           }
 
           if (updateCredential.getOwner() != null) {
@@ -177,8 +216,7 @@ public class CredentialRepository {
           }
 
           // Update fields if provided
-          if (updateCredential.getNewName() != null) {
-            ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
+          if (ValidationUtils.isRename(name, updateCredential.getNewName())) {
             if (getCredentialDAO(session, updateCredential.getNewName()) != null) {
               throw new BaseException(
                   ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
@@ -196,6 +234,9 @@ public class CredentialRepository {
             validateTypeKeptWhileUsed(session, existingCredential, CredentialType.S3_COMPATIBLE);
             existingCredential.setS3CompatibleAccessKey(
                 updateCredential.getS3CompatibleAccessKey(), secretStore);
+          } else if (updateCredential.getGcpServiceAccountKey() != null) {
+            existingCredential.setGcpServiceAccountKey(
+                updateCredential.getGcpServiceAccountKey(), secretStore);
           }
           if (updateCredential.getComment() != null) {
             existingCredential.setComment(updateCredential.getComment());
@@ -248,9 +289,89 @@ public class CredentialRepository {
   }
 
   /**
-   * Reads the stored secret of every {@code s3_compatible_access_key} credential, so that a missing
-   * or changed {@code server.credential-encryption-key} shows at startup rather than on the first
-   * request.
+   * Encrypts again with the current key every stored secret encrypted with a previous {@code
+   * server.credential-encryption-key}, so the previous key can then be removed. A secret that does
+   * not read is left as it is, for {@link #findUnreadableSecrets} to report.
+   *
+   * <p>A row lock that is not acquired within two seconds, whatever the database's own lock
+   * timeout, such as while another server re-encrypts the same rows, retries the whole transaction,
+   * as does a deadlock. If the lock is still not acquired after three attempts, the secrets stay as
+   * they are, readable with the previous key, and a warning says so; a later start re-encrypts
+   * them.
+   *
+   * @return how many secrets were encrypted again
+   * @throws BaseException if a secret cannot be stored again, which fails the startup and rolls
+   *     back every secret this call re-encrypted, so the previous key is not dropped while a value
+   *     needs it
+   */
+  public int reencryptOutdatedSecrets() {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return reencryptOutdatedSecretsOnce();
+      } catch (BaseException e) {
+        if (e.getErrorCode() != ErrorCode.UNAVAILABLE) {
+          throw e;
+        }
+        if (attempt == REENCRYPT_ATTEMPTS) {
+          LOGGER.warn(
+              "Could not lock the stored credential values to re-encrypt them after {} attempts;"
+                  + " those stored with a previous key stay as they are until the next start, so"
+                  + " keep {}",
+              REENCRYPT_ATTEMPTS,
+              ServerProperties.Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey(),
+              e);
+          return 0;
+        }
+        LOGGER.warn(
+            "Could not lock the stored credential values to re-encrypt them; retrying ({} of {})",
+            attempt,
+            REENCRYPT_ATTEMPTS);
+      }
+    }
+  }
+
+  private int reencryptOutdatedSecretsOnce() {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            RepositoryUtils.withLockTimeout(
+                session, REENCRYPT_LOCK_TIMEOUT_SECONDS, () -> reencryptOutdatedSecrets(session)),
+        "Failed to re-encrypt stored credential values",
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  private int reencryptOutdatedSecrets(Session session) {
+    int count = 0;
+    for (CredentialDAO listed : listSecretCredentials(session)) {
+      if (!hasOutdatedSecret(listed)) {
+        continue;
+      }
+      // Under the row lock, so a secret another server just updated is not overwritten.
+      CredentialDAO dao =
+          RepositoryUtils.getForUpdate(session, CredentialDAO.class, listed.getId());
+      if (dao == null || !hasOutdatedSecret(dao)) {
+        continue;
+      }
+      String secret;
+      try {
+        secret = dao.getSecret(secretStore);
+      } catch (RuntimeException e) {
+        // Does not decrypt: findUnreadableSecrets reports it.
+        continue;
+      }
+      // A failure to store it again fails the startup, so the previous key is not dropped
+      // while a value still needs it.
+      dao.storeSecret(secret, secretStore);
+      count++;
+    }
+    return count;
+  }
+
+  /**
+   * Reads the stored secret of every credential that has one, so that a missing {@code
+   * server.credential-encryption-key}, or a key a secret needs that is not among the current and
+   * previous keys, shows at startup rather than on the first request.
    *
    * @return the name of each credential whose secret cannot be read, with the failure
    */
@@ -259,13 +380,9 @@ public class CredentialRepository {
         sessionFactory,
         session -> {
           Map<String, RuntimeException> unreadable = new TreeMap<>();
-          Query<CredentialDAO> query =
-              session.createQuery(
-                  "FROM CredentialDAO WHERE credentialType = :type", CredentialDAO.class);
-          query.setParameter("type", CredentialDAO.CredentialType.S3_COMPATIBLE);
-          for (CredentialDAO dao : query.list()) {
+          for (CredentialDAO dao : listSecretCredentials(session)) {
             try {
-              dao.getS3SecretAccessKey(secretStore);
+              dao.getSecret(secretStore);
             } catch (RuntimeException e) {
               unreadable.put(dao.getName(), e);
             }
@@ -274,6 +391,29 @@ public class CredentialRepository {
         },
         "Failed to read stored credential values",
         /* readOnly= */ true);
+  }
+
+  /** False for a credential that does not read, which {@link #findUnreadableSecrets} reports. */
+  private boolean hasOutdatedSecret(CredentialDAO dao) {
+    try {
+      return dao.hasOutdatedSecret(secretStore);
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** The credentials that hold a stored secret. */
+  private static List<CredentialDAO> listSecretCredentials(Session session) {
+    return session
+        // In id order, so servers starting together lock the rows in the same order.
+        .createQuery(
+            "FROM CredentialDAO WHERE credentialType IN :types ORDER BY id", CredentialDAO.class)
+        .setParameterList(
+            "types",
+            List.of(
+                CredentialDAO.CredentialType.S3_COMPATIBLE,
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY))
+        .list();
   }
 
   protected ExternalLocationDAO getExternalLocationDAOUsingCredential(

@@ -2,6 +2,11 @@ package io.unitycatalog.server.auth;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.opensharing.Transactions;
+import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.recipient.RecipientStore;
+import io.opensharing.share.ShareEntity;
+import io.opensharing.share.ShareStore;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -20,7 +25,9 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.JsonUtils;
+import jakarta.persistence.EntityManager;
 import java.util.UUID;
+import java.util.function.Function;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 
@@ -34,6 +41,11 @@ class OpaInputBuilder {
 
   /** Builds an input envelope that must be bound to a privilege before it is sent. */
   ObjectNode build(UUID principalId, SecurableType resourceType, UUID resourceId) {
+    return build(principalId, resourceType, resourceId, null);
+  }
+
+  ObjectNode build(
+      UUID principalId, SecurableType resourceType, UUID resourceId, TableHierarchy table) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -48,7 +60,11 @@ class OpaInputBuilder {
           if (user.getExternalId() != null) {
             principal.put("external_id", user.getExternalId());
           }
-          input.set("resource", resource(session, resourceType, resourceId));
+          input.set(
+              "resource",
+              table != null && resourceType != SecurableType.METASTORE
+                  ? capturedResource(table, resourceType, resourceId)
+                  : resource(session, resourceType, resourceId));
           return request;
         },
         "Could not build OPA authorization input",
@@ -88,6 +104,12 @@ class OpaInputBuilder {
           yield dataResource(session, type, table, table.getSchemaId());
         }
         StagingTableDAO staging = required(session, StagingTableDAO.class, id);
+        if (staging.isStageCommitted()) {
+          // A create can commit after the table lookup above, so read the table again. If it is
+          // still missing, the staging row belongs to a dropped table.
+          TableInfoDAO committed = required(session, TableInfoDAO.class, id);
+          yield dataResource(session, type, committed, committed.getSchemaId());
+        }
         yield dataResource(session, type, staging, staging.getSchemaId());
       }
       case VOLUME -> {
@@ -104,7 +126,43 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
+      // Read through OpenSharing's stores, so OpenSharing owns every query on its tables.
+      case SHARE -> {
+        ShareEntity share =
+            new ShareStore(inSession(session))
+                .findById(id)
+                .orElseThrow(() -> unresolved(ShareEntity.class, id));
+        yield withParents(describe(type, share.getId(), share.getName()));
+      }
+      case RECIPIENT -> {
+        RecipientEntity recipient =
+            new RecipientStore(inSession(session))
+                .findById(id)
+                .orElseThrow(() -> unresolved(RecipientEntity.class, id));
+        yield withParents(describe(type, recipient.getId(), recipient.getName()));
+      }
     };
+  }
+
+  /** Reconstructs the same OPA resource shape from the table lookup's canonical metadata. */
+  private ObjectNode capturedResource(TableHierarchy table, SecurableType type, UUID id) {
+    ObjectNode catalog = describe(SecurableType.CATALOG, table.catalogId(), table.catalogName());
+    ObjectNode resource =
+        switch (type) {
+          case CATALOG -> withParents(catalog);
+          case SCHEMA -> withParents(describe(type, table.schemaId(), table.schemaName()), catalog);
+          case TABLE ->
+              withParents(
+                  describe(type, table.tableId(), table.tableName()),
+                  describe(SecurableType.SCHEMA, table.schemaId(), table.schemaName()),
+                  catalog);
+          default ->
+              throw new IllegalArgumentException("Unexpected resource in table hierarchy: " + type);
+        };
+    if (!id.toString().equals(resource.get("id").textValue())) {
+      throw new IllegalArgumentException("Resource ID does not match the captured table hierarchy");
+    }
+    return resource;
   }
 
   private ObjectNode dataResource(
@@ -120,7 +178,10 @@ class OpaInputBuilder {
 
   private ObjectNode withParents(
       SecurableType type, IdentifiableDAO resource, ObjectNode... parents) {
-    ObjectNode result = describe(type, resource);
+    return withParents(describe(type, resource), parents);
+  }
+
+  private ObjectNode withParents(ObjectNode result, ObjectNode... parents) {
     ArrayNode parentNodes = result.putArray("parents");
     for (ObjectNode parent : parents) {
       parentNodes.add(parent);
@@ -129,20 +190,42 @@ class OpaInputBuilder {
   }
 
   private ObjectNode describe(SecurableType type, IdentifiableDAO resource) {
+    return describe(type, resource.getId(), resource.getName());
+  }
+
+  private ObjectNode describe(SecurableType type, UUID id, String name) {
     return JsonUtils.getInstance()
         .createObjectNode()
-        .put("id", resource.getId().toString())
+        .put("id", id.toString())
         .put("type", type.name())
-        .put("name", resource.getName());
+        .put("name", name);
   }
 
   private <T> T required(Session session, Class<T> type, UUID id) {
     T value = session.get(type, id);
     if (value == null) {
-      throw new BaseException(
-          ErrorCode.NOT_FOUND,
-          "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
+      throw unresolved(type, id);
     }
     return value;
+  }
+
+  private static BaseException unresolved(Class<?> type, UUID id) {
+    return new BaseException(
+        ErrorCode.NOT_FOUND,
+        "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
+  }
+
+  /**
+   * Runs OpenSharing's store reads in {@code session}, the transaction the input is built in, which
+   * OpenSharing's {@link Transactions} lets a host do: one connection, and the share or recipient
+   * read with the rest of the input.
+   */
+  private static Transactions inSession(Session session) {
+    return new Transactions() {
+      @Override
+      public <T> T inTransaction(boolean readOnly, Function<EntityManager, T> work) {
+        return work.apply(session);
+      }
+    };
   }
 }

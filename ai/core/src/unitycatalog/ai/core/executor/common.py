@@ -84,3 +84,30 @@ SANDBOX_UNSUPPORTED_MESSAGE = (
     "Set execution_mode='local' in your function client to execute functions in the current "
     "process, without sandbox restrictions."
 )
+
+
+def no_result_error_message(
+    exit_code: int | None, read_error: str | None, memory_limit_scope: str, detail: str = ""
+) -> str:
+    """
+    Returns the error message for a function execution process that ended without a usable result.
+
+    Args:
+        exit_code: The exit code of the process. A negative value is the signal that terminated it.
+        read_error: Why the result could not be read, or None when the process reported nothing.
+        memory_limit_scope: What EXECUTOR_MAX_MEMORY_LIMIT covers in the executor
+            that ran the process.
+        detail: Text to append to the message, unless a signal terminated the process.
+
+    Returns:
+        The error message.
+    """
+    if exit_code is not None and exit_code < 0:
+        return TERMINATED_MESSAGE_TEMPLATE.format(
+            signal_num=-exit_code, memory_limit_scope=memory_limit_scope
+        )
+    if read_error is not None:
+        message = UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(exit_code=exit_code, error=read_error)
+    else:
+        message = EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=exit_code)
+    return message + detail

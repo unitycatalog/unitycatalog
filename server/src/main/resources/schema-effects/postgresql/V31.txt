@@ -1,1 +1,1 @@
-+ column uc_users.idp_name type=varchar size=255 nullable=YES default=null
++ column uc_tables.registration_storage_root type=varchar size=2048 nullable=YES default=null
