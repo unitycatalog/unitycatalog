@@ -50,7 +50,10 @@ public class UserRepository {
             .name(createUser.getName())
             .email(email)
             .externalId(createUser.getExternalId())
-            .state(User.StateEnum.ENABLED)
+            .state(
+                Boolean.FALSE.equals(createUser.getActive())
+                    ? User.StateEnum.DISABLED
+                    : User.StateEnum.ENABLED)
             .createdAt(System.currentTimeMillis());
 
     return TransactionManager.executeWithTransaction(

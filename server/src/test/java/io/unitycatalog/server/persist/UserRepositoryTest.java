@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
@@ -156,6 +157,24 @@ class UserRepositoryTest {
         CreateUser.builder().name("Human A").email("human-a@example.com").build());
     userRepository.createUser(
         CreateUser.builder().name("Human B").email("human-b@example.com").build());
+  }
+
+  @Test
+  void createUserStoresTheRequestedActiveStatus() {
+    assertThat(createdState("inactive@example.com", false)).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(createdState("active@example.com", true)).isEqualTo(User.StateEnum.ENABLED);
+    // A request that leaves active out creates an enabled user.
+    assertThat(createdState("unset@example.com", null)).isEqualTo(User.StateEnum.ENABLED);
+  }
+
+  /** The stored state of a new user, which is also the state that createUser returns. */
+  private static User.StateEnum createdState(String email, Boolean active) {
+    User created =
+        userRepository.createUser(
+            CreateUser.builder().name(email).email(email).active(active).build());
+    User stored = userRepository.getUser(created.getId());
+    assertThat(created.getState()).isEqualTo(stored.getState());
+    return stored.getState();
   }
 
   @Test

@@ -781,7 +781,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
-  public void testScimEmailsAreLowercaseWhateverTheCaseSent() throws Exception {
+  public void testEmailsAreLowercaseWhateverTheCaseSent() throws Exception {
     String usersPath = "/api/1.0/unity-control/scim2/Users";
     RequestHeaders post = scimHeaders(HttpMethod.POST, usersPath);
     String mixed = "Mixed.Case@Test.com";
@@ -821,10 +821,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
           .as(filter)
           .isEqualTo(1);
     }
-  }
 
-  @Test
-  public void testSignInMatchesTheEmailWhateverItsCase() throws IOException {
     createEnabledUser(ENABLED_USER_EMAIL);
     String accessToken =
         signedAccessToken(
@@ -835,17 +832,14 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     assertThat(listCatalogs(accessToken).status()).isEqualTo(HttpStatus.OK);
     // Token exchange resolves the user from the same subject.
     assertThat(exchangeToken(accessToken).status()).isEqualTo(HttpStatus.OK);
-  }
 
-  @Test
-  public void testCallerIsRecordedAsTheStoredLowerCaseEmail() throws IOException {
     String adminToken =
         signedAccessToken(
             "ADMIN",
             Date.from(Instant.now().plus(Duration.ofHours(1))),
             UUID.randomUUID().toString());
     // What the caller creates is attributed to the stored lower-case email, not the raw subject.
-    AggregatedHttpResponse created =
+    AggregatedHttpResponse catalogCreated =
         client
             .execute(
                 RequestHeaders.builder()
@@ -857,8 +851,8 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
                 HttpData.ofUtf8("{\"name\":\"mixed_case_caller\"}"))
             .aggregate()
             .join();
-    assertThat(created.status()).isEqualTo(HttpStatus.OK);
-    JsonNode catalog = MAPPER.readTree(created.contentUtf8());
+    assertThat(catalogCreated.status()).isEqualTo(HttpStatus.OK);
+    JsonNode catalog = MAPPER.readTree(catalogCreated.contentUtf8());
     assertThat(catalog.get("owner").asText()).isEqualTo("admin");
     assertThat(catalog.get("created_by").asText()).isEqualTo("admin");
   }
@@ -869,10 +863,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     // loser gets the conflict that a sequential duplicate gets.
     assertOneOfConcurrentCreatesWins(
         i -> scimUserJson(i % 2 == 0 ? "Scim-Race@Test.com" : "scim-race@test.com"));
-  }
 
-  @Test
-  public void testScimConcurrentUsersWithOneExternalIdAreConflicts() throws Exception {
     // Different emails with one external id, sent together: the external id's key decides the race.
     assertOneOfConcurrentCreatesWins(
         i ->

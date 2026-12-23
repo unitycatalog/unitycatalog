@@ -377,6 +377,9 @@ final class DuplicateFixer {
   /** A row of a rename's preview: its id and label, and the columns that move. */
   private record Moved(String id, String label, List<String> columns) {}
 
+  /** A row that names the renamed user: its id as the database returns it, and its label. */
+  private record Named(Object id, String label) {}
+
   /**
    * Shows the rows whose owner, created_by or updated_by a rename moves to {@code value}, one table
    * per table, and asks the operator to confirm. It runs outside a transaction, so it never waits
@@ -388,26 +391,13 @@ final class DuplicateFixer {
     // Keyed by id: neither a name nor a version is unique across its table.
     Map<String, Map<String, Moved>> moved = new LinkedHashMap<>();
     for (Reference reference : carried(connection, target, row, /* announce= */ true)) {
-      try (PreparedStatement select =
-          connection.prepareStatement(
-              "SELECT id, %s FROM %s WHERE %s = ? ORDER BY %s, id"
-                  .formatted(
-                      reference.label(),
-                      reference.table(),
-                      reference.column(),
-                      reference.label()))) {
-        select.setString(1, row.fixValue());
-        try (ResultSet rs = select.executeQuery()) {
-          while (rs.next()) {
-            String id = show(rs.getObject(1));
-            String label = String.valueOf(rs.getObject(2));
-            moved
-                .computeIfAbsent(reference.table(), t -> new LinkedHashMap<>())
-                .computeIfAbsent(id, i -> new Moved(i, label, new ArrayList<>()))
-                .columns()
-                .add(reference.column());
-          }
-        }
+      for (Named named : named(connection, reference, row.fixValue())) {
+        String id = show(named.id());
+        moved
+            .computeIfAbsent(reference.table(), t -> new LinkedHashMap<>())
+            .computeIfAbsent(id, i -> new Moved(i, named.label(), new ArrayList<>()))
+            .columns()
+            .add(reference.column());
       }
     }
     if (moved.isEmpty()) {
@@ -435,20 +425,52 @@ final class DuplicateFixer {
   }
 
   /**
+   * The rows of {@code reference}'s table whose column is exactly {@code value}. The database's
+   * equality only narrows the rows: the values are compared here, so a case-ignoring collation
+   * can't match a row that holds the address in another case.
+   */
+  private static List<Named> named(Connection connection, Reference reference, String value)
+      throws SQLException {
+    List<Named> named = new ArrayList<>();
+    try (PreparedStatement select =
+        connection.prepareStatement(
+            "SELECT id, %s, %s FROM %s WHERE %s = ? ORDER BY %s, id"
+                .formatted(
+                    reference.label(),
+                    reference.column(),
+                    reference.table(),
+                    reference.column(),
+                    reference.label()))) {
+      select.setString(1, value);
+      try (ResultSet rs = select.executeQuery()) {
+        while (rs.next()) {
+          if (value.equals(rs.getString(3))) {
+            named.add(new Named(rs.getObject(1), String.valueOf(rs.getObject(2))));
+          }
+        }
+      }
+    }
+    return named;
+  }
+
+  /**
    * Carries a rename over to the columns that hold the old value ({@link UniqueKeys#references}),
-   * in the rename's transaction. The old value is compared exactly (MySQL needs a binary collation,
-   * as for every key), so the rows of a user who keeps the address in another case stay theirs.
+   * in the rename's transaction. Only the rows that {@link #named} finds change, each by id, so a
+   * user who keeps the address in another case keeps their own rows.
    */
   private void carryOver(Connection connection, Target target, Row row, String value)
       throws SQLException {
     for (Reference reference : carried(connection, target, row, /* announce= */ false)) {
       try (PreparedStatement update =
           connection.prepareStatement(
-              "UPDATE %s SET %s = ? WHERE %s = ?"
-                  .formatted(reference.table(), reference.column(), reference.column()))) {
-        update.setString(1, value);
-        update.setString(2, row.fixValue());
-        update.executeUpdate();
+              "UPDATE %s SET %s = ? WHERE id = ?"
+                  .formatted(reference.table(), reference.column()))) {
+        for (Named named : named(connection, reference, row.fixValue())) {
+          update.setString(1, value);
+          UniqueKeys.bindId(update, 2, named.id());
+          update.addBatch();
+        }
+        update.executeBatch();
       }
     }
   }
@@ -457,7 +479,8 @@ final class DuplicateFixer {
    * The columns a rename of {@code row} carries over to, or none. When another row of the table has
    * the very same old value, the server could never tell the two apart, so every value that names
    * it already acted for both: it stays with the address while another row still has it, and the
-   * operator is told when {@code announce} is set.
+   * operator is told when {@code announce} is set. The values are compared here, as in {@link
+   * #named}, so a row that differs only in case is not such a row.
    */
   private List<Reference> carried(Connection connection, Target target, Row row, boolean announce)
       throws SQLException {
@@ -467,18 +490,21 @@ final class DuplicateFixer {
     if (references.isEmpty() || old == null) {
       return List.of();
     }
+    boolean isShared = false;
     try (PreparedStatement shared =
         connection.prepareStatement(
-            "SELECT COUNT(*) FROM %s WHERE %s = ? AND %s <> ?"
-                .formatted(key.table(), key.fix(), target.primaryKey().get(0)))) {
+            "SELECT %s FROM %s WHERE %s = ? AND %s <> ?"
+                .formatted(key.fix(), key.table(), key.fix(), target.primaryKey().get(0)))) {
       shared.setString(1, old);
       UniqueKeys.bindId(shared, 2, row.id());
       try (ResultSet rs = shared.executeQuery()) {
-        rs.next();
-        if (rs.getLong(1) == 0) {
-          return references;
+        while (rs.next() && !isShared) {
+          isShared = old.equals(rs.getString(1));
         }
       }
+    }
+    if (!isShared) {
+      return references;
     }
     if (announce) {
       out.println(

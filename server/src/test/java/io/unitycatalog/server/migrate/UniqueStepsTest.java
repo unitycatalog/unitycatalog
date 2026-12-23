@@ -180,7 +180,7 @@ class UniqueStepsTest {
     Key standIn =
         new Key(
             "os_shared_data_objects",
-            List.of("share_id", "shared_as_schema", "shared_as_table"),
+            List.of("share_id", "type", "shared_as_schema", "shared_as_name"),
             List.of(),
             "shared_as_schema",
             "object-name",
@@ -419,11 +419,16 @@ class UniqueStepsTest {
    * When two users have the very same address, its rows stay with the address while one of them
    * still has it, and the fixer says so; they move with the last of them to lose the address. (The
    * fixer runs only on a known schema, where every carried-over column exists from the baseline
-   * on.)
+   * on.) On H2 the database ignores case when it compares, as a MySQL database with a case-ignoring
+   * collation would: the rows are still compared exactly.
    */
   @Test
   void renamedEmailIsCarriedOverOnlyWhereItCanBe() throws SQLException {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    if (kind == DatabaseKind.H2) {
+      // H2 takes a collation only while the database is empty.
+      UpgradeTestUtils.execute(db, "SET COLLATION ENGLISH STRENGTH SECONDARY");
+    }
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
     UpgradeTestUtils.migrateTo(db, migrator, "32");
     String user =
