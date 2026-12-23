@@ -120,6 +120,12 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     Method method = findServiceMethod(ctx.config().service());
     if (method == null) {
+      // No service handles this path and method. Armeria's fallback service answers 404 or 405
+      // (rendered as an Iceberg error document under the Iceberg API) without reaching any data,
+      // so there is nothing to authorize. Any other service without a method stays an error.
+      if (ctx.config().route().isFallback()) {
+        return delegate.serve(ctx, req);
+      }
       throw new RuntimeException("Couldn't unwrap service.");
     }
 
