@@ -834,7 +834,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   @Test
-  public void testInvalidParameters() throws ApiException {
+  public void testInvalidParameters() throws Exception {
     checkCommitInvalidParameter(1L, c -> c.setTableId(null), "table_id");
     checkCommitInvalidParameter(1L, c -> c.setTableId(""), "table_id");
     // With a valid table ID but table doesn't exist
@@ -893,6 +893,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         1L,
         c -> c.setMetadata(deltaMetadataWithTableId(ZERO_UUID)),
         "does not match the properties io.unitycatalog.tableId");
+    checkCommitWithSchemaWithoutColumnsIsRejected();
 
     // Commit version 1 successfully
     DeltaCommit commit1 =
@@ -1211,8 +1212,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
    * A schema without columns must not delete the columns, whether or not another metadata field is
    * set. The requests are raw JSON because the generated client cannot omit {@code columns}.
    */
-  @Test
-  public void testCommitWithSchemaWithoutColumnsIsRejected() throws Exception {
+  private void checkCommitWithSchemaWithoutColumnsIsRejected() throws Exception {
     TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertThat(before.getColumns().isEmpty()).isFalse();
     ObjectMapper mapper = JsonUtils.getInstance();
@@ -1224,7 +1224,6 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
             "{\"schema\":{\"columns\":[]}}",
             "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
                 + "\"schema\":{\"columns\":[]}}");
-    // Every request is rejected and leaves the table as it was, so one server serves them all.
     for (String metadata : metadataWithoutColumns) {
       ObjectNode commit =
           mapper.valueToTree(
