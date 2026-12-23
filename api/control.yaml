@@ -47,7 +47,7 @@ paths:
           required: false
         - name: count
           in: query
-          description: Desired number of results per page. If no count is provided, it defaults to 50.
+          description: Desired number of results per page. If no count is provided, it defaults to 50. At most 100.
           schema:
             type: integer
             format: int32
@@ -335,8 +335,23 @@ components:
           description: The id of the user.
           type: string
         displayName:
-          description: The name of the user.
+          description: >-
+            The name of the user. If blank, the name is taken from name.formatted, else from
+            name.givenName and name.familyName. A create without any of them takes the email.
           type: string
+        name:
+          description: The components of the user's name.
+          type: object
+          properties:
+            formatted:
+              description: The full name of the user, the same as displayName.
+              type: string
+            givenName:
+              description: The user's given name.
+              type: string
+            familyName:
+              description: The user's family name.
+              type: string
         externalId:
           description: The SCIM external id.
           type: string
@@ -375,6 +390,9 @@ components:
         primary:
           description: If the email is primary.
           type: boolean
+        type:
+          description: The type of the email, such as work.
+          type: string
     GrantType:
       description: |
         Grant type identifier, from RFC 8693 Section 2.
