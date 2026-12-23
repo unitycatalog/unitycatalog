@@ -14,6 +14,7 @@ import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.model.CreateModelVersion;
@@ -37,9 +38,11 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.models.SdkModelOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.hibernate.Transaction;
@@ -356,6 +359,37 @@ public class SdkTemporaryModelVersionCredentialTest extends BaseCRUDTestWithMock
                   .formatted(CATALOG_NAME, SCHEMA_NAME, MODEL_NAME, invalidRequest[0]),
               "application/json");
       TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, invalidRequest[1]);
+    }
+    ObjectNode identityRequest =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", SCHEMA_NAME)
+            .put("model_name", MODEL_NAME)
+            .put("version", 5)
+            .put("operation", ModelVersionOperation.READ_MODEL_VERSION.getValue());
+    for (String field : List.of("catalog_name", "schema_name", "model_name")) {
+      ObjectNode missing = identityRequest.deepCopy();
+      missing.remove(field);
+      var missingResponse =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/temporary-model-version-credentials",
+              missing.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          missingResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+
+      ObjectNode empty = identityRequest.deepCopy();
+      empty.put(field, "");
+      var emptyResponse =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/temporary-model-version-credentials",
+              empty.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          emptyResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
     }
   }
 }
