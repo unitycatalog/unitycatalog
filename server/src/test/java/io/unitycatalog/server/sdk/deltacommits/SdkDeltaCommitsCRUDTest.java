@@ -799,6 +799,48 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
+   * A schema without columns must not delete the columns, whether or not another metadata field is
+   * set. The requests are raw JSON because one of them omits {@code columns}, which the generated
+   * client cannot do.
+   */
+  private void checkCommitSchemaWithoutColumns() throws Exception {
+    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(before.getColumns().isEmpty()).isFalse();
+    ObjectMapper mapper = JsonUtils.getInstance();
+    List<String> metadataWithoutColumns =
+        List.of(
+            "{\"description\":\"new comment\",\"schema\":{}}",
+            "{\"description\":\"new comment\",\"schema\":{\"columns\":null}}",
+            "{\"description\":\"new comment\",\"schema\":{\"columns\":[]}}",
+            "{\"schema\":{\"columns\":[]}}",
+            "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
+                + "\"schema\":{\"columns\":[]}}");
+    for (String metadata : metadataWithoutColumns) {
+      ObjectNode commit =
+          mapper.valueToTree(
+              createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
+      commit.set("metadata", mapper.readTree(metadata.replace("TABLE_ID", tableInfo.getTableId())));
+
+      HttpResponse<String> response =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/delta/preview/commits",
+              commit.toString(),
+              "application/json");
+
+      assertAll(
+          metadata,
+          () ->
+              assertHttpApiException(
+                  response,
+                  ErrorCode.INVALID_ARGUMENT,
+                  "metadata.schema must contain at least one column"),
+          () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)),
+          () -> verifyDeltaCommits(/* expectedLatestTableVersion= */ 0));
+    }
+  }
+
+  /**
    * The first catalog commit of a managed table must be version 1, also for a table without a
    * staging table row, such as the sample database's.
    */
@@ -893,7 +935,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         1L,
         c -> c.setMetadata(deltaMetadataWithTableId(ZERO_UUID)),
         "does not match the properties io.unitycatalog.tableId");
-    checkCommitWithSchemaWithoutColumnsIsRejected();
+    checkCommitSchemaWithoutColumns();
 
     // Commit version 1 successfully
     DeltaCommit commit1 =
@@ -1206,47 +1248,6 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         getAllCommits(tableInfo.getTableId(), tableInfo.getStorageLocation(), 3L, Optional.of(3L));
     verifyDeltaGetCommitsResponse(
         response, /* expectedLatestTableVersion= */ 10, /* expectedCommits= */ 3);
-  }
-
-  /**
-   * A schema without columns must not delete the columns, whether or not another metadata field is
-   * set. The requests are raw JSON because the generated client cannot omit {@code columns}.
-   */
-  private void checkCommitWithSchemaWithoutColumnsIsRejected() throws Exception {
-    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
-    assertThat(before.getColumns().isEmpty()).isFalse();
-    ObjectMapper mapper = JsonUtils.getInstance();
-    List<String> metadataWithoutColumns =
-        List.of(
-            "{\"description\":\"new comment\",\"schema\":{}}",
-            "{\"description\":\"new comment\",\"schema\":{\"columns\":null}}",
-            "{\"description\":\"new comment\",\"schema\":{\"columns\":[]}}",
-            "{\"schema\":{\"columns\":[]}}",
-            "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
-                + "\"schema\":{\"columns\":[]}}");
-    for (String metadata : metadataWithoutColumns) {
-      ObjectNode commit =
-          mapper.valueToTree(
-              createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
-      commit.set("metadata", mapper.readTree(metadata.replace("TABLE_ID", tableInfo.getTableId())));
-
-      HttpResponse<String> response =
-          TestUtils.sendRawJsonPost(
-              serverConfig,
-              "/api/2.1/unity-catalog/delta/preview/commits",
-              commit.toString(),
-              "application/json");
-
-      assertAll(
-          metadata,
-          () ->
-              assertHttpApiException(
-                  response,
-                  ErrorCode.INVALID_ARGUMENT,
-                  "metadata.schema must contain at least one column"),
-          () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)),
-          () -> verifyDeltaCommits(/* expectedLatestTableVersion= */ 0));
-    }
   }
 
   @Test
