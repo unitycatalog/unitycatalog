@@ -10,13 +10,21 @@ apk add --no-cache openssl
 apk add --no-cache jwt-cli --repository=https://dl-cdn.alpinelinux.org/alpine/edge/testing/
 
 if [ -f "${KEY_DIR}/private_key.pem" ]; then
-  KEY="${KEY_DIR}/private_key.pem"
+  SOURCE_KEY="${KEY_DIR}/private_key.pem"
 elif [ -f "${KEY_DIR}/private_key.der" ]; then
-  KEY="${KEY_DIR}/private_key.der"
+  SOURCE_KEY="${KEY_DIR}/private_key.der"
 else
   echo "Private key not found in ${KEY_DIR} directory. Exiting."
   exit 1
 fi
+# The server reads PKCS #8 DER, or the private key block of a PEM file that may also hold others, such as a
+# certificate. jwt-cli reads only a PEM file with the key alone, or PKCS #1 DER, so convert the key to that PEM.
+# An empty password makes an encrypted key fail here instead of prompting.
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+KEY="$TMP/private_key.pem"
+openssl pkey -in "${SOURCE_KEY}" -passin pass: -out "${KEY}" \
+  || { echo "Cannot read the private key in ${SOURCE_KEY}; expected an unencrypted RSA private key in PKCS #8 PEM or DER, or PKCS #1 PEM" >&2; exit 1; }
 
 # The server requires a token type, and the token expires; the wait loop mints a new one on each
 # attempt, so it stays valid however long the server takes to start.
@@ -46,9 +54,12 @@ do
     NAME=$(printf '%s' "${ENTRY}" | jq -r '.name')
     # The list returns one page of users, so look the user up by email.
     FILTER=$(jq -rn --arg email "${EMAIL}" '"emails.value eq \($email | tojson)"')
-    USER_EXISTS=$(curl --fail-with-body -sS -G -H "Authorization: Bearer ${TOKEN}" \
-        --data-urlencode "filter=${FILTER}" "${USERS_URL}" \
-        | jq --arg email "${EMAIL}" 'any(.Resources[]?; .emails[0].value == $email)')
+    LOOKUP=$(curl --fail-with-body -sS -G -H "Authorization: Bearer ${TOKEN}" \
+        --data-urlencode "filter=${FILTER}" "${USERS_URL}") \
+        || { echo "Looking up user ${EMAIL} failed: ${LOOKUP}" >&2; exit 1; }
+    # The server's filter ignores case, but a database may compare emails exactly, so only an exact match
+    # means this user exists.
+    USER_EXISTS=$(printf '%s' "${LOOKUP}" | jq --arg email "${EMAIL}" 'any(.Resources[]?; .emails[0].value == $email)')
     if [ "${USER_EXISTS}" = true ]
     then
         echo "User ${EMAIL} already exists"

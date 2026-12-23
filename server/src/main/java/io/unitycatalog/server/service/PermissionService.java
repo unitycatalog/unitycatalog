@@ -6,8 +6,10 @@ import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.SHARE;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static io.unitycatalog.server.utils.ValidationUtils.checkArgument;
@@ -87,64 +89,106 @@ public class PermissionService implements UnityCatalogRestService {
   // TODO: Refactor these endpoints to use a common method with dynamic resource id lookup
   @Get("/metastore/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getMetastoreAuthorization(@Param("name") String name) {
-    return getAuthorization(METASTORE, name);
+  public HttpResponse getMetastoreAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(METASTORE, name, principal);
   }
 
   @Get("/catalog/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getCatalogAuthorization(@Param("name") String name) {
-    return getAuthorization(CATALOG, name);
+  public HttpResponse getCatalogAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(CATALOG, name, principal);
   }
 
   @Get("/schema/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getSchemaAuthorization(@Param("name") String name) {
-    return getAuthorization(SCHEMA, name);
+  public HttpResponse getSchemaAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(SCHEMA, name, principal);
   }
 
   @Get("/table/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getTableAuthorization(@Param("name") String name) {
-    return getAuthorization(TABLE, name);
+  public HttpResponse getTableAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(TABLE, name, principal);
   }
 
   @Get("/function/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getFunctionAuthorization(@Param("name") String name) {
-    return getAuthorization(FUNCTION, name);
+  public HttpResponse getFunctionAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(FUNCTION, name, principal);
   }
 
   @Get("/volume/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getVolumeAuthorization(@Param("name") String name) {
-    return getAuthorization(VOLUME, name);
+  public HttpResponse getVolumeAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(VOLUME, name, principal);
   }
 
   @Get("/registered_model/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getRegisteredModelAuthorization(@Param("name") String name) {
-    return getAuthorization(REGISTERED_MODEL, name);
+  public HttpResponse getRegisteredModelAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(REGISTERED_MODEL, name, principal);
   }
 
   @Get("/external_location/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getExternalLocationAuthorization(@Param("name") String name) {
-    return getAuthorization(EXTERNAL_LOCATION, name);
+  public HttpResponse getExternalLocationAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(EXTERNAL_LOCATION, name, principal);
   }
 
   @Get("/credential/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
-  public HttpResponse getCredentialAuthorization(@Param("name") String name) {
-    return getAuthorization(CREDENTIAL, name);
+  public HttpResponse getCredentialAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    return getAuthorization(CREDENTIAL, name, principal);
   }
 
-  private HttpResponse getAuthorization(SecurableType securableType, String name) {
+  // UC grants nothing on a share or recipient, but the securable type that clients send has both,
+  // for the privileges on the metastore. These routes refuse them in UC's terms; an unknown route
+  // would be a server error.
+  @Get("/share/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse getShareAuthorization() {
+    throw noGrantsOn(SHARE);
+  }
+
+  @Get("/recipient/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse getRecipientAuthorization() {
+    throw noGrantsOn(RECIPIENT);
+  }
+
+  /**
+   * Resolves the principal a grants listing is filtered by, so a mistyped or empty principal is an
+   * error rather than an empty list.
+   *
+   * @throws BaseException with NOT_FOUND if the principal is empty or names no user
+   */
+  private UUID getPrincipalFilterId(String email) {
+    if (email.isEmpty()) {
+      throw new BaseException(
+          ErrorCode.NOT_FOUND,
+          "principal is empty: name a user's email, or omit principal to list every grant you can"
+              + " see.");
+    }
+    return UUID.fromString(userRepository.getUserByEmail(email).getId());
+  }
+
+  private HttpResponse getAuthorization(
+      SecurableType securableType, String name, Optional<String> principal) {
 
     // Owners, managers, and metadata readers can view all direct grants. Other users see their own
     // grants.
 
     UUID resourceId = getResourceId(securableType, name);
+    Optional<UUID> principalFilterId = principal.map(this::getPrincipalFilterId);
     UUID principalId = userRepository.findPrincipalId();
 
     // TODO: could be more explicit about the hierarchy here.
@@ -223,7 +267,18 @@ public class PermissionService implements UnityCatalogRestService {
                                           resourceId,
                                           Privileges.MANAGE,
                                           Privileges.READ_METADATA)))));
+              // Unreachable: their own routes refuse them, and getResourceId would too.
+              case SHARE, RECIPIENT -> false;
             };
+
+    if (!canReadAllGrants && principalFilterId.filter(id -> !id.equals(principalId)).isPresent()) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          String.format(
+              "Only owners, managers and metadata readers of %s %s can see another principal's"
+                  + " grants: name yourself as the principal, or omit it to see your own grants.",
+              securableType.getValue(), name));
+    }
 
     Map<UUID, List<Privileges>> authorizations =
         canReadAllGrants
@@ -232,6 +287,7 @@ public class PermissionService implements UnityCatalogRestService {
 
     List<PrivilegeAssignment> privilegeAssignments =
         authorizations.entrySet().stream()
+            .filter(entry -> principalFilterId.map(entry.getKey()::equals).orElse(true))
             .map(
                 entry -> {
                   List<Privilege> privileges =
@@ -337,6 +393,31 @@ public class PermissionService implements UnityCatalogRestService {
   public HttpResponse updateCredentialAuthorization(
       @Param("name") @AuthorizeResourceKey(CREDENTIAL) String name, UpdatePermissions request) {
     return updateAuthorization(CREDENTIAL, name, request);
+  }
+
+  @Patch("/share/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse updateShareAuthorization() {
+    throw noGrantsOn(SHARE);
+  }
+
+  @Patch("/recipient/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse updateRecipientAuthorization() {
+    throw noGrantsOn(RECIPIENT);
+  }
+
+  /** The refusal of a permissions request on {@code type}, a share or a recipient. */
+  private static BaseException noGrantsOn(SecurableType type) {
+    String privileges =
+        type == SHARE ? "CREATE SHARE and USE SHARE" : "CREATE RECIPIENT and USE RECIPIENT";
+    return new BaseException(
+        ErrorCode.INVALID_ARGUMENT,
+        "Unity Catalog grants nothing on a "
+            + type.getValue()
+            + ": "
+            + privileges
+            + " are privileges on the metastore.");
   }
 
   private HttpResponse updateAuthorization(
@@ -452,7 +533,13 @@ public class PermissionService implements UnityCatalogRestService {
                       REGISTERED_MODEL,
                       EXTERNAL_LOCATION,
                       CREDENTIAL);
-              case CREATE_CATALOG, CREATE_STORAGE_CREDENTIAL -> Set.of(METASTORE);
+              case CREATE_CATALOG,
+                  CREATE_STORAGE_CREDENTIAL,
+                  CREATE_SHARE,
+                  USE_SHARE,
+                  CREATE_RECIPIENT,
+                  USE_RECIPIENT ->
+                  Set.of(METASTORE);
               case USE_CATALOG, CREATE_SCHEMA -> Set.of(CATALOG);
               case USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_VOLUME, CREATE_MODEL ->
                   Set.of(CATALOG, SCHEMA);

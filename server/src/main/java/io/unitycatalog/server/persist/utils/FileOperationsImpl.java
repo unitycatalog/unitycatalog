@@ -8,6 +8,7 @@ import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
@@ -43,8 +44,7 @@ public class FileOperationsImpl implements FileOperations {
   private static final Logger LOGGER = LoggerFactory.getLogger(FileOperationsImpl.class);
 
   private final StorageCredentialVendor storageCredentialVendor;
-  // The configured s3.region.N per bucket; other AWS buckets are looked up by s3BucketRegions.
-  private final Map<NormalizedURL, String> configuredS3Regions = new HashMap<>();
+  // Holds the configured s3.region.N per bucket, and looks up the others.
   private final S3BucketRegions s3BucketRegions;
 
   public FileOperationsImpl(
@@ -62,21 +62,44 @@ public class FileOperationsImpl implements FileOperations {
       StorageCredentialVendor storageCredentialVendor,
       ServerProperties serverProperties,
       Supplier<S3ClientBuilder> s3ClientBuilderSupplier) {
+    this(
+        storageCredentialVendor,
+        new S3BucketRegions(serverProperties.getS3Configurations(), s3ClientBuilderSupplier));
+  }
+
+  /**
+   * Creates file operations that look up bucket regions through the given, shared, lookup, which
+   * holds the server's configured regions.
+   */
+  public FileOperationsImpl(
+      StorageCredentialVendor storageCredentialVendor, S3BucketRegions s3BucketRegions) {
     this.storageCredentialVendor = storageCredentialVendor;
-    this.s3BucketRegions = new S3BucketRegions(s3ClientBuilderSupplier);
-    serverProperties
-        .getS3Configurations()
-        .forEach(
-            (bucket, config) -> {
-              if (config.getRegion() != null) {
-                configuredS3Regions.put(bucket, config.getRegion());
-              }
-            });
+    this.s3BucketRegions = s3BucketRegions;
   }
 
   // TODO: Cache fileIOs
   @Override
   public FileIO getFileIO(NormalizedURL rootPath, Set<CredentialContext.Privilege> privileges) {
+    return createFileIO(
+        rootPath, () -> serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+  }
+
+  @Override
+  public FileIO getFileIO(
+      NormalizedURL rootPath,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<LocationCredential> credential) {
+    return createFileIO(
+        rootPath,
+        () ->
+            toFileIOConfig(
+                rootPath,
+                storageCredentialVendor.vendCredential(
+                    rootPath, privileges, CredentialUse.SERVER, credential),
+                Optional.empty()));
+  }
+
+  private FileIO createFileIO(NormalizedURL rootPath, Supplier<Map<String, String>> config) {
     return switch (UriScheme.fromURI(rootPath.toUri())) {
       // Local paths are served by SimpleLocalFileIO (backed by java.nio + iceberg-core). We
       // deliberately do NOT route these through ResolvingFileIO: it resolves the file:// scheme to
@@ -86,7 +109,7 @@ public class FileOperationsImpl implements FileOperations {
       case FILE, NULL -> new SimpleLocalFileIO(Paths.get(rootPath.toUri()));
       case S3, GS, ABFS, ABFSS -> {
         ResolvingFileIO fileio = new ResolvingFileIO();
-        fileio.initialize(serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+        fileio.initialize(config.get());
         yield fileio;
       }
     };
@@ -136,6 +159,20 @@ public class FileOperationsImpl implements FileOperations {
         path,
         storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT),
         credentialsEndpoint);
+  }
+
+  @Override
+  public Map<String, String> getFileIOConfig(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<String> credentialsEndpoint,
+      Optional<LocationCredential> credential) {
+    TemporaryCredentials vended =
+        storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT, credential);
+    UriScheme scheme = UriScheme.fromURI(path.toUri());
+    return scheme == UriScheme.FILE || scheme == UriScheme.NULL
+        ? Map.of()
+        : toFileIOConfig(path, vended, credentialsEndpoint);
   }
 
   /** The FileIO config for credentials the server uses itself, labeled with their purpose. */
@@ -255,8 +292,6 @@ public class FileOperationsImpl implements FileOperations {
    *     failed transiently (retriable); see {@link S3BucketRegions#getAwsRegion}
    */
   private String getRegion(NormalizedURL path) {
-    String bucket = path.getS3Bucket();
-    String configured = configuredS3Regions.get(NormalizedURL.from("s3://" + bucket));
-    return configured != null ? configured : s3BucketRegions.getAwsRegion(bucket);
+    return s3BucketRegions.getAwsRegion(path.getS3Bucket());
   }
 }

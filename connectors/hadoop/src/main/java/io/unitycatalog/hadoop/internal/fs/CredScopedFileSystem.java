@@ -11,10 +11,18 @@ import java.lang.ref.Cleaner;
 import java.net.URI;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.FilterFileSystem;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A Hadoop {@link FileSystem} wrapper that enables multiple credential scopes to coexist within a
@@ -69,6 +77,10 @@ import org.apache.hadoop.fs.FilterFileSystem;
  * open while a wrapper still uses it, and a cached delegate stays open after its last wrapper
  * closes until it is evicted.
  *
+ * <p>A delegate is closed without holding any lock of this class or its cache. The close runs on
+ * the thread that evicted the delegate or closed its last wrapper, or on a background thread when
+ * garbage collection released the last lease.
+ *
  * <p>Nothing else keeps a lease alive. A call still running on a wrapper that the caller no longer
  * references, as in {@code path.getFileSystem(conf).listStatus(path)}, and the streams, iterators
  * and builders that a wrapper returns can find an evicted delegate closed under them once the
@@ -83,6 +95,8 @@ import org.apache.hadoop.fs.FilterFileSystem;
  */
 public class CredScopedFileSystem extends FilterFileSystem {
 
+  private static final Logger LOG = LoggerFactory.getLogger(CredScopedFileSystem.class);
+
   private static final String CRED_SCOPED_FS_CACHE_MAX_SIZE =
       "unitycatalog.credScopedFs.cache.maxSize";
   private static final int CRED_SCOPED_FS_CACHE_MAX_SIZE_DEFAULT = 100;
@@ -92,6 +106,33 @@ public class CredScopedFileSystem extends FilterFileSystem {
       Integer.getInteger(CRED_SCOPED_FS_CACHE_MAX_SIZE, CRED_SCOPED_FS_CACHE_MAX_SIZE_DEFAULT);
 
   private static final Cleaner CLEANER = Cleaner.create();
+
+  private static final int CLOSER_THREADS = 4;
+
+  /**
+   * Closes delegates whose last lease was released by garbage collection, so that a slow close does
+   * not stall {@link #CLEANER}, whose single thread runs every other release.
+   */
+  private static final ExecutorService CLOSER = newCloser();
+
+  private static ExecutorService newCloser() {
+    AtomicInteger threadCount = new AtomicInteger();
+    ThreadPoolExecutor closer =
+        new ThreadPoolExecutor(
+            CLOSER_THREADS,
+            CLOSER_THREADS,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            task -> {
+              Thread thread =
+                  new Thread(task, "uc-cred-scoped-fs-closer-" + threadCount.incrementAndGet());
+              thread.setDaemon(true);
+              return thread;
+            });
+    closer.allowCoreThreadTimeOut(true);
+    return closer;
+  }
 
   /**
    * LRU cache of real {@link FileSystem} instances keyed by {@link FileSystemCredId}. Evicted
@@ -178,16 +219,58 @@ public class CredScopedFileSystem extends FilterFileSystem {
   /** One wrapper's lease on a shared delegate. Closing it releases the lease, not the delegate. */
   // TODO(#2191): fence forwarded calls and lease returned streams, iterators and builders.
   private static final class Lease extends FilterFileSystem {
-    private final Cleaner.Cleanable release;
+    private final ReleaseState releaseState;
+    private final Cleaner.Cleanable cleanable;
 
     private Lease(SharedFileSystem shared) {
       super(shared.fs);
-      this.release = CLEANER.register(this, shared::release);
+      ReleaseState state = new ReleaseState(shared);
+      this.releaseState = state;
+      this.cleanable = CLEANER.register(this, state::releaseFromCleaner);
     }
 
     @Override
     public void close() {
-      release.clean();
+      if (releaseState.markReleased()) {
+        // Only deregisters the lease from the Cleaner, since it is already marked released.
+        cleanable.clean();
+        releaseState.shared.release();
+      }
+    }
+  }
+
+  /**
+   * Releases a lease once, from whichever of {@link Lease#close()} and the Cleaner comes first. It
+   * must not reference the {@link Lease}, which would then never be garbage collected.
+   */
+  private static final class ReleaseState {
+    private final SharedFileSystem shared;
+    private final AtomicBoolean released = new AtomicBoolean();
+
+    private ReleaseState(SharedFileSystem shared) {
+      this.shared = shared;
+    }
+
+    private boolean markReleased() {
+      return released.compareAndSet(false, true);
+    }
+
+    private void releaseFromCleaner() {
+      if (markReleased() && shared.releaseAndCheckClose()) {
+        // Log close failures rather than swallowing them or letting them reach a thread's
+        // uncaught exception handler (which in Spark can exit the executor).
+        // VirtualMachineError still propagates.
+        CLOSER.execute(
+            () -> {
+              try {
+                shared.fs.close();
+              } catch (VirtualMachineError e) {
+                throw e;
+              } catch (Throwable t) {
+                LOG.warn("Failed to close evicted FileSystem after lease garbage collection", t);
+              }
+            });
+      }
     }
   }
 
@@ -196,6 +279,7 @@ public class CredScopedFileSystem extends FilterFileSystem {
     private final FileSystem fs;
     private int openWrappers;
     private boolean evicted;
+    private boolean closed;
 
     /** Creates an entry that already counts the lease of the wrapper that loads it. */
     private SharedFileSystem(FileSystem fs) {
@@ -211,22 +295,37 @@ public class CredScopedFileSystem extends FilterFileSystem {
       return true;
     }
 
-    private synchronized void release() {
-      openWrappers--;
-      closeIfUnused();
-    }
-
-    private synchronized void evict() {
-      evicted = true;
-      closeIfUnused();
-    }
-
-    // TODO(#2191): close outside the monitor, outside the cache's key lock on eviction, and off the
-    // shared Cleaner thread, which a slow close otherwise stalls for every other release.
-    private void closeIfUnused() {
-      if (evicted && openWrappers == 0) {
+    private void release() {
+      if (releaseAndCheckClose()) {
         CloseableUtils.closeQuietly(fs);
       }
+    }
+
+    private void evict() {
+      if (evictAndCheckClose()) {
+        CloseableUtils.closeQuietly(fs);
+      }
+    }
+
+    /** Releases one lease and returns whether the caller must now close the delegate. */
+    private synchronized boolean releaseAndCheckClose() {
+      openWrappers--;
+      return checkClose();
+    }
+
+    /** Marks the entry evicted and returns whether the caller must now close the delegate. */
+    private synchronized boolean evictAndCheckClose() {
+      evicted = true;
+      return checkClose();
+    }
+
+    /** Returns true at most once. The caller must hold this monitor, and close after leaving it. */
+    private boolean checkClose() {
+      if (!evicted || openWrappers > 0 || closed) {
+        return false;
+      }
+      closed = true;
+      return true;
     }
   }
 

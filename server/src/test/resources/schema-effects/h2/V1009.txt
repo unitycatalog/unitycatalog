@@ -1,0 +1,4 @@
++ index uc_unique_case.uc_unique_case_label_name_key_index_* unique=true column=label#1
++ index uc_unique_case.uc_unique_case_label_name_key_index_* unique=true column=name#2
++ index uc_unique_case.uc_unique_case_parent_id_label_key_index_* unique=true column=label#2
++ index uc_unique_case.uc_unique_case_parent_id_label_key_index_* unique=true column=parent_id#1

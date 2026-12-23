@@ -94,9 +94,19 @@ public class SdkVolumeRenameLegacyAccessControlTest extends SdkAccessControlBase
     UpdateVolumeRequestContent rename =
         new UpdateVolumeRequestContent().newName("renamed").comment("renamed comment");
     if (canRename) {
+      // Renaming to the current name is a no-op; the conflict case needs a second volume.
+      callerApi.updateVolume(fullName, new UpdateVolumeRequestContent().newName("volume"));
+      assertThat(observerApi.getVolume(fullName, /* includeBrowse= */ false).getName())
+          .isEqualTo("volume");
+      observerApi.createVolume(
+          new CreateVolumeRequestContent()
+              .name("other")
+              .catalogName(TestUtils.CATALOG_NAME)
+              .schemaName(TestUtils.SCHEMA_NAME)
+              .volumeType(VolumeType.EXTERNAL)
+              .storageLocation(testDirectoryRoot.resolve("other").toString()));
       assertApiException(
-          () ->
-              callerApi.updateVolume(fullName, new UpdateVolumeRequestContent().newName("volume")),
+          () -> callerApi.updateVolume(fullName, new UpdateVolumeRequestContent().newName("other")),
           ErrorCode.RESOURCE_ALREADY_EXISTS,
           "Volume already exists");
       callerApi.updateVolume(fullName, rename);
