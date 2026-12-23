@@ -1628,6 +1628,32 @@ public class UCViewProxySuite {
     assertThat(written)
         .extracting(ColumnInfo::getTypeJson)
         .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+
+    // Each type as the only column, so that no other column makes the view need the replacement.
+    for (ColumnInfo column :
+        List.of(
+            new ColumnInfo().typeName(ColumnTypeName.STRING).typeText("varchar(5)"),
+            new ColumnInfo().typeName(ColumnTypeName.MAP).typeText("map<string,varchar(5)>"))) {
+      String type = column.getTypeText();
+      DataType declared = DataType.fromDDL(type);
+      column
+          .name("c")
+          .typeJson(
+              String.format(
+                  "{\"name\":\"c\",\"type\":%s,\"nullable\":true,\"metadata\":{}}",
+                  declared.json()))
+          .nullable(true)
+          .position(0);
+      stubPlainView().columns(List.of(column));
+
+      View single = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+      assertThat(single.columns()[0].dataType())
+          .isEqualTo(DataType.fromDDL(type.replace("varchar(5)", "string")));
+      assertThat(single.columns()[0].metadataInJSON())
+          .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"" + type + "\"");
+      assertThat(single.schema().fields()[0].dataType()).isEqualTo(declared);
+    }
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";

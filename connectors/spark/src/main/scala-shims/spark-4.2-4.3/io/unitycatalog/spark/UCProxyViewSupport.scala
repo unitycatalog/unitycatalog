@@ -445,8 +445,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    // A caller may pass a loaded view back through the `ViewCatalog` API. Storing its STRING
-    // `columns()` would lose the CHAR/VARCHAR types.
+    // A caller may pass a loaded view back through the `ViewCatalog` API. Its `columns()` are
+    // STRING by default, so storing them would lose the CHAR/VARCHAR types.
     val columns = view match {
       case loaded: CharVarcharView => loaded.declaredColumns
       case _ => view.columns()
@@ -466,10 +466,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 }
 
 /**
- * A loaded view with CHAR/VARCHAR columns. Spark cannot execute a view whose `columns()` have these
- * types, so `columns()` returns STRING with the declared type in the metadata, as Spark's session
- * catalog does. `schema()` keeps the declared types, which `ALTER VIEW` and plain `DESCRIBE` read;
- * `DESCRIBE ... AS JSON` reads `columns()`.
+ * A loaded view with CHAR/VARCHAR columns. By default Spark cannot execute a view whose `columns()`
+ * have these types, so `columns()` returns STRING with the declared type in the metadata, as
+ * Spark's session catalog does. With `spark.sql.preserveCharVarcharTypeInfo=true` Spark keeps the
+ * types, and so does `columns()`. `schema()` always has the declared types, which
+ * `ALTER VIEW ... SET TBLPROPERTIES` and plain `DESCRIBE` read; `DESCRIBE ... AS JSON` reads
+ * `columns()`.
  */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
 

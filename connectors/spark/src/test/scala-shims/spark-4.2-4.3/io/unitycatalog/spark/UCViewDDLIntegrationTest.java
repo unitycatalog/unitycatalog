@@ -275,10 +275,10 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     String src = CATALOG_NAME + "." + SCHEMA_NAME + ".char_src";
     sql(
-        "CREATE TABLE %s (c CHAR(5) DEFAULT 'hi', v VARCHAR(5), tags ARRAY<CHAR(3)>)"
-            + " USING parquet LOCATION '%s'",
+        "CREATE TABLE %s (c CHAR(5) DEFAULT 'hi', v VARCHAR(5) DEFAULT 'world',"
+            + " tags ARRAY<CHAR(3)>) USING parquet LOCATION '%s'",
         src, testDirectoryRoot.resolve("char_src").toUri());
-    sql("INSERT INTO %s (v, tags) VALUES ('world', array('ab'))", src);
+    sql("INSERT INTO %s (tags) VALUES (array('ab'))", src);
 
     String sqlView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_char";
     sql("CREATE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
@@ -303,21 +303,25 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .extracting(ColumnInfo::getTypeText)
         .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
 
+    // This query returns unpadded strings, and reading them through the view does not pad them.
     tableOperations.createTable(
         new CreateTable()
             .name("v_rest_char")
             .catalogName(CATALOG_NAME)
             .schemaName(SCHEMA_NAME)
             .tableType(TableType.VIEW)
-            .viewDefinition("SELECT c, v FROM " + src)
+            .viewDefinition("SELECT 'hi' AS c, 'world' AS v")
             .columns(
                 List.of(
                     restColumn("c", ColumnTypeName.CHAR, "char(5)", 0),
                     restColumn("v", ColumnTypeName.STRING, "varchar(5)", 1))));
     String restView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_rest_char";
-    assertThat(sql("SELECT c, v FROM %s WHERE c = 'hi'", restView))
+    assertThat(sql("SELECT c, v FROM %s", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
-        .containsExactly(tuple("hi   ", "world"));
+        .containsExactly(tuple("hi", "world"));
+    assertThat(sql("DESCRIBE %s", restView))
+        .extracting(r -> r.getString(0), r -> r.getString(1))
+        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"));
   }
 
   private static ColumnInfo restColumn(
