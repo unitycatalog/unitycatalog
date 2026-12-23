@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Regression tests for {@code dev/check-migration-steps.sh}, covering SQL and Java steps, and
@@ -51,15 +53,28 @@ class CheckMigrationStepsScriptTest {
     assertThat(r.output()).contains("V18__drop_old_check.java");
   }
 
-  @Test
-  void refusesEditingSharedJavaHelper() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"DropRangeCheckMigration.java", "UniqueKeyMigration.java"})
+  void refusesEditingSharedJavaHelper(String helper) throws Exception {
     initBaseRepo();
-    write(JAVA_DIR + "DropRangeCheckMigration.java", "// edited helper\n");
+    write(JAVA_DIR + helper, "// edited helper\n");
     commit("edit helper");
 
     Result r = runScript("base", "main");
     assertThat(r.exitCode()).isEqualTo(1);
-    assertThat(r.output()).contains("DropRangeCheckMigration.java");
+    assertThat(r.output()).contains(helper);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"db/unique-keys/V17", "db/unique-keys-opensharing/V2"})
+  void refusesEditingAMergedUniqueKeyDeclaration(String declaration) throws Exception {
+    initBaseRepo();
+    write("server/src/main/resources/" + declaration + ".properties", "t(a).fix=b\n");
+    commit("edit unique key declaration");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains(declaration + ".properties");
   }
 
   @Test
@@ -151,6 +166,7 @@ class CheckMigrationStepsScriptTest {
     write(SQL_STEP + "V17__add_check.sql", "SELECT 1;\n");
     write(EFFECTS + "V17.txt", "+ check uc_functions a\n");
     write(JAVA_DIR + "DropRangeCheckMigration.java", "class DropRangeCheckMigration {}\n");
+    write(JAVA_DIR + "UniqueKeyMigration.java", "class UniqueKeyMigration {}\n");
     write(JAVA_DIR + "V18__drop_old_check.java", "class V18__drop_old_check {}\n");
     write(EFFECTS + "V18.txt", "- check uc_functions a\n");
     write(SQL_STEP + "V20__later_sql.sql", "SELECT 1;\n");
@@ -159,6 +175,8 @@ class CheckMigrationStepsScriptTest {
     write(OS_EFFECTS + "V1.txt", "+ table os_shares\n");
     write(OS_SQL_STEP + "V2__create_recipients.sql", "SELECT 1;\n");
     write(OS_EFFECTS + "V2.txt", "+ table os_recipients\n");
+    write("server/src/main/resources/db/unique-keys/V17.properties", "t(a).fix=a\n");
+    write("server/src/main/resources/db/unique-keys-opensharing/V2.properties", "t(a).fix=a\n");
     commit("base");
     git("branch", "base");
   }

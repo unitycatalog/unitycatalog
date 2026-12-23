@@ -2,6 +2,8 @@ package io.unitycatalog.server.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.TableType;
@@ -9,9 +11,11 @@ import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -579,6 +583,48 @@ public class ServerPropertiesTest {
     assertThat(s3.getAccessKey()).isEqualTo("exact-access-key");
     assertThat(serverProperties.getAdlsConfigurations().get("account0").getClientSecret())
         .isEqualTo("env-adls-secret");
+  }
+
+  @Test
+  public void testFileThatCannotBeReadIsRefused(@TempDir Path dir) throws IOException {
+    // Opening or reading a directory as a file fails with an IOException on every platform, as
+    // reading a file without permission does.
+    Path file = Files.createDirectory(dir.resolve("server.properties"));
+
+    assertThatThrownBy(() -> new ServerProperties(file.toString(), Map.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(file.toString())
+        .hasCauseInstanceOf(IOException.class);
+  }
+
+  @Test
+  public void testFileInFolderThatCannotBeSearchedIsRefused(@TempDir Path dir) throws IOException {
+    assumeTrue(
+        dir.getFileSystem().supportedFileAttributeViews().contains("posix"),
+        "needs POSIX permissions");
+    Path folder = Files.createDirectory(dir.resolve("conf"));
+    Path file = Files.writeString(folder.resolve("server.properties"), "server.env=test\n");
+    Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rw-------"));
+    try {
+      // Without search permission on the folder the file cannot be looked up, so File.exists()
+      // returns false although the file is there.
+      assumeFalse(Files.isReadable(file), "the folder is still searchable, e.g. as root");
+
+      assertThatThrownBy(() -> new ServerProperties(file.toString(), Map.of()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining(file.toString())
+          .hasCauseInstanceOf(AccessDeniedException.class);
+    } finally {
+      Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
+    }
+  }
+
+  @Test
+  public void testMissingFileUsesDefaults(@TempDir Path dir) {
+    ServerProperties serverProperties =
+        new ServerProperties(dir.resolve("server.properties").toString(), Map.of());
+
+    assertThat(serverProperties.get(Property.SERVER_ENV)).isEqualTo("dev");
   }
 
   @Test

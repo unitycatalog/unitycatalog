@@ -41,14 +41,44 @@ class UnityCatalogTool(StructuredTool):
         # context to the worker thread.
         return await run_in_executor(None, self._run, *args, **kwargs)
 
-    # Schema defaults are the stored default text, so only passed arguments are forwarded.
+    # LangChain builds the schema for tool calls from the field names, which differ from the
+    # parameter names for names that pydantic reserves, such as `_id`. The field aliases hold the
+    # parameter names, so the args schema is used as it is for such a tool.
+    @property
+    def tool_call_schema(self) -> Any:
+        if _has_aliased_fields(self.args_schema):
+            return self.args_schema
+        return super().tool_call_schema
+
+    # Schema defaults are the stored default text, so only passed arguments are forwarded. A
+    # parameter whose name pydantic reserves, such as `_id`, has another field name, which
+    # LangChain would look up in the input, so the input is validated here by parameter name.
     def _parse_input(
         self, tool_input: Union[str, Dict[str, Any]], tool_call_id: Optional[str]
     ) -> Union[str, Dict[str, Any]]:
-        parsed = super()._parse_input(tool_input, tool_call_id)
+        if not (isinstance(self.args_schema, type) and issubclass(self.args_schema, BaseModel)):
+            return super()._parse_input(tool_input, tool_call_id)
+        param_names = {
+            name: field.alias or name for name, field in self.args_schema.model_fields.items()
+        }
         if isinstance(tool_input, str):
-            return parsed
-        return {name: value for name, value in parsed.items() if name in tool_input}
+            # LangChain checks a string input as the value of the first parameter.
+            self.args_schema.model_validate({next(iter(param_names.values())): tool_input})
+            return tool_input
+        validated = self.args_schema.model_validate(tool_input)
+        return {
+            param: getattr(validated, name)
+            for name, param in param_names.items()
+            if param in tool_input
+        }
+
+
+def _has_aliased_fields(args_schema: Any) -> bool:
+    return (
+        isinstance(args_schema, type)
+        and issubclass(args_schema, BaseModel)
+        and any(field.alias not in (None, name) for name, field in args_schema.model_fields.items())
+    )
 
 
 class UCFunctionToolkit(BaseModel):
@@ -119,14 +149,14 @@ class UCFunctionToolkit(BaseModel):
             raise e
 
         args_schema = generate_function_input_params_schema(function_info).pydantic_model
-        param_names = list(args_schema.model_fields)
+        field_names = {field.alias: name for name, field in args_schema.model_fields.items()}
 
         def func(*args: Any, **kwargs: Any) -> str:
             # LangChain passes a string tool input positionally and without type coercion.
-            parameters = {**dict(zip(param_names, args, strict=False)), **kwargs}
+            parameters = {**dict(zip(field_names, args, strict=False)), **kwargs}
             if args:
                 validated = args_schema.model_validate(parameters)
-                parameters = {name: getattr(validated, name) for name in parameters}
+                parameters = {name: getattr(validated, field_names[name]) for name in parameters}
             result = client.execute_function(
                 function_name=function_name,
                 parameters=to_tool_call_parameters(parameters),
