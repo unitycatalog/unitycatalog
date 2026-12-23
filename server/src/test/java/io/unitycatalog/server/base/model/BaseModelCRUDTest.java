@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateModelVersion;
@@ -38,6 +39,7 @@ import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Path;
@@ -98,7 +100,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testModelCRUD() throws ApiException {
+  public void testModelCRUD() throws Exception {
 
     // Model doesn't exist
     assertThatThrownBy(() -> modelOperations.getRegisteredModel(MODEL_FULL_NAME))
@@ -298,6 +300,29 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
         .isInstanceOf(Exception.class);
     // replace the source in the createMv
     createMv.setSource(MV_SOURCE);
+
+    ObjectNode createVersionJson =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("model_name", MODEL_NAME)
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", SCHEMA_NAME)
+            .put("source", MV_SOURCE);
+    for (String field : List.of("source", "model_name", "catalog_name", "schema_name")) {
+      ObjectNode missing = createVersionJson.deepCopy();
+      missing.remove(field);
+      ObjectNode empty = createVersionJson.deepCopy().put(field, "");
+      for (ObjectNode invalid : List.of(missing, empty)) {
+        TestUtils.assertHttpApiException(
+            TestUtils.sendRawJsonPost(
+                serverConfig,
+                "/api/2.1/unity-catalog/models/versions",
+                invalid.toString(),
+                "application/json"),
+            ErrorCode.INVALID_ARGUMENT,
+            field + " is required.");
+      }
+    }
 
     // Test get a model version
     System.out.println("Testing get model version...");
