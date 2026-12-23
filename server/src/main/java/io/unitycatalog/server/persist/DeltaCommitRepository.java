@@ -481,8 +481,8 @@ public class DeltaCommitRepository {
           if (commit.getCommitInfo() == null) {
             newestCommits = getNewestCommits(session, tableId);
           } else {
-            // Settle a taken version before checking the uniform block against the table's current
-            // properties, which a later commit may have changed since this one was accepted.
+            // Settle a taken version before the uniform presence check, which may read the table's
+            // current properties: a later commit may have changed them since this one was accepted.
             newestCommits =
                 readNewestCommitsOrThrowIfTaken(session, tableInfoDAO, commit.getCommitInfo());
             validateUniformMetadataPresence(session, commit, tableInfoDAO);
@@ -1556,7 +1556,7 @@ public class DeltaCommitRepository {
    * </ul>
    *
    * <p>A later commit cannot change the outcome of these checks, so they are safe to run on a
-   * replay. {@link #validateUniformMetadataPresence} reads the table's current properties, so it
+   * replay. {@link #validateUniformMetadataPresence} may read the table's current properties, so it
    * runs after the version is settled.
    *
    * <p>{@code uniformFields} is the already-validated, already-normalized output of {@link
@@ -1588,7 +1588,7 @@ public class DeltaCommitRepository {
    *
    * <p>Only for a request that adds a commit: a backfill-only request converts nothing, so it
    * carries no uniform block even on a UniForm table. Call it after {@link
-   * #readNewestCommitsOrThrowIfTaken}, since it reads the table's current properties.
+   * #readNewestCommitsOrThrowIfTaken}, since it may read the table's current properties.
    *
    * @param session the Hibernate session for database operations
    * @param commit the commit request that may contain uniform metadata

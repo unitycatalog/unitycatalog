@@ -1451,6 +1451,14 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         });
   }
 
+  /**
+   * The stored Iceberg metadata follows each commit that turns UniForm on or off.
+   *
+   * <p>A commit without properties is checked against the table's current ones, which a later
+   * commit may have changed. At a taken version that must not matter: a resend of the accepted
+   * commit is a no-op success, and another writer's commit is a conflict it can rebase on, not a
+   * 400.
+   */
   @Test
   public void testCommitsTurningUniformOffAndOn() throws ApiException {
     String enabledFormats = TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS;
@@ -1458,19 +1466,52 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         commitWithProperties(1L, Map.of(enabledFormats, "iceberg")).uniform(uniformAt(1L)));
     verifyIcebergMetadata(Optional.of(1L));
 
-    DeltaCommit turnOff = commitWithProperties(2L, Map.of());
+    DeltaCommit withUniform = commitKeepingProperties(2L).uniform(uniformAt(2L));
+    deltaCommitsApi.commit(withUniform);
+    DeltaCommit turnOff = commitWithProperties(3L, Map.of());
     deltaCommitsApi.commit(turnOff);
     verifyIcebergMetadata(Optional.empty());
 
+    // UniForm is now off, and version 2 was accepted with a uniform block.
+    deltaCommitsApi.commit(withUniform);
+    assertTakenByAnotherWriter(commitKeepingProperties(2L).uniform(uniformAt(2L)));
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 3, 3, 2, 1);
+    verifyIcebergMetadata(Optional.empty());
+
+    DeltaCommit withoutUniform = commitKeepingProperties(4L);
+    deltaCommitsApi.commit(withoutUniform);
     deltaCommitsApi.commit(
-        commitWithProperties(3L, Map.of(enabledFormats, "iceberg,hudi")).uniform(uniformAt(3L)));
-    verifyIcebergMetadata(Optional.of(3L));
+        commitWithProperties(5L, Map.of(enabledFormats, "iceberg,hudi")).uniform(uniformAt(5L)));
+    verifyIcebergMetadata(Optional.of(5L));
 
     deltaCommitsApi.commit(turnOff);
-    verifyIcebergMetadata(Optional.of(3L));
+    verifyIcebergMetadata(Optional.of(5L));
 
-    deltaCommitsApi.commit(commitWithProperties(4L, Map.of(enabledFormats, "hudi")));
+    // UniForm is now on, and version 4 was accepted without a uniform block.
+    deltaCommitsApi.commit(withoutUniform);
+    assertTakenByAnotherWriter(commitKeepingProperties(4L));
+    // The request's own properties need a uniform block it lacks, but the version is still taken.
+    assertTakenByAnotherWriter(commitWithProperties(4L, Map.of(enabledFormats, "iceberg")));
+    // A resend is matched by its file name, so it is a no-op even without the uniform block.
+    deltaCommitsApi.commit(commitKeepingProperties(2L));
+    // A free version is still checked against the current properties.
+    assertApiException(
+        () -> deltaCommitsApi.commit(commitKeepingProperties(6L)),
+        ErrorCode.INVALID_ARGUMENT,
+        "Uniform metadata must be set");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, 5, withoutUniform, 3, withUniform, 1);
+    verifyIcebergMetadata(Optional.of(5L));
+
+    deltaCommitsApi.commit(commitWithProperties(6L, Map.of(enabledFormats, "hudi")));
     verifyIcebergMetadata(Optional.empty());
+  }
+
+  private void assertTakenByAnotherWriter(DeltaCommit commit) {
+    commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
+    assertApiException(
+        () -> deltaCommitsApi.commit(commit),
+        ErrorCode.COMMIT_VERSION_CONFLICT,
+        "Commit version already accepted.");
   }
 
   /** A data-only commit to a UniForm table stores its Iceberg metadata but changes no metadata. */
@@ -1566,50 +1607,6 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertUpdatedIsSeeded();
     verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, 1);
     verifyIcebergMetadata(Optional.of(1L));
-  }
-
-  /**
-   * A commit without properties is checked against the table's current ones, which a later commit
-   * may have changed. At a taken version that must not matter: a resend of the accepted commit is a
-   * no-op success, and another writer's commit is a conflict it can rebase on, not a 400.
-   */
-  @Test
-  public void testTakenVersionIsSettledAfterUniformIsTurnedOffOrOn() throws ApiException {
-    Map<String, String> uniformOn =
-        Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg");
-    deltaCommitsApi.commit(commitWithProperties(1L, uniformOn).uniform(uniformAt(1L)));
-    DeltaCommit withUniform = commitKeepingProperties(2L).uniform(uniformAt(2L));
-    deltaCommitsApi.commit(withUniform);
-    deltaCommitsApi.commit(commitWithProperties(3L, Map.of()));
-
-    deltaCommitsApi.commit(withUniform);
-    assertTakenByAnotherWriter(commitKeepingProperties(2L).uniform(uniformAt(2L)));
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 3, 3, 2, 1);
-    verifyIcebergMetadata(Optional.empty());
-
-    DeltaCommit withoutUniform = commitKeepingProperties(4L);
-    deltaCommitsApi.commit(withoutUniform);
-    deltaCommitsApi.commit(commitWithProperties(5L, uniformOn).uniform(uniformAt(5L)));
-
-    deltaCommitsApi.commit(withoutUniform);
-    assertTakenByAnotherWriter(commitKeepingProperties(4L));
-    // A resend is matched by its file name, so it is a no-op even without the uniform block.
-    deltaCommitsApi.commit(commitKeepingProperties(2L));
-    // A free version is still checked against the current properties.
-    assertApiException(
-        () -> deltaCommitsApi.commit(commitKeepingProperties(6L)),
-        ErrorCode.INVALID_ARGUMENT,
-        "Uniform metadata must be set");
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, 5, withoutUniform, 3, withUniform, 1);
-    verifyIcebergMetadata(Optional.of(5L));
-  }
-
-  private void assertTakenByAnotherWriter(DeltaCommit commit) {
-    commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
-    assertApiException(
-        () -> deltaCommitsApi.commit(commit),
-        ErrorCode.COMMIT_VERSION_CONFLICT,
-        "Commit version already accepted.");
   }
 
   /**
@@ -1828,8 +1825,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     // Mirrors the create-time check (DeltaUniformUtils.requireMetadataLocationSubpath) so a
     // commit's Iceberg sidecar can't escape the table's storage tree -- otherwise table-level
     // credential vending and lifecycle (delete/rename) wouldn't cover it. The commit enables
-    // UniForm via metadata so the subpath check (which lives after the property/block consistency
-    // check) is reachable.
+    // UniForm via metadata, so the location is the only thing wrong with it.
     DeltaMetadata uniformEnablingMetadata =
         new DeltaMetadata()
             .properties(constructProperties(tableInfo.getTableId(), true /* isUniFormEnabled */));
