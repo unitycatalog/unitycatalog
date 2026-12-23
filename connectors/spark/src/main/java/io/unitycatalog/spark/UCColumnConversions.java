@@ -41,6 +41,10 @@ public final class UCColumnConversions {
   private static final String FIELD_NULLABLE = "nullable";
   private static final String FIELD_METADATA = "metadata";
   private static final String FIELD_COMMENT = "comment";
+  // Spark's StructField JSON writes a string type as "string" and records a non-default collation
+  // of the field's own types (the field itself, array elements, map keys and values) in this
+  // metadata key, keyed by path.
+  private static final String FIELD_COLLATIONS = "__COLLATIONS";
 
   // Delta owns these per-column physical-layout keys through its log. They are not user schema
   // metadata, so loading must not hand them to Spark, which would copy them into tables created
@@ -52,17 +56,13 @@ public final class UCColumnConversions {
    * Catalog stores in {@code ColumnInfo.type_json}: {@code {name, type, nullable, metadata}}.
    * Matches the shape produced by {@code StructField.toJson}. The field's {@code metadata} (which
    * on a {@code StructField} already carries the column comment under the {@code "comment"} key) is
-   * emitted verbatim.
+   * emitted verbatim, plus the {@code __COLLATIONS} key Spark adds for collated string types.
    */
   public static String toStructFieldJson(StructField field) {
-    ObjectNode node = MAPPER.createObjectNode();
-    node.put(FIELD_NAME, field.name());
-    // dataType().json() / metadata().json() are already JSON documents; embed them as parsed nodes
-    // so they are not re-escaped as strings.
-    node.set(FIELD_TYPE, readTree(field.dataType().json()));
-    node.put(FIELD_NULLABLE, field.nullable());
-    node.set(FIELD_METADATA, readTree(field.metadata().json()));
-    return writeValueAsString(node);
+    // Spark writes a field's collations only as part of the field, not in dataType().json(), so
+    // serialize the field inside a one-field struct and take it back out.
+    JsonNode struct = readTree(new StructType(new StructField[] {field}).json());
+    return writeValueAsString(struct.get("fields").get(0));
   }
 
   /**
@@ -75,18 +75,13 @@ public final class UCColumnConversions {
   public static String buildColumnJson(Column col) {
     // metadataInJSON() is nullable for fields without analyzer-attached metadata.
     String metaJson = col.metadataInJSON();
-    ObjectNode metadataNode =
-        (metaJson == null) ? MAPPER.createObjectNode() : (ObjectNode) readTree(metaJson);
+    Metadata metadata = (metaJson == null) ? Metadata.empty() : Metadata.fromJson(metaJson);
+    StructField field = new StructField(col.name(), col.dataType(), col.nullable(), metadata);
     // Column.comment() is nullable; when present, merge it under "comment".
     if (col.comment() != null) {
-      metadataNode.put(FIELD_COMMENT, col.comment());
+      field = field.withComment(col.comment());
     }
-    ObjectNode node = MAPPER.createObjectNode();
-    node.put(FIELD_NAME, col.name());
-    node.set(FIELD_TYPE, readTree(col.dataType().json()));
-    node.put(FIELD_NULLABLE, col.nullable());
-    node.set(FIELD_METADATA, metadataNode);
-    return writeValueAsString(node);
+    return toStructFieldJson(field);
   }
 
   /**
@@ -110,8 +105,27 @@ public final class UCColumnConversions {
         nameNode);
     String name = nameNode.asText();
 
-    // Re-serialize the type sub-node to a compact string for DataType.fromJson.
-    DataType dataType = DataType.fromJson(writeValueAsString(parsed.get(FIELD_TYPE)));
+    JsonNode metadataNode = parsed.get(FIELD_METADATA);
+    ObjectNode metadataObj =
+        (metadataNode != null && metadataNode.isObject())
+            ? (ObjectNode) metadataNode.deepCopy()
+            : MAPPER.createObjectNode();
+    // Read the type inside a one-field struct, so Spark applies the collations recorded under
+    // "__COLLATIONS"; DataType.fromJson on the type alone ignores them.
+    ObjectNode typeField = MAPPER.createObjectNode();
+    typeField.put(FIELD_NAME, name);
+    typeField.set(FIELD_TYPE, parsed.get(FIELD_TYPE));
+    typeField.put(FIELD_NULLABLE, true);
+    ObjectNode typeFieldMetadata = typeField.putObject(FIELD_METADATA);
+    JsonNode collations = metadataObj.remove(FIELD_COLLATIONS);
+    if (collations != null) {
+      typeFieldMetadata.set(FIELD_COLLATIONS, collations);
+    }
+    ObjectNode struct = MAPPER.createObjectNode();
+    struct.put(FIELD_TYPE, "struct");
+    struct.putArray("fields").add(typeField);
+    DataType dataType =
+        ((StructType) DataType.fromJson(writeValueAsString(struct))).fields()[0].dataType();
 
     JsonNode nullableNode = parsed.get(FIELD_NULLABLE);
     Preconditions.checkArgument(
@@ -120,11 +134,6 @@ public final class UCColumnConversions {
         nullableNode);
     boolean nullable = nullableNode.asBoolean();
 
-    JsonNode metadataNode = parsed.get(FIELD_METADATA);
-    ObjectNode metadataObj =
-        (metadataNode != null && metadataNode.isObject())
-            ? (ObjectNode) metadataNode.deepCopy()
-            : MAPPER.createObjectNode();
     // Lift "comment" out of metadata and pass it as the dedicated Column.create arg.
     JsonNode commentNode = metadataObj.remove(FIELD_COMMENT);
     String comment = (commentNode != null && commentNode.isTextual()) ? commentNode.asText() : null;
@@ -139,7 +148,8 @@ public final class UCColumnConversions {
    * type_json}. It carries what {@code type_text} cannot, such as the {@code CURRENT_DEFAULT} and
    * {@code EXISTS_DEFAULT} keys of a column {@code DEFAULT}. Returns empty metadata when {@code
    * type_json} or its {@code metadata} object is absent. Delta's {@code delta.columnMapping.*} keys
-   * are dropped: they describe the physical layout recorded in the Delta log.
+   * are dropped: they describe the physical layout recorded in the Delta log. So is {@code
+   * __COLLATIONS}: the column type already carries its collations.
    *
    * <p>The column type always comes from {@code type_text}, so this metadata is best effort. If
    * {@code type_json} is malformed, or its {@code metadata} holds values Spark cannot represent
@@ -163,6 +173,7 @@ public final class UCColumnConversions {
       userMetadata
           .properties()
           .removeIf(entry -> entry.getKey().startsWith(DELTA_COLUMN_MAPPING_PREFIX));
+      userMetadata.remove(FIELD_COLLATIONS);
       return Metadata.fromJson(writeValueAsString(userMetadata));
     } catch (IllegalArgumentException | ClassCastException | SparkRuntimeException e) {
       // readTree wraps Jackson errors in IllegalArgumentException; Metadata.fromJson throws
