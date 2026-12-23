@@ -127,6 +127,9 @@ class UCSingleCatalog
     }
   }
 
+  /** The UC server this catalog talks to. */
+  private[spark] def serverUri: URI = uri
+
   /**
    * The catalog to route `SupportsNamespaces` operations to.
    *
@@ -1130,6 +1133,9 @@ private[spark] class UCProxy(
   with Logging {
   private[this] var name: String = null
   private[this] var schemasApi: SchemasApi = null
+
+  /** The UC server this proxy talks to. */
+  private[spark] def serverUri: URI = uri
 
   override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
     this.name = name

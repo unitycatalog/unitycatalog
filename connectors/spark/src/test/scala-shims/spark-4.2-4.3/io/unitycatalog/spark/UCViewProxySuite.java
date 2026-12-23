@@ -34,6 +34,7 @@ import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateTable;
+import io.unitycatalog.spark.utils.OptionsUtil;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -797,10 +798,17 @@ public class UCViewProxySuite {
    */
   @Test
   public void testReplaceViewDoesNotSendDerivedLineageOverEmptyStoredLineage() throws Exception {
-    // Lineage is derived only with an active session.
-    SparkSession spark = SparkSession.builder().master("local[1]").getOrCreate();
+    // Lineage is derived only with an active session in which the view's catalog is a UC one.
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
     try {
-      TableInfo existing = plainViewRow().viewDefinition("SELECT * FROM t").viewDependencies(null);
+      // The query does name a UC table, so the lineage is withheld, not just underivable.
+      assertThat(deriveDependencies("SELECT * FROM t", CATALOG_NAME, SCHEMA_NAME))
+          .containsExactly("test_catalog.test_schema.t");
+      TableInfo existing =
+          plainViewRow()
+              .viewDefinition("SELECT * FROM t")
+              .viewDependencies(null)
+              .properties(creationContext(CATALOG_NAME, SCHEMA_NAME));
       stubGetTable("v1", existing);
       when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
           .thenReturn(existing);
@@ -815,6 +823,143 @@ public class UCViewProxySuite {
     } finally {
       spark.stop();
     }
+  }
+
+  /**
+   * A view over tables of Spark's session catalog stores no lineage. Replaced with the same text
+   * under a UC catalog, it reads UC tables, so the replace sends the lineage derived there.
+   */
+  @Test
+  public void testReplaceViewUnderUCCatalogSendsLineageOverEmptyStoredLineage() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      TableInfo existing =
+          plainViewRow()
+              .viewDefinition("SELECT * FROM t")
+              .viewDependencies(new DependencyList().dependencies(List.of()))
+              .properties(creationContext("spark_catalog", "default"));
+      stubGetTable("v1", existing);
+      when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+          .thenReturn(existing);
+
+      proxyViews.replaceView(
+          Identifier.of(NAMESPACE, "v1"),
+          plainViewBuilder().withQueryText("SELECT * FROM t").build());
+
+      UpdateTable update = captureUpdate("v1");
+      assertThat(update.getViewDefinition()).isEqualTo("SELECT * FROM t");
+      assertThat(update.getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly("test_catalog.test_schema.t");
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` in a session where one of the view's source catalogs is not
+   * configured: the lineage cannot be derived there, so the stored lineage stays instead of being
+   * replaced by a list without that catalog's tables.
+   */
+  @Test
+  public void testReplaceViewKeepsStoredLineageWhenASourceCatalogCannotBeLoaded()
+      throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      String query = "SELECT * FROM t JOIN other_catalog.s.u USING (id)";
+      TableInfo existing =
+          plainViewRow()
+              .viewDefinition(query)
+              .viewDependencies(
+                  new DependencyList()
+                      .dependencies(
+                          List.of(
+                              new Dependency()
+                                  .table(
+                                      new TableDependency()
+                                          .tableFullName("test_catalog.test_schema.t")),
+                              new Dependency()
+                                  .table(
+                                      new TableDependency()
+                                          .tableFullName("other_catalog.s.u")))))
+              .properties(creationContext(CATALOG_NAME, SCHEMA_NAME));
+      stubGetTable("v1", existing);
+      when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+          .thenReturn(existing);
+
+      proxyViews.replaceView(
+          Identifier.of(NAMESPACE, "v1"), plainViewBuilder().withQueryText(query).build());
+
+      UpdateTable update = captureUpdate("v1");
+      assertThat(update.getViewDefinition()).isNull();
+      assertThat(update.getViewDependencies()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * Only tables of UC catalogs on the view's own server are dependencies: the server knows no UC
+   * catalog of another server, nor Spark's session catalog. Leaving out one such name keeps the
+   * rest of the list. A name that cannot be loaded as a catalog makes the lineage unknown instead,
+   * since it may be a UC catalog of this server that the session does not configure.
+   */
+  @Test
+  public void testDerivedLineageKeepsOnlyCatalogsOfTheViewsServer() {
+    SparkSession.clearActiveSession();
+    SparkSession.clearDefaultSession();
+    String remote = "spark.sql.catalog.remote";
+    SparkSession spark =
+        SparkSession.builder()
+            .master("local[1]")
+            .config("spark.sql.catalog." + CATALOG_NAME, UCSingleCatalog.class.getName())
+            // The same server as the proxy's, written with a trailing slash.
+            .config("spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.URI, "http://localhost:8080/")
+            .config("spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.TOKEN, "token")
+            .config(remote, UCSingleCatalog.class.getName())
+            .config(remote + "." + OptionsUtil.URI, "http://otherhost:8080")
+            .config(remote + "." + OptionsUtil.TOKEN, "token")
+            .getOrCreate();
+    try {
+      assertThat(
+              deriveDependencies(
+                  "SELECT * FROM t JOIN remote.s.u JOIN spark_catalog.default.w"
+                      + " JOIN test_catalog.other.y",
+                  CATALOG_NAME,
+                  SCHEMA_NAME))
+          .containsExactly("test_catalog.test_schema.t", "test_catalog.other.y");
+      assertThat(
+              UCViewDependencies.derive(
+                      "SELECT * FROM t JOIN unknown_catalog.s.x",
+                      CATALOG_NAME,
+                      scala.jdk.javaapi.CollectionConverters.asScala(List.of(SCHEMA_NAME))
+                          .toList(),
+                      ((UCProxy) fixture.proxyObj).serverUri())
+                  .isDefined())
+          .isFalse();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /** The dependencies the proxy derives for a plain view with {@code query}. */
+  private List<String> deriveDependencies(String query, String catalog, String namespace) {
+    scala.Option<scala.collection.immutable.Seq<String>> derived =
+        UCViewDependencies.derive(
+            query,
+            catalog,
+            scala.jdk.javaapi.CollectionConverters.asScala(List.of(namespace)).toList(),
+            ((UCProxy) fixture.proxyObj).serverUri());
+    assertThat(derived.isDefined()).isTrue();
+    return scala.jdk.javaapi.CollectionConverters.asJava(derived.get());
+  }
+
+  /** View properties recording {@code catalog}.{@code namespace} as the creation context. */
+  private static Map<String, String> creationContext(String catalog, String namespace) {
+    return Map.of(
+        "view.catalogAndNamespace.numParts", "2",
+        "view.catalogAndNamespace.part.0", catalog,
+        "view.catalogAndNamespace.part.1", namespace);
   }
 
   /** A metric view with {@link #metricViewRow()}'s definition that depends on {@code table}. */

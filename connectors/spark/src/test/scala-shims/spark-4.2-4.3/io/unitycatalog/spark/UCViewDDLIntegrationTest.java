@@ -84,6 +84,42 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .containsExactly(DEP_SRC_TABLE_FULL_NAME);
   }
 
+  /**
+   * A view can also read a table of a catalog that is not a UC one and files by path. The server
+   * knows neither and rejects a view with an unknown dependency, so only the UC table is sent.
+   */
+  @Test
+  public void testCreateViewOverNonUCSourcesKeepsOnlyUCDependencies() {
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + ".uc_src";
+    final String sessionTable = SPARK_CATALOG + ".default.session_src";
+    final String path = testDirectoryRoot.resolve("path_src").toUri().toString();
+
+    // spark_catalog is not passed, so it is Spark's session catalog (with Delta) and not UC.
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE TABLE %s (id INT) USING delta", ucTable);
+    sql("INSERT INTO %s VALUES (1), (2), (3)", ucTable);
+    sql(
+        "CREATE TABLE %s (id INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("session_src").toUri());
+    try {
+      sql("INSERT INTO %s VALUES (2), (3)", sessionTable);
+      session.sql("SELECT 3 AS id").write().parquet(path);
+
+      sql(
+          "CREATE VIEW %s AS SELECT id FROM %s JOIN %s USING (id) JOIN parquet.`%s` USING (id)",
+          VIEW_FULL_NAME, ucTable, sessionTable, path);
+
+      assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly(ucTable);
+      assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
+          .extracting(row -> row.getInt(0))
+          .containsExactly(3);
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
+  }
+
   @Test
   public void testCreateOrReplaceExistingViewPreservesIdentityAndRefreshesMetadata() {
     createSessionAndView();
@@ -198,6 +234,45 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
         .extracting(row -> row.getInt(0))
         .containsExactly(42);
+  }
+
+  /**
+   * A view over a table of Spark's session catalog has no UC lineage. Replaced with the same text
+   * under a UC schema, it reads the UC table of that name, and its lineage follows.
+   */
+  @Test
+  public void testReplaceViewOverSessionTableUnderUCSchemaRecordsDependencies() {
+    final String table = "ctx_src";
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + "." + table;
+    final String sessionTable = SPARK_CATALOG + ".default." + table;
+    // spark_catalog is not passed, so it is Spark's session catalog (with Delta) and not UC.
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE TABLE %s (id INT) USING delta", ucTable);
+    sql("INSERT INTO %s VALUES (7)", ucTable);
+    sql(
+        "CREATE TABLE %s (id INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("ctx_session_src").toUri());
+    try {
+      sql("INSERT INTO %s VALUES (1)", sessionTable);
+      String query = "SELECT id FROM " + table;
+      sql("USE %s.default", SPARK_CATALOG);
+      sql("CREATE VIEW %s AS %s", VIEW_FULL_NAME, query);
+      assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
+          .extracting(row -> row.getInt(0))
+          .containsExactly(1);
+
+      sql("USE %s.%s", CATALOG_NAME, SCHEMA_NAME);
+      sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, query);
+
+      assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly(ucTable);
+      assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
+          .extracting(row -> row.getInt(0))
+          .containsExactly(7);
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
   }
 
   /**

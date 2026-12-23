@@ -1,14 +1,22 @@
 package io.unitycatalog.spark
 
+import java.net.URI
+
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
+import org.apache.spark.sql.connector.catalog.CatalogPlugin
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 
 class UCViewDependenciesSuite {
 
   private def deps(sql: String): Seq[String] =
     UCViewDependencies.collectTableDependencies(
-      CatalystSqlParser.parsePlan(sql), "main", Seq("default"), caseSensitive = false)
+      CatalystSqlParser.parsePlan(sql),
+      "main",
+      Seq("default"),
+      caseSensitive = false,
+      isUCCatalog = Set("main", "other"))
 
   @Test
   def qualifiesUnqualifiedNameWithCatalogAndNamespace(): Unit =
@@ -49,6 +57,39 @@ class UCViewDependenciesSuite {
     assertTrue(deps("SELECT * FROM a.b.c.d").isEmpty)
 
   @Test
+  def dropsFilesReadByPath(): Unit =
+    assertEquals(
+      Seq("main.default.a"),
+      deps("SELECT * FROM a JOIN parquet.`s3://bucket/dir` JOIN delta.`/tmp/table`"))
+
+  @Test
+  def dropsTablesOfNonUCCatalogs(): Unit =
+    assertEquals(
+      Seq("main.default.a"),
+      deps("SELECT * FROM a JOIN spark_catalog.default.b"))
+
+  @Test
+  def keepsTablesOfAnotherUCCatalog(): Unit =
+    assertEquals(Seq("main.default.a", "other.s.b"), deps("SELECT * FROM a JOIN other.s.b"))
+
+  @Test
+  def viewOverOnlyNonUCSourcesHasNoDependencies(): Unit =
+    assertEquals(
+      Seq.empty,
+      deps("SELECT * FROM spark_catalog.default.b JOIN parquet.`/tmp/dir` USING (id)"))
+
+  @Test
+  def dropsUnqualifiedNamesUnderANonUCCurrentCatalog(): Unit =
+    assertEquals(
+      Seq.empty,
+      UCViewDependencies.collectTableDependencies(
+        CatalystSqlParser.parsePlan("SELECT * FROM b"),
+        "spark_catalog",
+        Seq("default"),
+        caseSensitive = false,
+        isUCCatalog = Set("main")))
+
+  @Test
   def doesNotLeakCteAliasAsDependency(): Unit =
     assertEquals(Seq("main.default.t"), deps("WITH c AS (SELECT * FROM t) SELECT * FROM c"))
 
@@ -68,4 +109,100 @@ class UCViewDependenciesSuite {
     assertEquals(
       Seq("main.default.t"),
       deps("WITH RECURSIVE r AS (SELECT * FROM t UNION ALL SELECT * FROM r) SELECT * FROM r"))
+
+  private class OtherCatalog extends CatalogPlugin {
+    override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {}
+    override def name(): String = "other"
+  }
+
+  private val server = URI.create("https://uc.example/")
+
+  @Test
+  def catalogThatFailsToLoadIsNotTreatedAsNonUC(): Unit = {
+    // A catalog the session cannot load may still be a UC catalog of the view's server, so the
+    // failure must not quietly drop its tables from the lineage.
+    assertThrows(
+      classOf[IllegalArgumentException],
+      () =>
+        UCViewDependencies.isUCCatalogOnServer(
+          _ => throw new IllegalArgumentException("catalog not configured"),
+          "missing",
+          server))
+  }
+
+  @Test
+  def catalogOfAnotherKindIsNotUC(): Unit =
+    assertFalse(UCViewDependencies.isUCCatalogOnServer(_ => new OtherCatalog, "other", server))
+
+  @Test
+  def dependenciesAreUnknownWhenACatalogFailsToLoad(): Unit =
+    assertEquals(
+      None,
+      UCViewDependencies.deriveFromPlan(
+        CatalystSqlParser.parsePlan("SELECT * FROM a JOIN missing.s.b"),
+        "main",
+        Seq("default"),
+        caseSensitive = false,
+        name =>
+          if (name == "missing") throw new IllegalArgumentException("catalog not configured")
+          else new OtherCatalog,
+        server))
+
+  @Test
+  def dependenciesAreDerivedWhenEveryCatalogLoads(): Unit =
+    assertEquals(
+      Some(Seq.empty),
+      UCViewDependencies.deriveFromPlan(
+        CatalystSqlParser.parsePlan("SELECT * FROM a JOIN spark_catalog.default.b"),
+        "main",
+        Seq("default"),
+        caseSensitive = false,
+        _ => new OtherCatalog,
+        server))
+
+  @Test
+  def sameServerIgnoresCaseOfSchemeAndHost(): Unit =
+    assertTrue(
+      UCViewDependencies.sameServer(
+        URI.create("https://uc.example"),
+        URI.create("HTTPS://UC.EXAMPLE/")))
+
+  @Test
+  def sameServerTreatsDefaultPortAsOmitted(): Unit = {
+    assertTrue(
+      UCViewDependencies.sameServer(
+        URI.create("https://uc.example"),
+        URI.create("https://UC.EXAMPLE:443/")))
+    assertTrue(
+      UCViewDependencies.sameServer(
+        URI.create("http://uc.example:80/api"),
+        URI.create("http://uc.example/api/")))
+  }
+
+  @Test
+  def sameServerNormalizesThePath(): Unit =
+    assertTrue(
+      UCViewDependencies.sameServer(
+        URI.create("http://uc.example:8080/a/./b/"),
+        URI.create("http://uc.example:8080/a/b")))
+
+  @Test
+  def differentPortHostOrPathIsAnotherServer(): Unit = {
+    assertFalse(
+      UCViewDependencies.sameServer(
+        URI.create("http://uc.example:8080"),
+        URI.create("http://uc.example:8081")))
+    assertFalse(
+      UCViewDependencies.sameServer(
+        URI.create("https://uc.example"),
+        URI.create("https://other.example")))
+    assertFalse(
+      UCViewDependencies.sameServer(
+        URI.create("https://uc.example/a"),
+        URI.create("https://uc.example/b")))
+    assertFalse(
+      UCViewDependencies.sameServer(
+        URI.create("http://uc.example"),
+        URI.create("https://uc.example")))
+  }
 }
