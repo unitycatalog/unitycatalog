@@ -172,6 +172,13 @@ Keypair secret name
 {{- end }}
 
 {{/*
+True when the chart generates the keypair secret: only for the default name, never for a named one.
+*/}}
+{{- define "unitycatalog.server.generatesJwtKey" -}}
+{{- if and .Values.server.jwtKeypairSecret.create (not .Values.server.jwtKeypairSecret.name) }}true{{ end }}
+{{- end }}
+
+{{/*
 Path of the key file of GCS credential N in the server container. The volume mount and server.properties both use it.
 */}}
 {{- define "unitycatalog.server.gcsKeyFilePath" -}}
