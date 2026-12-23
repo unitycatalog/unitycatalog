@@ -1,0 +1,1 @@
++ column uc_users.owner type=character varying size=255 nullable=NO default='admin'
