@@ -714,9 +714,10 @@ class UCSingleCatalog
         "CREATE OR REPLACE TABLE")
     }.getOrElse {
       if (!hasDeltaProvider(properties)) {
-        // Fail before `managedDeltaCreatePropsForDelegate` makes a staging table on the legacy
-        // path, or hands Delta a create without a location when the UC Delta API is on. Check only
-        // once the table is known to be missing, so errors about an existing table come first.
+        // Unity Catalog has no non-Delta managed tables. Fail before a staging table is created
+        // (legacy path) or Delta gets a create without a location (UC Delta API on). Keep this
+        // after the lookup: replacing an existing managed Delta table without USING is valid
+        // whatever the default source is, and an existing table has its own errors.
         throw new ApiException("Unity Catalog does not support non-Delta managed table.")
       }
       managedDeltaCreatePropsForDelegate(ident, properties)

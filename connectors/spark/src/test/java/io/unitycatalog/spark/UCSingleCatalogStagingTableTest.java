@@ -408,9 +408,10 @@ public class UCSingleCatalogStagingTableTest {
     assertThat(result).isSameAs(mocks.staged);
   }
 
-  @Test
-  public void testStageCreateOrReplaceMissingManagedTableAutoDefaultsCatalogManagedFeature()
-      throws Exception {
+  @ParameterizedTest(name = "explicitProvider={0}")
+  @ValueSource(booleans = {true, false})
+  public void testStageCreateOrReplaceMissingManagedTableAutoDefaultsCatalogManagedFeature(
+      boolean explicitProvider) throws Exception {
     GenericCredentialFetcher mockCredApi = mock(GenericCredentialFetcher.class);
     when(mockCredApi.createCredentials())
         .thenReturn(singletonList(new GcsCredential("token", Long.MAX_VALUE, null)));
@@ -424,15 +425,20 @@ public class UCSingleCatalogStagingTableTest {
         .thenReturn(
             new StagingTableInfo().id("staging-id").stagingLocation("gs://uc-staging/table"));
 
-    StagedTable result =
-        catalog.stageCreateOrReplace(
-            IDENT, SCHEMA, PARTITIONS, Map.of(TableCatalog.PROP_PROVIDER, "delta"));
+    Map<String, String> props =
+        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "delta") : Map.of();
+    StagedTable result;
+    // Without a provider, a Delta default source makes this a Delta table.
+    try (AutoCloseable restore = setDefaultSource("delta")) {
+      result = catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props);
+    }
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, String>> propsCaptor = ArgumentCaptor.forClass((Class) Map.class);
     verify(mockDelegate).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), propsCaptor.capture());
     // catalog-managed is auto-defaulted when the caller omits it (new behavior).
     assertThat(propsCaptor.getValue())
+        .containsEntry(TableCatalog.PROP_PROVIDER, "delta")
         .containsEntry(
             UCTableProperties.DELTA_CATALOG_MANAGED_KEY,
             UCTableProperties.DELTA_CATALOG_MANAGED_VALUE);
@@ -470,22 +476,11 @@ public class UCSingleCatalogStagingTableTest {
     mockMissingTableLookup(mockTablesApi);
     Map<String, String> props =
         explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "parquet") : Map.of();
-    SQLConf conf = SQLConf.get();
-    String defaultSource = SQLConf.DEFAULT_DATA_SOURCE_NAME().key();
-    String originalDefault =
-        conf.contains(defaultSource) ? conf.getConfString(defaultSource) : null;
     // The opposite default shows that an explicit provider wins.
-    conf.setConfString(defaultSource, explicitProvider ? "delta" : "parquet");
-    try {
+    try (AutoCloseable restore = setDefaultSource(explicitProvider ? "delta" : "parquet")) {
       assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
           .isInstanceOf(ApiException.class)
           .hasMessage("Unity Catalog does not support non-Delta managed table.");
-    } finally {
-      if (originalDefault == null) {
-        conf.unsetConf(defaultSource);
-      } else {
-        conf.setConfString(defaultSource, originalDefault);
-      }
     }
 
     verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
@@ -1051,6 +1046,21 @@ public class UCSingleCatalogStagingTableTest {
         .thenThrow(new ApiException(404, "not found"));
     setField(catalog, "tablesApi", tablesApi);
     setCatalogUri(catalog);
+  }
+
+  /** Sets {@code spark.sql.sources.default}. Closing the result puts it back as it was. */
+  private static AutoCloseable setDefaultSource(String source) {
+    SQLConf conf = SQLConf.get();
+    String key = SQLConf.DEFAULT_DATA_SOURCE_NAME().key();
+    String original = conf.contains(key) ? conf.getConfString(key) : null;
+    conf.setConfString(key, source);
+    return () -> {
+      if (original == null) {
+        conf.unsetConf(key);
+      } else {
+        conf.setConfString(key, original);
+      }
+    };
   }
 
   private void setDeltaApiReady(boolean ready) {

@@ -200,7 +200,7 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
    * API on or off, and creates no table.
    */
   @Test
-  public void testCreateManagedTableWithNonDeltaDefaultSourceRejected() {
+  public void testCreateNonDeltaManagedTableRejected() {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     ensureSparkCatalogSchemaExists();
     String fullTableName = CATALOG_NAME + "." + SCHEMA_NAME + "." + DELTA_TABLE + "_parquetdefault";
@@ -209,35 +209,33 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     try {
       assertThatThrownBy(() -> sql("CREATE TABLE %s(name STRING)", fullTableName))
           .hasMessageContaining("not support non-Delta managed table");
-
-      String deltaRestApiConf =
-          "spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.DELTA_API_ENABLED;
-      for (boolean deltaRestApiEnabled : List.of(true, false)) {
-        // A catalog reads the setting when it loads, and a new session loads its own.
-        session = session.newSession();
-        session.conf().set(deltaRestApiConf, String.valueOf(deltaRestApiEnabled));
-        for (boolean explicitUsingParquet : List.of(true, false)) {
-          String input =
-              String.format(
-                  "deltaRestApiEnabled=%s, explicitUsingParquet=%s",
-                  deltaRestApiEnabled, explicitUsingParquet);
-          String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
-          // The opposite default shows that an explicit provider wins.
-          session
-              .conf()
-              .set("spark.sql.sources.default", explicitUsingParquet ? "delta" : "parquet");
-          assertThatThrownBy(
-                  () -> sql("CREATE OR REPLACE TABLE %s (id INT)%s", fullTableName, usingClause),
-                  input)
-              .isInstanceOf(ApiException.class)
-              .hasMessage("Unity Catalog does not support non-Delta managed table.");
-          assertThatThrownBy(() -> tableOperations.getTable(fullTableName), input)
-              .isInstanceOfSatisfying(
-                  ApiException.class, e -> assertThat(e.getCode()).as(input).isEqualTo(404));
-        }
-      }
     } finally {
       session.conf().set("spark.sql.sources.default", originalDefault);
+    }
+
+    String deltaRestApiConf =
+        "spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.DELTA_API_ENABLED;
+    for (boolean deltaRestApiEnabled : List.of(true, false)) {
+      // A catalog reads the setting when it loads, and a new session loads its own.
+      session = session.newSession();
+      session.conf().set(deltaRestApiConf, String.valueOf(deltaRestApiEnabled));
+      for (boolean explicitUsingParquet : List.of(true, false)) {
+        String input =
+            String.format(
+                "deltaRestApiEnabled=%s, explicitUsingParquet=%s",
+                deltaRestApiEnabled, explicitUsingParquet);
+        String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
+        // The opposite default shows that an explicit provider wins.
+        session.conf().set("spark.sql.sources.default", explicitUsingParquet ? "delta" : "parquet");
+        assertThatThrownBy(
+                () -> sql("CREATE OR REPLACE TABLE %s (id INT)%s", fullTableName, usingClause),
+                input)
+            .isInstanceOf(ApiException.class)
+            .hasMessage("Unity Catalog does not support non-Delta managed table.");
+        assertThatThrownBy(() -> tableOperations.getTable(fullTableName), input)
+            .isInstanceOfSatisfying(
+                ApiException.class, e -> assertThat(e.getCode()).as(input).isEqualTo(404));
+      }
     }
   }
 

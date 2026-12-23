@@ -84,7 +84,7 @@ public class ParquetExternalTableReadWriteTest extends ExternalTableReadWriteTes
    * <p>CREATE OR REPLACE on the taken name is rejected too, and the table keeps its rows.
    */
   @Test
-  public void testCreateTableOnTakenNameThrowsTableAlreadyExists() throws ApiException {
+  public void testCreateOnTakenNameIsRejected() throws ApiException {
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
     TableSetupOptions options =
         new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE);
