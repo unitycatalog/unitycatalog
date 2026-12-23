@@ -166,7 +166,7 @@ public final class DeltaUpdateTableMapper {
         ValidationUtils.checkNotNull(u.getUuid(), "assert-table-uuid requirement requires uuid.");
         assertTableUuid = fillOnce(assertTableUuid, u, DeltaTableRequirement::getType);
       } else if (req instanceof DeltaAssertEtag e) {
-        ValidationUtils.checkNotNull(e.getEtag(), "assert-etag requirement requires etag.");
+        ValidationUtils.checkNotEmpty(e.getEtag(), "assert-etag requirement requires etag.");
         assertEtag = fillOnce(assertEtag, e, DeltaTableRequirement::getType);
       } else {
         throw new BaseException(

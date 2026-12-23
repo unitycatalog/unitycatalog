@@ -151,6 +151,13 @@ public class DeltaUpdateTableMapperTest {
               new DeltaAssertTableUUID().uuid(UUID.randomUUID()).type("assert-table-uuid"),
               new DeltaAssertEtag().type("assert-etag")
             },
+            "assert-etag requirement requires etag."),
+        Arguments.of(
+            "assert-etag with empty etag",
+            new DeltaTableRequirement[] {
+              new DeltaAssertTableUUID().uuid(UUID.randomUUID()).type("assert-table-uuid"),
+              new DeltaAssertEtag().etag("").type("assert-etag")
+            },
             "assert-etag requirement requires etag."));
   }
 

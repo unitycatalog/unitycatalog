@@ -510,15 +510,18 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                       .updates(List.of(setKv))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
           "assert-table-uuid requirement requires uuid.");
-      TestUtils.assertDeltaApiException(
-          () ->
-              updateTable(
-                  h.name(),
-                  new DeltaUpdateTableRequest()
-                      .requirements(List.of(uuidOk, new DeltaAssertEtag()))
-                      .updates(List.of(setKv))),
-          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "assert-etag requirement requires etag.");
+      for (DeltaAssertEtag noEtag :
+          List.of(new DeltaAssertEtag(), new DeltaAssertEtag().etag(""))) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    h.name(),
+                    new DeltaUpdateTableRequest()
+                        .requirements(List.of(uuidOk, noEtag))
+                        .updates(List.of(setKv))),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "assert-etag requirement requires etag.");
+      }
       assertThat(
               deltaTablesApi
                   .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
