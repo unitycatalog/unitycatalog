@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
+import org.apache.spark.sql.types.DataType
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -445,7 +445,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    // Storing the STRING columns of a loaded view would lose its CHAR/VARCHAR types.
+    // A caller may pass a loaded view back through the `ViewCatalog` API. Storing its STRING
+    // `columns()` would lose the CHAR/VARCHAR types.
     val columns = view match {
       case loaded: CharVarcharView => loaded.declaredColumns
       case _ => view.columns()
@@ -465,31 +466,20 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 }
 
 /**
- * A loaded view with CHAR/VARCHAR columns. Spark 4.2/4.3 view execution converts `columns()` via
- * `V1Table.toCatalogTable` straight into `SessionCatalog.fromCatalogTable` without stripping
- * `CharType`/`VarcharType`, so `RowEncoder` fails on `SELECT`. `columns()` therefore returns STRING
- * with the declared type in the metadata, as Spark's session catalog does for its own views.
- * `schema()` keeps the declared types, which `DESCRIBE` and `ALTER VIEW` read.
+ * A loaded view with CHAR/VARCHAR columns. Spark cannot execute a view whose `columns()` have these
+ * types, so `columns()` returns STRING with the declared type in the metadata, as Spark's session
+ * catalog does. `schema()` keeps the declared types, which `ALTER VIEW` and plain `DESCRIBE` read;
+ * `DESCRIBE ... AS JSON` reads `columns()`.
  */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
 
-  private val stringColumns: Array[Column] = declaredColumns.map(toStringColumn)
+  private val stringColumns: Array[Column] =
+    CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema()).fields.map { f =>
+      Column.create(f.name, f.dataType, f.nullable, f.getComment().orNull, f.metadata.json)
+    }
 
   /** The columns as Unity Catalog stores them. */
   def declaredColumns: Array[Column] = super.columns()
 
   override def columns(): Array[Column] = stringColumns
-
-  private def toStringColumn(column: Column): Column = {
-    val metadata = Option(column.metadataInJSON()).map(Metadata.fromJson).getOrElse(Metadata.empty)
-    val declared = StructField(column.name(), column.dataType(), column.nullable(), metadata)
-    val field =
-      CharVarcharUtils.replaceCharVarcharWithStringInSchema(StructType(Seq(declared))).head
-    Column.create(
-      field.name,
-      field.dataType,
-      field.nullable,
-      column.comment(),
-      field.metadata.json)
-  }
 }

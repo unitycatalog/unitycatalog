@@ -15,7 +15,6 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
 import lombok.SneakyThrows;
-import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -269,15 +268,40 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(getServerTable(VIEW_FULL_NAME).getTableType()).isEqualTo(TableType.VIEW);
   }
 
+  /** Reads CHAR/VARCHAR columns through a view Spark created and one a REST client created. */
   @Test
   @SneakyThrows
-  public void testRestCreatedViewWithCharVarcharColumns() {
+  public void testViewsWithCharVarcharColumns() {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     String src = CATALOG_NAME + "." + SCHEMA_NAME + ".char_src";
     sql(
-        "CREATE TABLE %s (code STRING) USING parquet LOCATION '%s'",
+        "CREATE TABLE %s (c CHAR(5) DEFAULT 'hi', v VARCHAR(5), tags ARRAY<CHAR(3)>)"
+            + " USING parquet LOCATION '%s'",
         src, testDirectoryRoot.resolve("char_src").toUri());
-    sql("INSERT INTO %s VALUES ('abc')", src);
+    sql("INSERT INTO %s (v, tags) VALUES ('world', array('ab'))", src);
+
+    String sqlView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_char";
+    sql("CREATE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
+    assertThat(getServerTable(sqlView).getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
+    assertThat(sql("SELECT c, v, tags FROM %s", sqlView))
+        .extracting(r -> r.getString(0), r -> r.getString(1), r -> r.getList(2))
+        .containsExactly(tuple("hi   ", "world", List.of("ab ")));
+    // The literal is padded to CHAR(5), as it is for the table.
+    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", sqlView))
+        .extracting(r -> r.getString(0))
+        .containsExactly("world");
+    assertThat(sql("DESCRIBE %s", sqlView))
+        .extracting(r -> r.getString(0), r -> r.getString(1))
+        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"), tuple("tags", "array<char(3)>"));
+
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", sqlView);
+    TableInfo altered = getServerTable(sqlView);
+    assertThat(altered.getProperties()).containsEntry("k", "v");
+    assertThat(altered.getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
 
     tableOperations.createTable(
         new CreateTable()
@@ -285,21 +309,15 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
             .catalogName(CATALOG_NAME)
             .schemaName(SCHEMA_NAME)
             .tableType(TableType.VIEW)
-            .viewDefinition(
-                "SELECT CAST(code AS CHAR(5)) AS c, CAST(code AS VARCHAR(5)) AS v FROM " + src)
+            .viewDefinition("SELECT c, v FROM " + src)
             .columns(
                 List.of(
                     restColumn("c", ColumnTypeName.CHAR, "char(5)", 0),
                     restColumn("v", ColumnTypeName.STRING, "varchar(5)", 1))));
-
-    String viewFullName = CATALOG_NAME + "." + SCHEMA_NAME + ".v_rest_char";
-    List<Row> rows = sql("SELECT c, v FROM %s", viewFullName);
-    assertThat(rows).hasSize(1);
-    assertThat(rows.get(0).getString(0)).isEqualTo("abc");
-    assertThat(rows.get(0).getString(1)).isEqualTo("abc");
-    assertThat(sql("DESCRIBE %s", viewFullName))
+    String restView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_rest_char";
+    assertThat(sql("SELECT c, v FROM %s WHERE c = 'hi'", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
-        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"));
+        .containsExactly(tuple("hi   ", "world"));
   }
 
   private static ColumnInfo restColumn(
@@ -314,67 +332,6 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
                 name, type))
         .nullable(true)
         .position(position);
-  }
-
-  @Test
-  public void testSparkSqlCreatedViewWithCharVarcharSelectAndDescribe() {
-    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
-    sql("USE %s.%s", CATALOG_NAME, SCHEMA_NAME);
-
-    // Spark's CAST operator treats CHAR/VARCHAR as STRING by default.
-    String castView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_cast";
-    sql(
-        "CREATE VIEW %s AS SELECT CAST('hi' AS CHAR(5)) AS c, CAST('world' AS VARCHAR(5)) AS v",
-        castView);
-    List<Row> castRows = sql("SELECT c, v FROM %s", castView);
-    assertThat(castRows).hasSize(1);
-    assertThat(castRows.get(0).getString(0)).isEqualTo("hi");
-    assertThat(castRows.get(0).getString(1)).isEqualTo("world");
-    assertThat(sql("DESCRIBE %s", castView))
-        .anySatisfy(
-            r -> {
-              assertThat(r.getString(0)).isEqualTo("c");
-              assertThat(r.getString(1)).isEqualTo("string");
-            })
-        .anySatisfy(
-            r -> {
-              assertThat(r.getString(0)).isEqualTo("v");
-              assertThat(r.getString(1)).isEqualTo("string");
-            });
-
-    // A view selecting CHAR/VARCHAR columns from a table preserves those column types in UC.
-    String srcTable = CATALOG_NAME + "." + SCHEMA_NAME + ".char_tbl_src";
-    sql(
-        "CREATE TABLE %s (c CHAR(5), v VARCHAR(5)) USING parquet LOCATION '%s'",
-        srcTable, testDirectoryRoot.resolve("char_tbl_src").toUri());
-    sql("INSERT INTO %s VALUES ('hi', 'world')", srcTable);
-    String tblView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_tbl";
-    sql("CREATE VIEW %s AS SELECT c, v FROM %s", tblView, srcTable);
-
-    List<Row> tblRows = sql("SELECT c, v FROM %s", tblView);
-    assertThat(tblRows).hasSize(1);
-    assertThat(tblRows.get(0).getString(0)).isEqualTo("hi   ");
-    assertThat(tblRows.get(0).getString(1)).isEqualTo("world");
-    // Spark pads the literal to CHAR(5), as it does for the table.
-    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", tblView)).hasSize(1);
-    assertThat(sql("DESCRIBE %s", tblView))
-        .anySatisfy(
-            r -> {
-              assertThat(r.getString(0)).isEqualTo("c");
-              assertThat(r.getString(1)).isEqualTo("char(5)");
-            })
-        .anySatisfy(
-            r -> {
-              assertThat(r.getString(0)).isEqualTo("v");
-              assertThat(r.getString(1)).isEqualTo("varchar(5)");
-            });
-
-    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", tblView);
-    TableInfo updated = getServerTable(tblView);
-    assertThat(updated.getProperties()).containsEntry("k", "v");
-    assertThat(updated.getColumns())
-        .extracting(ColumnInfo::getTypeText)
-        .containsExactly("char(5)", "varchar(5)");
   }
 
   @SneakyThrows

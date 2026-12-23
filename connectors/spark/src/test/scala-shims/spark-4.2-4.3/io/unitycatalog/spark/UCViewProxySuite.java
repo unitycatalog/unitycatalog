@@ -56,8 +56,6 @@ import org.apache.spark.sql.connector.catalog.View;
 import org.apache.spark.sql.connector.catalog.ViewCatalog;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
-import org.apache.spark.sql.types.Metadata;
-import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -1630,33 +1628,6 @@ public class UCViewProxySuite {
     assertThat(written)
         .extracting(ColumnInfo::getTypeJson)
         .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
-  }
-
-  /**
-   * Spark copies a source column's {@code DEFAULT} into the view's schema. Spark 4.2 cannot convert
-   * a {@code CHAR(n)} or {@code VARCHAR(n)} default twice, so creating the view must not do so.
-   */
-  @Test
-  public void testCreateViewOverCharVarcharColumnsWithDefaults() throws Exception {
-    stubPlainView();
-    Metadata hiDefault =
-        new MetadataBuilder()
-            .putString("CURRENT_DEFAULT", "'hi'")
-            .putString("EXISTS_DEFAULT", "'hi'")
-            .build();
-    StructType schema =
-        new StructType()
-            .add("c", DataType.fromDDL("char(5)"), true, hiDefault)
-            .add("v", DataType.fromDDL("varchar(10)"), true, hiDefault);
-
-    proxyViews.createView(
-        Identifier.of(NAMESPACE, "v1"), plainViewBuilder().withSchema(schema).build());
-
-    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
-    verify(mockTablesApi).createTable(captor.capture());
-    assertThat(captor.getValue().getColumns())
-        .extracting(ColumnInfo::getTypeText)
-        .containsExactly("char(5)", "varchar(10)");
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
