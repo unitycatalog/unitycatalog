@@ -184,39 +184,6 @@ public class StagingTableRepository {
   }
 
   /**
-   * Whether the caller's create of {@code tableName} in {@code schemaId} with the staging table at
-   * {@code storageLocation} already committed as the table {@code tableId}. {@code TableRepository}
-   * uses this to answer a resent create with the table it made, and treats every other match of the
-   * name as a create conflict. Applies the existence, ownership and staged-for rules of {@link
-   * #commitStagingTable}, but answers false where that method throws.
-   *
-   * @param session the Hibernate session of the create
-   * @param callerId the identifier of the user creating the table
-   * @param storageLocation the normalized storage location URL of the create request
-   * @param schemaId the ID of the schema the table is being created in
-   * @param tableName the name of the table being created
-   * @param tableId the ID of the existing table of that name
-   * @return whether the staging table is the caller's, staged for this name, committed, and has the
-   *     existing table's ID
-   */
-  boolean isCommittedAs(
-      Session session,
-      String callerId,
-      NormalizedURL storageLocation,
-      UUID schemaId,
-      String tableName,
-      UUID tableId) {
-    StagingTableDAO stagingTableDAO;
-    try {
-      stagingTableDAO = requireOwnedStagingTable(session, callerId, storageLocation);
-      requireStagedFor(stagingTableDAO, schemaId, tableName);
-    } catch (BaseException e) {
-      return false;
-    }
-    return stagingTableDAO.isStageCommitted() && tableId.equals(stagingTableDAO.getId());
-  }
-
-  /**
    * Returns the location of a staging table whose create has not committed yet. A committed staging
    * row stays behind with its table's ID and location, so it is skipped here: once the table
    * exists, or after it is dropped, its storage is reached through the table instead.
@@ -248,11 +215,9 @@ public class StagingTableRepository {
    * being created. The Iceberg REST commit calls this before writing any metadata, so a managed
    * location the caller does not own (e.g. a fabricated {@code __unitystorage} path) is rejected
    * before a storage write happens. Committed-state and the authoritative ownership check are left
-   * to the create transaction, which commits the staging table with {@link #commitStagingTable}
-   * and, for a managed Delta create that already committed, answers with its table (see {@link
-   * #isCommittedAs}); a replay of an already-committed Iceberg create still surfaces as the usual
-   * create conflict. The create transaction also repeats the staged-for check, against the schema
-   * the table is created in.
+   * to {@link #commitStagingTable} in the create transaction, so a replay of an
+   * already-materialized create still surfaces as the usual create conflict. That method also
+   * repeats the staged-for check, against the schema the table is created in.
    *
    * @param catalogName the catalog of the table being created
    * @param schemaName the schema of the table being created

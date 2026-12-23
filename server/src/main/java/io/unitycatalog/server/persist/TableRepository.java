@@ -1177,14 +1177,17 @@ public class TableRepository {
               findBySchemaIdAndName(session, schemaId, createTable.getName());
           if (existingTable != null) {
             if (registrationStorage.isEmpty()
-                && isCommittedStagedCreate(
-                    session, callerId, createTable, schemaId, existingTable)) {
-              return new Persisted<>(
-                  mapper.apply(
-                      session,
-                      existingTable,
-                      toTableInfoWithProperties(session, existingTable, catalogName, schemaName)),
-                  /* isReplay= */ true);
+                && isCommittedStagedCreate(callerId, createTable, existingTable)) {
+              TableInfo current =
+                  toTableInfoWithProperties(session, existingTable, catalogName, schemaName);
+              if (columnInfos.equals(current.getColumns())
+                  && Objects.equals(createTable.getComment(), current.getComment())
+                  && Optional.ofNullable(createTable.getProperties())
+                      .orElse(Map.of())
+                      .equals(current.getProperties())) {
+                return new Persisted<>(
+                    mapper.apply(session, existingTable, current), /* isReplay= */ true);
+              }
             }
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
@@ -1346,36 +1349,28 @@ public class TableRepository {
 
   /**
    * Whether a staged managed Delta create repeats the caller's own earlier create of {@code
-   * existing}, as when a client resends a create whose response it never got. A staging id is
-   * committed once and only by its creator, so a committed staging row at the requested location,
-   * staged for this name and carrying the existing table's id (which the request's {@link
-   * TableProperties#UC_TABLE_ID} must also name) identifies that create. Iceberg creates are left
-   * out: the Iceberg REST commit writes a new metadata file before reaching this point.
+   * existing}, as when a client resends a create whose response it never got. A managed Delta table
+   * keeps the id and location it was staged with, so the request names that create when its
+   * location and {@link TableProperties#UC_TABLE_ID} are the existing table's, and the caller
+   * created the table and still owns it. Iceberg creates are left out: the Iceberg REST commit
+   * writes a new metadata file before reaching this point.
    */
-  private boolean isCommittedStagedCreate(
-      Session session,
-      String callerId,
-      CreateTable createTable,
-      UUID schemaId,
-      TableInfoDAO existing) {
+  private static boolean isCommittedStagedCreate(
+      String callerId, CreateTable createTable, TableInfoDAO existing) {
     if (createTable.getTableType() != TableType.MANAGED
         || createTable.getDataSourceFormat() != DataSourceFormat.DELTA
-        || createTable.getStorageLocation() == null) {
+        || createTable.getStorageLocation() == null
+        || !TableType.MANAGED.toString().equals(existing.getType())
+        || !DataSourceFormat.DELTA.toString().equals(existing.getDataSourceFormat())) {
       return false;
     }
-    String tableId = existing.getId().toString();
     Map<String, String> properties =
         Optional.ofNullable(createTable.getProperties()).orElse(Map.of());
-    return tableId.equals(properties.get(TableProperties.UC_TABLE_ID))
-        && repositories
-            .getStagingTableRepository()
-            .isCommittedAs(
-                session,
-                callerId,
-                NormalizedURL.from(createTable.getStorageLocation()),
-                schemaId,
-                createTable.getName(),
-                existing.getId());
+    return existing.getId().toString().equals(properties.get(TableProperties.UC_TABLE_ID))
+        && NormalizedURL.from(createTable.getStorageLocation())
+            .equals(NormalizedURL.from(existing.getUrl()))
+        && Objects.equals(existing.getCreatedBy(), callerId)
+        && Objects.equals(existing.getOwner(), callerId);
   }
 
   private static TableInfo toTableInfoWithProperties(
