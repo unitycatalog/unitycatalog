@@ -45,6 +45,9 @@ object Checkstyle {
       // `checkstyle-report.xml` and `checkstyle-test-report.xml`. We need to ignore and throw
       // error if exists when checking *report.xml.
       checkstyleSeverityLevel := CheckstyleSeverityLevel.Ignore,
+      checkstyleTaskSetting(Compile),
+      checkstyleTaskSetting(Test),
+      checkstyle := (Compile / checkstyle).value,
 
       compileJavastyle := {
         (Compile / checkstyle).value
@@ -64,26 +67,24 @@ object Checkstyle {
   }
 
   /**
-   * Returns a sequence of SBT settings to enable Java Checkstyle only for test sources.
-   * This is useful for modules with auto-generated compile sources that may not comply with
-   * checkstyle rules, but where you want to enforce style checks on hand-written test code.
+   * Run Checkstyle on handwritten sources only, skipping generated sources under target/.
    */
-  def javaCheckstyleTestOnlySettings(checkstyleFile: String): Def.SettingsDefinition = {
-    // Can be run explicitly via: build/sbt $module/Test/checkstyle
-    // Will automatically be run during test compilation and test execution
-    Seq(
-      checkstyleConfigLocation := CheckstyleConfigLocation.File(checkstyleFile),
-      checkstyleSeverityLevel := CheckstyleSeverityLevel.Ignore,
-
-      testJavastyle := {
-        (Test / checkstyle).value
-        javaCheckstyle(streams.value.log, (Compile / target).value / "checkstyle-test-report.xml")
-      },
-      // Make test compile and test tasks depend on testJavastyle so style is checked automatically.
-      (Test / compile) := ((Test / compile) dependsOn (Test / testJavastyle)).value,
-      (Test / test) := ((Test / test) dependsOn (Test / testJavastyle)).value
-    )
-  }
+  private def checkstyleTaskSetting(config: Configuration): Setting[Task[Unit]] =
+    (config / checkstyle) := {
+      val targetDir = (Compile / target).value.toPath.toAbsolutePath.normalize
+      val handwrittenSources = (config / sources).value.filterNot { file =>
+        file.toPath.toAbsolutePath.normalize.startsWith(targetDir)
+      }
+      com.etsy.sbt.checkstyle.Checkstyle.checkstyle(
+        handwrittenSources,
+        (config / checkstyleConfigLocation).value,
+        (Compile / resourceDirectories).value,
+        (config / checkstyleOutputFile).value,
+        (config / checkstyleXsltTransformations).value,
+        (config / checkstyleSeverityLevel).value,
+        streams.value.log
+      )
+    }
 
   /**
    * Parse the checkstyle XML report and log errors. Fail the SBT task if there are any checkstyle

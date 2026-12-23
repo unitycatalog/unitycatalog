@@ -1,6 +1,5 @@
 import asyncio
 import atexit
-import base64
 import concurrent.futures
 import datetime
 import decimal
@@ -32,14 +31,17 @@ from unitycatalog.ai.core.utils.callable_utils_oss import (
     generate_wrapped_function_info,
 )
 from unitycatalog.ai.core.utils.execution_utils import ExecutionMode, load_function_from_string
-from unitycatalog.ai.core.utils.function_processing_utils import process_function_parameter_defaults
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    is_null_default,
+    process_function_parameter_defaults,
+)
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     is_value_of_column_type,
 )
 from unitycatalog.ai.core.utils.validation_utils import (
     FullFunctionName,
-    parse_iso_datetime,
     validate_function_name_length,
 )
 from unitycatalog.client import (
@@ -58,6 +60,7 @@ from unitycatalog.client import (
     SchemasApi,
 )
 from unitycatalog.client.exceptions import NotFoundException, ServiceException
+from unitycatalog.client.rest import RESTClientObject
 
 nest_asyncio.apply()
 
@@ -318,7 +321,12 @@ class _SingleLoopRESTClient:
         """
         replaced = self._replaced_rest_client
         owner = self._replaced_loop
-        if owner is None or not owner.is_running():
+        # A custom REST client may own other loop-bound resources.
+        if (
+            (type(replaced) is RESTClientObject and replaced.pool_manager is None)
+            or owner is None
+            or not owner.is_running()
+        ):
             await replaced.close()
             return
         if not await _loop_responds(owner):
@@ -853,7 +861,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         Create a wrapped function in Unity Catalog asynchronously. The primary
         function is the interface function that will be called by the user. The wrapped
         function that are supplied via the functions argument will be in-lined into the
-        primary function's definition, above its body contents.
+        primary function's definition, after the imports that start its body.
 
         Args:
             primary_func: The primary function to create in Unity Catalog.
@@ -912,7 +920,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         Create a wrapped function in Unity Catalog. The primary
         function is the interface function that will be called by the user. The wrapped
         functions that are supplied via the `functions` argument will be in-lined into the
-        primary function's definition, above its body contents.
+        primary function's definition, after the imports that start its body.
 
         For example:
 
@@ -1063,7 +1071,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
     @override
     def _validate_param_type(self, value: Any, param_info: FunctionParameterInfo) -> None:
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
 
         value_python_type = column_type_to_python_type(
@@ -1086,7 +1094,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         the argument or it came from the default.
         """
         input_params = (function_info.input_params and function_info.input_params.parameters) or []
-        param_types = {param.name: param.type_name for param in input_params}
+        param_types = {param.name: _parameter_type(param) for param in input_params}
         arguments = process_function_parameter_defaults(function_info, parameters)
         return {
             name: convert_json_argument(name, value, param_types.get(name))
@@ -1152,8 +1160,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             parameters: Optional dictionary of parameters to pass to the function.
             **kwargs: Additional keyword arguments.
         """
-        with self._lock:
-            function_info = self.get_function(function_name, **kwargs)
+        function_info = await self.get_function_async(function_name, **kwargs)
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 
@@ -1321,48 +1328,6 @@ def validate_input_parameter(
             f"{parameter}, allowed values are {ALLOWED_DATA_TYPES}."
         )
     return parameter
-
-
-def convert_json_argument(name: str, value: Any, column_type: Optional[str]) -> Any:
-    """
-    Convert a JSON value, such as an argument of an LLM tool call, to the python type that a
-    function parameter of the given column type expects. Other values are returned unchanged.
-    DATE and TIMESTAMP strings are parsed as ISO 8601. A TIMESTAMP string with a UTC offset or a
-    trailing "Z" becomes an aware datetime, while a TIMESTAMP_NTZ string must not have an offset.
-    BINARY strings are base64 decoded. DECIMAL numbers or strings become `decimal.Decimal` and
-    must be finite.
-
-    Raises:
-        ValueError: If the value can't be converted, naming the parameter.
-    """
-    try:
-        return _convert_json_value(value, column_type)
-    except (ValueError, decimal.InvalidOperation) as e:
-        raise ValueError(
-            f"Parameter {name} should be of type {column_type}, but got invalid value {value!r}: {e}"
-        ) from e
-
-
-def _convert_json_value(value: Any, column_type: Optional[str]) -> Any:
-    if column_type == "DECIMAL" and isinstance(value, (int, float, str)):
-        if isinstance(value, bool):
-            return value
-        result = decimal.Decimal(str(value))
-        if not result.is_finite():
-            raise ValueError("DECIMAL values must be finite")
-        return result
-    if not isinstance(value, str):
-        return value
-    if column_type == "DATE":
-        return datetime.date.fromisoformat(value)
-    if column_type in ("TIMESTAMP", "TIMESTAMP_NTZ"):
-        result = parse_iso_datetime(value)
-        if column_type == "TIMESTAMP_NTZ" and result.tzinfo is not None:
-            raise ValueError("TIMESTAMP_NTZ values must not have a time zone offset")
-        return result
-    if column_type == "BINARY":
-        return base64.b64decode(value, validate=True)
-    return value
 
 
 def validate_param(param: Any, column_type: str, param_type_text: str) -> None:

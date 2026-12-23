@@ -46,10 +46,10 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -138,9 +138,9 @@ public class AuthService implements RegisteredService {
       throw new OAuthInvalidRequestException(
           ErrorCode.UNIMPLEMENTED, "Token exchange is disabled in external mode");
     }
-    // Never the form itself: its toString() includes the subject token.
+    // Not the whole form: it includes the subject token.
     LOGGER.debug(
-        "Token exchange request: grant_type={}, requested_token_type={}, subject_token_type={}",
+        "Got token exchange: grant_type={}, requested_token_type={}, subject_token_type={}",
         form.getGrantType(),
         form.getRequestedTokenType(),
         form.getSubjectTokenType());
@@ -181,9 +181,10 @@ public class AuthService implements RegisteredService {
     try {
       decodedJWT = JWT.decode(form.getSubjectToken());
     } catch (JWTDecodeException e) {
-      LOGGER.error("Token rejected: malformed token", e);
+      // The exception message quotes the decoded part of the submitted token, so keep it out.
+      LOGGER.error("Token rejected: malformed token");
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Invalid token: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Invalid token: malformed JWT");
     }
 
     String issuer = decodedJWT.getIssuer();
@@ -218,7 +219,7 @@ public class AuthService implements RegisteredService {
     } catch (JWTVerificationException e) {
       LOGGER.error("Token rejected: verification failed", e);
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Token verification failed: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Token verification failed", e);
     }
 
     validateAudience(decodedJWT);
@@ -344,12 +345,25 @@ public class AuthService implements RegisteredService {
       if (expectedResultType == OAuthTokenExchangeForm.class
           && contentType != null
           && contentType.belongsTo(MediaType.FORM_DATA)) {
-        Map<String, String> form =
+        Map<String, String> form = new HashMap<>();
+        for (Map.Entry<String, String> param :
             QueryParams.fromQueryString(
-                    request.content(contentType.charset(StandardCharsets.UTF_8)))
-                .stream()
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+                request.content(contentType.charset(StandardCharsets.UTF_8)))) {
+          // Neither the key nor the values: the caller chose the key, and the values include the
+          // subject token.
+          if (form.put(param.getKey(), param.getValue()) != null) {
+            throw new OAuthInvalidRequestException(
+                ErrorCode.INVALID_ARGUMENT, "Malformed request body: duplicate form parameter");
+          }
+        }
+        try {
+          return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+        } catch (IllegalArgumentException e) {
+          // The message of the Jackson failure quotes the submitted value and model class names.
+          throw new OAuthInvalidRequestException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
       }
       return RequestConverterFunction.fallthrough();
     }

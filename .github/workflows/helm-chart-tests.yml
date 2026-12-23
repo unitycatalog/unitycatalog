@@ -18,6 +18,9 @@ on:
       - "build.sbt"
       - "version.sbt"
       - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "docs/docker_compose.md"
       # The chart runs the server's schema upgrade command before the server starts.
       - "server/src/main/java/io/unitycatalog/server/migrate/**"
       - "server/src/main/resources/db/**"
@@ -304,6 +307,28 @@ jobs:
           done
           server="$(sed -n '/^        - name: server$/,/^      volumes:$/p' <<<"$out")"
           grep -A1 -- '- name: jwt-key-volume$' <<<"$server" | grep -qF 'mountPath: /home/unitycatalog/etc/confJwtKey'
+          # Each resources value sizes its own containers. The upgrade-schema container runs the server's JVM.
+          render_resources() {
+            helm template uc helm --show-only templates/server/deployment.yaml --show-only templates/server/create-users-job.yaml \
+              --set auth.enabled=true --set 'auth.users[0].email=admin@example.com' "$@"
+          }
+          container_resources() {
+            yq -o=json --indent 0 "select(.kind == \"$1\") | .spec.template.spec.$2[] | select(.name == \"$3\") | .resources" \
+              <<<"$res_out"
+          }
+          check_resources() {
+            [ "$(container_resources Deployment initContainers init)" = "$1" ]
+            [ "$(container_resources Deployment initContainers upgrade-schema)" = "$2" ]
+            [ "$(container_resources Deployment containers server)" = "$2" ]
+            [ "$(container_resources Job containers create-users)" = "$3" ]
+          }
+          res_out="$(render_resources)"
+          check_resources null null null
+          res_out="$(render_resources --set server.deployment.initContainer.resources.requests.cpu=50m \
+            --set server.deployment.resources.requests.cpu=500m --set server.deployment.resources.limits.memory=2Gi \
+            --set server.createUsersJob.resources.limits.memory=64Mi)"
+          check_resources '{"requests":{"cpu":"50m"}}' '{"limits":{"memory":"2Gi"},"requests":{"cpu":"500m"}}' \
+            '{"limits":{"memory":"64Mi"}}'
           # An in-memory database keeps the init container: --upgrade-schema succeeds on it without doing anything.
           for override in 'server.env=test' 'server.env: prod'$'\n''server.env=test'; do
             out="$(helm template uc helm --show-only templates/server/deployment.yaml --set-string "server.config.override=$override")"
@@ -413,6 +438,8 @@ jobs:
           printf '#!/bin/sh\n' > "$dir/bin/apk"
           printf '#!/bin/sh\necho token\n' > "$dir/bin/jwt"
           cp "$dir/bin/jwt" "$dir/bin/uuidgen"
+          # The stubbed jwt ignores the key, so openssl doesn't need to convert it.
+          cp "$dir/bin/apk" "$dir/bin/openssl"
           chmod +x "$dir/bin/"*
           # SCIM compares emails ignoring case, so the filter does too. The lookup misses raced@, as when another
           # client creates it after the lookup.
@@ -435,9 +462,11 @@ jobs:
                   length = int(self.headers.get("Content-Length", 0))
                   body = json.loads(self.rfile.read(length)) if length else None
                   query = parse_qs(url.query)
-                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body}) + "\n")
+                  auth = self.headers.get("Authorization")
+                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body,
+                                        "auth": auth}) + "\n")
                   log.flush()
-                  if self.headers.get("Authorization") != "Bearer token":
+                  if auth != "Bearer token" and not re.fullmatch(r"Bearer [\w-]+\.[\w-]+\.[\w-]+", auth or ""):
                       return self.reply(401, {"detail": "no token"})
                   if (self.command, url.path) == ("GET", "/api/2.1/unity-catalog/metastore_summary"):
                       return self.reply(200, {"metastore_id": "m"})
@@ -448,7 +477,7 @@ jobs:
                   if self.command == "POST":
                       email = body["emails"][0]["value"]
                       if email.startswith("fail"):
-                          return self.reply(500, {"detail": "failed"})
+                          return self.reply(500, {"detail": "create failed"})
                       if email in users:
                           return self.reply(409, {"detail": "exists"})
                       users.append(email)
@@ -460,7 +489,7 @@ jobs:
                       return self.reply(400, {"detail": "bad filter"})
                   email = json.loads(m[1])
                   if email.startswith("lookupfail"):
-                      return self.reply(500, {"detail": "failed"})
+                      return self.reply(500, {"detail": "lookup failed"})
                   found = [u for u in users if u.lower() == email.lower() and u != "raced@example.com"]
                   self.reply(200, {"Resources": [{"emails": [{"value": u}]} for u in found]})
               do_GET = do_POST = do_PATCH = handle_one
@@ -496,7 +525,8 @@ jobs:
             timeout 300 docker run --rm --network host -v "$dir:$dir" -v "$dir/key:$(mount jwt-key-volume)" \
               -v "$dir/scripts:$(mount create-users)" "${env[@]}" --env SERVER_URL="http://127.0.0.1:$port" \
               "$(yq "$container | .image" "$dir/job.yaml")" /bin/sh -c \
-              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "$dir/bin" "${command[@]}"
+              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "${2:-$dir/bin}" \
+              "${command[@]}"
           }
           cat > "$dir/users.yaml" <<'YAML'
           auth:
@@ -524,13 +554,68 @@ jobs:
             | diff - "$dir/grants"
           jq -r 'select(.method == "PATCH") | .path' "$dir/requests.jsonl" | sort -u \
             | diff - <(echo /api/2.1/unity-catalog/permissions/metastore/m)
-          # A failed lookup or create stops the job at that request, before any grant.
-          for case in GET:lookupfail@example.com POST:fail@example.com; do
-            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "${case#*:}" > "$dir/users.yaml"
-            if run_job "$dir/users.yaml"; then exit 1; fi
-            jq -se --arg method "${case%%:*}" --arg email "${case#*:}" \
+          # A failed lookup or create stops the job at that request, before any grant, and logs the server's response.
+          while IFS='|' read -r method email response; do
+            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "$email" > "$dir/users.yaml"
+            if output="$(run_job "$dir/users.yaml" 2>&1)"; then exit 1; fi
+            grep -qF "$response" <<<"$output"
+            jq -se --arg method "$method" --arg email "$email" \
               'all(.[]; .method != "PATCH") and (last | .method == $method and (tostring | contains($email)))' \
               "$dir/requests.jsonl" > /dev/null
+          done <<'CASES'
+          GET|lookupfail@example.com|lookup failed
+          POST|fail@example.com|create failed
+          CASES
+          # With the real jwt-cli, a PKCS #8 DER key and PKCS #1 or PKCS #8 PEM keys, also as private_key.der and
+          # after a certificate or EC parameters, sign a token that verifies against the key, and private_key.pem wins
+          # over private_key.der.
+          mkdir "$dir/no-stubs"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/pkcs8.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/other.pem"
+          openssl rsa -in "$dir/pkcs8.pem" -traditional -out "$dir/pkcs1.pem"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/pkcs8.pem" -outform DER -out "$dir/pkcs8.der"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/other.pem" -outform DER -out "$dir/other.der"
+          openssl pkey -in "$dir/pkcs8.pem" -pubout -out "$dir/public.pem"
+          openssl req -x509 -key "$dir/pkcs8.pem" -subj /CN=uc -days 1 -out "$dir/cert.pem"
+          openssl ecparam -name prime256v1 -out "$dir/ecparams.pem"
+          cat "$dir/cert.pem" "$dir/pkcs8.pem" > "$dir/cert-pkcs8.pem"
+          cat "$dir/ecparams.pem" "$dir/pkcs1.pem" > "$dir/ecparams-pkcs1.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -aes256 -pass pass:secret -out "$dir/encrypted.pem"
+          b64url_decode() { tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d; }
+          printf 'auth:\n  users:\n    - {email: signed@example.com}\n' > "$dir/users.yaml"
+          while read -r pem der; do
+            rm -f "$dir/key/"*
+            [ "$pem" = - ] || cp "$dir/$pem" "$dir/key/private_key.pem"
+            [ "$der" = - ] || cp "$dir/$der" "$dir/key/private_key.der"
+            run_job "$dir/users.yaml" "$dir/no-stubs"
+            token="$(jq -rs 'map(.auth) | unique | if length == 1 then .[0] else error("tokens differ") end' \
+              "$dir/requests.jsonl" | sed 's/^Bearer //')"
+            printf '%s' "${token%.*}" > "$dir/signed"
+            printf '%s' "${token##*.}" | b64url_decode > "$dir/signature"
+            openssl dgst -sha512 -verify "$dir/public.pem" -signature "$dir/signature" "$dir/signed"
+            cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal"'
+          done <<'CASES'
+          - pkcs8.der
+          - pkcs8.pem
+          - pkcs1.pem
+          pkcs8.pem -
+          pkcs1.pem -
+          pkcs8.pem other.der
+          cert-pkcs8.pem -
+          - cert-pkcs8.pem
+          ecparams-pkcs1.pem -
+          CASES
+          # An invalid or encrypted key fails the job before it calls the server.
+          for bad in invalid encrypted; do
+            rm -f "$dir/key/"*
+            if [ "$bad" = invalid ]; then
+              printf 'not a private key\n' > "$dir/key/private_key.der"
+            else
+              cp "$dir/encrypted.pem" "$dir/key/private_key.pem"
+            fi
+            if output="$(run_job "$dir/users.yaml" "$dir/no-stubs" 2>&1)"; then exit 1; fi
+            grep -qF "Cannot read the private key in" <<<"$output"
+            [ ! -s "$dir/requests.jsonl" ]
           done
 
       - name: Build the server and UI images
@@ -578,6 +663,109 @@ jobs:
           grep -qF 'as_int(integer)' <<<"$output"
           grep -qE '│[0-9]+[[:space:]]+│' <<<"$output"
 
+      - name: Run the root compose.yaml and the upgrade and rollback in docs/docker_compose.md
+        # The named volumes must keep catalogs across a recreate, and the documented backup must restore them.
+        if: matrix.db == 'file'
+        timeout-minutes: 20
+        run: |
+          api=http://localhost:8080/api/2.1/unity-catalog
+          doc_block() {
+            awk -v h="$1" '$0 == h {f = 1; next} f && $0 == "```sh" {p = 1; next} p && $0 == "```" {exit} p' docs/docker_compose.md
+          }
+          wait_for_server() {
+            for _ in $(seq 60); do
+              curl -sf "$api/catalogs" > /dev/null && return
+              sleep 2
+            done
+            return 1
+          }
+          create_catalog() {
+            curl -sf -X POST -H 'Content-Type: application/json' -d "{\"name\": \"$1\"}" "$api/catalogs" > /dev/null
+          }
+          catalog_status() {
+            curl -s -o /dev/null -w '%{http_code}' "$api/catalogs/$1"
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose ps -a || true
+              docker compose cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
+            fi
+            docker compose down --volumes || true
+            rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs db-upgrade-backup
+            git checkout -- etc/conf/server.properties
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          upgrade="$(doc_block '### Upgrading')"
+          rollback="$(doc_block '#### Going back')"
+          grep -qF 'docker compose cp' <<<"$upgrade"
+          grep -qF 'docker compose cp' <<<"$rollback"
+
+          # Files a local server writes under etc/, and secrets configured in etc/conf, must stay out of the image.
+          secret="ci-dummy-secret-$RANDOM$RANDOM"
+          sed -i "s/^s3\.secretKey\.0=\$/s3.secretKey.0=$secret/" etc/conf/server.properties
+          grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
+          mkdir -p etc/logs
+          for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+            echo local > "etc/conf/$generated"
+          done
+          echo configured > etc/conf/private_key.pem
+          echo configured > etc/conf/private_key.der.v2
+          echo local > etc/logs/server.log
+          docker compose build
+          docker run --rm unitycatalog-local sh -ec '
+            [ -z "$(ls -A etc/conf)" ]
+            [ "$(stat -c %a:%u:%g etc/conf)" = 755:100:101 ]
+            [ ! -e etc/logs/server.log ]
+            if grep -rqF "$1" "$HOME"; then exit 1; fi
+          ' sh "$secret"
+          docker compose run --rm --no-deps server grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
+          # The default image copies etc/conf, and only .dockerignore keeps the generated files out of it.
+          docker build -t uc-default-check .
+          docker run --rm uc-default-check sh -ec '
+            for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+              [ ! -e "etc/conf/$generated" ]
+            done
+            [ ! -e etc/logs/server.log ]
+            [ -e etc/conf/private_key.pem ]
+            [ -e etc/conf/private_key.der.v2 ]
+            [ -e etc/conf/server.properties ]
+          '
+          docker rmi uc-default-check
+          rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs
+          git checkout -- etc/conf/server.properties
+
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status unity)" = 200 ]
+          [ "$(docker compose exec -T server stat -c %u:%g etc/db/h2db.mv.db)" = 100:101 ]
+          create_catalog kept
+          docker compose down
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog backed_up
+          # A second run must not mix its backup with the first one.
+          if bash -c "$upgrade"; then exit 1; fi
+          [ "$(catalog_status backed_up)" = 200 ]
+          rm -rf db-upgrade-backup
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog not_backed_up
+
+          bash -c "$rollback"
+          docker compose up -d
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+          [ "$(catalog_status backed_up)" = 200 ]
+          [ "$(catalog_status not_backed_up)" = 404 ]
+          create_catalog after_rollback
+
       - name: Create kind cluster
         uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
         with:
@@ -599,6 +787,8 @@ jobs:
         # The images and MySQL settings of the server tests: SupportedDatabase.java and MySqlDatabases.java.
         run: |
           kubectl create namespace uc
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace uc --timeout=60s
           kubectl create secret generic db-password --namespace uc --from-literal=password=ci-password
           case "$DB" in
             postgresql)
@@ -632,7 +822,7 @@ jobs:
           helm/package-chart.sh 0.0.0-ci "$RUNNER_TEMP"
           # Upgrades rely on unchanged resource names: the PVC and signing key Secret are pre-install
           # hooks, so nothing recreates them under a new name.
-          helm template unitycatalog "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" > "$RUNNER_TEMP/names.yaml"
+          helm template unitycatalog "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --set ui.enabled=true > "$RUNNER_TEMP/names.yaml"
           for name in unitycatalog-server unitycatalog-server-db unitycatalog-server-jwt-key unitycatalog-ui; do
             grep -qE "^  name: \"?$name\"?\$" "$RUNNER_TEMP/names.yaml" || { echo "::error::No resource named $name"; exit 1; }
           done
@@ -651,6 +841,7 @@ jobs:
             --set server.deployment.image.pullPolicy=Never \
             --set server.deployment.obsPort=8090 \
             --set server.deployment.enableReadinessProbe=true \
+            --set ui.enabled=true \
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
           if [ "$DB" = postgresql ]; then
@@ -690,6 +881,8 @@ jobs:
           # PostgreSQL with two replicas, whose init containers both run the schema upgrade. The image is
           # the one the PostgreSQL tests use.
           kubectl create namespace upgrade-pg
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace upgrade-pg --timeout=60s
           kubectl run postgres --namespace upgrade-pg --port 5432 --expose \
             --image postgres@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5 \
             --env POSTGRES_USER=uc --env POSTGRES_PASSWORD=uc --env POSTGRES_DB=ucdb

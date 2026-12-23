@@ -56,7 +56,10 @@ public class UserRepository {
             .externalId(createUser.getExternalId())
             .owner(createUser.getOwner())
             .issuer(createUser.getIssuer())
-            .state(User.StateEnum.ENABLED)
+            .state(
+                Boolean.FALSE.equals(createUser.getActive())
+                    ? User.StateEnum.DISABLED
+                    : User.StateEnum.ENABLED)
             .createdAt(System.currentTimeMillis());
 
     return TransactionManager.executeWithTransaction(
@@ -480,7 +483,7 @@ public class UserRepository {
           "Failed to link user",
           /* readOnly= */ false);
     } catch (RuntimeException e) {
-      // A concurrent call linked this identity to another row (uc_users_link_key).
+      // A concurrent call linked this identity to another row (the unique key on the link columns).
       if (ExceptionUtils.indexOfType(e, ConstraintViolationException.class) < 0) {
         throw e;
       }
