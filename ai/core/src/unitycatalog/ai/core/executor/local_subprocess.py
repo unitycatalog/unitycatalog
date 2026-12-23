@@ -1,3 +1,4 @@
+import array
 import ast
 import datetime
 import decimal
@@ -279,23 +280,53 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     and inserting many distinct keys with one hash takes time that grows with the square of
     their number, outside the execution timeout.
 
-    It follows the unpickler's stack, holding the nesting depth of each value, 0 for a scalar,
-    and the value itself: a scalar or a tuple of them, which it builds the way the load does to
-    hash a dict key, or a `_Container`. A value the load fails to build ends the scan, since the
-    load stops with that error at the same opcode.
+    It follows the unpickler's stack, holding each value: a scalar or a tuple of them, which it
+    builds the way the load does to hash a dict key, or a `_Container`. It keeps the nesting depth
+    only of the values that are lists, tuples, dicts or sets other than the empty tuple, in arrays
+    next to the stack; any other value has depth 0, or 1 for the empty tuple. So for a value or a
+    mark on the stack the scan keeps a pointer, as the load does and as it counts, plus no more
+    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. A value the load
+    fails to build ends the scan, since the load stops with that error at the same opcode.
     """
     max_bytes = memory_limit * MB_CONVERSION
     max_opcodes = max_bytes // _MIN_ITEM_BYTES
     used_bytes = 0
-    stack: list[tuple[int, Any]] = []
-    marks: list[int] = []
+    values: list[Any] = []
+    # The positions in `values` of the values with a depth of their own, in increasing order, and
+    # those depths.
+    nested_at = array.array("q")
+    nested_depths = bytearray()
+    marks = array.array("q")
     # The strings written by the opcodes just before this one, for STACK_GLOBAL.
     strings: list[str] = []
 
+    def push(depth: int, value: Any) -> None:
+        if depth > _MAX_RESULT_DEPTH:
+            raise _ResultLimitError(
+                f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
+            )
+        if depth and not _is_empty_tuple(value):
+            nested_at.append(len(values))
+            nested_depths.append(depth)
+        values.append(value)
+
+    def take(start: int) -> tuple[int, list[Any]]:
+        """Removes the values from position `start` up, and returns their greatest depth and them."""
+        depth = 0
+        while nested_at and nested_at[-1] >= start:
+            nested_at.pop()
+            depth = max(depth, nested_depths.pop())
+        taken = values[start:]
+        del values[start:]
+        if not depth and any(_is_empty_tuple(value) for value in taken):
+            depth = 1
+        return depth, taken
+
     def pop() -> tuple[int, Any]:
-        if len(stack) <= (marks[-1] if marks else 0):
+        if len(values) <= (marks[-1] if marks else 0):
             raise pickle.UnpicklingError("unpickling stack underflow")
-        return stack.pop()
+        depth, [value] = take(len(values) - 1)
+        return depth, value
 
     try:
         for count, (opcode, arg, _) in enumerate(pickletools.genops(pickled_result), 1):
@@ -332,38 +363,37 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                     f"the result uses the {name} opcode, which the runner never writes"
                 )
             before = opcode.stack_before
-            marked: list[int] = []
+            # The values above the topmost mark, and their greatest depth, for an opcode that
+            # takes them.
+            marked_depth, marked_values = 0, []
             if before and before[-1] is pickletools.stackslice:
                 if not marks:
                     raise pickle.UnpicklingError("could not find MARK")
-                mark = marks.pop()
-                marked = stack[mark:]
-                del stack[mark:]
+                marked_depth, marked_values = take(marks.pop())
                 before = before[:-2]
             popped = [pop() for _ in before][::-1]
             if name in _CONTAINER_OPCODES:
-                items = popped + marked
-                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(items)
+                item_values = _item_values(popped, marked_values)
+                max_item_depth = max([marked_depth, *(depth for depth, _ in popped)])
+                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(item_values)
                 if name == "FROZENSET":
                     raise _json_form_error("frozenset", "value")
-                stack.append(
-                    (1 + max((depth for depth, _ in items), default=0), _container(name, items))
-                )
+                push(1 + max_item_depth, _container(name, item_values))
             elif name in _IN_PLACE_OPCODES:
-                items = popped[1:] + marked
-                used_bytes += _MIN_ITEM_BYTES * len(items)
+                item_values = _item_values(popped[1:], marked_values)
+                used_bytes += _MIN_ITEM_BYTES * len(item_values)
                 depth, container = popped[0]
                 if name == "ADDITEMS":
                     raise _json_form_error("set", "value")
                 if name in ("SETITEM", "SETITEMS") and isinstance(container, _Container):
-                    for _, key in items[0::2]:
+                    for key in item_values[0::2]:
                         _count_key(container, key)
-                stack.append(
-                    (max([depth, *(1 + item_depth for item_depth, _ in items)]), container)
-                )
+                if item_values:
+                    depth = max([depth, 1 + marked_depth, *(1 + d for d, _ in popped[1:])])
+                push(depth, container)
             elif name == "EMPTY_TUPLE":
                 # Shared, so it takes no memory, but it is one level of nesting.
-                stack.append((1, ()))
+                push(1, ())
             elif name == "REDUCE":
                 (_, cls), (_, args) = popped
                 if type(args) is not tuple:
@@ -376,20 +406,16 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 except Exception:
                     # The load raises the same error here, before it reads any later opcode.
                     return
-                stack.append((0, value))
+                push(0, value)
             else:
                 for pushed in opcode.stack_after:
                     if pushed is pickletools.markobject:
-                        marks.append(len(stack))
+                        marks.append(len(values))
                     elif name == "STACK_GLOBAL":
-                        stack.append((0, global_class))
+                        push(0, global_class)
                     else:
-                        stack.append((0, _pushed_value(name, arg)))
-            if stack and stack[-1][0] > _MAX_RESULT_DEPTH:
-                raise _ResultLimitError(
-                    f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
-                )
-            if used_bytes + _MIN_ITEM_BYTES * (len(stack) + len(marks)) > max_bytes:
+                        push(0, _pushed_value(name, arg))
+            if used_bytes + _MIN_ITEM_BYTES * (len(values) + len(marks)) > max_bytes:
                 raise _ResultLimitError(
                     "The function's result holds more lists, tuples, dicts and items in them "
                     f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
@@ -416,10 +442,24 @@ def _pushed_value(name: str, arg: Any) -> Any:
     )
 
 
-def _container(name: str, items: list[tuple[int, Any]]) -> Any:
+def _item_values(popped: list[tuple[int, Any]], marked_values: list[Any]) -> list[Any]:
+    """
+    The values an opcode adds to a list, tuple, dict or set. An opcode takes them either above a
+    mark or one by one, so the marked values, which may be many, are not copied again.
+    """
+    if not popped:
+        return marked_values
+    return [value for _, value in popped] + marked_values
+
+
+def _is_empty_tuple(value: Any) -> bool:
+    return type(value) is tuple and not value
+
+
+def _container(name: str, items: list[Any]) -> Any:
     """The value that a container opcode pushes: a tuple of scalars, or a `_Container`."""
     if name.startswith("TUPLE"):
-        values = tuple(value for _, value in items)
+        values = tuple(items)
         if not any(isinstance(value, _Container) for value in values):
             return values
         return _Container("tuple")

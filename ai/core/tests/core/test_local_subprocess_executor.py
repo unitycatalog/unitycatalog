@@ -1,5 +1,6 @@
 import datetime
 import inspect
+import io
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,6 +29,8 @@ from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
     _generate_runner_script,
     _read_result,
+    _ResultLimitError,
+    _scan_result,
     run_in_sandbox_subprocess,
 )
 
@@ -1377,3 +1381,24 @@ def test_result_with_a_few_equal_hash_keys_is_loaded(tmp_path, value):
         pickler.fast = True
         pickler.dump(value)
     assert _read_result(str(result_path), 100) == ({"success": True, "result": value}, None)
+
+
+@pytest.mark.parametrize(
+    "pickled_values",
+    [b"(" + b"N" * 300_000, b"(N" * 300_000],
+    ids=["values after one mark", "a mark before each value"],
+)
+def test_scan_takes_no_more_memory_than_the_limit(pickled_values):
+    # A file of marks and None values only, which the load would hold on its stack, a pointer
+    # each. The scan keeps no more for each of them than the pointer it counts against the limit,
+    # so it stays within the limit plus the spare room that a growing list keeps, as the load's
+    # stack does.
+    pickled_result = io.BytesIO(b"\x80\x05" + pickled_values + b".")
+    tracemalloc.start()
+    try:
+        with pytest.raises(_ResultLimitError):
+            _scan_result(pickled_result, 1)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1.25 * 1024 * 1024
