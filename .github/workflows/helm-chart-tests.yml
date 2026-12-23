@@ -402,6 +402,16 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # With authentication on, servers that share a database refresh the policy; one on the H2 file doesn't.
+          auth=(--set auth.enabled=true --set 'auth.users[0].email=admin@example.com')
+          for db in postgresql mysql; do
+            out="$(helm template uc helm -f "helm/ci/$db-values.yaml" "${auth[@]}")"
+            grep -qxE ' +server\.authorization\.policy-refresh=true' <<<"$out"
+          done
+          out="$(helm template uc helm "${auth[@]}")"
+          ! grep -qF 'policy-refresh' <<<"$out" || exit 1
+          out="$(helm template uc helm -f helm/ci/postgresql-values.yaml)"
+          ! grep -qF 'policy-refresh' <<<"$out" || exit 1
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
