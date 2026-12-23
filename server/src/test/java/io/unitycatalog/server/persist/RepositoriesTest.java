@@ -20,6 +20,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -41,7 +42,6 @@ import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
-import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.Constants;
@@ -321,14 +321,13 @@ class RepositoriesTest {
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
       assertThat(
               stagingTables
-                  .createStagingTable(
-                      staging("fits", "iceberg"), StorageLimits.Extent.ICEBERG_TABLE)
+                  .createStagingTable(staging("fits", "iceberg"), DataSourceFormat.ICEBERG)
                   .getStagingLocation())
           .startsWith(longest + "/tables/");
       assertThatThrownBy(
               () ->
                   stagingTables.createStagingTable(
-                      staging("too_long", "iceberg"), StorageLimits.Extent.ICEBERG_TABLE))
+                      staging("too_long", "iceberg"), DataSourceFormat.ICEBERG))
           .isInstanceOf(BaseException.class)
           .hasMessage(
               "Storage location is too long: the Azure blob names of its Iceberg manifest lists"
@@ -336,7 +335,7 @@ class RepositoriesTest {
       assertThatThrownBy(
               () ->
                   stagingTables.createStagingTable(
-                      staging("fits", "delta"), StorageLimits.Extent.MANAGED_DELTA_TABLE))
+                      staging("fits", "delta"), DataSourceFormat.DELTA))
           .isInstanceOf(BaseException.class)
           .hasMessage(
               "Storage location is too long: the Azure blob names of its temporary Delta"

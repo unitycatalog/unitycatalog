@@ -32,7 +32,6 @@ import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
-import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -132,7 +131,7 @@ class TableRepositoryTest {
             .getStagingTableRepository()
             .createStagingTable(
                 new CreateStagingTable().catalogName("m").schemaName("s").name("t"),
-                StorageLimits.Extent.MANAGED_DELTA_TABLE);
+                DataSourceFormat.DELTA);
     UUID id = UUID.fromString(staging.getId());
     Pair<UUID, UUID> catalogAndSchemaIds =
         Pair.of(UUID.fromString(catalog.getId()), UUID.fromString(schema.getSchemaId()));

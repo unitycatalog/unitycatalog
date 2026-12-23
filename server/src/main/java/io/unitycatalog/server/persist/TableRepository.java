@@ -1227,7 +1227,12 @@ public class TableRepository {
                   repositories
                       .getStagingTableRepository()
                       .commitStagingTable(
-                          session, callerId, storageLocation, schemaId, createTable.getName());
+                          session,
+                          callerId,
+                          storageLocation,
+                          schemaId,
+                          createTable.getName(),
+                          createTable.getDataSourceFormat());
               tableUUID = stagingTableDAO.getId();
             }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {
