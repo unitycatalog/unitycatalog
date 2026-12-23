@@ -282,9 +282,6 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
 
     String sqlView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_char";
     sql("CREATE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
-    assertThat(getServerTable(sqlView).getColumns())
-        .extracting(ColumnInfo::getTypeText)
-        .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
     assertThat(sql("SELECT c, v, tags FROM %s", sqlView))
         .extracting(r -> r.getString(0), r -> r.getString(1), r -> r.getList(2))
         .containsExactly(tuple("hi   ", "world", List.of("ab ")));
@@ -292,9 +289,14 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", sqlView))
         .extracting(r -> r.getString(0))
         .containsExactly("world");
+    assertThat(getServerTable(sqlView).getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
     assertThat(sql("DESCRIBE %s", sqlView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
         .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"), tuple("tags", "array<char(3)>"));
+    assertThat(sql("DESCRIBE TABLE EXTENDED %s AS JSON", sqlView).get(0).getString(0))
+        .contains("{\"name\":\"c\",\"type\":{\"name\":\"string\"");
 
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", sqlView);
     TableInfo altered = getServerTable(sqlView);
@@ -319,6 +321,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("SELECT c, v FROM %s", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
         .containsExactly(tuple("hi", "world"));
+    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", restView)).isEmpty();
     assertThat(sql("DESCRIBE %s", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
         .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"));

@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, Metadata, StructType}
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -475,13 +475,18 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
  */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
 
-  private val stringColumns: Array[Column] =
-    CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema()).fields.map { f =>
-      Column.create(f.name, f.dataType, f.nullable, f.getComment().orNull, f.metadata.json)
-    }
-
   /** The columns as Unity Catalog stores them. */
   def declaredColumns: Array[Column] = super.columns()
 
-  override def columns(): Array[Column] = stringColumns
+  // Not built from `schema()`, which fails if any column has metadata Spark cannot represent.
+  override def columns(): Array[Column] = declaredColumns.map { c =>
+    if (CharVarcharUtils.hasCharVarchar(c.dataType)) {
+      val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
+      val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+        new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
+      Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
+    } else {
+      c
+    }
+  }
 }

@@ -1589,16 +1589,9 @@ public class UCViewProxySuite {
                                 + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
                         .nullable(true)
                         .position(2)));
-    when(mockTablesApi.getTable(
-            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
-        .thenReturn(ucView);
+    stubGetTable("v1", ucView);
 
     View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
-
-    assertThat(loaded.schema().fields()[0].dataType()).isEqualTo(DataType.fromDDL("char(5)"));
-    assertThat(loaded.schema().fields()[1].dataType()).isEqualTo(DataType.fromDDL("varchar(10)"));
-    assertThat(((StructType) loaded.schema().fields()[2].dataType()).fields()[0].dataType())
-        .isEqualTo(DataType.fromDDL("char(3)"));
 
     assertThat(loaded.columns()).hasSize(3);
     assertThat(loaded.columns()[0].dataType()).isEqualTo(DataTypes.StringType);
@@ -1614,9 +1607,15 @@ public class UCViewProxySuite {
     assertThat(loaded.columns()[2].metadataInJSON())
         .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<s:char(3)>\"");
 
-    // Writing the loaded view back stores the declared types, not the strings on `columns()`.
+    assertThat(loaded.schema().fields()[0].dataType()).isEqualTo(DataType.fromDDL("char(5)"));
+    assertThat(loaded.schema().fields()[1].dataType()).isEqualTo(DataType.fromDDL("varchar(10)"));
+    assertThat(((StructType) loaded.schema().fields()[2].dataType()).fields()[0].dataType())
+        .isEqualTo(DataType.fromDDL("char(3)"));
+
+    // Writing the loaded view back sends the declared types, not the strings on `columns()`.
     when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
-    proxyViews.createView(Identifier.of(NAMESPACE, "v1"), loaded);
+    stubGetTable("v2", ucView);
+    proxyViews.createView(Identifier.of(NAMESPACE, "v2"), loaded);
     ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
     verify(mockTablesApi).createTable(captor.capture());
     List<ColumnInfo> written = captor.getValue().getColumns();
@@ -1628,6 +1627,15 @@ public class UCViewProxySuite {
     assertThat(written)
         .extracting(ColumnInfo::getTypeJson)
         .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+
+    // The stored view has an INT column here, so the replace has to send the columns.
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(ucView);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loaded);
+    assertThat(captureUpdate("v1").getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(10)", "struct<s:char(3)>");
 
     // Each type as the only column, so that no other column makes the view need the replacement.
     for (ColumnInfo column :
@@ -1654,6 +1662,25 @@ public class UCViewProxySuite {
           .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"" + type + "\"");
       assertThat(single.schema().fields()[0].dataType()).isEqualTo(declared);
     }
+
+    // Other columns stay as they are, even with metadata that Spark cannot represent.
+    ColumnInfo intColumn =
+        plainViewRow()
+            .getColumns()
+            .get(0)
+            .name("i")
+            .typeJson(
+                "{\"name\":\"i\",\"type\":\"integer\",\"nullable\":true,"
+                    + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
+    stubPlainView().columns(List.of(intColumn, ucView.getColumns().get(0)));
+
+    Column[] mixed = proxyViews.loadView(Identifier.of(NAMESPACE, "v1")).columns();
+
+    assertThat(mixed[0].dataType()).isEqualTo(DataTypes.IntegerType);
+    assertThat(mixed[0].metadataInJSON()).isEqualTo("{\"mixed\":[1,\"a\"]}");
+    assertThat(mixed[1].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(mixed[1].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
