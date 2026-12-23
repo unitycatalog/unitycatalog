@@ -882,6 +882,19 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(replayStaleEtag.getCommits()).hasSize(1);
       assertThat(replayStaleEtag.getMetadata().getProperties()).containsEntry("k", "v");
 
+      // The same resend with an EMPTY etag is malformed, so it is rejected before the replay is
+      // recognized. The accepted request cannot have carried one: no table etag is empty.
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h.withEtag(""),
+                  new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")),
+                  new DeltaSetPropertiesUpdate().updates(Map.of("k", "v"))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "assert-etag requirement requires etag.");
+      assertThat(deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name()))
+          .isEqualTo(replayStaleEtag);
+
       // A genuine NEW commit (v2) with the STALE etag is NOT a replay, so assert-etag is enforced
       // and the stale etag correctly fails -- optimistic concurrency still protects real writes.
       TestUtils.assertDeltaApiException(
