@@ -597,6 +597,36 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
+  public void catalogNameIsEncodedInThePrefixAndCredentialsEndpoint() {
+    // Unencoded, a catalog named "a%41" would be reached as "aA", and "#" or "?" would end the
+    // path.
+    assertThat(service.config(Optional.of("a%41#?")).overrides())
+        .containsEntry("prefix", "catalogs/a%2541%23%3F");
+
+    UUID principalId = UUID.randomUUID();
+    UUID tableId = UUID.randomUUID();
+    when(userRepository.findPrincipalId()).thenReturn(principalId);
+    when(authorizer.authorize(principalId, SecurableType.TABLE, tableId, Privileges.OWNER))
+        .thenReturn(true);
+    when(tableRepository.getIcebergTableState("a%41#?", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                tableId,
+                DataSourceFormat.ICEBERG,
+                "s3://bucket/table/metadata.json",
+                "s3://bucket/table"));
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenReturn(Map.of());
+
+    service.loadCredentials("a%41#?", "ns", "tbl");
+
+    verify(tableConfigService)
+        .getTableConfig(
+            NormalizedURL.from("s3://bucket/table"),
+            READ_WRITE,
+            "v1/catalogs/a%2541%23%3F/namespaces/ns/tables/tbl/credentials");
+  }
+
+  @Test
   public void loadCredentialsFallsBackToReadOnlyWithoutWriteAccess() {
     UUID principalId = UUID.randomUUID();
     UUID tableId = UUID.randomUUID();
