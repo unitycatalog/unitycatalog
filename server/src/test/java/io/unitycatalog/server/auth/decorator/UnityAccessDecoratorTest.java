@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -34,12 +36,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class UnityAccessDecoratorTest {
   private DefaultEventLoop eventLoop;
+  private UnityAccessDecorator decorator;
 
   static class Routes {
     @AuthorizeExpression("true")
@@ -49,6 +53,26 @@ class UnityAccessDecoratorTest {
     /** Authorizes on a body field, so authorization is deferred to the gate converter. */
     @AuthorizeExpression("true")
     public void create(@AuthorizeKey(key = "name") Map<String, String> body) {}
+
+    @AuthorizeExpression("#name == 'allowed'")
+    public void update(
+        @AuthorizeKey(key = "name", extractor = NameExtractor.class) Map<String, String> body) {}
+  }
+
+  public static class NameExtractor implements AuthorizeValueExtractor {
+    @Override
+    public Object extract(Object body) {
+      return ((Map<?, ?>) body).get("name");
+    }
+  }
+
+  @BeforeEach
+  void setUp() {
+    eventLoop = new DefaultEventLoop();
+    Repositories repositories = mock();
+    when(repositories.getKeyMapper()).thenReturn(mock());
+    when(repositories.getUserRepository()).thenReturn(mock());
+    decorator = new UnityAccessDecorator(mock(), repositories, mock());
   }
 
   @AfterEach
@@ -58,10 +82,37 @@ class UnityAccessDecoratorTest {
     }
   }
 
+  @Test
+  void reusesTheExtractorButAuthorizesEachBody() throws Exception {
+    Method update = Routes.class.getMethod("update", Map.class);
+    try (var extractors =
+        mockConstruction(NameExtractor.class, withSettings().defaultAnswer(CALLS_REAL_METHODS))) {
+      HttpResponse response = serve(update, authorizeBody("allowed"));
+      assertThat(response.aggregate(eventLoop).get(10, TimeUnit.SECONDS).status())
+          .isEqualTo(HttpStatus.OK);
+      assertThatThrownBy(() -> serve(update, authorizeBody("denied")))
+          .isInstanceOf(BaseException.class)
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED);
+      assertThat(extractors.constructed()).hasSize(1);
+    }
+
+    // A different method on the same service has its own expression.
+    HttpResponse created = serve(authorizeBody("denied"));
+    assertThat(created.aggregate(eventLoop).get(10, TimeUnit.SECONDS).status())
+        .isEqualTo(HttpStatus.OK);
+  }
+
+  private static HttpService authorizeBody(String name) {
+    return (ctx, req) -> {
+      ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
+          .authorize(Map.of("name", name), new ObjectMapper());
+      return HttpResponse.of(HttpStatus.OK);
+    };
+  }
+
   @ParameterizedTest(name = "authorized={0}")
   @ValueSource(booleans = {true, false})
   void checksSuccessfulResponse(boolean authorized) throws Exception {
-    eventLoop = new DefaultEventLoop();
     ResponseHeaders headers = ResponseHeaders.of(HttpStatus.OK, "x-check", "kept");
     HttpResponseWriter writer = HttpResponse.streaming();
     writer.write(headers);
@@ -96,7 +147,6 @@ class UnityAccessDecoratorTest {
 
   @Test
   void deniesSuccessfulResponseWhenFilterIsSkipped() throws Exception {
-    eventLoop = new DefaultEventLoop();
     HttpResponseWriter writer = HttpResponse.streaming();
     writer.write(ResponseHeaders.of(HttpStatus.OK));
     writer.write(HttpData.ofUtf8("payload"));
@@ -133,10 +183,6 @@ class UnityAccessDecoratorTest {
     AnnotatedService route = mock(AnnotatedService.class, CALLS_REAL_METHODS);
     doReturn(method).when(route).method();
     doReturn(Routes.class).when(route).serviceClass();
-    Repositories repositories = mock();
-    when(repositories.getKeyMapper()).thenReturn(mock());
-    when(repositories.getUserRepository()).thenReturn(mock());
-    UnityAccessDecorator decorator = new UnityAccessDecorator(mock(), repositories, mock());
     ServiceRequestContext ctx =
         ServiceRequestContext.builder(HttpRequest.of(HttpMethod.POST, "/"))
             .service(route)
