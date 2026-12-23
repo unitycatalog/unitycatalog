@@ -820,7 +820,51 @@ server:
 
   # -- (string) Log level for the server
   # @default -- info
+  # @raw
+  #
+  # Not used with `log4j2ConfigOverride`.
+  #
   logLevel: info
+
+  # -- (string) Server Log4j 2 configuration override
+  # @default -- not set
+  # @raw
+  #
+  # Replaces the whole `server.log4j2.properties`, for example to log JSON:
+  #
+  # ```yaml
+  # log4j2ConfigOverride: |
+  #   appender.console.type=Console
+  #   appender.console.name=Console
+  #   appender.console.layout.type=JsonLayout
+  #   appender.console.layout.properties=true
+  #   appender.console.layout.compact=true
+  #   appender.console.layout.eventEol=true
+  #   rootLogger.level=info
+  #   rootLogger.appenderRef.console.ref=Console
+  # ```
+  #
+  # The chart copies it as it is, so Log4j lookups such as `${hostName}` work. Set it from a values
+  # file or with `--set-file`, because `--set-string` splits on unescaped commas. To see the chart's
+  # default, run without the values that set the override:
+  #
+  # ```bash
+  # helm template uc oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z \
+  #   --show-only templates/server/configmap.yaml
+  # ```
+  #
+  # In a repository checkout, the chart path `helm` works in place of the `oci://` reference.
+  #
+  # With `server.audit.sink=io.unitycatalog.server.audit.FileAuditSink`, the server does not start
+  # unless the override has the `audit` logger with `additivity=false`, a level that enables `info`,
+  # and an appender that sets `ignoreExceptions=false`: copy the `auditFile` appender and the
+  # `audit` logger from the default.
+  #
+  # The request lines (logger `io.unitycatalog.server.request`) follow the override's root level.
+  # To change only them, set `logger.request.name=io.unitycatalog.server.request` and
+  # `logger.request.level=warn` (`off` turns them off).
+  #
+  log4j2ConfigOverride:
 
 ui:
   # -- (bool) Enable the UI

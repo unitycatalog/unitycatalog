@@ -402,6 +402,23 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # log4j2ConfigOverride replaces the whole Log4j 2 file, and a change to it restarts the server.
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml \
+            --set-string 'server.log4j2ConfigOverride=rootLogger.level=warn')"
+          log4j2="$(sed -n '/server.log4j2.properties.template/,/^  [a-z]/p' <<<"$out")"
+          grep -qE '^    rootLogger\.level=warn$' <<<"$log4j2"
+          ! grep -qE 'appender\.|rootLogger\.level=info' <<<"$log4j2" || exit 1
+          log4j2_sum() {
+            helm template uc helm --show-only templates/server/deployment.yaml "$@" | grep 'checksum/log4j2Config'
+          }
+          a="$(log4j2_sum --set-string 'server.log4j2ConfigOverride=rootLogger.level=warn')"
+          b="$(log4j2_sum --set-string 'server.log4j2ConfigOverride=rootLogger.level=error')"
+          [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]
+          # Without it, server.logLevel sets the root level and the audit appender stays.
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml --set server.logLevel=debug)"
+          log4j2="$(sed -n '/server.log4j2.properties.template/,/^  [a-z]/p' <<<"$out")"
+          grep -qE '^    rootLogger\.level=debug$' <<<"$log4j2"
+          grep -qE '^    appender\.auditFile\.type=RollingFile$' <<<"$log4j2"
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
