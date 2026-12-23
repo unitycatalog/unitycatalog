@@ -12,15 +12,18 @@ import static io.unitycatalog.server.persist.model.Privileges.USE_CATALOG;
 import static io.unitycatalog.server.persist.model.Privileges.USE_SCHEMA;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.TableHierarchy;
@@ -41,6 +44,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -49,6 +55,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.stubbing.Answer;
 import org.springframework.expression.spel.SpelEvaluationException;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
 
 class UnityAccessEvaluatorTest {
 
@@ -85,6 +92,61 @@ class UnityAccessEvaluatorTest {
     verify(authorizer).authorizeAny(principal, type, resource, Privileges.OWNER, Privileges.SELECT);
     verify(authorizer)
         .authorizeAll(principal, type, resource, Privileges.SELECT, Privileges.MODIFY);
+  }
+
+  @Test
+  void reusesTheParsedExpressionButChecksEachGrant() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock();
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    var resources = Map.of(TABLE, table);
+    String expression = "#authorize(#principal, #table, SELECT)";
+    when(authorizer.authorize(principal, TABLE, table, SELECT)).thenReturn(true, false);
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(), "catalog", UUID.randomUUID(), "schema", table, "table");
+    when(authorizer.authorizeResolvedTable(principal, TABLE, table, hierarchy, false, SELECT))
+        .thenReturn(Optional.of(true));
+
+    try (var parsers =
+        mockConstruction(
+            SpelExpressionParser.class,
+            withSettings().defaultAnswer(delegatesTo(new SpelExpressionParser())))) {
+      UnityAccessEvaluator evaluator = new UnityAccessEvaluator(authorizer, true);
+      assertThat(evaluator.evaluate(principal, expression, resources, Map.of())).isTrue();
+      assertThat(evaluator.evaluate(principal, expression, resources, Map.of())).isFalse();
+      assertThat(evaluator.evaluateTable(principal, expression, resources, Map.of(), hierarchy))
+          .isTrue();
+      assertThat(parsers.constructed()).hasSize(1);
+      verify(parsers.constructed().get(0)).parseExpression(expression);
+    }
+  }
+
+  @Test
+  void concurrentEvaluationsKeepPrincipalsSeparate() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock();
+    UUID allowed = UUID.randomUUID();
+    UUID denied = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    var resources = Map.of(TABLE, table);
+    String expression = "#authorize(#principal, #table, SELECT)";
+    CyclicBarrier checks = new CyclicBarrier(2);
+    when(authorizer.authorize(any(), eq(TABLE), eq(table), eq(SELECT)))
+        .thenAnswer(
+            call -> {
+              checks.await(10, TimeUnit.SECONDS);
+              return allowed.equals(call.getArgument(0));
+            });
+    UnityAccessEvaluator evaluator = new UnityAccessEvaluator(authorizer, true);
+    var pool = Executors.newFixedThreadPool(2);
+    try {
+      var first = pool.submit(() -> evaluator.evaluate(allowed, expression, resources, Map.of()));
+      var second = pool.submit(() -> evaluator.evaluate(denied, expression, resources, Map.of()));
+      assertThat(first.get(15, TimeUnit.SECONDS)).isTrue();
+      assertThat(second.get(15, TimeUnit.SECONDS)).isFalse();
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test

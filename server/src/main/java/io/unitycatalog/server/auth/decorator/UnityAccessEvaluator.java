@@ -1,5 +1,7 @@
 package io.unitycatalog.server.auth.decorator;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
@@ -16,9 +18,9 @@ import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.expression.Expression;
-import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.spel.SpelEvaluationException;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.expression.spel.support.ReflectivePropertyAccessor;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
 
 /**
@@ -45,7 +47,13 @@ public class UnityAccessEvaluator {
 
   private final UnityCatalogAuthorizer authorizer;
   private final boolean strictPrivilegeChecks;
-  private final ExpressionParser parser;
+  // Share parsed rules and reflection metadata. Each batch binds its own authorization functions.
+  private final LoadingCache<String, Expression> expressions =
+      Caffeine.newBuilder()
+          .maximumSize(1_000)
+          .executor(Runnable::run)
+          .build(new SpelExpressionParser()::parseExpression);
+  private final ReflectivePropertyAccessor propertyAccessor = new ReflectivePropertyAccessor();
   private final MethodHandle authorizeHandle;
   private final MethodHandle authorizeAnyHandle;
   private final MethodHandle authorizeAllHandle;
@@ -54,7 +62,6 @@ public class UnityAccessEvaluator {
       throws NoSuchMethodException, IllegalAccessException {
     this.authorizer = authorizer;
     this.strictPrivilegeChecks = strictPrivilegeChecks;
-    this.parser = new SpelExpressionParser();
 
     // Unbound; each Batch binds them to itself so the expression's checks go through its cache.
     MethodHandles.Lookup lookup = MethodHandles.lookup();
@@ -122,11 +129,7 @@ public class UnityAccessEvaluator {
       Map<String, Object> nonResourceValues,
       long operationStartNanos) {
     return new Batch(
-        principal,
-        parser.parseExpression(expression),
-        nonResourceValues,
-        operationStartNanos,
-        null);
+        principal, expressions.get(expression), nonResourceValues, operationStartNanos, null);
   }
 
   /** Evaluates one expression using the same canonical resource metadata as the table lookup. */
@@ -137,11 +140,7 @@ public class UnityAccessEvaluator {
       Map<String, Object> nonResourceValues,
       TableHierarchy table) {
     return new Batch(
-            principal,
-            parser.parseExpression(expression),
-            nonResourceValues,
-            System.nanoTime(),
-            table)
+            principal, expressions.get(expression), nonResourceValues, System.nanoTime(), table)
         .evaluate(resourceIds);
   }
 
@@ -221,6 +220,7 @@ public class UnityAccessEvaluator {
 
     private StandardEvaluationContext newContext(Map<SecurableType, UUID> resourceIds) {
       StandardEvaluationContext context = new StandardEvaluationContext(Privileges.class);
+      context.setPropertyAccessors(List.of(propertyAccessor));
 
       context.registerFunction("authorize", boundAuthorize);
       context.registerFunction("authorizeAny", boundAuthorizeAny);
