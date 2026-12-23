@@ -61,7 +61,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Metadata-only table listing for `SHOW TABLES`.
+   * Metadata-only table summaries, without view-like rows.
    *
    * The default `TableCatalog.listTableSummaries` calls `loadTable` on every table just to read its
    * type, and `UCProxy.loadTable` -> `loadV1Table` unconditionally vends storage credentials -- so
@@ -70,9 +70,10 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    *
    * Override it to build each `TableSummary` straight from the single `listTables` RPC row (the
    * same rows `listTables` already reads for filtering), using the row's `getTableType()` and no
-   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here (they are
-   * contributed by `listViews`), exactly mirroring `UCProxy.listTables`. Loading such a table for a
-   * real read (e.g. `SELECT`) still correctly fails, since that genuinely needs credentials.
+   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here
+   * (`listViews` and `listRelationSummaries` return them), exactly mirroring `UCProxy.listTables`.
+   * Loading such a table for a real read (e.g. `SELECT`) still correctly fails, since that
+   * genuinely needs credentials.
    */
   override def listTableSummaries(namespace: Array[String]): Array[TableSummary] = {
     UCSingleCatalog.checkSingleLevelNamespace(namespace)
@@ -84,7 +85,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 
   /**
    * Tables, then views, for `SHOW TABLES`. Same result as Spark's default, which calls
-   * [[listTableSummaries]] and [[listViews]] and so would list the whole schema twice.
+   * [[listTableSummaries]] and [[listViews]] and so would list the whole schema twice. Built only
+   * from the `listTables` rows, so it never loads a table or vends credentials. Every view-like row
+   * is a `VIEW_TABLE_TYPE`.
    */
   override def listRelationSummaries(namespace: Array[String]): Array[TableSummary] = {
     UCSingleCatalog.checkSingleLevelNamespace(namespace)

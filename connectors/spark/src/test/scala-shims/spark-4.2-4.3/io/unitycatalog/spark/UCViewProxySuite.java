@@ -1279,7 +1279,7 @@ public class UCViewProxySuite {
   }
 
   @Test
-  public void testListRelationSummariesUnionsTablesAndViewsMetadataOnly() throws Exception {
+  public void testListRelationSummariesListsTablesThenViewsInOnePass() throws Exception {
     // Full SHOW TABLES path: tables and views come from one pass over the list RPC's pages, with no
     // getTable/loadTable.
     when(mockTablesApi.listTables(
@@ -1298,7 +1298,9 @@ public class UCViewProxySuite {
                 .tables(
                     List.of(
                         new TableInfo().name("external1").tableType(TableType.EXTERNAL),
-                        new TableInfo().name("v2").tableType(TableType.VIEW)))
+                        new TableInfo().name("v2").tableType(TableType.VIEW),
+                        new TableInfo().name("mat3").tableType(TableType.MATERIALIZED_VIEW),
+                        new TableInfo().name("st1").tableType(TableType.STREAMING_TABLE)))
                 .nextPageToken(null));
     UCSingleCatalog catalog = new UCSingleCatalog();
     setCatalogField(catalog, "ucProxy", proxyRelations);
@@ -1314,13 +1316,17 @@ public class UCViewProxySuite {
           .containsExactly(
               Identifier.of(NAMESPACE, "managed1"),
               Identifier.of(NAMESPACE, "external1"),
+              Identifier.of(NAMESPACE, "st1"),
               Identifier.of(NAMESPACE, "mv1"),
-              Identifier.of(NAMESPACE, "v2"));
+              Identifier.of(NAMESPACE, "v2"),
+              Identifier.of(NAMESPACE, "mat3"));
       assertThat(result)
           .extracting(TableSummary::tableType)
           .containsExactly(
               TableSummary.MANAGED_TABLE_TYPE,
               TableSummary.EXTERNAL_TABLE_TYPE,
+              TableSummary.MANAGED_TABLE_TYPE,
+              TableSummary.VIEW_TABLE_TYPE,
               TableSummary.VIEW_TABLE_TYPE,
               TableSummary.VIEW_TABLE_TYPE);
       verify(mockTablesApi)
