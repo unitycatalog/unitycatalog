@@ -356,6 +356,22 @@ export function assertNever(value: never): never {
 }
 
 /**
+ * Converts a path like `/tables/{full_name}` into its actual value. Each value
+ * is encoded as one path segment, since a name can contain `#`, `?` or `%`. A
+ * replacement callback keeps `String.replace` from reading `$` in a value as a
+ * pattern such as `$$` or `$&`.
+ */
+export function fillPathParams(path: string, params: object = {}): string {
+  return Object.entries(params).reduce(
+    (acc, [key, value]) =>
+      acc.replace(new RegExp(`\\{${key}\\}`), () =>
+        encodeURIComponent(String(value)),
+      ),
+    path,
+  );
+}
+
+/**
  * Configures the API `client` using the specified `request` context.
  */
 export function route<
@@ -374,13 +390,8 @@ export function route<
   }): response is ErrorResponseBody<Api, Path, Method, ErrorCode, MediaType> =>
     false,
 }: RouteArgs<Api, Path, Method, ErrorCode>) {
-  // Converts a path like {key} into its actual value.
   const path = () =>
-    Object.entries(request.params?.paths ?? {}).reduce(
-      (acc, [key, value]) =>
-        acc.replace(new RegExp(`\\{${key}\\}`), String(value)),
-      request.path as string,
-    );
+    fillPathParams(request.path as string, request.params?.paths);
 
   // Conducts the actual API call.
   const call = async (): Promise<

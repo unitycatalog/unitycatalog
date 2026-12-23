@@ -14,6 +14,7 @@ import SchemaActionsDropdown from '../components/schemas/SchemaActionDropdown';
 import { EditSchemaDescriptionModal } from '../components/modals/EditSchemaDescriptionModal';
 import { useNotification } from '../utils/NotificationContext';
 import ModelsList from '../components/models/ModelsList';
+import { routePath } from '../utils/routes';
 
 export enum SchemaTabs {
   Tables = 'Tables',
@@ -71,7 +72,7 @@ export default function SchemaDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           { title: schema, key: '_schema' },

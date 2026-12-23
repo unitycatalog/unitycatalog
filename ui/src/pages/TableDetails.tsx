@@ -7,6 +7,7 @@ import ColumnsList from '../components/tables/ColumnsList';
 import TableSidebar from '../components/tables/TablesSidebar';
 import { TableOutlined } from '@ant-design/icons';
 import TableActionsDropdown from '../components/tables/TableActionsDropdown';
+import { routePath } from '../utils/routes';
 
 export default function TableDetails() {
   const { catalog, schema, table } = useParams();
@@ -38,11 +39,11 @@ export default function TableDetails() {
       breadcrumbs={[
         { title: <Link to="/">Catalogs</Link>, key: '_home' },
         {
-          title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+          title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
           key: '_catalog',
         },
         {
-          title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+          title: <Link to={routePath('/data', catalog, schema)}>{schema}</Link>,
           key: '_schema',
         },
         { title: table, key: '_table' },

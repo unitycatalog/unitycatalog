@@ -10,6 +10,7 @@ import { formatTimestamp } from '../utils/formatTimestamp';
 import VersionActionsDropdown from '../components/models/VersionActionsDropdown';
 import { useNotification } from '../utils/NotificationContext';
 import { EditVersionDescriptionModal } from '../components/modals/EditVersionDescriptionModal';
+import { routePath } from '../utils/routes';
 
 interface DataType {
   versionKey: string;
@@ -92,16 +93,20 @@ export default function ModelVersionDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           {
-            title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+            title: (
+              <Link to={routePath('/data', catalog, schema)}>{schema}</Link>
+            ),
             key: '_schema',
           },
           {
             title: (
-              <Link to={`/models/${catalog}/${schema}/${model}`}>{model}</Link>
+              <Link to={routePath('/models', catalog, schema, model)}>
+                {model}
+              </Link>
             ),
             key: '_model',
           },

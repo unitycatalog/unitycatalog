@@ -7,6 +7,7 @@ import {
   useCreateSchema,
 } from '../../hooks/schemas';
 import { useNotification } from '../../utils/NotificationContext';
+import { routePath } from '../../utils/routes';
 
 interface CreateSchemaModalProps {
   open: boolean;
@@ -50,7 +51,7 @@ export default function CreateSchemaModal({
               setNotification(error.message, 'error');
             },
             onSuccess: (schema) => {
-              navigate(`/data/${schema.catalog_name}/${schema.name}`);
+              navigate(routePath('/data', schema.catalog_name, schema.name));
             },
           });
         }}
