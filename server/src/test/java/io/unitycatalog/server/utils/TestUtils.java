@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Counter;
@@ -19,6 +21,7 @@ import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.observability.UcMetric;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -36,6 +39,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -118,6 +122,38 @@ public class TestUtils {
   public static final Map<String, String> NEW_PROPERTIES =
       new HashMap<>(Map.of("prop2", "value22", "prop3", "value33"));
   public static final String COMMON_ENTITY_NAME = "zz_uc_common_entity_name";
+
+  /**
+   * A JSON object of properties no securable can store, and the start of the message rejecting it.
+   */
+  public record UnstorableProperties(String json, String message) {
+    /** The properties as a mutable map, keeping a null value. */
+    public Map<String, String> properties() {
+      try {
+        return new ObjectMapper()
+            .readValue(json, new TypeReference<LinkedHashMap<String, String>>() {});
+      } catch (JsonProcessingException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+  }
+
+  /** Properties that no catalog, schema or table can store. */
+  public static final List<UnstorableProperties> UNSTORABLE_PROPERTIES =
+      List.of(
+          new UnstorableProperties(
+              "{\"" + "k".repeat(256) + "\":\"v\"}",
+              "Property keys cannot be longer than 255 characters"),
+          // H2 stores 255 UTF-16 code units, which 128 emoji exceed.
+          new UnstorableProperties(
+              "{\"" + "😀".repeat(128) + "\":\"v\"}",
+              "Property keys cannot be longer than 255 characters"),
+          new UnstorableProperties("{\"k\":null}", "Property 'k' has no value"),
+          new UnstorableProperties(
+              "{\"k\":\"a\\u0000b\"}", "Property keys and values cannot contain the NUL character"),
+          new UnstorableProperties(
+              "{\"a\\u0000b\":\"v\"}",
+              "Property keys and values cannot contain the NUL character"));
 
   /** A UTC {@link Clock} whose current instant comes from {@code now}, e.g. a manual test clock. */
   public static Clock clockOf(Supplier<Instant> now) {

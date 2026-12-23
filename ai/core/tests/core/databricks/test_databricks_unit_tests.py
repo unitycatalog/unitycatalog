@@ -21,6 +21,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
+from pyspark.sql import Row
 
 from unitycatalog.ai.core.databricks import (
     DatabricksFunctionClient,
@@ -1356,6 +1357,96 @@ def test_execute_function_with_serverless_sends_exact_decimal(
     assert "E" not in sent.upper()
 
 
+class VariantVal:
+    """Stands in for pyspark's VariantVal, which pyspark versions before 4.0 don't have."""
+
+    def toJson(self):
+        return '{"a":[1.10]}'
+
+
+class UnknownValue:
+    """Stands in for a result value of a type that has no JSON form, such as a newer pyspark's."""
+
+    def __str__(self):
+        return "unknown"
+
+
+@pytest.mark.parametrize(
+    ("spark_value", "expected"),
+    [
+        ("Ann", "Ann"),
+        ("", ""),
+        (None, None),
+        (42, "42"),
+        (1.5, "1.5"),
+        (True, "true"),
+        (Row(name="Ann", age=3), '{"name": "Ann", "age": 3}'),
+        ([Row(a=1, b=None)], '[{"a": 1, "b": null}]'),
+        ({"k": Row(a=[1, 2])}, '{"k": {"a": [1, 2]}}'),
+        ({Row(a=1): "v"}, '{"{\\"a\\": 1}": "v"}'),
+        (bytearray(b"\xff\x00"), "/wA="),
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (datetime.datetime(2024, 1, 2, 3, 4, 5), "2024-01-02T03:04:05"),
+        (Decimal("1.50"), "1.50"),
+        (datetime.timedelta(days=1, seconds=5), "INTERVAL '1 0:0:5.000000' DAY TO SECOND"),
+        (VariantVal(), '{"a":[1.10]}'),
+        ([VariantVal()], '[{"a":[1.10]}]'),
+        (Row(v=VariantVal()), '{"v": {"a":[1.10]}}'),
+        ({"k": VariantVal()}, '{"k": {"a":[1.10]}}'),
+        (Row(d=datetime.date(2024, 1, 2)), '{"d": "2024-01-02"}'),
+        ([float("nan"), float("inf"), float("-inf")], '["NaN", "Infinity", "-Infinity"]'),
+        (Row(x=float("nan")), '{"x": "NaN"}'),
+        ({1.5: float("inf")}, '{"1.5": "Infinity"}'),
+        (float("nan"), "NaN"),
+        (datetime.time(3, 4, 5), "03:04:05"),
+        (UnknownValue(), "unknown"),
+        ([datetime.time(3, 4, 5)], '["03:04:05"]'),
+        (Row(u=UnknownValue()), '{"u": "unknown"}'),
+        ({datetime.time(3, 4, 5): UnknownValue()}, '{"03:04:05": "unknown"}'),
+    ],
+)
+def test_execute_function_with_serverless_returns_json_text(
+    mock_workspace_client, mock_spark_session, spark_value, expected
+):
+    mock_spark_session.sql.return_value.collect.return_value = [[spark_value]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params({"x": ("string", "string")})
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": "a"})
+
+    assert (result.format, result.value, result.error) == ("SCALAR", expected, None)
+
+
+@pytest.mark.parametrize(
+    "spark_value",
+    [
+        Row("x", "x")(1, 0),
+        [Row("x", "x")(1, 0)],
+        {"k": Row("x", "x")(1, 0)},
+        {Row("x", "x")(1, 0): "a", Row("x", "x")(2, 0): "b"},
+    ],
+)
+def test_execute_function_with_serverless_rejects_duplicate_struct_field_names(
+    mock_workspace_client, mock_spark_session, spark_value
+):
+    mock_spark_session.sql.return_value.collect.return_value = [[spark_value]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params({"x": ("string", "string")})
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": "a"})
+
+    assert result.value is None
+    assert "STRUCT result has duplicate field names: ['x', 'x']" in result.error
+
+
 @pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
 def test_execute_function_with_local_uses_exact_decimal_default(type_text, value):
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
@@ -1388,19 +1479,22 @@ def test_execute_function_with_local_returns_decimal_default(routine_definition,
 @pytest.mark.parametrize(
     "returned",
     [
+        {"__unitycatalog_decimal__": "1.5"},
         {"__unitycatalog_decimal__": "abc"},
         {"__unitycatalog_decimal__": None},
         {"__unitycatalog_decimal__": 1},
         {"__unitycatalog_decimal__": "1", "other": 2},
     ],
 )
-def test_execute_function_with_local_returns_undecodable_decimal_marker_unchanged(returned):
+def test_execute_function_with_local_returns_dict_shaped_like_a_decimal_marker_unchanged(returned):
     function_info = decimal_function_info("decimal(38,2)", default="1")
     function_info.routine_definition = f"return {returned!r}"
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
     client.get_function = MagicMock(return_value=function_info)
 
-    # Without the InvalidOperation trap, Decimal() returns NaN for text it cannot parse.
+    # The result is pickled, so a dict that looks like the JSON Decimal encoding that the runner
+    # used before stays a dict, whether or not its text is a number. Under ExtendedContext, a
+    # decoder without the InvalidOperation trap would have turned "abc" into NaN.
     with localcontext(ExtendedContext):
         result = client.execute_function("catalog.schema.test", {})
 
@@ -2672,6 +2766,123 @@ def test_local_execution_returns_result_of_function_that_prints():
     result = client._execute_uc_functions_with_local(info, {"a": 1, "b": 2})
 
     assert (result.value, result.error) == (3, None)
+
+
+@pytest.mark.parametrize(
+    ("data_type", "type_text", "routine_definition", "expected"),
+    [
+        (
+            ColumnTypeName.DATE,
+            "date",
+            "import datetime\nreturn datetime.date(2024, 1, 15)",
+            datetime.date(2024, 1, 15),
+        ),
+        (
+            ColumnTypeName.TIMESTAMP,
+            "timestamp",
+            "import datetime\nreturn datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc)",
+            datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc),
+        ),
+        (
+            ColumnTypeName.TIMESTAMP_NTZ,
+            "timestamp_ntz",
+            "import datetime\nreturn datetime.datetime(2024, 1, 15, 8, 30)",
+            datetime.datetime(2024, 1, 15, 8, 30),
+        ),
+        (
+            ColumnTypeName.DECIMAL,
+            "decimal(38,18)",
+            "from decimal import Decimal\nreturn Decimal('12345678901234567890.123456789012345678')",
+            Decimal("12345678901234567890.123456789012345678"),
+        ),
+        (ColumnTypeName.BINARY, "binary", "return b'\\x00\\xff'", b"\x00\xff"),
+        (
+            ColumnTypeName.INTERVAL,
+            "interval day to second",
+            "import datetime\nreturn datetime.timedelta(days=1, seconds=5)",
+            datetime.timedelta(days=1, seconds=5),
+        ),
+        (
+            ColumnTypeName.ARRAY,
+            "array<date>",
+            "import datetime\nreturn [datetime.date(2024, 1, 15)]",
+            [datetime.date(2024, 1, 15)],
+        ),
+        (
+            ColumnTypeName.MAP,
+            "map<string,decimal(10,2)>",
+            "from decimal import Decimal\nreturn {'a': Decimal('1.50')}",
+            {"a": Decimal("1.50")},
+        ),
+        (ColumnTypeName.MAP, "map<int,string>", "return {1: 'a'}", {1: "a"}),
+    ],
+)
+def test_local_execution_returns_typed_result(data_type, type_text, routine_definition, expected):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="fn",
+        full_name="catalog.schema.fn",
+        data_type=data_type,
+        full_data_type=type_text,
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition=routine_definition,
+        input_params=FunctionParameterInfos(parameters=[]),
+    )
+
+    result = client._execute_uc_functions_with_local(info, {})
+
+    assert (repr(result.value), result.error) == (repr(expected), None)
+
+
+def _local_execution_result(routine_definition: str):
+    function_info = decimal_function_info("decimal(38,2)", default="1")
+    function_info.routine_definition = routine_definition
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=function_info)
+    return client.execute_function("catalog.schema.test", {})
+
+
+@pytest.mark.parametrize(
+    ("routine_definition", "expected_value"),
+    [
+        ("import datetime\nreturn datetime.date(2024, 1, 15)", "2024-01-15"),
+        ("return {1: b'\\x00\\xff', None: True}", {"1": "AP8=", "null": True}),
+        ("from decimal import Decimal\nreturn (Decimal('1.50'), [1.5])", ["1.50", [1.5]]),
+        (
+            "import datetime\nreturn {datetime.date(2024, 1, 15): datetime.timedelta(seconds=5)}",
+            {"2024-01-15": "INTERVAL '0 0:0:5.000000' DAY TO SECOND"},
+        ),
+    ],
+)
+def test_local_execution_result_converts_to_json(routine_definition, expected_value):
+    result = _local_execution_result(routine_definition)
+
+    assert result.error is None
+    assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected_value}
+
+
+@pytest.mark.parametrize(
+    "routine_definition",
+    [
+        "return {1}",
+        "return [frozenset({1})]",
+        "import datetime\nreturn datetime.time(8, 30)",
+        "import datetime\nreturn datetime.timezone.utc",
+        "import datetime\nreturn datetime.date",
+        "return {(1, 2): 'a'}",
+        "return {1: 'a', '1': 'b'}",
+    ],
+)
+def test_local_execution_result_without_json_form_is_an_error_that_to_json_sends(
+    routine_definition,
+):
+    result = _local_execution_result(routine_definition)
+
+    assert result.value is None
+    assert result.error.startswith("The function's result can't be sent as JSON: ")
+    assert json.loads(result.to_json()) == {"error": result.error}
 
 
 def test_get_function_secrets_ignores_non_dict_entries():
