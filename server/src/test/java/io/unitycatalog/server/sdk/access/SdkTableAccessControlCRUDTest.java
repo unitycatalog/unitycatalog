@@ -1,8 +1,10 @@
 package io.unitycatalog.server.sdk.access;
 
+import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static io.unitycatalog.server.utils.TestUtils.assertApiExceptionStatusOnly;
 import static io.unitycatalog.server.utils.TestUtils.assertDeltaPermissionDenied;
 import static io.unitycatalog.server.utils.TestUtils.assertPermissionDenied;
+import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.auth0.jwt.JWT;
@@ -37,10 +39,12 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.audit.AuditRecord;
 import io.unitycatalog.server.audit.CapturingAuditSink;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -201,6 +205,71 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
         .containsExactly(
             AuditRecord.Action.QUEUE_CLEANUP, AuditRecord.Action.CLEAR_RESOURCE_GRANTS);
     assertThat(drop).allSatisfy(r -> assertThat(r.getUser()).isEqualTo(admin));
+  }
+
+  @Test
+  @SneakyThrows
+  public void testUpdateViewDefinitionRequiresOwnership() {
+    createCommonTestUsers();
+    setupCommonCatalogAndSchema();
+
+    TablesApi principal1TablesApi =
+        new TablesApi(TestUtils.createApiClient(createTestUserServerConfig(PRINCIPAL_1)));
+    TablesApi regular1TablesApi =
+        new TablesApi(TestUtils.createApiClient(createTestUserServerConfig(REGULAR_1)));
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, "cat_pr1", Privileges.USE_CATALOG);
+    grantPermissions(
+        REGULAR_1,
+        SecurableType.SCHEMA,
+        "cat_pr1.sch_pr1",
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+    UpdateTable replace = new UpdateTable().columns(TEST_COLUMNS).viewDefinition("SELECT 2 AS id");
+
+    // MODIFY is not enough: a new definition changes what every SELECT grantee reads.
+    String principal1View = "cat_pr1.sch_pr1.principal1_view";
+    TableInfo created = principal1TablesApi.createTable(viewRequest("principal1_view"));
+    grantPermissions(
+        REGULAR_1, SecurableType.TABLE, principal1View, Privileges.SELECT, Privileges.MODIFY);
+    assertPermissionDenied(() -> regular1TablesApi.updateTable(principal1View, replace));
+    assertThat(getTable(principal1TablesApi, principal1View)).isEqualTo(created);
+
+    // REGULAR_1 owns only its own view (not the catalog or schema): the view-owner tier applies.
+    String regular1View = "cat_pr1.sch_pr1.regular1_view";
+    TableInfo regular1Created = regular1TablesApi.createTable(viewRequest("regular1_view"));
+    TableInfo replacedByViewOwner = regular1TablesApi.updateTable(regular1View, replace);
+    assertSameIdentity(regular1Created, replacedByViewOwner);
+    assertThat(replacedByViewOwner.getUpdatedBy()).isEqualTo(REGULAR_1);
+
+    // PRINCIPAL_1 owns the catalog and schema but not REGULAR_1's view: a parent owner may replace
+    // it. Identity, owner, and grants are preserved.
+    grantPermissions(PRINCIPAL_2, SecurableType.TABLE, regular1View, Privileges.SELECT);
+    var grantsBefore = grantsApi.get(SecurableType.TABLE, regular1View, null);
+    TableInfo replacedByCatalogOwner = principal1TablesApi.updateTable(regular1View, replace);
+    assertSameIdentity(regular1Created, replacedByCatalogOwner);
+    assertThat(replacedByCatalogOwner.getUpdatedBy()).isEqualTo(PRINCIPAL_1);
+    assertThat(grantsApi.get(SecurableType.TABLE, regular1View, null)).isEqualTo(grantsBefore);
+
+    // The view owner still needs USE_SCHEMA on the parent schema.
+    PermissionsChange revokeUseSchema =
+        new PermissionsChange()
+            .principal(REGULAR_1)
+            .remove(List.of(Privilege.fromValue(Privileges.USE_SCHEMA.getValue())));
+    grantsApi.update(
+        SecurableType.SCHEMA,
+        "cat_pr1.sch_pr1",
+        new UpdatePermissions().changes(List.of(revokeUseSchema)));
+    assertPermissionDenied(() -> regular1TablesApi.updateTable(regular1View, replace));
+  }
+
+  private static CreateTable viewRequest(String name) {
+    return new CreateTable()
+        .name(name)
+        .catalogName("cat_pr1")
+        .schemaName("sch_pr1")
+        .columns(TEST_COLUMNS)
+        .tableType(TableType.VIEW)
+        .viewDefinition("SELECT 1 AS id");
   }
 
   @Test
@@ -474,7 +543,8 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
                 .getStatusCode())
         .isEqualTo(204);
 
-    // Delta REST rename requires both DELETE_TABLE and permission to create the new table name.
+    // Rename, through the Delta REST API or UC REST updateTable, requires both DELETE_TABLE and
+    // permission to create the new table name.
     CreateTable createTableRg2Rename =
         new CreateTable()
             .name("tab_rg2_rename")
@@ -497,6 +567,10 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
                 "sch_rg2",
                 "tab_rg2_rename",
                 new DeltaRenameTableRequest().newName("tab_rg2_renamed")));
+    assertPermissionDenied(
+        () ->
+            regular1TablesApi.updateTable(
+                "cat_pr1.sch_rg2.tab_rg2_rename", new UpdateTable().newName("tab_rg2_renamed")));
 
     // Missing create permission: principal-1 satisfies DELETE_TABLE through catalog ownership but
     // has neither schema ownership nor USE_SCHEMA + CREATE_TABLE for the new name.
@@ -507,6 +581,10 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
                 "sch_rg2",
                 "tab_rg2_rename",
                 new DeltaRenameTableRequest().newName("tab_rg2_renamed")));
+    assertPermissionDenied(
+        () ->
+            principal1TablesApi.updateTable(
+                "cat_pr1.sch_rg2.tab_rg2_rename", new UpdateTable().newName("tab_rg2_renamed")));
 
     // Both sides: add the create permissions to principal-1; catalog ownership already satisfies
     // DELETE_TABLE.
@@ -522,6 +600,33 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
                     new DeltaRenameTableRequest().newName("tab_rg2_renamed"))
                 .getStatusCode())
         .isEqualTo(204);
+    assertThat(
+            principal1TablesApi
+                .updateTable(
+                    "cat_pr1.sch_rg2.tab_rg2_renamed", new UpdateTable().newName("tab_rg2_rename"))
+                .getName())
+        .isEqualTo("tab_rg2_rename");
+
+    // A metastore admin can rename without any grant on the catalog, schema or table. An owner
+    // transfer and a rename in one request apply together or not at all.
+    String renameSource = "cat_pr1.sch_rg2.tab_rg2_rename";
+    regular2TablesApi.createTable(
+        createTableRg2Rename.name("tab_rg2_taken").storageLocation("/tmp/tab_rg2_taken"));
+    String ownerBefore = getTable(adminTablesApi, renameSource).getOwner();
+    assertApiException(
+        () ->
+            adminTablesApi.updateTable(
+                renameSource, new UpdateTable().owner(REGULAR_1).newName("tab_rg2_taken")),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        "Table already exists: tab_rg2_taken");
+    assertThat(getTable(adminTablesApi, renameSource).getOwner()).isEqualTo(ownerBefore);
+    TableInfo updated =
+        adminTablesApi.updateTable(
+            renameSource, new UpdateTable().owner(REGULAR_1).newName("tab_rg2_admin"));
+    assertThat(updated.getName()).isEqualTo("tab_rg2_admin");
+    assertThat(updated.getOwner()).isEqualTo(REGULAR_1);
+    assertThat(getTable(adminTablesApi, "cat_pr1.sch_rg2.tab_rg2_admin").getOwner())
+        .isEqualTo(REGULAR_1);
   }
 
   /**
