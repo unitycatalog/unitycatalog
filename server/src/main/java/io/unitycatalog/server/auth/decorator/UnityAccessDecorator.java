@@ -91,7 +91,8 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
   public static final AttributeKey<PayloadAuthorizer> PAYLOAD_AUTHORIZER =
       AttributeKey.valueOf(UnityAccessDecorator.class, "PAYLOAD_AUTHORIZER");
 
-  // Only annotation data is shared. Request values and authorization decisions stay per request.
+  // Shared across requests: annotation data and the stateless extractors it names. Request values
+  // and authorization decisions stay per request.
   private record AuthorizationMetadata(
       String expression,
       List<AuthorizeKeyLocator> systemLocators,
