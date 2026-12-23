@@ -15,6 +15,7 @@ import com.linecorp.armeria.server.annotation.Produces;
 import com.linecorp.armeria.server.annotation.Put;
 import com.linecorp.armeria.server.annotation.StatusCode;
 import com.unboundid.scim2.common.exceptions.BadRequestException;
+import com.unboundid.scim2.common.exceptions.NotImplementedException;
 import com.unboundid.scim2.common.exceptions.PreconditionFailedException;
 import com.unboundid.scim2.common.exceptions.ResourceConflictException;
 import com.unboundid.scim2.common.exceptions.ScimException;
@@ -139,27 +140,16 @@ public class Scim2UserService implements ScimService {
     if (userResource.getPhotos() != null && !userResource.getPhotos().isEmpty()) {
       pictureUrl = userResource.getPhotos().get(0).getValue().toString();
     }
-    try {
-      User user =
-          userRepository.createUser(
-              CreateUser.builder()
-                  .name(userResource.getDisplayName())
-                  .email(primaryEmail.getValue())
-                  .active(userResource.getActive())
-                  .externalId(userResource.getExternalId())
-                  .pictureUrl(pictureUrl)
-                  .build());
-      return asUserResource(user);
-    } catch (BaseException e) {
-      if (e.getErrorCode() == ErrorCode.ALREADY_EXISTS) {
-        throw new Scim2RuntimeException(new ResourceConflictException(e.getMessage()));
-      } else if (e.getErrorCode().getHttpStatus().isServerError()) {
-        // A server failure, such as a database error, is not the caller's fault.
-        throw new Scim2RuntimeException(new ServerErrorException(e.getMessage(), null, e));
-      } else {
-        throw new Scim2RuntimeException(new BadRequestException(e.getMessage()));
-      }
-    }
+    User user =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name(userResource.getDisplayName())
+                .email(primaryEmail.getValue())
+                .active(userResource.getActive())
+                .externalId(userResource.getExternalId())
+                .pictureUrl(pictureUrl)
+                .build());
+    return asUserResource(user);
   }
 
   @Get("/{id}")
@@ -218,7 +208,11 @@ public class Scim2UserService implements ScimService {
                     && op.getPath() == null) // Only support patch for okta
         .findFirst()
         .map(op -> handleUserUpdate(id, op))
-        .orElse(HttpResponse.of(HttpStatus.NOT_IMPLEMENTED));
+        .orElseThrow(
+            () ->
+                new Scim2RuntimeException(
+                    new NotImplementedException(
+                        "PATCH supports only a replace operation without a path.")));
   }
 
   private HttpResponse handleUserUpdate(String id, PatchOperation operation) {

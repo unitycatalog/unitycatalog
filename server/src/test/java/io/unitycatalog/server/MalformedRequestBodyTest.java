@@ -180,9 +180,14 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
       JsonNode json = MAPPER.readTree(content);
       switch (testCase.surface()) {
-        case UC, AUTH, SCIM -> {
+        case UC, AUTH -> {
           assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
           assertThat(json.get("message").asText()).isEqualTo(testCase.expectedMessage());
+        }
+        case SCIM -> {
+          // SCIM errors use the SCIM Error body (RFC 7644 section 3.12).
+          assertThat(json.get("status").asText()).isEqualTo("400");
+          assertThat(json.get("detail").asText()).isEqualTo(testCase.expectedMessage());
         }
         case DELTA -> {
           JsonNode error = json.get("error");
