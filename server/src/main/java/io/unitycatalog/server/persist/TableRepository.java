@@ -1180,11 +1180,7 @@ public class TableRepository {
                 && isCommittedStagedCreate(callerId, createTable, existingTable)) {
               TableInfo current =
                   toTableInfoWithProperties(session, existingTable, catalogName, schemaName);
-              if (columnInfos.equals(current.getColumns())
-                  && Objects.equals(createTable.getComment(), current.getComment())
-                  && Optional.ofNullable(createTable.getProperties())
-                      .orElse(Map.of())
-                      .equals(current.getProperties())) {
+              if (isDescribedBy(current, createTable, columnInfos)) {
                 return new Persisted<>(
                     mapper.apply(session, existingTable, current), /* isReplay= */ true);
               }
@@ -1371,6 +1367,19 @@ public class TableRepository {
             .equals(NormalizedURL.from(existing.getUrl()))
         && Objects.equals(existing.getCreatedBy(), callerId)
         && Objects.equals(existing.getOwner(), callerId);
+  }
+
+  /**
+   * Whether {@code createTable} still describes {@code table}: same columns, comment and
+   * properties. A resent create that differs gets the usual create conflict instead of the table.
+   */
+  private static boolean isDescribedBy(
+      TableInfo table, CreateTable createTable, List<ColumnInfo> columnInfos) {
+    return columnInfos.equals(table.getColumns())
+        && Objects.equals(createTable.getComment(), table.getComment())
+        && Optional.ofNullable(createTable.getProperties())
+            .orElse(Map.of())
+            .equals(table.getProperties());
   }
 
   private static TableInfo toTableInfoWithProperties(
