@@ -254,10 +254,10 @@ public class SchemaRepository {
     List<SchemaInfo> result = new ArrayList<>();
     for (SchemaInfoDAO schemaInfoDAO : schemaInfoDAOList) {
       SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
-      List<PropertyDAO> properties = propertiesBySchemaId.get(schemaInfoDAO.getId());
-      if (properties != null) {
-        schemaInfo.setProperties(PropertyDAO.toMap(properties));
-      }
+      RepositoryUtils.attachProperties(
+          schemaInfo,
+          SchemaInfo::setProperties,
+          propertiesBySchemaId.getOrDefault(schemaInfoDAO.getId(), List.of()));
       addNamespaceData(schemaInfo, catalogName);
       result.add(schemaInfo);
     }

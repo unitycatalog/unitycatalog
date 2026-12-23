@@ -58,11 +58,12 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
 
     // List schemas
     System.out.println("Testing list schemas..");
-    hibernateConfigurator.getSessionFactory().getStatistics().setStatisticsEnabled(true);
     long beforeMultipleRows = getPropertyQueryCount();
     Iterable<SchemaInfo> schemaList =
         schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.empty());
-    long multipleRowQueries = getPropertyQueryCount() - beforeMultipleRows;
+    assertThat(getPropertyQueryCount() - beforeMultipleRows)
+        .as("multi-row property queries")
+        .isOne();
     assertThat(schemaList)
         .contains(schemaInfo, schemaInfo2)
         .filteredOn(schema -> schema.getName().equals(TestUtils.SCHEMA_NAME2))
@@ -71,12 +72,20 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
 
     // List schemas with page token
     System.out.println("Testing list schemas with page token..");
+    // Pages are ordered by name, so only COMMON_ENTITY_NAME comes after SCHEMA_NAME2.
     long beforeSingleRow = getPropertyQueryCount();
     schemaList =
         schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.of(TestUtils.SCHEMA_NAME2));
     assertThat(schemaList).containsExactly(schemaInfo2);
     assertThat(getPropertyQueryCount() - beforeSingleRow).as("single-row property queries").isOne();
-    assertThat(multipleRowQueries).as("multi-row property queries").isOne();
+    long beforeEmptyPage = getPropertyQueryCount();
+    assertThat(
+            schemaOperations.listSchemas(
+                TestUtils.CATALOG_NAME, Optional.of(TestUtils.COMMON_ENTITY_NAME)))
+        .isEmpty();
+    assertThat(getPropertyQueryCount() - beforeEmptyPage)
+        .as("empty-page property queries")
+        .isZero();
 
     // Get schema
     System.out.println("Testing get schema..");
@@ -155,8 +164,6 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThatThrownBy(
             () -> catalogOperations.deleteCatalog(TestUtils.CATALOG_NEW_NAME, Optional.of(false)))
         .isInstanceOf(Exception.class);
-    schemaOperations.deleteSchema(
-        TestUtils.CATALOG_NEW_NAME + "." + TestUtils.SCHEMA_NAME2, Optional.of(false));
     catalogOperations.deleteCatalog(TestUtils.CATALOG_NEW_NAME, Optional.of(true));
     assertThatThrownBy(
             () ->

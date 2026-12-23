@@ -64,10 +64,11 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
 
     // List catalogs
     System.out.println("Testing list catalogs..");
-    hibernateConfigurator.getSessionFactory().getStatistics().setStatisticsEnabled(true);
     long beforeMultipleRows = getPropertyQueryCount();
     List<CatalogInfo> catalogList = catalogOperations.listCatalogs(Optional.empty());
-    long multipleRowQueries = getPropertyQueryCount() - beforeMultipleRows;
+    assertThat(getPropertyQueryCount() - beforeMultipleRows)
+        .as("multi-row property queries")
+        .isOne();
     assertThat(catalogList).isNotNull();
     assertCatalogExists(catalogList, CATALOG_NAME, COMMENT, PROPERTIES);
     assertCatalogExists(catalogList, CATALOG_NAME2, null, Map.of());
@@ -75,11 +76,16 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
 
     // List catalogs with page token
     System.out.println("Testing list catalogs with page token..");
+    // Pages are ordered by name, so only COMMON_ENTITY_NAME comes after CATALOG_NAME2.
     long beforeSingleRow = getPropertyQueryCount();
     catalogList = catalogOperations.listCatalogs(Optional.of(CATALOG_NAME2));
     assertThat(catalogList).containsExactly(catalogInfo2);
     assertThat(getPropertyQueryCount() - beforeSingleRow).as("single-row property queries").isOne();
-    assertThat(multipleRowQueries).as("multi-row property queries").isOne();
+    long beforeEmptyPage = getPropertyQueryCount();
+    assertThat(catalogOperations.listCatalogs(Optional.of(COMMON_ENTITY_NAME))).isEmpty();
+    assertThat(getPropertyQueryCount() - beforeEmptyPage)
+        .as("empty-page property queries")
+        .isZero();
 
     // Get catalog
     System.out.println("Testing get catalog..");

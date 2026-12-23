@@ -17,10 +17,12 @@ public abstract class BaseCRUDTest extends BaseServerTest {
 
   protected abstract CatalogOperations createCatalogOperations(ServerConfig serverConfig);
 
+  /** Returns how many queries have read properties since the first call, which starts the count. */
   protected long getPropertyQueryCount() {
     var statistics = hibernateConfigurator.getSessionFactory().getStatistics();
+    statistics.setStatisticsEnabled(true);
     return Arrays.stream(statistics.getQueries())
-        .filter(query -> query.contains("PropertyDAO"))
+        .filter(query -> query.startsWith("FROM PropertyDAO"))
         .mapToLong(query -> statistics.getQueryStatistics(query).getExecutionCount())
         .sum();
   }

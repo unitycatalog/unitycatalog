@@ -135,10 +135,10 @@ public class CatalogRepository {
     List<CatalogInfo> result = new ArrayList<>();
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
-      List<PropertyDAO> properties = propertiesByCatalogId.get(catalogInfoDAO.getId());
-      if (properties != null) {
-        catalogInfo.setProperties(PropertyDAO.toMap(properties));
-      }
+      RepositoryUtils.attachProperties(
+          catalogInfo,
+          CatalogInfo::setProperties,
+          propertiesByCatalogId.getOrDefault(catalogInfoDAO.getId(), List.of()));
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
