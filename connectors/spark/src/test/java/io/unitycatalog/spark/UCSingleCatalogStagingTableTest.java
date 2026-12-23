@@ -474,8 +474,15 @@ public class UCSingleCatalogStagingTableTest {
     setDeltaApiReady(deltaApiReady);
     TablesApi mockTablesApi = mock(TablesApi.class);
     mockMissingTableLookup(mockTablesApi);
+    // The invalid property shows that the provider is checked before the other properties.
     Map<String, String> props =
-        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "csv") : Map.of();
+        explicitProvider
+            ? Map.of(
+                TableCatalog.PROP_PROVIDER,
+                "csv",
+                UCTableProperties.DELTA_CATALOG_MANAGED_KEY,
+                "bogus")
+            : Map.of();
     // The opposite default shows that an explicit provider wins.
     try (AutoCloseable restore = setDefaultSource(explicitProvider ? "delta" : "parquet")) {
       assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
