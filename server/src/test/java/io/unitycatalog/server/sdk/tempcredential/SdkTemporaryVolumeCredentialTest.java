@@ -17,6 +17,7 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.volume.VolumeOperations;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
@@ -26,6 +27,7 @@ import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkTemporaryVolumeCredentialTest extends BaseCRUDTestWithMockCredentials {
@@ -110,5 +112,37 @@ public class SdkTemporaryVolumeCredentialTest extends BaseCRUDTestWithMockCreden
         temporaryCredentialsApi.generateTemporaryVolumeCredentials(
             generateTemporaryVolumeCredential);
     EchoAwsStsClient.assertAwsCredential(temporaryCredentials);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "{\"volume_id\":\"not-a-uuid\",\"operation\":\"READ_VOLUME\"} | Invalid UUID string:"
+            + " not-a-uuid",
+        "{\"volume_id\":\"\",\"operation\":\"READ_VOLUME\"} | Volume ID is required.",
+        "{\"volume_id\":null,\"operation\":\"READ_VOLUME\"} | Volume ID is required.",
+        "{\"operation\":\"READ_VOLUME\"} | Volume ID is required.",
+        "{} | Volume ID is required.",
+        "{\"volume_id\":\"%s\",\"operation\":null} | operation is required.",
+        "{\"volume_id\":\"%s\"} | operation is required."
+      })
+  public void testInvalidRequestIsRejectedRaw(String bodyTemplate, String message)
+      throws Exception {
+    VolumeInfo volumeInfo =
+        volumeOperations.createVolume(
+            new CreateVolumeRequestContent()
+                .name("rawvolume")
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .volumeType(VolumeType.EXTERNAL)
+                .storageLocation(AWS_EXTERNAL_LOCATION_PATH + "/volume"));
+    var response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/temporary-volume-credentials",
+            bodyTemplate.formatted(volumeInfo.getVolumeId()),
+            "application/json");
+    TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, message);
   }
 }

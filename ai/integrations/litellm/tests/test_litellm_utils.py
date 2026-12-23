@@ -1,4 +1,5 @@
 import copy
+import datetime
 import json
 from unittest.mock import Mock
 
@@ -254,6 +255,53 @@ def test_tool_call_data_execute(mock_client):
     assert result == "65 degrees"
 
 
+def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=[datetime.date(2024, 1, 2), b"hi"]
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
+
+
+def _self_referencing_list():
+    looped = [1]
+    looped.append(looped)
+    return looped
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "a", "1": "b"},
+        {b"hi": "a", "aGk=": "b"},
+        [{datetime.date(2024, 1, 2): 1, "2024-01-02": 2}],
+        _self_referencing_list(),
+    ],
+    ids=[
+        "int_and_str_key",
+        "binary_key_collision",
+        "nested_date_key_collision",
+        "self_referencing",
+    ],
+)
+def test_tool_call_data_execute_sends_text_of_result_without_json_form(mock_client, value):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=value
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == str(value)
+
+
 def test_generate_tool_call_messages_single_tool(
     mock_message_single_tool, mock_client, dummy_history
 ):
@@ -341,6 +389,65 @@ def test_generate_tool_call_messages_accepts_previous_round_as_history(
     ]
 
 
+@pytest.mark.parametrize("exclude_none", [True, False])
+def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
+    mock_single_tool, mock_message_single_tool, mock_client, dummy_history, exclude_none
+):
+    history_row = Message(
+        role="assistant",
+        content=None,
+        tool_calls=mock_single_tool,
+    ).model_dump(exclude_none=exclude_none)
+    if exclude_none:
+        assert "content" not in history_row
+    else:
+        assert history_row["content"] is None
+
+    tool_result_message = {
+        "role": "tool",
+        "tool_call_id": mock_single_tool[0].id,
+        "name": "main.default.get_current_weather",
+        "content": "65 degrees",
+    }
+
+    result = generate_tool_call_messages(
+        response=mock_message_single_tool,
+        conversation_history=[dummy_history, history_row, tool_result_message],
+        client=mock_client,
+    )
+
+    if exclude_none:
+        assert "content" not in history_row
+    assert result[0] == dummy_history
+    assert result[1]["role"] == "assistant"
+    assert result[1]["content"] is None
+    assert [tc["id"] for tc in result[1]["tool_calls"]] == [mock_single_tool[0].id]
+    assert [tc["function"]["arguments"] for tc in result[1]["tool_calls"]] == [
+        mock_single_tool[0].function.arguments
+    ]
+    assert result[2] == tool_result_message
+
+
+def test_generate_tool_call_messages_accepts_custom_tool_calls_without_content(
+    mock_message_single_tool, mock_client, dummy_history
+):
+    function_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "tool", "arguments": "{}"},
+    }
+    custom_call = {"id": "call_2", "type": "custom", "custom": {"name": "fmt", "input": "hi"}}
+    history_row = {"role": "assistant", "tool_calls": [function_call, custom_call]}
+
+    result = generate_tool_call_messages(
+        response=mock_message_single_tool,
+        conversation_history=[dummy_history, history_row],
+        client=mock_client,
+    )
+
+    assert result[1] == {**history_row, "content": None}
+
+
 @pytest.mark.parametrize(
     "conversation_history",
     [
@@ -348,12 +455,38 @@ def test_generate_tool_call_messages_accepts_previous_round_as_history(
         {"role": "user", "content": 123},
         {"role": "user"},
         {"role": "user", "contnet": "typo in the content key"},
+        {"role": "assistant"},
+        {"role": "assistant", "tool_calls": []},
+        {"role": "assistant", "tool_calls": "not-a-list"},
+        {"role": "assistant", "tool_calls": {"id": "call_1"}},
+        {"role": "assistant", "tool_calls": [None]},
+        {"role": "assistant", "tool_calls": [{}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "function": {}}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "custom", "custom": {}}]},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "tool"}}],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "bogus", "function": {"name": "tool", "arguments": "{}"}}
+            ],
+        },
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": [], "function": {}}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": {}, "function": {}}]},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "tool", "arguments": {}}}
+            ],
+        },
     ],
 )
 def test_generate_tool_call_messages_invalid_history(
     mock_message_single_tool, mock_client, conversation_history
 ):
-    with pytest.raises(ValueError, match="Invalid conversation history format"):
+    with pytest.raises(ValueError, match="^Invalid conversation history format$"):
         generate_tool_call_messages(
             response=mock_message_single_tool,
             conversation_history=conversation_history,

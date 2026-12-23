@@ -56,7 +56,10 @@ public class UserRepository {
             .externalId(createUser.getExternalId())
             .owner(createUser.getOwner())
             .issuer(createUser.getIssuer())
-            .state(User.StateEnum.ENABLED)
+            .state(
+                Boolean.FALSE.equals(createUser.getActive())
+                    ? User.StateEnum.DISABLED
+                    : User.StateEnum.ENABLED)
             .createdAt(System.currentTimeMillis());
 
     return TransactionManager.executeWithTransaction(
@@ -520,7 +523,7 @@ public class UserRepository {
           "Failed to link user",
           /* readOnly= */ false);
     } catch (RuntimeException e) {
-      // A concurrent call linked this identity to another row (uc_users_link_key).
+      // A concurrent call linked this identity to another row (the link key).
       if (ExceptionUtils.indexOfType(e, ConstraintViolationException.class) < 0) {
         throw e;
       }
@@ -532,7 +535,7 @@ public class UserRepository {
    * Creates the user {@code email} on its first call through the identity provider {@code idpName},
    * owned by that IdP and linked to {@code link}, with no grants. Its name is the email until the
    * IdP's SCIM sets one. Nothing is created if a row with {@code email} exists, whatever its owner
-   * or state, or if a concurrent call linked {@code link} first (uc_users_link_key).
+   * or state, or if a concurrent call linked {@code link} first (the link key).
    *
    * @return the new user, or null if none was created
    */
@@ -567,7 +570,7 @@ public class UserRepository {
       }
       return created;
     } catch (RuntimeException e) {
-      // A concurrent first call of the same identity created its row first (uc_users_link_key).
+      // A concurrent first call of the same identity created its row first (the link key).
       // TODO(#2207): uc_users_email_key also refuses a concurrent first call of another identity
       // with the same email; until then both rows are created.
       if (ExceptionUtils.indexOfType(e, ConstraintViolationException.class) < 0) {
