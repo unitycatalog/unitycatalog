@@ -1,7 +1,7 @@
 import { FunctionSquare } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useDeleteFunction, useGetFunction } from "@/hooks/functions";
-import { formatTimestamp } from "@/lib/uc";
+import { enumLabel, formatTimestamp } from "@/lib/uc";
 import { ColumnTypeName } from "@/gen/uc/v1/common_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
@@ -107,7 +107,9 @@ export default function FunctionDetails({
                               {p.name}
                             </TableCell>
                             <TableCell className="font-mono text-xs">
-                              {p.typeText || ColumnTypeName[p.typeName] || "—"}
+                              {p.typeText ||
+                                enumLabel(ColumnTypeName, p.typeName) ||
+                                "—"}
                             </TableCell>
                             <TableCell className="text-muted-foreground">
                               {p.comment || "—"}
@@ -146,7 +148,8 @@ export default function FunctionDetails({
                         label: "Return type",
                         value:
                           data?.fullDataType ||
-                          (data ? ColumnTypeName[data.dataType] : "—"),
+                          enumLabel(ColumnTypeName, data?.dataType) ||
+                          "—",
                       },
                       { label: "Owner", value: data?.audit?.owner || "—" },
                       {

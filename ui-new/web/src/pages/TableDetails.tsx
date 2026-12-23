@@ -1,7 +1,7 @@
 import { Table as TableIcon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useDeleteTable, useGetTable } from "@/hooks/tables";
-import { formatTimestamp } from "@/lib/uc";
+import { enumLabel, formatTimestamp } from "@/lib/uc";
 import { DataSourceFormat, TableType } from "@/gen/uc/v1/table_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
@@ -28,8 +28,8 @@ export default function TableDetails({
   const { data, isLoading, error } = useGetTable(fullName);
   const deleteTable = useDeleteTable();
   const badges = [
-    data ? TableType[data.tableType] : undefined,
-    data ? DataSourceFormat[data.dataSourceFormat] : undefined,
+    enumLabel(TableType, data?.tableType),
+    enumLabel(DataSourceFormat, data?.dataSourceFormat),
   ].filter(Boolean) as string[];
 
   return (
@@ -85,13 +85,13 @@ export default function TableDetails({
                       { label: "Full name", value: data?.fullName || fullName },
                       {
                         label: "Type",
-                        value: data ? TableType[data.tableType] : "—",
+                        value: enumLabel(TableType, data?.tableType) || "—",
                       },
                       {
                         label: "Format",
-                        value: data
-                          ? DataSourceFormat[data.dataSourceFormat]
-                          : "—",
+                        value:
+                          enumLabel(DataSourceFormat, data?.dataSourceFormat) ||
+                          "—",
                       },
                       { label: "Owner", value: data?.audit?.owner || "—" },
                       {
