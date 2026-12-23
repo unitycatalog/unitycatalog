@@ -1,0 +1,1 @@
++ column uc_staging_tables.created_by_id type=uuid size=16 nullable=YES default=null

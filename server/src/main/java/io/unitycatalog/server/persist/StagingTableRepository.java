@@ -126,6 +126,8 @@ public class StagingTableRepository {
           stagingTableDAO.setName(createStagingTable.getName());
           stagingTableDAO.setStagingLocation(stagingLocation.toString());
           stagingTableDAO.setCreatedBy(callerId);
+          stagingTableDAO.setCreatedById(
+              repositories.getUserRepository().findUserId(session, callerId));
           session.persist(stagingTableDAO);
           repositories
               .getOwnershipRepository()
@@ -273,7 +275,10 @@ public class StagingTableRepository {
       throw new BaseException(
           ErrorCode.TABLE_NOT_FOUND, "Staging table not found: " + storageLocation);
     }
-    if (!Objects.equals(stagingTableDAO.getCreatedBy(), callerId)) {
+    if (!repositories
+        .getUserRepository()
+        .isCreator(
+            session, stagingTableDAO.getCreatedById(), stagingTableDAO.getCreatedBy(), callerId)) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "User attempts to create table on a staging location without ownership: "

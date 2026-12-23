@@ -20,12 +20,23 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.RequestHeadersBuilder;
+import io.unitycatalog.client.ApiClient;
+import io.unitycatalog.client.api.CatalogsApi;
+import io.unitycatalog.client.api.GrantsApi;
+import io.unitycatalog.client.model.CreateCatalog;
+import io.unitycatalog.client.model.PermissionsChange;
+import io.unitycatalog.client.model.Privilege;
+import io.unitycatalog.client.model.SecurableType;
+import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.net.URLEncoder;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
@@ -34,12 +45,18 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -652,6 +669,253 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         client.execute(headers, HttpData.ofUtf8(noPrimaryEmailJson)).aggregate().join();
     assertThat(noPrimary.status()).isEqualTo(HttpStatus.PRECONDITION_FAILED);
     assertThat(MAPPER.readTree(noPrimary.contentUtf8()).get("status").asText()).isEqualTo("412");
+  }
+
+  /**
+   * The journey of a person whose email changes at the identity provider: the user is provisioned,
+   * granted access and signs in; the IdP renames the email and the person keeps the grant under the
+   * new email; deleting the user and creating the email again gives a user with no grants. Okta
+   * itself never sends a user DELETE; the admin does.
+   */
+  @Test
+  public void testEmailChangeAndDeleteJourney() throws Exception {
+    ServerConfig admin =
+        new ServerConfig(serverConfig.getServerUrl(), securityContext.createServiceToken());
+    String catalog = "journey_catalog";
+    new CatalogsApi(TestUtils.createApiClient(admin))
+        .createCatalog(new CreateCatalog().name(catalog));
+    String oldEmail = "alice@journey.example.com";
+    String newEmail = "alice.smith@journey.example.com";
+
+    // Okta creates the user; the admin grants her access.
+    HttpResponse<String> created = scim(admin, "POST", null, oktaUser(null, oldEmail, "okta-1"));
+    assertThat(created.statusCode()).isEqualTo(201);
+    String id = MAPPER.readTree(created.body()).get("id").asText();
+    grant(admin, SecurableType.CATALOG, catalog, oldEmail, Privilege.USE_CATALOG);
+
+    // She signs in with her IdP token and reads the catalog.
+    assertThat(catalogApiAfterSignIn(oldEmail).getCatalog(catalog, false).getName())
+        .isEqualTo(catalog);
+
+    // Okta changes her email: the same user keeps the grant under the new email, and the old
+    // email no longer signs in.
+    HttpResponse<String> renamed = scim(admin, "PUT", id, oktaUser(id, newEmail, "okta-1"));
+    assertThat(renamed.statusCode()).isEqualTo(200);
+    assertThat(MAPPER.readTree(renamed.body()).get("id").asText()).isEqualTo(id);
+    assertExchangeRejectedAsInvalid("old email", identityToken(oldEmail));
+    assertThat(catalogApiAfterSignIn(newEmail).getCatalog(catalog, false).getName())
+        .isEqualTo(catalog);
+
+    // The admin deletes her, and Okta creates the email again: the new user has no grants.
+    assertThat(scim(admin, "DELETE", id, null).statusCode()).isEqualTo(204);
+    assertExchangeRejectedAsInvalid("deleted user", identityToken(newEmail));
+    HttpResponse<String> recreated = scim(admin, "POST", null, oktaUser(null, newEmail, "okta-2"));
+    assertThat(recreated.statusCode()).isEqualTo(201);
+    assertThat(MAPPER.readTree(recreated.body()).get("id").asText()).isNotEqualTo(id);
+    CatalogsApi again = catalogApiAfterSignIn(newEmail);
+    TestUtils.assertPermissionDenied(() -> again.getCatalog(catalog, false));
+  }
+
+  private void grant(
+      ServerConfig admin,
+      SecurableType type,
+      String name,
+      String principal,
+      Privilege... privileges)
+      throws Exception {
+    new GrantsApi(TestUtils.createApiClient(admin))
+        .update(
+            type,
+            name,
+            new UpdatePermissions()
+                .changes(
+                    List.of(
+                        new PermissionsChange().principal(principal).add(List.of(privileges)))));
+  }
+
+  private HttpResponse<String> scim(ServerConfig admin, String method, String id, String body)
+      throws Exception {
+    String path = "/api/1.0/unity-control/scim2/Users" + (id == null ? "" : "/" + id);
+    return TestUtils.sendRaw(admin, method, path, Optional.ofNullable(body));
+  }
+
+  /**
+   * A user as Okta sends it (developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20): a POST
+   * carries a placeholder password, and a PUT is the full user with its {@code id} and {@code
+   * meta}.
+   */
+  private static String oktaUser(String id, String email, String oktaId) {
+    String idAndMeta =
+        id == null
+            ? "\"password\":\"1mz050nq\","
+            : "\"id\":\"" + id + "\",\"meta\":{\"resourceType\":\"User\"},";
+    return "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],"
+        + idAndMeta
+        + "\"userName\":\""
+        + email
+        + "\",\"externalId\":\""
+        + oktaId
+        + "\","
+        + "\"name\":{\"givenName\":\"Alice\",\"familyName\":\"Smith\"},"
+        + "\"emails\":[{\"primary\":true,\"value\":\""
+        + email
+        + "\",\"type\":\"work\"}],"
+        + "\"displayName\":\"Alice Smith\",\"locale\":\"en-US\",\"groups\":[],\"active\":true}";
+  }
+
+  private String identityToken(String email) {
+    return createIdentityToken(
+        email, testIssuer, TEST_AUDIENCE, testIssuerAlgorithm, testIssuerKeyId);
+  }
+
+  /** Signs in by token exchange with an IdP token for the email; the API is called as that user. */
+  private ApiClient signIn(String email) throws IOException {
+    AggregatedHttpResponse response = exchangeToken(identityToken(email));
+    assertThat(response.status()).as(response.contentUtf8()).isEqualTo(HttpStatus.OK);
+    String accessToken = MAPPER.readTree(response.contentUtf8()).get("access_token").asText();
+    return TestUtils.createApiClient(new ServerConfig(serverConfig.getServerUrl(), accessToken));
+  }
+
+  private CatalogsApi catalogApiAfterSignIn(String email) throws IOException {
+    return new CatalogsApi(signIn(email));
+  }
+
+  @Test
+  public void testEmailsAreLowercaseWhateverTheCaseSent() throws Exception {
+    String usersPath = "/api/1.0/unity-control/scim2/Users";
+    RequestHeaders post = scimHeaders(HttpMethod.POST, usersPath);
+    String mixed = "Mixed.Case@Test.com";
+    AggregatedHttpResponse created =
+        client.execute(post, HttpData.ofUtf8(scimUserJson(mixed))).aggregate().join();
+    assertThat(created.status()).isEqualTo(HttpStatus.CREATED);
+    assertThat(MAPPER.readTree(created.contentUtf8()).get("userName").asText())
+        .isEqualTo("mixed.case@test.com");
+
+    // The same address in another case is the same user.
+    assertThat(
+            client
+                .execute(post, HttpData.ofUtf8(scimUserJson("MIXED.case@TEST.com")))
+                .aggregate()
+                .join()
+                .status())
+        .isEqualTo(HttpStatus.CONFLICT);
+
+    // A filter finds the user whatever case it names, on userName and on emails.value.
+    for (String filter :
+        List.of(
+            "userName eq \"" + mixed.toUpperCase() + "\"",
+            "emails.value sw \"MIXED.\"",
+            "emails[value eq \"" + mixed + "\"]",
+            "urn:ietf:params:scim:schemas:core:2.0:User:userName eq \"" + mixed + "\"",
+            "urn:ietf:params:scim:schemas:core:2.0:User:emails.value eq \"" + mixed + "\"")) {
+      AggregatedHttpResponse listed =
+          client
+              .execute(
+                  scimHeaders(
+                      HttpMethod.GET,
+                      usersPath + "?filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8)))
+              .aggregate()
+              .join();
+      assertThat(listed.status()).as(filter).isEqualTo(HttpStatus.OK);
+      assertThat(MAPPER.readTree(listed.contentUtf8()).get("totalResults").asInt())
+          .as(filter)
+          .isEqualTo(1);
+    }
+
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String accessToken =
+        signedAccessToken(
+            ENABLED_USER_EMAIL.toUpperCase(),
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+
+    assertThat(listCatalogs(accessToken).status()).isEqualTo(HttpStatus.OK);
+    // Token exchange resolves the user from the same subject.
+    assertThat(exchangeToken(accessToken).status()).isEqualTo(HttpStatus.OK);
+
+    String adminToken =
+        signedAccessToken(
+            "ADMIN",
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    // What the caller creates is attributed to the stored lower-case email, not the raw subject.
+    AggregatedHttpResponse catalogCreated =
+        client
+            .execute(
+                RequestHeaders.builder()
+                    .method(HttpMethod.POST)
+                    .path(CATALOGS_ENDPOINT)
+                    .contentType(MediaType.JSON)
+                    .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + adminToken)
+                    .build(),
+                HttpData.ofUtf8("{\"name\":\"mixed_case_caller\"}"))
+            .aggregate()
+            .join();
+    assertThat(catalogCreated.status()).isEqualTo(HttpStatus.OK);
+    JsonNode catalog = MAPPER.readTree(catalogCreated.contentUtf8());
+    assertThat(catalog.get("owner").asText()).isEqualTo("admin");
+    assertThat(catalog.get("created_by").asText()).isEqualTo("admin");
+  }
+
+  @Test
+  public void testScimConcurrentDuplicateUsersAreConflicts() throws Exception {
+    // The same address in different cases, sent together: the unique key decides the race, and the
+    // loser gets the conflict that a sequential duplicate gets.
+    assertOneOfConcurrentCreatesWins(
+        i -> scimUserJson(i % 2 == 0 ? "Scim-Race@Test.com" : "scim-race@test.com"));
+
+    // Different emails with one external id, sent together: the external id's key decides the race.
+    assertOneOfConcurrentCreatesWins(
+        i ->
+            "{\"displayName\":\"test\",\"externalId\":\"race-external-id\",\"emails\":[{\"value\":"
+                + "\"scim-ext-race-"
+                + i
+                + "@test.com\",\"primary\":true}]}");
+  }
+
+  /** Sends the SCIM creates of {@code body} together; exactly one wins and the others conflict. */
+  private void assertOneOfConcurrentCreatesWins(java.util.function.IntFunction<String> body)
+      throws Exception {
+    RequestHeaders headers = scimHeaders(HttpMethod.POST, "/api/1.0/unity-control/scim2/Users");
+    int requests = 16;
+    ExecutorService executor = Executors.newFixedThreadPool(requests);
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<HttpStatus>> responses = new ArrayList<>();
+      for (int i = 0; i < requests; i++) {
+        String json = body.apply(i);
+        responses.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  return client.execute(headers, HttpData.ofUtf8(json)).aggregate().join().status();
+                }));
+      }
+      start.countDown();
+      List<HttpStatus> statuses = new ArrayList<>();
+      for (Future<HttpStatus> response : responses) {
+        statuses.add(response.get());
+      }
+
+      assertThat(statuses).containsOnly(HttpStatus.CREATED, HttpStatus.CONFLICT);
+      assertThat(statuses).filteredOn(HttpStatus.CREATED::equals).hasSize(1);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private RequestHeaders scimHeaders(HttpMethod method, String path) {
+    return RequestHeaders.builder()
+        .method(method)
+        .path(path)
+        .contentType(MediaType.JSON)
+        .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
+        .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
+        .build();
+  }
+
+  private static String scimUserJson(String email) {
+    return "{\"displayName\":\"test\",\"emails\":[{\"value\":\"" + email + "\",\"primary\":true}]}";
   }
 
   @Test

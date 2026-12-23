@@ -9,14 +9,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpData;
+import com.linecorp.armeria.common.HttpHeaderNames;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
+import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.WildcardAllowlist;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Date;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -196,6 +199,51 @@ public class AuthServiceAllowlistTest {
     protected void setUpProperties() {
       super.setUpProperties();
       serverProperties.setProperty(ServerProperties.Property.AUDIENCES.getKey(), "*");
+      // Also accept this server's own tokens, which carry no audience.
+      serverProperties.setProperty(
+          ServerProperties.Property.ALLOWED_ISSUERS.getKey(),
+          serverProperties.getProperty(ServerProperties.Property.ALLOWED_ISSUERS.getKey())
+              + ","
+              + SecurityContext.Issuers.INTERNAL);
+    }
+
+    @Test
+    public void testTokenIssuedBeforeTheUserWasCreatedIsNotExchanged() throws Exception {
+      String email = "reused@example.com";
+      createEnabledUser(email);
+      String oldToken = securityContext.createAccessToken(email, Duration.ofHours(1));
+      assertThat(exchangeToken(oldToken).status())
+          .as("the token's own user")
+          .isEqualTo(HttpStatus.OK);
+
+      // The user is deleted and someone else is created with the email. Token times are whole
+      // seconds, so let the second of the old token pass first.
+      String id =
+          MAPPER
+              .readTree(scim(HttpMethod.GET, "?filter=userName%20eq%20%22" + email + "%22"))
+              .get("Resources")
+              .get(0)
+              .get("id")
+              .asText();
+      scim(HttpMethod.DELETE, "/" + id);
+      Thread.sleep(1100);
+      createEnabledUser(email);
+
+      AggregatedHttpResponse refused = exchangeToken(oldToken);
+      assertThat(refused.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      assertThat(refused.contentUtf8()).doesNotContain("access_token");
+    }
+
+    private String scim(HttpMethod method, String pathSuffix) {
+      RequestHeaders headers =
+          RequestHeaders.builder()
+              .method(method)
+              .path("/api/1.0/unity-control/scim2/Users" + pathSuffix)
+              .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
+              .build();
+      AggregatedHttpResponse response = client.execute(headers).aggregate().join();
+      assertThat(response.status().isSuccess()).as(response.contentUtf8()).isTrue();
+      return response.contentUtf8();
     }
 
     @Test

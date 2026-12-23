@@ -38,6 +38,7 @@ import io.unitycatalog.server.exception.GlobalExceptionHandler;
 import io.unitycatalog.server.exception.OAuthInvalidRequestException;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TokenRevocationRepository;
+import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
@@ -62,6 +63,7 @@ public class AuthService implements RegisteredService {
   private final JwksOperations jwksOperations;
   private final ServerProperties serverProperties;
   private final TokenRevocationRepository tokenRevocationRepository;
+  private final UserRepository userRepository;
 
   private static final String EMPTY_RESPONSE = "{}";
 
@@ -78,8 +80,8 @@ public class AuthService implements RegisteredService {
     this.jwksOperations =
         new JwksOperations(securityContext, serverProperties.getAllowedJwksUris());
     this.serverProperties = serverProperties;
-    this.tokenExchangeSubjectTokenHandler =
-        new TokenExchangeSubjectTokenHandler(repositories.getUserRepository());
+    this.userRepository = repositories.getUserRepository();
+    this.tokenExchangeSubjectTokenHandler = new TokenExchangeSubjectTokenHandler(userRepository);
     this.tokenRevocationRepository = repositories.getTokenRevocationRepository();
   }
 
@@ -206,6 +208,16 @@ public class AuthService implements RegisteredService {
         // The token may have expired, and its revocation row been purged, during the lookup above,
         // so check the expiry again. A purged row has expired, so this rejects it.
         jwtVerifier.verify(decodedJWT);
+        // As on API calls: a token issued before its email's user was created or took the email
+        // was issued for someone else, and must not be exchanged for a fresh one.
+        Optional<Long> notBefore =
+            userRepository.tokenNotBeforeEpochSecond(decodedJWT.getSubject());
+        if (notBefore.isPresent()
+            && AuthDecorator.isAccessTokenIssuedBefore(decodedJWT, notBefore.get())) {
+          throw new OAuthInvalidRequestException(
+              ErrorCode.UNAUTHENTICATED,
+              "Token was issued before its user was created or changed email");
+        }
       }
     } catch (JWTVerificationException e) {
       LOGGER.error("Token rejected: verification failed", e);

@@ -2,6 +2,7 @@ package io.unitycatalog.server.security;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -67,7 +68,7 @@ public class SecurityContext {
         .withIssuedAt(new Date())
         .withJWTId(UUID.randomUUID().toString())
         .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SERVICE.name())
-        .withClaim(JwtClaim.SUBJECT.key(), "admin")
+        .withClaim(JwtClaim.SUBJECT.key(), UnityAccessUtil.BOOTSTRAP_ADMIN_EMAIL)
         .sign(algorithm);
   }
 

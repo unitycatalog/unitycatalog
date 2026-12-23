@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +63,7 @@ public abstract class AuthorizedService {
   protected boolean canTransferOwnerTo(String newOwner) {
     return newOwner == null
         || !serverProperties.isAuthorizationEnabled()
-        || newOwner.equals(IdentityUtils.findPrincipalEmailAddress())
+        || Names.lower(newOwner).equals(IdentityUtils.findPrincipalEmailAddress())
         || accessEvaluator.evaluate(
             userRepository.findPrincipalId(),
             "#authorize(#principal, #metastore, OWNER)",

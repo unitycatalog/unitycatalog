@@ -35,6 +35,8 @@ import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdateModelVersion;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.control.model.Email;
+import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
@@ -284,9 +286,10 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
         session -> {
-          session
-              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
-              .setCreatedBy(null);
+          ModelVersionInfoDAO dao =
+              session.get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()));
+          dao.setCreatedBy(null);
+          dao.setCreatedById(null);
           return null;
         },
         "Failed to clear test model version creator",
@@ -305,6 +308,28 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         "Only model version creator can finalize model version");
     assertThat(adminVersions.getModelVersion(MODEL_FULL_NAME, version.getVersion()))
         .isEqualTo(anonymous);
+  }
+
+  @Test
+  public void creatorWithMixedCaseStoredEmailCanFinalizeVersion() throws Exception {
+    // A version created before emails were lower-cased keeps its stored mixed-case creator.
+    ModelVersionInfo version = ownerVersions.createModelVersion(createVersionRequest());
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session
+              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
+              .setCreatedBy("Principal-1@Localhost");
+          return null;
+        },
+        "Failed to set test model version creator",
+        /* readOnly= */ false);
+    ModelVersionInfo finalized =
+        ownerVersions.finalizeModelVersion(
+            MODEL_FULL_NAME,
+            version.getVersion(),
+            new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(version.getVersion()));
+    assertThat(finalized.getStatus()).isEqualTo(ModelVersionStatus.READY);
   }
 
   @ParameterizedTest
@@ -498,6 +523,96 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
                     new FinalizeModelVersion().fullName(fullName).version(version.getVersion()))
                 .getStatus())
         .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion(CreatorRecord record)
+      throws Exception {
+    ModelVersionInfo pending = createPendingVersionAsPublisher();
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
+    FinalizeModelVersion finalize =
+        new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(pending.getVersion());
+    usersApi.deleteUser(userId(PRINCIPAL_2));
+    createTestUser(PRINCIPAL_2, "Different Person");
+    grantPublisherRights();
+
+    assertApiException(
+        () ->
+            publisherVersions.finalizeModelVersion(MODEL_FULL_NAME, pending.getVersion(), finalize),
+        ErrorCode.PERMISSION_DENIED,
+        "Only model version creator can finalize model version");
+  }
+
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void renamedCreatorCanStillFinalizeTheirVersion(CreatorRecord record) throws Exception {
+    ModelVersionInfo pending = createPendingVersionAsPublisher();
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
+    String id = userId(PRINCIPAL_2);
+    String newEmail = "renamed-publisher@localhost";
+    usersApi.updateUser(
+        id, new UserResource().id(id).emails(List.of(new Email().value(newEmail).primary(true))));
+    ModelVersionsApi renamed =
+        new ModelVersionsApi(TestUtils.createApiClient(createTestUserServerConfig(newEmail)));
+
+    assertThat(
+            renamed
+                .finalizeModelVersion(
+                    MODEL_FULL_NAME,
+                    pending.getVersion(),
+                    new FinalizeModelVersion()
+                        .fullName(MODEL_FULL_NAME)
+                        .version(pending.getVersion()))
+                .getStatus())
+        .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  @Test
+  public void versionWithoutCreatorIdIsFinalizedByTheCreatorEmail() throws Exception {
+    ModelVersionInfo pending = createPendingVersionAsPublisher();
+    // A version created before created_by_id existed has only the email.
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session
+                    .createNativeMutationQuery("UPDATE uc_model_versions SET created_by_id = NULL")
+                    .executeUpdate());
+
+    assertThat(
+            publisherVersions
+                .finalizeModelVersion(
+                    MODEL_FULL_NAME,
+                    pending.getVersion(),
+                    new FinalizeModelVersion()
+                        .fullName(MODEL_FULL_NAME)
+                        .version(pending.getVersion()))
+                .getStatus())
+        .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  private ModelVersionInfo createPendingVersionAsPublisher() throws Exception {
+    grantPublisherRights();
+    return publisherVersions.createModelVersion(createVersionRequest());
+  }
+
+  private void grantPublisherRights() throws Exception {
+    grantPermissions(PRINCIPAL_2, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(PRINCIPAL_2, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    grantPermissions(
+        PRINCIPAL_2,
+        SecurableType.REGISTERED_MODEL,
+        MODEL_FULL_NAME,
+        Privileges.CREATE_MODEL_VERSION);
+  }
+
+  private String userId(String email) throws Exception {
+    return usersApi.listUsers(null, null, null).getResources().stream()
+        .filter(u -> email.equals(u.getEmails().get(0).getValue()))
+        .findFirst()
+        .orElseThrow()
+        .getId();
   }
 
   private CreateModelVersion createVersionRequest() {

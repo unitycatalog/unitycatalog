@@ -676,7 +676,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
     // Deleting a user clears what UC's authorizer holds about them, so the share has no owner
     // there, while OpenSharing still names the deleted user.
-    assertThat(scim(HttpMethod.DELETE, "/" + dave, null).status().code()).isEqualTo(200);
+    assertThat(scim(HttpMethod.DELETE, "/" + dave, null).status().code()).isEqualTo(204);
     assertThat(authorizerRecords(shareId)).isEmpty();
     assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
         .isEqualTo(dave);
@@ -947,11 +947,11 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // The recipient can read the table while alice can.
     expect(200, token, HttpMethod.GET, orders, null);
 
-    // UC keeps a deleted user, disabled, and a disabled owner can't read the table either.
+    // A deleted owner can't read the table either.
     String aliceId =
         expect(200, alice, HttpMethod.GET, CONTROL + "/scim2/Me", null).path("id").asText();
     // Admin deletes alice.
-    expect(200, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
+    expect(204, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
     // The recipient then gets a 404 for the table.
     expect(404, token, HttpMethod.GET, orders, null);
   }

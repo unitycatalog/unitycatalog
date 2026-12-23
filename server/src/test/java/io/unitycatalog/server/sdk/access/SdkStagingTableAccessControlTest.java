@@ -8,12 +8,17 @@ import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.control.model.Email;
+import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
+import java.util.Locale;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Access control tests for staging tables that require authorization to be enabled.
@@ -257,5 +262,118 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // The rejected commits left the staging table uncommitted.
     assertThat(finalizeManagedTable(config, staging, TestUtils.TABLE_NAME).tableId())
         .isEqualTo(staging.id());
+  }
+
+  /** A user created again with the creator's email does not own the creator's staging table. */
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void testRecreatedEmailCannotFinalizeTheDeletedUsersStagingTable(CreatorRecord record)
+      throws Exception {
+    String email = "user_e@example.com";
+    String userId = createUserWithStagingRights(email).getId();
+    StagingHandle staging =
+        createStaging(
+            createTestUserServerConfig(email),
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            TestUtils.TABLE_NAME);
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_staging_tables");
+    usersApi.deleteUser(userId);
+    createUserWithStagingRights(email);
+
+    assertDeniedInSurfaceFormat(
+        () ->
+            finalizeManagedTable(createTestUserServerConfig(email), staging, TestUtils.TABLE_NAME),
+        "User attempts to create table on a staging location without ownership");
+  }
+
+  /** A creator whose email was changed still finalizes their staging table under the new email. */
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void testRenamedCreatorCanStillFinalizeTheirStagingTable(CreatorRecord record)
+      throws Exception {
+    String email = "user_g@example.com";
+    String newEmail = "user_g_renamed@example.com";
+    String userId = createUserWithStagingRights(email).getId();
+    StagingHandle staging =
+        createStaging(
+            createTestUserServerConfig(email),
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            TestUtils.TABLE_NAME);
+    // Another user's staging table, which the rename must leave to that user.
+    String otherEmail = "user_h@example.com";
+    String otherTable = TestUtils.TABLE_NAME + "_other";
+    createUserWithStagingRights(otherEmail);
+    StagingHandle otherStaging =
+        createStaging(
+            createTestUserServerConfig(otherEmail),
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            otherTable);
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_staging_tables");
+    usersApi.updateUser(
+        userId,
+        new UserResource().id(userId).emails(List.of(new Email().value(newEmail).primary(true))));
+
+    // The new email replaces the old one, and the pinned id doesn't write the old one back. An
+    // upper-case email isn't the old email exactly, so it stays; the id makes the row the user's.
+    String creator =
+        hibernateConfigurator
+            .getSessionFactory()
+            .fromTransaction(
+                session ->
+                    session
+                        .createQuery(
+                            "SELECT createdBy FROM StagingTableDAO WHERE name = :name",
+                            String.class)
+                        .setParameter("name", TestUtils.TABLE_NAME)
+                        .uniqueResult());
+    assertThat(creator)
+        .isEqualTo(
+            record == CreatorRecord.UPPER_CASE_EMAIL_ONLY
+                ? email.toUpperCase(Locale.ROOT)
+                : newEmail);
+    assertThat(
+            finalizeManagedTable(
+                    createTestUserServerConfig(newEmail), staging, TestUtils.TABLE_NAME)
+                .tableId())
+        .isEqualTo(staging.id());
+    assertThat(
+            finalizeManagedTable(createTestUserServerConfig(otherEmail), otherStaging, otherTable)
+                .tableId())
+        .isEqualTo(otherStaging.id());
+  }
+
+  /** A staging table from before created_by_id existed has only the creator's email. */
+  @Test
+  public void testStagingTableWithoutCreatorIdIsFinalizedByTheCreatorEmail() throws Exception {
+    String email = "user_f@example.com";
+    createUserWithStagingRights(email);
+    ServerConfig config = createTestUserServerConfig(email);
+    StagingHandle staging =
+        createStaging(config, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session
+                    .createNativeMutationQuery("UPDATE uc_staging_tables SET created_by_id = NULL")
+                    .executeUpdate());
+
+    assertThat(finalizeManagedTable(config, staging, TestUtils.TABLE_NAME).tableId())
+        .isEqualTo(staging.id());
+  }
+
+  private UserResource createUserWithStagingRights(String email) throws Exception {
+    UserResource user = createTestUser(email, "User " + email);
+    grantPermissions(email, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(
+        email,
+        SecurableType.SCHEMA,
+        TestUtils.SCHEMA_FULL_NAME,
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+    return user;
   }
 }

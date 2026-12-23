@@ -24,6 +24,8 @@ import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
@@ -112,11 +114,28 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
     }
 
+    if (isAccessTokenIssuedBefore(decodedJWT, userDAO.tokenNotBeforeEpochSecond())) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token was issued before user was created or changed email: " + subject);
+    }
+
     LOGGER.debug("Access allowed for subject: {}", subject);
 
     ctx.setAttr(DECODED_JWT_ATTR, verifiedJWT);
 
     return delegate.serve(ctx, req);
+  }
+
+  /**
+   * Whether {@code jwt} is an access token issued before {@code notBeforeEpochSecond}, the floor of
+   * the user its subject names (see {@link UserDAO#tokenNotBeforeEpochSecond}). An access token's
+   * subject is an email, which another user may have taken since it was issued. A service token is
+   * the bootstrap admin's, minted before the admin row exists, so it is never refused here.
+   */
+  static boolean isAccessTokenIssuedBefore(DecodedJWT jwt, long notBeforeEpochSecond) {
+    return JwtTokenType.ACCESS.name().equals(jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString())
+        && jwt.getIssuedAt().toInstant().getEpochSecond() < notBeforeEpochSecond;
   }
 
   /**

@@ -454,13 +454,11 @@ export interface operations {
     requestBody?: never;
     responses: {
       /** @description The user was successfully deleted. */
-      200: {
+      204: {
         headers: {
           [name: string]: unknown;
         };
-        content: {
-          'application/scim+json': unknown;
-        };
+        content?: never;
       };
     };
   };

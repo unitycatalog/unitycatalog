@@ -591,4 +591,32 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
       return total;
     }
   }
+
+  /**
+   * How a row records its creator: with the creator's user id, or as a row from before ids were
+   * stored (steps V35 and V36), which has only the email, as sent or upper-case.
+   */
+  enum CreatorRecord {
+    WITH_ID(null),
+    EMAIL_ONLY("created_by"),
+    UPPER_CASE_EMAIL_ONLY("UPPER(created_by)");
+
+    private final String createdBy;
+
+    CreatorRecord(String createdBy) {
+      this.createdBy = createdBy;
+    }
+
+    /** Makes every row of {@code table} record its creator this way. */
+    void apply(SessionFactory sessionFactory, String table) {
+      if (createdBy != null) {
+        sessionFactory.inTransaction(
+            session ->
+                session
+                    .createNativeMutationQuery(
+                        "UPDATE " + table + " SET created_by_id = NULL, created_by = " + createdBy)
+                    .executeUpdate());
+      }
+    }
+  }
 }
