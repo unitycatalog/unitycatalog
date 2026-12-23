@@ -43,7 +43,9 @@ import org.slf4j.LoggerFactory;
  * <p>When {@code oauth.exchangeForUcToken} is {@code true}, the OAuth token is not sent to Unity
  * Catalog directly. It is exchanged (RFC 8693) at the server's {@code auth/tokens} endpoint,
  * derived from {@code catalogUri}, and the UC-issued token is cached and renewed instead. This is
- * required by Unity Catalog servers that only accept their own tokens on API calls.
+ * required by Unity Catalog servers that only accept their own tokens on API calls. This option is
+ * deprecated: a server with {@code server.authentication.type=external} accepts the identity
+ * provider's token as is.
  *
  * <p>A token is cached until it is about to expire. The expiry comes from the response's {@code
  * expires_in}, which OAuth makes optional, or else from the token's own {@code exp} claim when it
@@ -158,6 +160,12 @@ class OAuthTokenProvider implements TokenProvider {
           AuthConfigs.OAUTH_EXCHANGE_FOR_UC_TOKEN);
       this.catalogUri = catalogUri;
       this.tokenExchangeUri = tokenExchangeUri(catalogUri);
+      LOGGER.warn(
+          "{} is deprecated. With a server that has server.authentication.type=external, send the"
+              + " identity provider's token directly; the server setting"
+              + " server.authentication.external.accept-internal-tokens keeps the exchange working"
+              + " during a migration.",
+          AuthConfigs.OAUTH_EXCHANGE_FOR_UC_TOKEN);
     }
 
     this.leadRenewalTimeSeconds = DEFAULT_LEAD_RENEWAL_TIME_SECONDS;
