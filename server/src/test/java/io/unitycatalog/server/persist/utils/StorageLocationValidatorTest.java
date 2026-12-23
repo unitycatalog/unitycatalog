@@ -662,16 +662,16 @@ public class StorageLocationValidatorTest {
   }
 
   /**
-   * A client may write a location's path as given or decode its escapes, so an escape counts as the
-   * three characters it is written with, and an escaped slash splits a path segment.
+   * A location's path is literal, so an escape counts as the three characters it is written with,
+   * and an escaped slash does not split a path segment.
    */
   @Test
-  public void testEscapesCountAsWrittenAndEscapedSlashesSplitSegments() {
+  public void testEscapesCountAsWrittenAndEscapedSlashesDoNotSplitSegments() {
     StorageLocationValidator validator = validatorFor(Optional.empty());
     String container = "abfss://container@account.dfs.core.windows.net/";
     NormalizedURL longest = NormalizedURL.from(container + "%41".repeat(341) + "b");
     NormalizedURL deepest =
-        NormalizedURL.from(container + String.join("%2F", Collections.nCopies(254, "s")));
+        NormalizedURL.from(container + String.join("/", Collections.nCopies(254, "s")));
 
     assertThatCode(() -> validator.validateLocation(null, longest, 8192, Extent.OBJECT_OR_PREFIX))
         .doesNotThrowAnyException();
@@ -696,10 +696,15 @@ public class StorageLocationValidatorTest {
                 + " is 1024.");
     assertThatCode(() -> validator.validateLocation(null, deepest, 8192, Extent.OBJECT_OR_PREFIX))
         .doesNotThrowAnyException();
-    assertThatThrownBy(
+    assertThatCode(
             () ->
                 validator.validateLocation(
                     null, NormalizedURL.from(deepest + "%2Fs"), 8192, Extent.OBJECT_OR_PREFIX))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () ->
+                validator.validateLocation(
+                    null, NormalizedURL.from(deepest + "/s"), 8192, Extent.OBJECT_OR_PREFIX))
         .isInstanceOf(BaseException.class)
         .hasMessage(
             "Storage location is too long: its Azure blob name has 255 path segments, and the"

@@ -296,8 +296,8 @@ public class AzureCredentialGeneratorTest {
                 SasProtocol.HTTPS_ONLY,
                 udk));
 
-    // Encoded space path: must pass decoded directory ("warehouse/a b") so the SAS signs the real
-    // ADLS path rather than a literal "%20".
+    // Escaped space path: the stored text is the literal path, so the SAS signs "warehouse/a%20b"
+    // and is never decoded to "warehouse/a b".
     AzureCredential encodedSpaceCred =
         generator.generate(
             context(
@@ -309,13 +309,13 @@ public class AzureCredentialGeneratorTest {
         .containsEntry("sr", "d")
         .containsEntry("sdd", "2")
         .containsEntry("spr", "https");
-    verify(spiedFs).getDirectoryClient("warehouse/a b");
+    verify(spiedFs).getDirectoryClient("warehouse/a%20b");
     assertThat(spaceParams.get("sig"))
         .isEqualTo(
             computeReferenceSignature(
                 account,
                 "container",
-                "warehouse/a b",
+                "warehouse/a%20b",
                 expectedStart,
                 expectedExpiry,
                 readPerms,
@@ -326,7 +326,7 @@ public class AzureCredentialGeneratorTest {
             computeReferenceSignature(
                 account,
                 "container",
-                "warehouse/a%20b",
+                "warehouse/a b",
                 expectedStart,
                 expectedExpiry,
                 readPerms,
