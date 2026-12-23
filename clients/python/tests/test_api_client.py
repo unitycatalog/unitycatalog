@@ -6,16 +6,18 @@ import json
 import pkgutil
 
 import pytest
+from aiohttp import web
 
 import unitycatalog.client.delta.api as delta_api
 import unitycatalog.client.delta.models as delta_models
-from unitycatalog.client import ApiClient, CatalogsApi, Configuration
+from unitycatalog.client import ApiClient, CatalogsApi, Configuration, DeltaCommitsApi
 from unitycatalog.client.delta.api import DeltaTablesApi
 from unitycatalog.client.delta.models.delta_commit import DeltaCommit
 from unitycatalog.client.delta.models.delta_create_table_request import DeltaCreateTableRequest
 from unitycatalog.client.delta.models.delta_load_table_response import DeltaLoadTableResponse
 from unitycatalog.client.delta.models.delta_update_table_request import DeltaUpdateTableRequest
 from unitycatalog.client.models.delta_commit import DeltaCommit as UcDeltaCommit
+from unitycatalog.client.models.delta_get_commits import DeltaGetCommits
 
 
 def test_api_client_created_outside_event_loop_can_send_requests():
@@ -74,6 +76,40 @@ def test_api_client_created_outside_event_loop_can_send_delta_requests():
             await api_client.close()
 
     assert asyncio.run(load_numbers_column_names()) == {"as_int", "as_double"}
+
+
+def test_get_commits_sends_its_request_body():
+    # getCommits is a GET whose parameters travel in the JSON body, so a body-less GET loses them.
+    received = []
+
+    async def get_commits(request):
+        received.append((request.method, await request.json() if request.can_read_body else None))
+        return web.json_response({"commits": [], "latest_table_version": 4})
+
+    async def call_get_commits():
+        app = web.Application()
+        app.router.add_get("/api/2.1/unity-catalog/delta/preview/commits", get_commits)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api_client = ApiClient(
+            Configuration(host=f"http://127.0.0.1:{port}/api/2.1/unity-catalog")
+        )
+        try:
+            return await DeltaCommitsApi(api_client).get_commits(
+                DeltaGetCommits(table_id="t-id", table_uri="file:///tmp/t", start_version=2)
+            )
+        finally:
+            await api_client.close()
+            await runner.cleanup()
+
+    response = asyncio.run(call_get_commits())
+
+    assert received == [
+        ("GET", {"table_id": "t-id", "table_uri": "file:///tmp/t", "start_version": 2})
+    ]
+    assert response.latest_table_version == 4
 
 
 def test_api_client_deserializes_delta_responses_with_delta_models():
