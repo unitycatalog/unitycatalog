@@ -289,9 +289,8 @@ class ManagedTableCleanupTaskTest {
             id -> tempDir.resolve("external").resolve(id.toString()).toString());
     Date beforeDrop = databaseNow();
 
-    // A force schema drop cascades each child through TableRepository.deleteTable(session, ...),
-    // the same entry point a direct drop uses, so managed children still queue a cleanup task and
-    // external children still queue none.
+    // A force schema drop cascades each child through the same table-deletion path as a direct
+    // drop, so managed children still queue a cleanup task and external children still queue none.
     repositories.getSchemaRepository().deleteSchema(CATALOG + "." + SCHEMA, /* force= */ true);
 
     assertDroppedWithTask(managed, beforeDrop);
@@ -740,14 +739,10 @@ class ManagedTableCleanupTaskTest {
     }
   }
 
-  /**
-   * Repositories on this database whose connections give up waiting for a lock quickly (50 ms; 1 s
-   * on MySQL, its minimum).
-   */
+  /** Repositories on this database whose connections give up waiting for a lock quickly. */
   private Repositories impatientRepositories() {
-    Properties impatient = testDatabase.hibernatePropertiesWithLockTimeout(50);
     return StorageCleanupTestSupport.auditedRepositories(
-        testDatabase.openHibernateConfigurator(impatient).getSessionFactory(), serverProperties);
+        testDatabase.impatientSessionFactory(), serverProperties);
   }
 
   /** Takes the table lock in {@code commit} and, like a commit, replaces the table's columns. */
