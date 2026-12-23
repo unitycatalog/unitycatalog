@@ -21,6 +21,7 @@ import io.unitycatalog.control.ApiException;
 import io.unitycatalog.control.api.UsersApi;
 import io.unitycatalog.control.model.Email;
 import io.unitycatalog.control.model.User;
+import io.unitycatalog.control.model.UserIssuerExtension;
 import io.unitycatalog.control.model.UserResource;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
@@ -76,6 +77,7 @@ public class UserCli {
             .displayName(json.getString(CliParams.NAME.getServerParam()))
             .externalId(externalId)
             .emails(emails);
+    pinIssuer(userResource, json);
     UserResource user = usersApi.createUser(userResource);
     return objectWriter.writeValueAsString(fromUserResource(user));
   }
@@ -101,8 +103,17 @@ public class UserCli {
     String id = json.getString(CliParams.ID.getServerParam());
     UserResource userResource =
         new UserResource().id(id).displayName(displayName).externalId(externalId).emails(emails);
+    pinIssuer(userResource, json);
     UserResource user = usersApi.updateUser(id, userResource);
     return objectWriter.writeValueAsString(fromUserResource(user));
+  }
+
+  /** Pins the user to the issuer of {@code --issuer}, if it is given. */
+  private static void pinIssuer(UserResource userResource, JSONObject json) {
+    if (json.has(CliParams.ISSUER.getServerParam())) {
+      userResource.setUrnColonUnitycatalogColonScimColonSchemasColonExtensionColon20ColonUser(
+          new UserIssuerExtension().issuer(json.getString(CliParams.ISSUER.getServerParam())));
+    }
   }
 
   private static String listUsers(UsersApi usersApi, JSONObject json)
@@ -147,9 +158,16 @@ public class UserCli {
         .name(userResource.getDisplayName())
         .externalId(userResource.getExternalId())
         .email(userResource.getEmails().get(0).getValue())
+        .issuer(issuerOf(userResource))
         .state(userResource.getActive() ? ENABLED : DISABLED)
         .createdAt(fromDateString(userResource.getMeta().getCreated()))
         .updatedAt(fromDateString(userResource.getMeta().getLastModified()));
+  }
+
+  private static String issuerOf(UserResource userResource) {
+    UserIssuerExtension pin =
+        userResource.getUrnColonUnitycatalogColonScimColonSchemasColonExtensionColon20ColonUser();
+    return pin == null ? null : pin.getIssuer();
   }
 
   private static Long fromDateString(String date) {

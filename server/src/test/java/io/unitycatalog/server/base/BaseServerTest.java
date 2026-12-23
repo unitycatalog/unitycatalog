@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -161,7 +162,8 @@ public abstract class BaseServerTest {
     }
     try (Stream<Path> keys = Files.list(signingKeysFolder)) {
       for (Path key : keys.toList()) {
-        Files.copy(key, target.resolve(key.getFileName()));
+        // A test that restarts its server with other properties copies them again.
+        Files.copy(key, target.resolve(key.getFileName()), StandardCopyOption.REPLACE_EXISTING);
       }
     }
   }
