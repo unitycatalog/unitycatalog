@@ -15,13 +15,19 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.util.Properties;
 import java.util.UUID;
+import org.hibernate.LockMode;
+import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -114,6 +120,99 @@ class UserRepositoryTest {
   }
 
   @Test
+  void updateUserWithNoChangesLeavesUserUnchanged() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("empty-update@example.com").build());
+
+    userRepository.updateUser(user.getId(), UpdateUser.builder().build());
+
+    var after = userRepository.getUser(user.getId());
+    assertThat(after.getName()).isEqualTo("Before");
+    assertThat(after.getState()).isEqualTo(user.getState());
+    assertThat(after.getExternalId()).isEqualTo(user.getExternalId());
+  }
+
+  /** A disable that waits for a concurrent rename of the user keeps that rename. */
+  @Test
+  void updateUserKeepsAConcurrentNameEdit() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("edit-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().active(false).build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("Held");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /** A rename that waits for a concurrent disable of the user keeps the user disabled. */
+  @Test
+  void updateUserKeepsAConcurrentDeactivation() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("disable-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                UserDAO.class,
+                UUID.fromString(user.getId()),
+                "state",
+                User.StateEnum.DISABLED.toString()),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().name("After").build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /** An update that cannot get the user row lock in time is UNAVAILABLE and writes nothing. */
+  @Test
+  void updateUserLockTimeoutIsUnavailable() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("lock-timeout@example.com").build());
+    Properties impatient = testDatabase.hibernateProperties();
+    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
+    impatient.setProperty(
+        "hibernate.connection.url",
+        testDatabase.jdbcUrl()
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=50";
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
+            });
+    UserRepository impatientRepository =
+        new UserRepository(
+            null, testDatabase.openHibernateConfigurator(impatient).getSessionFactory());
+
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(UserDAO.class, UUID.fromString(user.getId()), LockMode.PESSIMISTIC_WRITE);
+        assertThatThrownBy(
+                () ->
+                    impatientRepository.updateUser(
+                        user.getId(), UpdateUser.builder().name("After").build()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      } finally {
+        transaction.rollback();
+      }
+    }
+
+    assertThat(userRepository.getUser(user.getId()).getName()).isEqualTo("Before");
+  }
+
+  @Test
   void bootstrapCreatesTheAdminWhenTheLookupFindsNone() {
     UUID metastoreId = UUID.randomUUID();
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
@@ -147,5 +246,40 @@ class UserRepositoryTest {
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastoreRepository);
     return new UnityAccessUtil(repositories);
+  }
+
+  @Test
+  void updateUserWritesTheNewNameAndExternalId() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("write-back@example.com").build());
+
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().name("After").externalId("oauth-client-new").build());
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getExternalId()).isEqualTo("oauth-client-new");
+  }
+
+  /** A delete that waits for a concurrent rename of the user keeps that rename and disables it. */
+  @Test
+  void deleteUserKeepsAConcurrentNameEdit() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("delete-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> {
+          userRepository.deleteUser(user.getId());
+          return null;
+        });
+
+    var deleted = userRepository.getUser(user.getId());
+    assertThat(deleted.getName()).isEqualTo("Held");
+    assertThat(deleted.getState()).isEqualTo(User.StateEnum.DISABLED);
   }
 }
