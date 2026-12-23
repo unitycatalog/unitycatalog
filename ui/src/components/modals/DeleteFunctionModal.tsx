@@ -3,6 +3,7 @@ import React, { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDeleteFunction } from '../../hooks/functions';
 import { useNotification } from '../../utils/NotificationContext';
+import { routePath } from '../../utils/routes';
 
 interface DeleteFunctionModalProps {
   open: boolean;
@@ -37,7 +38,7 @@ export function DeleteFunctionModal({
             `${ucFunction} function successfully deleted`,
             'success',
           );
-          navigate(`/data/${catalog}/${schema}`);
+          navigate(routePath('/data', catalog, schema));
         },
       },
     );

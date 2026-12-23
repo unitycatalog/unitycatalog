@@ -9,7 +9,11 @@ import {
 } from '@ant-design/icons';
 import { Key } from 'antd/es/table/interface';
 
-import { updateEntityTreeData } from '../utils/schemaBrowser';
+import {
+  parseTreeKey,
+  treeKey,
+  updateEntityTreeData,
+} from '../utils/schemaBrowser';
 import { useListCatalogs } from '../hooks/catalog';
 import { useListSchemas } from '../hooks/schemas';
 import { useListTables } from '../hooks/tables';
@@ -17,6 +21,7 @@ import { useListVolumes } from '../hooks/volumes';
 import { useListFunctions } from '../hooks/functions';
 import { useListModels } from '../hooks/models';
 import { SchemaTabs } from '../pages/SchemaDetails';
+import { routePath } from '../utils/routes';
 
 export default function SchemaBrowser() {
   const navigate = useNavigate();
@@ -90,11 +95,11 @@ export default function SchemaBrowser() {
               <ProductOutlined /> {catalog.name}
             </>
           ),
-          key: `${catalog.name}`,
+          key: treeKey([catalog.name]),
           children: [
             {
               title: <LoadingOutlined />,
-              key: `${catalog.id}:no-data`,
+              key: treeKey([catalog.id], 'no-data'),
               isLeaf: true,
               style: { color: 'gray' },
             },
@@ -107,7 +112,9 @@ export default function SchemaBrowser() {
 
   useEffect(() => {
     setTreeData((treeData) => {
-      const catalogNode = treeData.find(({ key }) => key === catalogToExpand);
+      const catalogNode = treeData.find(
+        ({ key }) => catalogToExpand && key === treeKey([catalogToExpand]),
+      );
       if (catalogNode) {
         const schemas = listSchemasRequest.data?.schemas;
         catalogNode.children = schemas?.length
@@ -117,30 +124,30 @@ export default function SchemaBrowser() {
                   <DatabaseOutlined /> {name}
                 </>
               ),
-              key: `${catalog_name}.${name}`,
+              key: treeKey([catalog_name, name]),
               isLeaf: false,
               children: [
                 {
                   title: 'Tables',
-                  key: `${catalog_name}.${name}:tables`,
+                  key: treeKey([catalog_name, name], 'tables'),
                   isLeaf: false,
                   selectable: true,
                 },
                 {
                   title: 'Volumes',
-                  key: `${catalog_name}.${name}:volumes`,
+                  key: treeKey([catalog_name, name], 'volumes'),
                   isLeaf: false,
                   selectable: true,
                 },
                 {
                   title: 'Functions',
-                  key: `${catalog_name}.${name}:functions`,
+                  key: treeKey([catalog_name, name], 'functions'),
                   isLeaf: false,
                   selectable: true,
                 },
                 {
                   title: 'Models',
-                  key: `${catalog_name}.${name}:registered_models`,
+                  key: treeKey([catalog_name, name], 'registered_models'),
                   isLeaf: false,
                   selectable: true,
                 },
@@ -149,7 +156,7 @@ export default function SchemaBrowser() {
           : [
               {
                 title: 'No schemas found',
-                key: `${catalogToExpand}:no-data`,
+                key: treeKey([catalogToExpand!], 'no-data'),
                 isLeaf: true,
                 style: { color: 'gray' },
                 selectable: false,
@@ -220,8 +227,10 @@ export default function SchemaBrowser() {
           onExpand={(keys, { expanded, node }) => {
             setExpendedKeys(keys);
             if (!expanded) return;
-            const [fullName, type] = (node.key as string)?.split(':');
-            const [catalog, schema] = fullName?.split('.');
+            const {
+              names: [catalog, schema],
+              type,
+            } = parseTreeKey(node.key as string);
             if (type) {
               if (schema && catalog) {
                 setEntityToExpand({ catalog, schema, type });
@@ -231,43 +240,51 @@ export default function SchemaBrowser() {
             }
           }}
           onClick={(_, { key }) => {
-            const [entityFullName, type] = (key as string)?.split(':');
+            const {
+              names: [catalog, schema, entity],
+              type,
+            } = parseTreeKey(key as string);
             if (type === 'no-data') return;
-            const [catalog, schema, entity] = entityFullName?.split('.');
             if (type && !entity) {
               switch (type) {
                 case 'tables':
-                  return navigate(`/data/${catalog}/${schema}`, {
+                  return navigate(routePath('/data', catalog, schema), {
                     state: { tab: SchemaTabs.Tables },
                   });
                 case 'volumes':
-                  return navigate(`/data/${catalog}/${schema}`, {
+                  return navigate(routePath('/data', catalog, schema), {
                     state: { tab: SchemaTabs.Volumes },
                   });
                 case 'functions':
-                  return navigate(`/data/${catalog}/${schema}`, {
+                  return navigate(routePath('/data', catalog, schema), {
                     state: { tab: SchemaTabs.Functions },
                   });
                 case 'registered_models':
-                  return navigate(`/data/${catalog}/${schema}`, {
+                  return navigate(routePath('/data', catalog, schema), {
                     state: { tab: SchemaTabs.Models },
                   });
               }
             } else if (type && entity) {
               switch (type) {
                 case 'tables':
-                  return navigate(`/data/${catalog}/${schema}/${entity}`);
+                  return navigate(routePath('/data', catalog, schema, entity));
                 case 'volumes':
-                  return navigate(`/volumes/${catalog}/${schema}/${entity}`);
+                  return navigate(
+                    routePath('/volumes', catalog, schema, entity),
+                  );
                 case 'functions':
-                  return navigate(`/functions/${catalog}/${schema}/${entity}`);
+                  return navigate(
+                    routePath('/functions', catalog, schema, entity),
+                  );
                 case 'registered_models':
-                  return navigate(`/models/${catalog}/${schema}/${entity}`);
+                  return navigate(
+                    routePath('/models', catalog, schema, entity),
+                  );
               }
             } else if (schema) {
-              navigate(`/data/${catalog}/${schema}`);
+              navigate(routePath('/data', catalog, schema));
             } else if (catalog) {
-              navigate(`/data/${catalog}`);
+              navigate(routePath('/data', catalog));
             }
           }}
         />

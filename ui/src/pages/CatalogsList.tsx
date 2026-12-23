@@ -5,6 +5,7 @@ import { Flex, Typography } from 'antd';
 import { formatTimestamp } from '../utils/formatTimestamp';
 import { useNavigate } from 'react-router-dom';
 import CreateCatalogAction from '../components/catalogs/CreateCatalogAction';
+import { routePath } from '../utils/routes';
 
 export default function CatalogsList() {
   const { data, isLoading } = useListCatalogs();
@@ -20,7 +21,7 @@ export default function CatalogsList() {
         </Flex>
       }
       data={data?.catalogs}
-      onRowClick={(record) => navigate(`/data/${record.name}`)}
+      onRowClick={(record) => navigate(routePath('/data', record.name))}
       rowKey={(record) => `catalog-${record.id}`}
       columns={[
         { title: 'Name', dataIndex: 'name', key: 'name', width: '60%' },

@@ -239,6 +239,34 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testCatalogNameIsEncodedInThePrefix() throws Exception {
+    // "a%41" would reach "aA" if the prefix carried it unencoded, and "#" would end the path.
+    Map<String, String> schemaByCatalog =
+        Map.of("a%41", "percent_schema", "aA", "plain_schema", "team#1", "hash_schema");
+    for (Map.Entry<String, String> entry : schemaByCatalog.entrySet()) {
+      catalogOperations.createCatalog(new CreateCatalog().name(entry.getKey()));
+      schemaOperations.createSchema(
+          new CreateSchema().catalogName(entry.getKey()).name(entry.getValue()));
+    }
+
+    for (String catalog : List.of("a%41", "team#1")) {
+      try (RESTCatalog restCatalog = new RESTCatalog()) {
+        restCatalog.initialize(
+            "uc",
+            Map.of(
+                CatalogProperties.URI,
+                serverConfig.getServerUrl() + ICEBERG_BASE_PATH,
+                CatalogProperties.WAREHOUSE_LOCATION,
+                catalog,
+                OAuth2Properties.TOKEN,
+                serverConfig.getAuthToken()));
+        assertThat(restCatalog.listNamespaces())
+            .containsExactly(Namespace.of(schemaByCatalog.get(catalog)));
+      }
+    }
+  }
+
+  @Test
   public void testNamespaces() throws ApiException, IOException {
     CreateCatalog createCatalog =
         new CreateCatalog()

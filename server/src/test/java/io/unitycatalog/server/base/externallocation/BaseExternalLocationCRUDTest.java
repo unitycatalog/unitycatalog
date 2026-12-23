@@ -1526,7 +1526,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
             externalLocationOperations.updateExternalLocation(
                 "bad name", new UpdateExternalLocation().newName("bad name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
-            + " hyphens (-) and at signs (@)");
+        "Invalid name 'bad name': a name cannot contain a period, space, forward slash (/) or"
+            + " control characters");
   }
 }

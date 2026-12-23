@@ -214,7 +214,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
     // set catalog prefix
     return ConfigResponse.builder()
-        .withOverride("prefix", PREFIX_BASE + catalog)
+        .withOverride("prefix", PREFIX_BASE + RESTUtil.encodeString(catalog))
         .withEndpoints(
             serverProperties.isIcebergTableEnabled()
                 ? Stream.concat(READ_ENDPOINTS.stream(), WRITE_ENDPOINTS.stream())
@@ -569,7 +569,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private static String credentialsEndpoint(String catalog, String namespace, String table) {
     return "v1/%s%s/namespaces/%s/tables/%s/credentials"
         .formatted(
-            PREFIX_BASE, catalog, RESTUtil.encodeString(namespace), RESTUtil.encodeString(table));
+            PREFIX_BASE,
+            RESTUtil.encodeString(catalog),
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table));
   }
 
   /**

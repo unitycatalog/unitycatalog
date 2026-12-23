@@ -3,6 +3,7 @@ import React, { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useNotification } from '../../utils/NotificationContext';
 import { useDeleteSchema } from '../../hooks/schemas';
+import { routePath } from '../../utils/routes';
 
 interface DeleteSchemaModalProps {
   open: boolean;
@@ -32,7 +33,7 @@ export function DeleteSchemaModal({
         },
         onSuccess: () => {
           setNotification(`${schema} schema successfully deleted`, 'success');
-          navigate(`/data/${catalog}`);
+          navigate(routePath('/data', catalog));
         },
       },
     );

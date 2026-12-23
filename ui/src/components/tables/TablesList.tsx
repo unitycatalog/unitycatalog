@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { useListTables } from '../../hooks/tables';
 import { ReactNode } from 'react';
 import { TableOutlined } from '@ant-design/icons';
+import { routePath } from '../../utils/routes';
 
 interface TablesListProps {
   catalog: string;
@@ -31,7 +32,12 @@ export default function TablesList({
       data={data?.tables}
       onRowClick={(record) =>
         navigate(
-          `/data/${record.catalog_name}/${record.schema_name}/${record.name}`,
+          routePath(
+            '/data',
+            record.catalog_name,
+            record.schema_name,
+            record.name,
+          ),
         )
       }
       rowKey={(record) => `table-${record.table_id}`}

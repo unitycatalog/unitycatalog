@@ -215,7 +215,7 @@ class TableServiceTest {
 
   @Test
   void returnsFalseWhenStoredLegacyNameDisappearsDuringAuthorization() {
-    String legacyName = "table+archive";
+    String legacyName = "table archive";
     TableHierarchy original =
         new TableHierarchy(
             UUID.randomUUID(),
@@ -242,7 +242,7 @@ class TableServiceTest {
 
   @Test
   void rejectsAnInvalidNameWhenTheInitialLookupFindsNoTable() {
-    String legacyName = "table+archive";
+    String legacyName = "table archive";
     when(tables.findTableHierarchy("catalog", "schema", legacyName)).thenReturn(Optional.empty());
     TableService service = newService(true);
 
