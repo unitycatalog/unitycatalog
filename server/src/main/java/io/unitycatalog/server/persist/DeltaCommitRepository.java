@@ -714,17 +714,10 @@ public class DeltaCommitRepository {
    * <p>The method validates that:
    *
    * <ul>
-   *   <li>The new version is greater than the current version
-   *   <li>The new version is exactly the next version (no gaps)
+   *   <li>The new version is exactly the next version
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
    * </ul>
-   *
-   * <p>A commit at an already-taken version is resolved by {@link
-   * #exceptionForAlreadyTakenVersion}: a recognized replay throws {@link
-   * CommitAlreadyAcceptedException}; a version no longer retained, which needs an
-   * out-of-transaction content check, throws {@link CommitContentCheckRequiredException}; anything
-   * else is a genuine conflict.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -733,10 +726,8 @@ public class DeltaCommitRepository {
    * @param backfilledThrough the table's current backfilled version
    * @param lastCommitDAO the last commit already in the database
    * @param filesChecked true on the retry, after the published files for this request were HEADed
-   * @throws CommitAlreadyAcceptedException if this is an idempotent replay of an accepted commit
-   * @throws CommitContentCheckRequiredException if an unretained version needs a content check
    * @throws BackfillVerificationRequiredException if the published files still need a HEAD
-   * @throws BaseException if the commit version is invalid, already exists, or violates constraints
+   * @throws BaseException if the commit version is not the next one or violates constraints
    */
   private static void handleNormalCommit(
       Session session,
@@ -750,19 +741,9 @@ public class DeltaCommitRepository {
     DeltaCommitInfo commitInfo = Objects.requireNonNull(commit.getCommitInfo());
     long lastCommitVersion = lastCommitDAO.getCommitVersion();
     long newCommitVersion = commitInfo.getVersion();
-    if (newCommitVersion <= lastCommitVersion) {
-      // This version is already taken: throw the outcome (replay, content-check, or conflict).
-      // The legacy and Delta paths both settle a taken version before this runs, so this only
-      // fails closed if a new caller skips that.
-      throw exceptionForAlreadyTakenVersion(
-          session,
-          tableInfoDAO,
-          newCommitVersion,
-          commitInfo.getFileName(),
-          backfilledThrough,
-          lastCommitDAO);
-    }
-    if (newCommitVersion > lastCommitVersion + 1) {
+    // Both callers settle a taken version before this runs. One that got here would be rejected
+    // as not the next version, not answered as a replay or a conflict.
+    if (newCommitVersion != lastCommitVersion + 1) {
       throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
     // getLatestBackfilledVersion may or may not be null because normal commit may or may
@@ -1271,11 +1252,10 @@ public class DeltaCommitRepository {
   /**
    * Resolves an {@code add-commit} whose version is already taken, before the request's other
    * updates are applied. A replay must resolve to its original outcome, and checks that depend on
-   * the table's current state would wrongly reject it, so the request is settled first. Runs the
-   * same checks as {@link #postCommitCore} for a commit with commit info: a recognized replay
-   * throws {@link CommitAlreadyAcceptedException}, an unretained version throws {@link
-   * CommitContentCheckRequiredException}, and anything else at a taken version is a conflict.
-   * Returns normally when the version is free, leaving the commit path to validate it.
+   * the table's current state would wrongly reject it, so the request is settled first: a
+   * recognized replay throws {@link CommitAlreadyAcceptedException}, an unretained version throws
+   * {@link CommitContentCheckRequiredException}, and anything else at a taken version is a
+   * conflict. Returns normally when the version is free, leaving the commit path to validate it.
    *
    * <p>The caller must hold the table lock (see {@link RepositoryUtils#lockTableForCommit}).
    *
@@ -1587,8 +1567,7 @@ public class DeltaCommitRepository {
    * commit
    *
    * <p>Only for a request that adds a commit: a backfill-only request converts nothing, so it
-   * carries no uniform block even on a UniForm table. Call it after {@link
-   * #readNewestCommitsOrThrowIfTaken}, since it may read the table's current properties.
+   * carries no uniform block even on a UniForm table.
    *
    * @param session the Hibernate session for database operations
    * @param commit the commit request that may contain uniform metadata

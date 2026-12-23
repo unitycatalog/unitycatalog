@@ -1480,6 +1480,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     // UniForm is now off, and version 2 was accepted with a uniform block.
     deltaCommitsApi.commit(withUniform);
     assertTakenByAnotherWriter(commitKeepingProperties(2L).uniform(uniformAt(2L)));
+    // A writer that lost version 3 to the commit that turned UniForm off.
+    assertTakenByAnotherWriter(commitKeepingProperties(3L).uniform(uniformAt(3L)));
     verifyDeltaCommits(/* expectedLatestTableVersion= */ 3, 3, 2, 1);
     verifyIcebergMetadata(Optional.empty());
 
@@ -1509,14 +1511,6 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
     deltaCommitsApi.commit(commitWithProperties(6L, Map.of(enabledFormats, "hudi")));
     verifyIcebergMetadata(Optional.empty());
-  }
-
-  private void assertTakenByAnotherWriter(DeltaCommit commit) {
-    commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
-    assertApiException(
-        () -> deltaCommitsApi.commit(commit),
-        ErrorCode.COMMIT_VERSION_CONFLICT,
-        "Commit version already accepted.");
   }
 
   /** A data-only commit to a UniForm table stores its Iceberg metadata but changes no metadata. */
@@ -1685,6 +1679,14 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         .metadata(
             new DeltaMetadata()
                 .properties(constructProperties(tableInfo.getTableId(), false, properties)));
+  }
+
+  private void assertTakenByAnotherWriter(DeltaCommit commit) {
+    commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
+    assertApiException(
+        () -> deltaCommitsApi.commit(commit),
+        ErrorCode.COMMIT_VERSION_CONFLICT,
+        "Commit version already accepted.");
   }
 
   private DeltaUniform uniformAt(long version) {
