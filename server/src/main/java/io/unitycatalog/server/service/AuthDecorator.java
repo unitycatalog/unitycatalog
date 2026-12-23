@@ -24,10 +24,13 @@ import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
 import java.util.UUID;
+import org.apache.commons.lang3.EnumUtils;
 import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,8 +41,12 @@ import org.slf4j.LoggerFactory;
  * <p>This decorator accepts an Authorization header with a Bearer token, or a UC_TOKEN cookie when
  * no Bearer token is present. Cookie requests other than GET, HEAD, and OPTIONS require
  * X-Requested-With: XMLHttpRequest. The token is verified to be from the "internal" issuer and the
- * token signature is checked against the internal issuer key. If all these checks pass, the request
- * is allowed to continue.
+ * token signature is checked against the internal issuer key. The token must carry a known {@code
+ * type}, and an {@code ACCESS} or {@code SCIM} token must carry an expiry; the bootstrap {@code
+ * SERVICE} token has none. The token's user must be enabled. A {@code SCIM} token, an IdP's token
+ * from {@code bin/uc-admin-token}, is accepted only on the SCIM API, and names its user by id; that
+ * user must have an IdP name, and only a SCIM token is accepted for a user with one. If all these
+ * checks pass, the request is allowed to continue.
  *
  * <p>The decoded token is also added to the request attributes so it can be referenced by the
  * request if needed.
@@ -54,6 +61,10 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
   public static final String UC_TOKEN_KEY = "UC_TOKEN";
 
   private static final String BEARER_PREFIX = "Bearer ";
+
+  /** The only paths that accept a SCIM token. */
+  private static final String SCIM_PATH_PREFIX = "/api/1.0/unity-control/scim2/";
+
   private static final Set<HttpMethod> SAFE_METHODS =
       Set.of(HttpMethod.GET, HttpMethod.HEAD, HttpMethod.OPTIONS);
 
@@ -100,15 +111,25 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     // Internal tokens don't need audience validation
     JWTVerifier jwtVerifier = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg);
     DecodedJWT verifiedJWT = jwtVerifier.verify(decodedJWT);
+    boolean isScimToken = validateTypeAndExpiry(verifiedJWT) == JwtTokenType.SCIM;
+    if (isScimToken && !ctx.path().startsWith(SCIM_PATH_PREFIX)) {
+      throw new AuthorizationException(
+          ErrorCode.PERMISSION_DENIED,
+          "A SCIM token is accepted only under " + SCIM_PATH_PREFIX + ".");
+    }
 
     String subject = verifiedJWT.getSubject();
     UUID jti = parseJti(verifiedJWT);
 
-    UserDAO userDAO = findUserUnlessRevoked(jti, subject);
+    // A SCIM token names its principal by the user's id, other tokens by email.
+    UserDAO userDAO = findUserUnlessRevoked(jti, subject, isScimToken);
     // The token may have expired, and its revocation row been purged, during the lookup above, so
     // check the expiry again. A purged row has expired, so this rejects it.
     jwtVerifier.verify(verifiedJWT);
-    if (userDAO == null || userDAO.toUser().getState() != User.StateEnum.ENABLED) {
+    if (userDAO == null
+        || userDAO.toUser().getState() != User.StateEnum.ENABLED
+        // Only a SCIM token acts as an IdP principal, and a SCIM token only as one.
+        || isScimToken != (userDAO.getIdpName() != null)) {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
     }
 
@@ -125,13 +146,14 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
    * checkout.
    *
    * @param jti the token's JWT ID
-   * @param subject the token's subject, the user's email
+   * @param subject the token's subject: the user's email, or for a SCIM token the user's id
+   * @param isScimToken whether {@code subject} is a user id
    * @return the user, or {@code null} if there is none
    * @throws AuthorizationException with {@code UNAUTHENTICATED} if the token has been revoked
    * @throws BaseException if the database fails, without the database's message, which the error
    *     handler logs with the cause
    */
-  private UserDAO findUserUnlessRevoked(UUID jti, String subject) {
+  private UserDAO findUserUnlessRevoked(UUID jti, String subject, boolean isScimToken) {
     try {
       return TransactionManager.executeWithTransaction(
           sessionFactory,
@@ -140,7 +162,9 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
               throw new AuthorizationException(
                   ErrorCode.UNAUTHENTICATED, "Access token has been revoked.");
             }
-            return userRepository.getUserByEmail(session, subject);
+            return isScimToken
+                ? userRepository.getUserById(session, subject)
+                : userRepository.getUserByEmail(session, subject);
           },
           "Failed to authorize request",
           /* readOnly= */ true);
@@ -169,6 +193,22 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
       }
     }
     throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid access token.");
+  }
+
+  private static JwtTokenType validateTypeAndExpiry(DecodedJWT jwt) {
+    JwtTokenType type =
+        EnumUtils.getEnum(JwtTokenType.class, jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString());
+    if (type == null) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token has a missing or unknown type. Get a new token from this server.");
+    }
+    if (type != JwtTokenType.SERVICE && jwt.getExpiresAt() == null) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token has no expiry. Get a new token from this server.");
+    }
+    return type;
   }
 
   private String getAccessTokenFromCookieOrAuthHeader(
