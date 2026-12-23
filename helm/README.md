@@ -517,11 +517,12 @@ They come after the chart's own properties, so they override them. The server pa
 `hibernate.hikari.*` property to its connection pool. The chart sets the connection from
 `db.type` and the database's config, so names starting with `hibernate.connection.`,
 `jakarta.persistence.` or `javax.persistence.`; `hibernate.hikari.jdbcUrl`, `username`,
-`password`, `driverClassName`, `dataSourceClassName`, `catalog` and `schema`;
+`password`, `driverClassName`, `dataSourceClassName`, `catalog` and `schema` in any case;
 `hibernate.default_catalog` and `default_schema`; and `hibernate.hikari.dataSource.` names
-that pick the host, port, database or user, fail the render. Other
-`hibernate.hikari.dataSource.*` properties and `connectionInitSql` reach the JDBC driver as
-given. Setting this together with `overrideConfig` fails the render.
+that pick the host, port, database, schema or user (such as `currentSchema` and `options`),
+fail the render. For PostgreSQL, set the schema with `postgresqlConfig.extraParams`
+(`currentSchema`). Other `hibernate.hikari.dataSource.*` properties and `connectionInitSql`
+reach the JDBC driver as given. Setting this together with `overrideConfig` fails the render.
 
 Names and values must be printable ASCII without `$` or a backslash; a name cannot contain
 whitespace, `=` or `:`, or start with `#` or `!`, and a value cannot start with a space.

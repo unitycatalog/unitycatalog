@@ -398,6 +398,23 @@ jobs:
           "hibernate.hikari.dataSource.DatabaseName": x|"hibernate.hikari.dataSource.DatabaseName" would change the database connection
           "hibernate.hikari.dataSource.PGHOST": x|"hibernate.hikari.dataSource.PGHOST" would change the database connection
           "hibernate.hikari.dataSource.url": x|"hibernate.hikari.dataSource.url" would change the database connection
+          "hibernate.hikari.JdbcUrl": x|"hibernate.hikari.JdbcUrl" would change the database connection
+          "hibernate.hikari.Username": x|"hibernate.hikari.Username" would change the database connection
+          "hibernate.hikari.Password": x|"hibernate.hikari.Password" would change the database connection
+          "hibernate.hikari.DriverClassName": x|"hibernate.hikari.DriverClassName" would change the database connection
+          "hibernate.hikari.DataSourceClassName": x|"hibernate.hikari.DataSourceClassName" would change the database connection
+          "hibernate.hikari.Schema": x|"hibernate.hikari.Schema" would change the database connection
+          "hibernate.hikari.Catalog": x|"hibernate.hikari.Catalog" would change the database connection
+          "hibernate.hikari.dataSource.host": x|"hibernate.hikari.dataSource.host" would change the database connection
+          "hibernate.hikari.dataSource.port": x|"hibernate.hikari.dataSource.port" would change the database connection
+          "hibernate.hikari.dataSource.user": x|"hibernate.hikari.dataSource.user" would change the database connection
+          "hibernate.hikari.dataSource.Password": x|"hibernate.hikari.dataSource.Password" would change the database connection
+          "hibernate.hikari.dataSource.serverName": x|"hibernate.hikari.dataSource.serverName" would change the database connection
+          "hibernate.hikari.dataSource.portNumber": x|"hibernate.hikari.dataSource.portNumber" would change the database connection
+          "hibernate.hikari.dataSource.PGPORT": x|"hibernate.hikari.dataSource.PGPORT" would change the database connection
+          "hibernate.hikari.dataSource.PGDBNAME": x|"hibernate.hikari.dataSource.PGDBNAME" would change the database connection
+          "hibernate.hikari.dataSource.currentSchema": x|"hibernate.hikari.dataSource.currentSchema" would change the database connection
+          "hibernate.hikari.dataSource.options": "-c search_path=x"|"hibernate.hikari.dataSource.options" would change the database connection
           "key": null|the value of "key" must be a string, number or boolean
           "key": {a: b}|the value of "key" must be a string, number or boolean
           "key": [a]|the value of "key" must be a string, number or boolean
