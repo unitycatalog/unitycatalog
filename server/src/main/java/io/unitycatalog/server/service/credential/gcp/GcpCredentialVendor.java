@@ -2,6 +2,8 @@ package io.unitycatalog.server.service.credential.gcp;
 
 import static java.lang.String.format;
 
+import com.google.auth.Retryable;
+import com.google.auth.http.HttpTransportFactory;
 import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.CredentialAccessBoundary;
 import com.google.auth.oauth2.DownscopedCredentials;
@@ -11,18 +13,29 @@ import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.common.base.CharMatcher;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.model.GcpServiceAccountKeyResponse;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.utils.GcpServiceAccountKeys;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import org.apache.iceberg.Files;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class GcpCredentialVendor {
+  private static final Logger LOGGER = LoggerFactory.getLogger(GcpCredentialVendor.class);
 
   public static final List<String> INITIAL_SCOPES =
       List.of("https://www.googleapis.com/auth/cloud-platform");
@@ -33,20 +46,60 @@ public class GcpCredentialVendor {
   private final Map<NormalizedURL, GcsStorageConfig> gcsConfigurations;
   private final Map<NormalizedURL, GcpCredentialGenerator> credentialGenerators =
       new ConcurrentHashMap<>();
+  private final CredentialSecretStore secretStore;
+  private final Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators;
+  // How Google's token endpoints are reached, or null for the library's default; tests pass a mock.
+  private final HttpTransportFactory transportFactory;
 
   public GcpCredentialVendor(ServerProperties serverProperties) {
+    this(serverProperties, CredentialSecretStore.from(serverProperties), null);
+  }
+
+  /**
+   * @param secretStore decrypts the private key of a stored service account key
+   * @param keyGenerators makes the generator of a stored service account key, or null to sign in
+   *     with the key; tests pass one that does not call Google
+   */
+  GcpCredentialVendor(
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore,
+      Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators) {
+    this(serverProperties, secretStore, keyGenerators, null);
+  }
+
+  /**
+   * @param transportFactory how the stored key signs in and how its token is downscoped, or null
+   *     for the library's default; tests pass one that does not call Google
+   */
+  GcpCredentialVendor(
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore,
+      Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators,
+      HttpTransportFactory transportFactory) {
     this.gcsConfigurations = serverProperties.getGcsConfigurations();
+    this.secretStore = secretStore;
+    this.keyGenerators = keyGenerators != null ? keyGenerators : this::createKeyGenerator;
+    this.transportFactory = transportFactory;
   }
 
   public AccessToken vendGcpCredential(CredentialContext credentialContext) {
-    credentialContext
-        .getCredentialDAO()
-        .ifPresent(
-            c -> {
-              throw new BaseException(
-                  ErrorCode.UNIMPLEMENTED,
-                  "Storage credential/external location for GCP is not supported yet.");
-            });
+    Optional<CredentialDAO> credentialDAO = credentialContext.getCredentialDAO();
+    if (credentialDAO.isPresent()) {
+      // The storage credential of the external location holds the service account key.
+      CredentialDAO dao = credentialDAO.get();
+      GcpServiceAccountKeyRequest key = storedKey(dao);
+      try {
+        return keyGenerators.apply(key).generate(credentialContext);
+      } catch (BaseException e) {
+        // The caller gets a message without the credential; the administrator gets it here.
+        LOGGER.warn(
+            "Cannot get a token with storage credential '{}': {}",
+            dao.getName(),
+            e.getMessage(),
+            e);
+        throw e;
+      }
+    }
 
     NormalizedURL storageBase = credentialContext.getStorageBase();
     GcsStorageConfig storageConfig = gcsConfigurations.get(storageBase);
@@ -60,6 +113,28 @@ public class GcpCredentialVendor {
     GcpCredentialGenerator generator =
         credentialGenerators.computeIfAbsent(storageBase, key -> createGenerator(storageConfig));
     return generator.generate(credentialContext);
+  }
+
+  /**
+   * Reads the service account key of a storage credential. Whoever asks for access may not be
+   * allowed to read the credential, so a failure names none of it publicly; the cause is logged.
+   */
+  private GcpServiceAccountKeyRequest storedKey(CredentialDAO dao) {
+    try {
+      GcpServiceAccountKeyResponse key = dao.getGcpServiceAccountKeyResponse();
+      return new GcpServiceAccountKeyRequest()
+          .email(key.getEmail())
+          .privateKeyId(key.getPrivateKeyId())
+          .privateKey(dao.getGcpPrivateKey(secretStore));
+    } catch (BaseException e) {
+      LOGGER.warn(
+          "Cannot read the key of storage credential '{}': {}", dao.getName(), e.getMessage(), e);
+      throw new BaseException(
+          e.getErrorCode(),
+          "The storage credential for this location cannot be used. Contact the server"
+              + " administrator.",
+          e);
+    }
   }
 
   private GcpCredentialGenerator createGenerator(GcsStorageConfig storageConfig) {
@@ -86,7 +161,30 @@ public class GcpCredentialVendor {
       jsonKeyFilePath = null;
     }
 
-    return new ServiceAccountCredentialGenerator(jsonKeyFilePath);
+    String path = jsonKeyFilePath;
+    return new ServiceAccountCredentialGenerator(
+        () ->
+            path != null
+                ? ServiceAccountCredentials.fromStream(Files.localInput(path).newStream())
+                : GoogleCredentials.getApplicationDefault(),
+        GcpCredentialVendor::credentialError);
+  }
+
+  private GcpCredentialGenerator createKeyGenerator(GcpServiceAccountKeyRequest key) {
+    return new ServiceAccountCredentialGenerator(
+        () -> {
+          try {
+            ServiceAccountCredentials credentials = GcpServiceAccountKeys.credentialsOf(key);
+            return transportFactory == null
+                ? credentials
+                : credentials.toBuilder().setHttpTransportFactory(transportFactory).build();
+          } catch (IOException e) {
+            // The key was checked when the credential was created, so this is the server's fault.
+            throw new BaseException(
+                ErrorCode.INTERNAL, "The stored service account key cannot be loaded.", e);
+          }
+        },
+        GcpCredentialVendor::storedKeyError);
   }
 
   /**
@@ -128,6 +226,101 @@ public class GcpCredentialVendor {
     return literal.append('"').toString();
   }
 
+  /**
+   * Builds the credential access boundary condition that limits a downscoped credential to a
+   * location and everything under it.
+   *
+   * @param location a gs:// location
+   * @return the CEL condition, which Google limits to {@link #MAX_CONDITION_LENGTH} characters
+   */
+  private static String accessBoundaryCondition(NormalizedURL location) {
+    URI locationUri = location.toUri();
+    String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
+
+    // Not getHost(): it is null for a bucket name with an underscore.
+    String bucket = locationUri.getRawAuthority();
+
+    // Read the path itself or anything under path/. A list must use a prefix under path/:
+    // listing with the bare path as the prefix would return sibling names such as path_archive.
+    String dirPrefix = path.isEmpty() ? "" : path + "/";
+    String objectsPrefix = format("projects/_/buckets/%s/objects/", bucket);
+
+    // for reading/writing objects
+    String objectStartsWithExpr =
+        format("resource.name.startsWith(%s)", celStringLiteral(objectsPrefix + dirPrefix));
+
+    // for listing objects
+    String listStartsWithExpr =
+        format(
+            "api.getAttribute('storage.googleapis.com/objectListPrefix', '').startsWith(%s)",
+            celStringLiteral(dirPrefix));
+
+    // At a bucket root the startsWith clauses already match everything.
+    return path.isEmpty()
+        ? objectStartsWithExpr + " || " + listStartsWithExpr
+        : format(
+            "resource.name == %s || %s || %s",
+            celStringLiteral(objectsPrefix + path), objectStartsWithExpr, listStartsWithExpr);
+  }
+
+  /**
+   * Checks the GCS limits that a vend for this context, or storing objects under its locations,
+   * would hit, without calling GCS: the object name limit of 1,024 bytes, and the access boundary
+   * condition limit when the vend builds one, which is for a storage credential and for a
+   * configured bucket without a custom credential generator.
+   *
+   * @return why the locations can't be used on GCS, or empty
+   */
+  public Optional<String> limitViolation(CredentialContext context, StorageLimits.Extent extent) {
+    return objectNameViolation(context, extent).or(() -> accessBoundaryViolation(context));
+  }
+
+  /**
+   * Checks the GCS object name limit of 1,024 bytes, which does not depend on the storage
+   * credential.
+   *
+   * @return why no object fits at one of the locations, or empty
+   */
+  public Optional<String> objectNameViolation(
+      CredentialContext context, StorageLimits.Extent extent) {
+    return StorageLimits.objectNameViolation(
+        context.getLocations(), "GCS object", StorageLimits.Unit.UTF8_BYTES, extent);
+  }
+
+  /**
+   * Checks the access boundary condition limit, the one GCS limit that depends on the storage
+   * credential: the vend builds an access boundary only for a location without one.
+   *
+   * @return why the access boundary for the locations is too long, or empty
+   */
+  public Optional<String> accessBoundaryViolation(CredentialContext context) {
+    return buildsAccessBoundary(context)
+        ? context.getLocations().stream()
+            .map(location -> conditionViolation(accessBoundaryCondition(location)))
+            .flatMap(Optional::stream)
+            .findFirst()
+        : Optional.empty();
+  }
+
+  private boolean buildsAccessBoundary(CredentialContext context) {
+    if (context.getCredentialDAO().isPresent()) {
+      return context.getCredentialDAO().get().getCredentialType()
+          == CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY;
+    }
+    GcsStorageConfig config = gcsConfigurations.get(context.getStorageBase());
+    return config != null
+        && (config.getCredentialGenerator() == null || config.getCredentialGenerator().isEmpty());
+  }
+
+  private static Optional<String> conditionViolation(String condition) {
+    return condition.length() <= MAX_CONDITION_LENGTH
+        ? Optional.empty()
+        : Optional.of(
+            format(
+                "its GCS access boundary condition is %d characters, and the limit is %d",
+                condition.length(), MAX_CONDITION_LENGTH));
+  }
+
   OAuth2Credentials downscopeGcpCreds(GoogleCredentials credentials, CredentialContext context) {
     CredentialAccessBoundary.Builder boundaryBuilder = CredentialAccessBoundary.newBuilder();
     List<String> roles = resolvePrivilegesToRoles(context.getPrivileges());
@@ -137,49 +330,21 @@ public class GcpCredentialVendor {
         .forEach(
             location -> {
               URI locationUri = location.toUri();
-              String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
-
+              // Not getHost(): it is null for a bucket name with an underscore.
               String resource =
-                  format("//storage.googleapis.com/projects/_/buckets/%s", locationUri.getHost());
-
-              // Match the path itself or anything under path/. Listing with the bare path as the
-              // prefix also returns sibling names such as path_archive, as the S3 policy allows.
-              String dirPrefix = path.isEmpty() ? "" : path + "/";
-              String objectsPrefix =
-                  format("projects/_/buckets/%s/objects/", locationUri.getHost());
-
-              // for reading/writing objects
-              String objectStartsWithExpr =
                   format(
-                      "resource.name.startsWith(%s)", celStringLiteral(objectsPrefix + dirPrefix));
-
-              // for listing objects
-              String listStartsWithExpr =
-                  format(
-                      "api.getAttribute('storage.googleapis.com/objectListPrefix',"
-                          + " '').startsWith(%s)",
-                      celStringLiteral(dirPrefix));
-
-              // At a bucket root the startsWith clauses already match everything.
-              String combinedExpr =
-                  path.isEmpty()
-                      ? objectStartsWithExpr + " || " + listStartsWithExpr
-                      : format(
-                          "resource.name == %s || %s || api.getAttribute("
-                              + "'storage.googleapis.com/objectListPrefix', '') == %s || %s",
-                          celStringLiteral(objectsPrefix + path),
-                          objectStartsWithExpr,
-                          celStringLiteral(path),
-                          listStartsWithExpr);
-
-              if (combinedExpr.length() > MAX_CONDITION_LENGTH) {
-                throw new BaseException(
-                    ErrorCode.INVALID_ARGUMENT,
-                    format(
-                        "GCS location %s is too long for a downscoped credential: its access"
-                            + " boundary condition is %d characters, and the limit is %d.",
-                        location, combinedExpr.length(), MAX_CONDITION_LENGTH));
-              }
+                      "//storage.googleapis.com/projects/_/buckets/%s",
+                      locationUri.getRawAuthority());
+              String combinedExpr = accessBoundaryCondition(location);
+              conditionViolation(combinedExpr)
+                  .ifPresent(
+                      violation -> {
+                        throw new BaseException(
+                            ErrorCode.INVALID_ARGUMENT,
+                            format(
+                                "GCS location %s is too long for a downscoped credential: %s.",
+                                location, violation));
+                      });
 
               boundaryBuilder.addRule(
                   CredentialAccessBoundary.AccessBoundaryRule.newBuilder()
@@ -193,10 +358,14 @@ public class GcpCredentialVendor {
                       .build());
             });
 
-    return DownscopedCredentials.newBuilder()
-        .setSourceCredential(credentials)
-        .setCredentialAccessBoundary(boundaryBuilder.build())
-        .build();
+    DownscopedCredentials.Builder downscoped =
+        DownscopedCredentials.newBuilder()
+            .setSourceCredential(credentials)
+            .setCredentialAccessBoundary(boundaryBuilder.build());
+    if (transportFactory != null) {
+      downscoped.setHttpTransportFactory(transportFactory);
+    }
+    return downscoped.build();
   }
 
   /**
@@ -215,6 +384,81 @@ public class GcpCredentialVendor {
     return new BaseException(ErrorCode.FAILED_PRECONDITION, "GCS credentials not found.", e);
   }
 
+  /**
+   * Maps a failure to get a token with a stored service account key:
+   *
+   * <ul>
+   *   <li>the token service rejecting the request as invalid, which is the location's doing, is
+   *       {@code INVALID_ARGUMENT};
+   *   <li>Google rejecting the key, for example because it was disabled or deleted, is for an
+   *       administrator to fix: {@code FAILED_PRECONDITION}, saying to contact the administrator;
+   *   <li>Google rejecting the server's timestamps, which is clock skew that no key fixes, is
+   *       {@code INTERNAL};
+   *   <li>any other answer from Google that the library marks as not worth retrying, such as a 403,
+   *       is {@code FAILED_PRECONDITION} too;
+   *   <li>any other failure, such as a network error, is {@code UNAVAILABLE}, since a retry may
+   *       succeed.
+   * </ul>
+   *
+   * No message names an account or key, since whoever asks for access may not be allowed to read
+   * the credential.
+   */
+  static BaseException storedKeyError(IOException e) {
+    if (String.valueOf(e.getMessage()).startsWith("Error code invalid_request")) {
+      return credentialError(e);
+    }
+    // Google's answer to the key is in the causes: the downscoping step reports only that it could
+    // not refresh the source credential. The strings are the error codes and descriptions of
+    // Google's OAuth token endpoint, as google-auth puts them in its exception messages.
+    String reasons = causeMessages(e);
+    // invalid_grant also means the server's clock is off, which the key cannot fix.
+    if (reasons.contains("Token must be a short-lived token")) {
+      return new BaseException(
+          ErrorCode.INTERNAL,
+          "Google rejected the server's sign-in timestamps. Contact the server administrator.",
+          e);
+    }
+    if (reasons.contains("invalid_grant")
+        || reasons.contains("invalid_client")
+        || reasons.contains("unauthorized_client")) {
+      return new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Google rejected the service account key of the storage credential for this location:"
+              + " it may have been disabled, deleted or revoked. Contact the server administrator.",
+          e);
+    }
+    if (isPermanentFailure(e)) {
+      return new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Google refused to issue an access token for the storage credential of this location."
+              + " Contact the server administrator.",
+          e);
+    }
+    return new BaseException(
+        ErrorCode.UNAVAILABLE,
+        "Could not get a Google access token for this location. Try again.",
+        e);
+  }
+
+  /** Whether google-auth says that asking again cannot succeed, e.g. an HTTP 403 or 400. */
+  private static boolean isPermanentFailure(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof Retryable retryable && !retryable.isRetryable()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String causeMessages(Throwable failure) {
+    StringBuilder messages = new StringBuilder();
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 10; depth++, cause = cause.getCause()) {
+      messages.append(cause.getMessage()).append('\n');
+    }
+    return messages.toString();
+  }
+
   List<String> resolvePrivilegesToRoles(Set<CredentialContext.Privilege> privileges) {
     if (privileges.contains(CredentialContext.Privilege.UPDATE)) {
       return List.of("inRole:roles/storage.objectAdmin");
@@ -224,26 +468,28 @@ public class GcpCredentialVendor {
     return List.of();
   }
 
-  private final class ServiceAccountCredentialGenerator implements GcpCredentialGenerator {
-    private final String jsonKeyFilePath;
+  /** Where a generator gets the credentials it downscopes. */
+  private interface CredentialsSource {
+    GoogleCredentials load() throws IOException;
+  }
 
-    private ServiceAccountCredentialGenerator(String jsonKeyFilePath) {
-      this.jsonKeyFilePath = jsonKeyFilePath;
+  private final class ServiceAccountCredentialGenerator implements GcpCredentialGenerator {
+    private final CredentialsSource source;
+    private final Function<IOException, BaseException> errorMapper;
+
+    private ServiceAccountCredentialGenerator(
+        CredentialsSource source, Function<IOException, BaseException> errorMapper) {
+      this.source = source;
+      this.errorMapper = errorMapper;
     }
 
     @Override
     public AccessToken generate(CredentialContext context) {
       try {
-        GoogleCredentials creds;
-        if (jsonKeyFilePath != null && !jsonKeyFilePath.isEmpty()) {
-          creds =
-              ServiceAccountCredentials.fromStream(Files.localInput(jsonKeyFilePath).newStream());
-        } else {
-          creds = GoogleCredentials.getApplicationDefault();
-        }
+        GoogleCredentials creds = source.load();
         return downscopeGcpCreds(creds.createScoped(INITIAL_SCOPES), context).refreshAccessToken();
       } catch (IOException e) {
-        throw credentialError(e);
+        throw errorMapper.apply(e);
       }
     }
   }

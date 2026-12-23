@@ -1,7 +1,2 @@
-+ column uc_group_members.group_id type=uuid size=2147483647 nullable=NO default=null
-+ column uc_group_members.user_id type=uuid size=2147483647 nullable=NO default=null
-+ index uc_group_members.uc_group_members_pkey unique=true column=group_id#1
-+ index uc_group_members.uc_group_members_pkey unique=true column=user_id#2
-+ pk uc_group_members.group_id#1
-+ pk uc_group_members.user_id#2
-+ table uc_group_members
+- check uc_storage_cleanup_tasks (((resource_type)::text = ANY ((ARRAY['TABLE'::character varying, 'VOLUME'::character varying, 'REGISTERED_MODEL'::character varying, 'MODEL_VERSION'::character varying, 'STAGING_TABLE'::character varying])::text[])))
++ check uc_storage_cleanup_tasks (((resource_type)::text = ANY ((ARRAY['TABLE'::character varying, 'REGISTERED_TABLE'::character varying, 'VOLUME'::character varying, 'REGISTERED_MODEL'::character varying, 'MODEL_VERSION'::character varying, 'STAGING_TABLE'::character varying])::text[])))

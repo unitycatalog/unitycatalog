@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -66,6 +67,14 @@ public class ExternalLocationRepository {
     return credentialDAO;
   }
 
+  /** Checks that an external location URL fits its column and the cloud limits of its storage. */
+  private void validateUrlLimits(String url, Optional<CredentialDAO> credentialDAO) {
+    repositories
+        .getStorageLocationValidator()
+        .validateExternalLocationUrl(
+            NormalizedURL.from(url), Constants.MAX_EXTERNAL_LOCATION_URL_LENGTH, credentialDAO);
+  }
+
   // A bucket name that is also a host name label, which virtual-hosted requests put in the host;
   // no dots, since a dot breaks wildcard TLS certificates.
   private static final Pattern VIRTUAL_HOSTED_BUCKET =
@@ -74,8 +83,9 @@ public class ExternalLocationRepository {
   /**
    * Checks that a location can be reached with its credential: an {@code s3_compatible_access_key}
    * credential reaches S3-compatible storage, so its locations must be {@code s3://} paths with the
-   * storage's endpoint, and other credentials' locations have neither an endpoint nor a path-style
-   * setting.
+   * storage's endpoint; a {@code gcp_service_account_key} credential reaches Google Cloud Storage,
+   * so its locations must be {@code gs://} paths; and non-S3-compatible credentials' locations have
+   * neither an endpoint nor a path-style setting.
    *
    * @param url the location URL
    * @param endpoint the location's endpoint, or null if it has none
@@ -103,11 +113,19 @@ public class ExternalLocationRepository {
           "Storage credential '%s' is not an s3_compatible_access_key credential, so its external"
               + " locations have no endpoint or path_style_access.",
           credentialDAO.getName());
+      if (credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY) {
+        ValidationUtils.checkArgument(
+            NormalizedURL.isGsPath(url),
+            "Storage credential '%s' is a gcp_service_account_key credential, so its external"
+                + " locations must be gs:// paths: %s",
+            credentialDAO.getName(),
+            url);
+      }
       return;
     }
-    // Only an s3_compatible_access_key credential limits its locations' URLs, so a location an
-    // earlier release stored with a URL that no longer parses can still change otherwise; such a
-    // URL is not an s3:// path.
+    // Only s3_compatible_access_key and gcp_service_account_key credentials limit their locations'
+    // URLs, so a location an earlier release stored with a URL that no longer parses can still
+    // change otherwise; such a URL is not an s3:// or gs:// path.
     ValidationUtils.checkArgument(
         NormalizedURL.isS3Path(url),
         "Storage credential '%s' is an s3_compatible_access_key credential, so its external"
@@ -160,8 +178,8 @@ public class ExternalLocationRepository {
    * @return The created external location
    * @throws BaseException with EXTERNAL_LOCATION_ALREADY_EXISTS if the name is taken
    * @throws BaseException with NOT_FOUND if the credential doesn't exist
-   * @throws BaseException with INVALID_ARGUMENT if the name, URL or settings are invalid, or the
-   *     URL overlaps another external location or managed storage
+   * @throws BaseException with INVALID_ARGUMENT if the name, URL, credential name or settings are
+   *     invalid, or the URL overlaps another external location or managed storage
    * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
    *     database's lock timeout
    * @throws BaseException with INTERNAL if the server has not initialized the metastore
@@ -169,6 +187,8 @@ public class ExternalLocationRepository {
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
     ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
+    ValidationUtils.checkArgument(
+        createExternalLocation.getCredentialName() != null, "credential_name is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -190,6 +210,7 @@ public class ExternalLocationRepository {
           String endpoint = normalizeEndpoint(createExternalLocation.getEndpoint());
           validateForCredential(
               url.toString(), endpoint, createExternalLocation.getPathStyleAccess(), credentialDAO);
+          validateUrlLimits(url.toString(), Optional.of(credentialDAO));
           UUID externalLocationId = UUID.randomUUID();
           ExternalLocationDAO externalLocationDAO =
               ExternalLocationDAO.builder()
@@ -321,6 +342,9 @@ public class ExternalLocationRepository {
 
   public ExternalLocationInfo updateExternalLocation(
       String name, UpdateExternalLocation updateExternalLocation, Runnable beforeCommit) {
+    if (updateExternalLocation.getNewName() != null) {
+      ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
+    }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -358,8 +382,7 @@ public class ExternalLocationRepository {
           }
 
           // Update fields if provided
-          if (updateExternalLocation.getNewName() != null) {
-            ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
+          if (ValidationUtils.isRename(name, updateExternalLocation.getNewName())) {
             if (getExternalLocationDAO(session, updateExternalLocation.getNewName()) != null) {
               throw new BaseException(
                   ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,
@@ -420,6 +443,17 @@ public class ExternalLocationRepository {
                 existingLocation.getEndpoint(),
                 existingLocation.getPathStyleAccess(),
                 credentialDAO);
+            if (updateExternalLocation.getUrl() != null) {
+              validateUrlLimits(existingLocation.getUrl(), Optional.of(credentialDAO));
+            } else {
+              // A URL an earlier release stored that no longer parses can still move.
+              storedUrlToCheck(existingLocation.getUrl())
+                  .ifPresent(
+                      url ->
+                          repositories
+                              .getStorageLocationValidator()
+                              .validateExternalLocationCredential(url, credentialDAO));
+            }
           } else {
             // Keep the current credential. Locked on its first read in this session: a lock taken
             // on an entity already loaded does not refresh it, so a concurrent type change could go
@@ -434,6 +468,9 @@ public class ExternalLocationRepository {
                 existingLocation.getEndpoint(),
                 existingLocation.getPathStyleAccess(),
                 current);
+            if (updateExternalLocation.getUrl() != null) {
+              validateUrlLimits(existingLocation.getUrl(), Optional.ofNullable(current));
+            }
           }
 
           existingLocation.setUpdatedAt(new Date());
@@ -511,7 +548,7 @@ public class ExternalLocationRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          ExternalLocationDAO existingLocation = getExternalLocationDAO(session, name);
+          ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
           }
@@ -530,7 +567,8 @@ public class ExternalLocationRepository {
           return existingLocation;
         },
         "Failed to delete external location",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   /**

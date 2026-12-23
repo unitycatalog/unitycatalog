@@ -401,7 +401,7 @@ server:
     # is deprecated. A template that uses `${OAUTH_CLIENT_SECRET}`, `${S3_SECRET_KEY_<n>}` or
     # `${ADLS_CLIENT_SECRET_<n>}` still gets them, but that is deprecated too: the server reads
     # `UC_S3_SECRETKEY_<n>` and `UC_ADLS_CLIENTSECRET_<n>` from its environment. For the
-    # encryption key, see [S3-compatible storage credentials](#s3-compatible-storage-credentials).
+    # encryption key, see [Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key).
     #
     override:
 
@@ -480,6 +480,14 @@ server:
       # [Kubernetes docs](https://kubernetes.io/docs/concepts/policy/security-context/)
       #
       securityContext:
+
+      # -- (object) Resources for the render config init container
+      # @default -- not set
+      # @raw
+      #
+      # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+      #
+      resources:
 
     image:
       # -- (string) Repository for the server image
@@ -574,7 +582,7 @@ server:
     #
     securityContext:
 
-    # -- (object) Resources for the deployment
+    # -- (object) Resources for the server container and the upgrade-schema init container
     # @default -- not set
     # @raw
     #
@@ -726,7 +734,7 @@ server:
       repository: alpine
       # -- (string) Pull policy for the create users job image
       pullPolicy: IfNotPresent
-      # -- (string) Tag for the create users job image, pinned by digest
+      # -- (string) Tag for the create users job image, pinned by digest. The job converts the key with OpenSSL, which must be 3.0 or later (Alpine 3.17 or later)
       tag: "3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
 
     # -- (object) Additional annotations for the create users job
@@ -752,6 +760,14 @@ server:
     # [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/jobs-run-to-completion/)
     #
     backoffLimit: 5
+
+    # -- (object) Resources for the create users job container
+    # @default -- not set
+    # @raw
+    #
+    # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+    #
+    resources:
 
   jwtKeypairSecret:
     # -- (string) Name of the keypair secret for JWT signing
@@ -787,13 +803,14 @@ server:
     # @default -- not set
     # @raw
     #
-    # Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
-    # create them or read their secret, so it cannot use them for its own storage access or vend
-    # their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
-    # refuses to start with a malformed key. Keep the same key for as long as such credentials
-    # exist: values stored with a key cannot be read with another. The chart passes the key to the
-    # server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
-    # [S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
+    # `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need it: without
+    # it, the server cannot create them or read their secret, so it cannot use them for its own
+    # storage access or vend their keys; an `endpoint-only` client vend of an
+    # `s3_compatible_access_key` credential, which reads no secret, still works. The server refuses
+    # to start with a malformed key. Keep the same key for as long as such credentials exist:
+    # values stored with a key cannot be read with another. The chart passes the key to the server
+    # container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+    # [Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key) for a complete example.
     #
     name:
 
@@ -807,7 +824,7 @@ server:
 
 ui:
   # -- (bool) Enable the UI
-  enabled: true
+  enabled: false
 
   service:
     # -- (string) Service type for the UI
