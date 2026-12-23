@@ -155,18 +155,22 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
                     new Dependency().table(new TableDependency().tableFullName(parquetFullName))));
     List<TableInfo> entries = new ArrayList<>(List.of(parquet));
     for (TableType viewType : List.of(TableType.VIEW, TableType.METRIC_VIEW)) {
-      entries.add(
-          tableOperations.createTable(
-              new CreateTable()
-                  .name("delta_format_" + viewType.name().toLowerCase(Locale.ROOT))
-                  .catalogName(TestUtils.CATALOG_NAME)
-                  .schemaName(TestUtils.SCHEMA_NAME)
-                  .columns(COLUMNS)
-                  .properties(TestUtils.PROPERTIES)
-                  .tableType(viewType)
-                  .dataSourceFormat(DataSourceFormat.DELTA)
-                  .viewDefinition("SELECT * FROM " + parquetFullName)
-                  .viewDependencies(dependencies)));
+      String viewName = "delta_format_" + viewType.name().toLowerCase(Locale.ROOT);
+      tableOperations.createTable(
+          new CreateTable()
+              .name(viewName)
+              .catalogName(TestUtils.CATALOG_NAME)
+              .schemaName(TestUtils.SCHEMA_NAME)
+              .columns(COLUMNS)
+              .properties(TestUtils.PROPERTIES)
+              .tableType(viewType)
+              .dataSourceFormat(DataSourceFormat.DELTA)
+              .viewDefinition("SELECT * FROM " + parquetFullName)
+              .viewDependencies(dependencies));
+      // Read back: a view stored without the format would be rejected for its format alone.
+      TableInfo view = tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + viewName);
+      assertThat(view.getDataSourceFormat()).isEqualTo(DataSourceFormat.DELTA);
+      entries.add(view);
     }
     return entries;
   }

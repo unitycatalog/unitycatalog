@@ -639,15 +639,18 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     // -------- non-Delta table or view is rejected before any mutation commits --------
     for (TableInfo rejected :
         createNonDeltaEntries(testDirectoryRoot.resolve("external").toString(), tableOperations)) {
-      TestUtils.assertDeltaApiException(
-          () ->
-              updateTable(
-                  rejected.getName(),
-                  requestWith(
-                      UUID.fromString(rejected.getTableId()),
-                      new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
-          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+      for (DeltaTableUpdate update :
+          List.of(
+              new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")),
+              new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")))) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    rejected.getName(),
+                    requestWith(UUID.fromString(rejected.getTableId()), update)),
+            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+            "Table is not a Delta table");
+      }
       TableInfo stored =
           tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
       assertThat(stored.getProperties()).doesNotContainKey("k");

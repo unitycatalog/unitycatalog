@@ -488,10 +488,9 @@ public class TableRepository {
 
   /**
    * Reject non-Delta entries (views, parquet, etc.) at the Delta REST surface so downstream
-   * Delta-shaped reads don't throw misleading errors, and so update-path mutations can't commit
-   * against a row whose response would then fail on the way out. The type is checked as well as the
-   * format because the UC REST {@code POST /tables} also accepts views and metric views with format
-   * DELTA. Sibling guard to {@code DeltaCommitRepository.validateTable}.
+   * Delta-shaped reads don't throw misleading errors. The type is checked as well as the format
+   * because the UC REST {@code POST /tables} also accepts views and metric views with format DELTA.
+   * Sibling guard to {@code DeltaCommitRepository.validateTable}.
    */
   private static void requireDeltaTable(
       TableInfoDAO dao, String catalog, String schema, String table) {

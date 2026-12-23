@@ -437,14 +437,15 @@ public class SdkLoadTableTest extends BaseServerTest {
       assertThat(response.getMetadata().getColumns().getFields()).isEmpty();
     }
 
-    // -------- Non-Delta table or view: rejected --------
+    // -------- Non-Delta table or view: exists, but loading it is rejected --------
     for (TableInfo rejected :
         BaseTableCRUDTestEnv.createNonDeltaEntries(
             "file:///tmp/uc_test/tbl_load_parquet", tableOps)) {
+      assertThat(tableExists(rejected.getName()).getStatusCode()).isEqualTo(204);
       TestUtils.assertDeltaApiException(
           () -> loadTable(rejected.getName()),
           DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+          "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
     }
   }
 
