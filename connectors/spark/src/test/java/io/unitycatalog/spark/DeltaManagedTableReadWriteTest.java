@@ -30,7 +30,6 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -196,6 +195,9 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
    * With the default source left as a non-Delta format, a provider-less managed CREATE TABLE is
    * still rejected -- confirming no regression to Spark's out-of-the-box behavior
    * (`spark.sql.sources.default` defaults to `parquet`).
+   *
+   * <p>CREATE OR REPLACE of a missing non-Delta table is rejected the same way, with the UC Delta
+   * API on or off, and creates no table.
    */
   @Test
   public void testCreateManagedTableWithNonDeltaDefaultSourceRejected() {
@@ -207,44 +209,35 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     try {
       assertThatThrownBy(() -> sql("CREATE TABLE %s(name STRING)", fullTableName))
           .hasMessageContaining("not support non-Delta managed table");
+
+      String deltaRestApiConf =
+          "spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.DELTA_API_ENABLED;
+      for (boolean deltaRestApiEnabled : List.of(true, false)) {
+        // A catalog reads the setting when it loads, and a new session loads its own.
+        session = session.newSession();
+        session.conf().set(deltaRestApiConf, String.valueOf(deltaRestApiEnabled));
+        for (boolean explicitUsingParquet : List.of(true, false)) {
+          String input =
+              String.format(
+                  "deltaRestApiEnabled=%s, explicitUsingParquet=%s",
+                  deltaRestApiEnabled, explicitUsingParquet);
+          String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
+          // The opposite default shows that an explicit provider wins.
+          session
+              .conf()
+              .set("spark.sql.sources.default", explicitUsingParquet ? "delta" : "parquet");
+          assertThatThrownBy(
+                  () -> sql("CREATE OR REPLACE TABLE %s (id INT)%s", fullTableName, usingClause),
+                  input)
+              .isInstanceOf(ApiException.class)
+              .hasMessage("Unity Catalog does not support non-Delta managed table.");
+          assertThatThrownBy(() -> tableOperations.getTable(fullTableName), input)
+              .isInstanceOfSatisfying(
+                  ApiException.class, e -> assertThat(e.getCode()).as(input).isEqualTo(404));
+        }
+      }
     } finally {
       session.conf().set("spark.sql.sources.default", originalDefault);
-    }
-  }
-
-  @ParameterizedTest(name = "deltaRestApiEnabled={0}, explicitUsingParquet={1}")
-  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
-  public void testCreateOrReplaceMissingNonDeltaTableRejected(
-      boolean deltaRestApiEnabled, boolean explicitUsingParquet) {
-    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
-    session
-        .conf()
-        .set(
-            "spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.DELTA_API_ENABLED,
-            String.valueOf(deltaRestApiEnabled));
-    ensureSparkCatalogSchemaExists();
-    String fullTableName =
-        CATALOG_NAME
-            + "."
-            + SCHEMA_NAME
-            + "."
-            + DELTA_TABLE
-            + "_cor_missing_pq_"
-            + deltaRestApiEnabled
-            + "_"
-            + explicitUsingParquet;
-    // The opposite default shows that an explicit provider wins.
-    session.conf().set("spark.sql.sources.default", explicitUsingParquet ? "delta" : "parquet");
-    try {
-      String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
-      assertThatThrownBy(
-              () -> sql("CREATE OR REPLACE TABLE %s (id INT)%s", fullTableName, usingClause))
-          .isInstanceOf(ApiException.class)
-          .hasMessage("Unity Catalog does not support non-Delta managed table.");
-      assertThatThrownBy(() -> tableOperations.getTable(fullTableName))
-          .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getCode()).isEqualTo(404));
-    } finally {
-      session.conf().unset("spark.sql.sources.default");
     }
   }
 

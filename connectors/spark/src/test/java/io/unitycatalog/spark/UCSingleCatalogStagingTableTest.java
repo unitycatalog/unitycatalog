@@ -470,15 +470,22 @@ public class UCSingleCatalogStagingTableTest {
     mockMissingTableLookup(mockTablesApi);
     Map<String, String> props =
         explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "parquet") : Map.of();
+    SQLConf conf = SQLConf.get();
+    String defaultSource = SQLConf.DEFAULT_DATA_SOURCE_NAME().key();
+    String originalDefault =
+        conf.contains(defaultSource) ? conf.getConfString(defaultSource) : null;
     // The opposite default shows that an explicit provider wins.
-    SQLConf.get()
-        .setConf(SQLConf.DEFAULT_DATA_SOURCE_NAME(), explicitProvider ? "delta" : "parquet");
+    conf.setConfString(defaultSource, explicitProvider ? "delta" : "parquet");
     try {
       assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
           .isInstanceOf(ApiException.class)
           .hasMessage("Unity Catalog does not support non-Delta managed table.");
     } finally {
-      SQLConf.get().unsetConf(SQLConf.DEFAULT_DATA_SOURCE_NAME());
+      if (originalDefault == null) {
+        conf.unsetConf(defaultSource);
+      } else {
+        conf.setConfString(defaultSource, originalDefault);
+      }
     }
 
     verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
