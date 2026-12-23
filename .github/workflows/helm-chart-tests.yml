@@ -581,6 +581,7 @@ jobs:
           cat "$dir/cert.pem" "$dir/pkcs8.pem" > "$dir/cert-pkcs8.pem"
           cat "$dir/ecparams.pem" "$dir/pkcs1.pem" > "$dir/ecparams-pkcs1.pem"
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -aes256 -pass pass:secret -out "$dir/encrypted.pem"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/ec.pem"
           b64url_decode() { tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d; }
           printf 'auth:\n  users:\n    - {email: signed@example.com}\n' > "$dir/users.yaml"
           while read -r pem der; do
@@ -605,13 +606,13 @@ jobs:
           - cert-pkcs8.pem
           ecparams-pkcs1.pem -
           CASES
-          # An invalid or encrypted key fails the job before it calls the server.
-          for bad in invalid encrypted; do
+          # An invalid, encrypted or EC key fails the job before it calls the server.
+          for bad in invalid encrypted ec; do
             rm -f "$dir/key/"*
             if [ "$bad" = invalid ]; then
               printf 'not a private key\n' > "$dir/key/private_key.der"
             else
-              cp "$dir/encrypted.pem" "$dir/key/private_key.pem"
+              cp "$dir/$bad.pem" "$dir/key/private_key.pem"
             fi
             if output="$(run_job "$dir/users.yaml" "$dir/no-stubs" 2>&1)"; then exit 1; fi
             grep -qF "Cannot read the private key in" <<<"$output"
