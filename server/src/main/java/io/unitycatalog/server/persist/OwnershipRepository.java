@@ -124,8 +124,27 @@ public class OwnershipRepository {
         Map.of(),
         "resource " + resource.getId(),
         () -> new BaseException(ErrorCode.NOT_FOUND, "Resource not found: " + resource.getId()));
+    replaceOwner(session, resource.getId(), newOwner, beforeCommit);
+    return newOwner.name();
+  }
+
+  /**
+   * Replaces the native OWNER grants of a resource that is not one of UC's own entities, such as an
+   * OpenSharing share, when authorization is enabled. The caller must hold a write lock on the
+   * resource and set its owner in this transaction, and reload the authorizer after commit.
+   *
+   * @param session the resource's write transaction
+   * @param resource the id of the resource the transaction has locked
+   * @param owner the requested username
+   * @param beforeCommit called when the transaction reaches commit
+   */
+  public void updateOwner(Session session, UUID resource, String owner, Runnable beforeCommit) {
+    replaceOwner(session, resource, findOwner(session, owner), beforeCommit);
+  }
+
+  private void replaceOwner(Session session, UUID resource, Owner owner, Runnable beforeCommit) {
     if (authorizationEnabled) {
-      replaceOwner(session, resource.getId(), newOwner);
+      replaceOwner(session, resource, owner);
     }
     session
         .getTransaction()
@@ -139,6 +158,5 @@ public class OwnershipRepository {
               @Override
               public void afterCompletion(int status) {}
             });
-    return newOwner.name();
   }
 }

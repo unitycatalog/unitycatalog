@@ -1,3 +1,4 @@
+import datetime
 import json
 from unittest import mock
 from unittest.mock import Mock
@@ -9,7 +10,10 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
-from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.chat.chat_completion_message_tool_call import (
+    ChatCompletionMessageToolCall,
+    Function,
+)
 
 from tests.helper_functions import mock_chat_completion_response, mock_choice
 from unitycatalog.ai.core.base import FunctionExecutionResult
@@ -154,6 +158,31 @@ def test_generate_tool_call_messages_multiple_choices(client: DatabricksFunction
         }
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (datetime.datetime(2024, 1, 2, 3, 4), "2024-01-02T03:04:00"),
+    ],
+)
+def test_generate_tool_call_messages_sends_date_result_as_json(
+    client: DatabricksFunctionClient, value, expected
+):
+    response = mock_chat_completion_response(
+        function=Function(name="ml__test__next_day", arguments="{}"),
+    )
+    result = FunctionExecutionResult(format="SCALAR", value=value)
+
+    with mock.patch.object(client, "execute_function", return_value=result):
+        messages = generate_tool_call_messages(response=response, client=client)
+
+    assert messages[1] == {
+        "role": "tool",
+        "content": json.dumps({"content": expected}),
+        "tool_call_id": "call_mock",
+    }
+
+
 @pytest.mark.parametrize("error", ["date is in the past", ""])
 def test_generate_tool_call_messages_reports_function_error(
     client: DatabricksFunctionClient, error
@@ -208,3 +237,45 @@ def test_generate_tool_call_messages_accepts_int_for_double_param(client: Databr
         "content": json.dumps({"content": "12.566370614359172"}),
         "tool_call_id": "call_mock",
     }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "type_name"),
+    [("null", "NoneType"), ("[]", "list"), ("0", "int"), ("false", "bool"), ('""', "str")],
+)
+def test_generate_tool_call_messages_rejects_non_object_arguments(
+    client: DatabricksFunctionClient, arguments, type_name
+):
+    response = _response_with_invalid_second_call(arguments)
+
+    with mock.patch.object(client, "execute_function") as execute_mock:
+        with pytest.raises(
+            ValueError, match=f"'call_invalid'.*'ml__test__second_func'.*{type_name}"
+        ):
+            generate_tool_call_messages(response=response, client=client)
+
+    execute_mock.assert_not_called()
+
+
+def test_generate_tool_call_messages_rejects_invalid_json_before_executing(
+    client: DatabricksFunctionClient,
+):
+    response = _response_with_invalid_second_call("{not json")
+
+    with mock.patch.object(client, "execute_function") as execute_mock:
+        with pytest.raises(json.JSONDecodeError):
+            generate_tool_call_messages(response=response, client=client)
+
+    execute_mock.assert_not_called()
+
+
+def _response_with_invalid_second_call(arguments: str):
+    choice = mock_choice(Function(name="ml__test__first_func", arguments="{}"))
+    choice.message.tool_calls.append(
+        ChatCompletionMessageToolCall(
+            id="call_invalid",
+            function=Function(name="ml__test__second_func", arguments=arguments),
+            type="function",
+        )
+    )
+    return mock_chat_completion_response(choices=[choice])

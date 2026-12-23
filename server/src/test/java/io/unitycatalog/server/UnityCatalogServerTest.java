@@ -1,5 +1,8 @@
 package io.unitycatalog.server;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.DEFERRED_SINGLE;
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.LIST;
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.utils.TestUtils.sendRawGet;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -25,9 +28,11 @@ import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.logging.RequestContextDataProvider;
 import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.security.SecurityConfiguration;
@@ -49,7 +54,14 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.util.ContextDataProvider;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -441,6 +453,114 @@ public class UnityCatalogServerTest extends BaseServerTest {
   }
 
   @Test
+  public void requestLogsExcludeQueryStringAndCorrelateWithErrorLogs() throws Exception {
+    CapturingAppender appender = new CapturingAppender();
+    Logger requestLogger = (Logger) LogManager.getLogger(ArmeriaServerBuilder.REQUEST_LOGGER_NAME);
+    Logger errorLogger = (Logger) LogManager.getLogger(BaseExceptionHandler.class);
+    Level previousRequestLevel = requestLogger.getLevel();
+    Level previousErrorLevel = errorLogger.getLevel();
+    try {
+      Configurator.setLevel(requestLogger.getName(), Level.INFO);
+      Configurator.setLevel(errorLogger.getName(), Level.ERROR);
+      appender.start();
+      requestLogger.addAppender(appender);
+      errorLogger.addAppender(appender);
+
+      var okResponse =
+          sendRawGet(serverConfig, "/api/2.1/unity-catalog/catalogs?max_results=1&token=secret");
+      assertThat(okResponse.statusCode()).isEqualTo(200);
+      List<CapturedEvent> okEvents = List.copyOf(appender.events());
+      assertThat(okEvents).hasSize(1);
+      CapturedEvent okEvent = okEvents.get(0);
+      assertThat(okEvent.level()).isEqualTo(Level.INFO);
+      assertThat(okEvent.loggerName()).isEqualTo(requestLogger.getName());
+      assertThat(okEvent.message()).isEqualTo("GET /api/2.1/unity-catalog/catalogs");
+      assertThat(okEvent.message())
+          .doesNotContain("?")
+          .doesNotContain("max_results")
+          .doesNotContain("token")
+          .doesNotContain("secret");
+      assertThat(okEvent.requestId()).isNotBlank();
+
+      // Unmatched routes (404) on the API virtual host also hit the request-start decorator.
+      appender.clear();
+      var notFoundResponse = sendRawGet(serverConfig, "/api/2.1/unity-catalog/does-not-exist");
+      assertThat(notFoundResponse.statusCode()).isEqualTo(404);
+      assertThat(appender.events())
+          .singleElement()
+          .satisfies(
+              event -> {
+                assertThat(event.level()).isEqualTo(Level.INFO);
+                assertThat(event.message()).isEqualTo("GET /api/2.1/unity-catalog/does-not-exist");
+                assertThat(event.requestId()).isNotBlank();
+              });
+
+      // Verify request_id correlates with a 5xx error log, observability endpoints stay silent,
+      // and 401 rejections are logged when authorization is enabled.
+      unityCatalogServer.stop();
+      int apiPort = URI.create(serverConfig.getServerUrl()).getPort();
+      int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
+      Properties properties = new Properties();
+      properties.putAll(serverProperties);
+      properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
+      appender.clear();
+      try (UnityCatalogServer authServer =
+          UnityCatalogServer.builder()
+              .port(apiPort)
+              .observabilityPort(observabilityPort)
+              .serverProperties(new ServerProperties(properties))
+              .hibernateConfigurator(hibernateConfigurator)
+              .configurationFolder(configurationFolder)
+              .build()) {
+        authServer.start();
+        assertThat(sendRawGet(observabilityServerConfig, "/livez").statusCode()).isEqualTo(200);
+        assertThat(appender.events()).isEmpty();
+
+        var unauthorized = sendRawGet(serverConfig, "/api/2.1/unity-catalog/catalogs?token=secret");
+        assertThat(unauthorized.statusCode()).isEqualTo(401);
+        assertThat(appender.events())
+            .singleElement()
+            .satisfies(
+                event -> {
+                  assertThat(event.level()).isEqualTo(Level.INFO);
+                  assertThat(event.message()).isEqualTo("GET /api/2.1/unity-catalog/catalogs");
+                  assertThat(event.requestId()).isNotBlank();
+                });
+      }
+
+      // Now verify a 5xx handler error shares the exact same request_id as the request-start log.
+      appender.clear();
+      BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+      try (Server server =
+          new ArmeriaServerBuilder(
+                  apiPort, "/api/", "/control/", new ServerProperties(serverProperties), executor)
+              .annotate("failing", new FailingService())
+              .withRequestLogging()
+              .build()) {
+        server.start().join();
+        var errorResponse = sendRawGet(serverConfig, "/api/failing?debug=true");
+        assertThat(errorResponse.statusCode()).isEqualTo(500);
+        List<CapturedEvent> errorEvents = List.copyOf(appender.events());
+        assertThat(errorEvents).hasSize(2);
+        assertThat(errorEvents.get(0).level()).isEqualTo(Level.INFO);
+        assertThat(errorEvents.get(0).message()).isEqualTo("GET /api/failing");
+        assertThat(errorEvents.get(1).level()).isEqualTo(Level.ERROR);
+        assertThat(errorEvents.get(1).message()).isEqualTo("Request failed");
+        assertThat(errorEvents.get(0).requestId()).isNotBlank();
+        assertThat(errorEvents.get(1).requestId()).isEqualTo(errorEvents.get(0).requestId());
+      } finally {
+        executor.shutdown();
+      }
+    } finally {
+      requestLogger.removeAppender(appender);
+      errorLogger.removeAppender(appender);
+      Configurator.setLevel(requestLogger.getName(), previousRequestLevel);
+      Configurator.setLevel(errorLogger.getName(), previousErrorLevel);
+      appender.stop();
+    }
+  }
+
+  @Test
   public void responseAuthorizationRejectionIsRecorded() throws Exception {
     // Reuse the fixture's database and ports with a handler that deliberately omits filtering.
     unityCatalogServer.stop();
@@ -494,19 +614,139 @@ public class UnityCatalogServerTest extends BaseServerTest {
           assertThat(denied.statusCode()).isEqualTo(403);
           TestUtils.assertHttpApiException(denied, ErrorCode.PERMISSION_DENIED, "Access denied.");
         }
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/legacy-single"),
+            ErrorCode.PERMISSION_DENIED,
+            "Access denied.");
         assertThat(service.deniedCalls.get()).isZero();
+        var list = sendRawGet(serverConfig, "/api/unfiltered/default-list");
+        assertThat(list.statusCode()).isEqualTo(200);
+        assertThat(list.body()).isEqualTo("[]");
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/deferred-unchecked"),
+            ErrorCode.PERMISSION_DENIED,
+            UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+        var absent = sendRawGet(serverConfig, "/api/unfiltered/deferred-absent");
+        assertThat(absent.statusCode()).isEqualTo(200);
+        assertThat(absent.body()).isEqualTo("{\"table_exists\":false}");
+        assertThat(service.deferredCalls.get()).isEqualTo(2);
       }
     } finally {
       blockingTaskExecutor.shutdown();
     }
   }
 
+  @Test
+  public void conflictingResponseAuthorizationPreventsServerStartup() {
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+    try {
+      assertThatThrownBy(
+              () ->
+                  new ArmeriaServerBuilder(
+                          port,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("conflicting", new ConflictingResponseService())
+                      .build())
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("ConflictingResponseService#conflictingModes")
+          .hasMessageContaining("remove the deprecated isList setting");
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  @Test
+  public void deferredResponseWithBrowseFallbackPreventsServerStartup() {
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+    try {
+      assertThatThrownBy(
+              () ->
+                  new ArmeriaServerBuilder(
+                          port,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("deferred-browse", new DeferredBrowseResponseService())
+                      .build())
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("DeferredBrowseResponseService#deferredBrowse")
+          .hasMessageContaining("include any BROWSE condition in the authorization expression");
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  public static class DeferredBrowseResponseService implements UnityCatalogRestService {
+    @Get("")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE, browse = "true")
+    public HttpResponse deferredBrowse() {
+      return HttpResponse.ofJson(List.of());
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  public static class ConflictingResponseService implements UnityCatalogRestService {
+    @Get("")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(isList = false, mode = LIST)
+    public HttpResponse conflictingModes() {
+      return HttpResponse.ofJson(List.of());
+    }
+  }
+
+  @SuppressWarnings("deprecation") // Exercise the annotation used by existing handlers.
   public static class UnfilteredResponseService implements UnityCatalogRestService {
     private final AtomicInteger deniedCalls = new AtomicInteger();
+    private final AtomicInteger deferredCalls = new AtomicInteger();
+
+    @Get("/legacy-single")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(isList = false)
+    public HttpResponse legacySingleResponse() {
+      deniedCalls.incrementAndGet();
+      return HttpResponse.ofJson(List.of());
+    }
+
+    @Get("/default-list")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter
+    public HttpResponse defaultList() {
+      var items = List.of();
+      ServiceRequestContext.current()
+          .attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+          .filter(SecurableType.TABLE, items);
+      return HttpResponse.ofJson(items);
+    }
+
+    @Get("/deferred-unchecked")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
+    public HttpResponse uncheckedDeferredResponse() {
+      deferredCalls.incrementAndGet();
+      return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
+    }
+
+    @Get("/deferred-absent")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
+    public HttpResponse absentDeferredResponse() {
+      deferredCalls.incrementAndGet();
+      ServiceRequestContext.current()
+          .attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+          .completeAbsentResult();
+      return HttpResponse.ofJson(Map.of("table_exists", false));
+    }
 
     @Get("/denied")
     @AuthorizeExpression("false")
-    @ResponseAuthorizeFilter(isList = false, browse = "true")
+    @ResponseAuthorizeFilter(mode = SINGLE, browse = "true")
     public HttpResponse deniedResponse(@Param("include_browse") Optional<Boolean> includeBrowse) {
       deniedCalls.incrementAndGet();
       return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
@@ -514,9 +754,50 @@ public class UnityCatalogServerTest extends BaseServerTest {
 
     @Get("")
     @AuthorizeExpression("true")
-    @ResponseAuthorizeFilter(isList = false)
+    @ResponseAuthorizeFilter(mode = SINGLE)
     public HttpResponse unfilteredResponse() {
       return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
+    }
+  }
+
+  public static class FailingService implements UnityCatalogRestService {
+    @Get("")
+    public HttpResponse fail() {
+      throw new IllegalStateException("boom");
+    }
+  }
+
+  private record CapturedEvent(Level level, String message, String requestId, String loggerName) {}
+
+  private static final class CapturingAppender extends AbstractAppender {
+
+    private final List<CapturedEvent> events = new CopyOnWriteArrayList<>();
+
+    private CapturingAppender() {
+      super(
+          "UnityCatalogServerTest",
+          null,
+          null,
+          true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      events.add(
+          new CapturedEvent(
+              event.getLevel(),
+              event.getMessage().getFormattedMessage(),
+              event.getContextData().getValue("request_id"),
+              event.getLoggerName()));
+    }
+
+    List<CapturedEvent> events() {
+      return events;
+    }
+
+    void clear() {
+      events.clear();
     }
   }
 }

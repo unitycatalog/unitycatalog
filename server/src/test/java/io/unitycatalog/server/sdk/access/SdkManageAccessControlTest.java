@@ -328,6 +328,7 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
   @SneakyThrows
   void inheritedManageNeedsUsageOnlyAboveTheGrant() {
     grantPermissions(PRINCIPAL_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.MANAGE);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     for (Target target : targets.subList(0, 6)) {
       readMetadata(target.type(), target.name());
       managerGrants.update(
@@ -371,7 +372,9 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
     }
     assertThat(privilegesFor(managerGrants.get(SecurableType.FUNCTION, FUNCTION, null), REGULAR_1))
         .isEmpty();
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
     grantPermissions(PRINCIPAL_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     assertThat(privilegesFor(managerGrants.get(SecurableType.FUNCTION, FUNCTION, null), REGULAR_1))
         .containsExactly(Privilege.EXECUTE);
     for (Target target : targets.subList(1, 6)) {
@@ -385,7 +388,9 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
         SCHEMA_FULL_NAME,
         change(PRINCIPAL_1, List.of(), List.of(Privilege.MANAGE)));
     assertPermissionDenied(() -> getTable(new TablesApi(manager), TABLE_FULL_NAME));
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
     grantPermissions(PRINCIPAL_1, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     assertThat(listAllTables(new TablesApi(manager), CATALOG_NAME, SCHEMA_NAME))
         .extracting(TableInfo::getName)
         .containsExactly(TABLE_NAME);
@@ -400,6 +405,7 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
         TABLE_FULL_NAME,
         change(PRINCIPAL_1, List.of(), List.of(Privilege.MANAGE)));
     assertPermissionDenied(() -> getTable(new TablesApi(manager), TABLE_FULL_NAME));
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
   }
 
   @Test
@@ -873,6 +879,36 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
 
   @Test
   @SneakyThrows
+  void updateTableRejectsUnsupportedFieldsWithoutChangingOwner() {
+    TablesApi tables = new TablesApi(adminApiClient);
+    TableInfo original = getTable(tables, TABLE_FULL_NAME);
+    // The view fields are supported on views only; see BaseViewCRUDTest for each of them.
+    assertApiException(
+        () -> tables.updateTable(TABLE_FULL_NAME, new UpdateTable().viewDefinition("SELECT 1")),
+        ErrorCode.FAILED_PRECONDITION,
+        "not a view");
+    assertPermissionDenied(
+        () -> new TablesApi(manager).updateTable(TABLE_FULL_NAME, new UpdateTable().comment("x")));
+    assertApiException(
+        () ->
+            tables.updateTable(
+                TABLE_FULL_NAME, new UpdateTable().owner(PRINCIPAL_2).comment("updated")),
+        ErrorCode.UNIMPLEMENTED,
+        "table is not supported yet");
+    assertThat(getTable(tables, TABLE_FULL_NAME)).isEqualTo(original);
+
+    assertThat(tables.updateTable(TABLE_FULL_NAME, new UpdateTable())).isEqualTo(original);
+    assertThat(getTable(tables, TABLE_FULL_NAME)).isEqualTo(original);
+    // The Java client sends an empty map and list by default, which count as not set.
+    UpdateTable ownerOnly = new UpdateTable().owner(PRINCIPAL_2);
+    assertThat(adminApiClient.getObjectMapper().writeValueAsString(ownerOnly))
+        .contains("\"properties\":{}", "\"columns\":[]");
+    assertThat(tables.updateTable(TABLE_FULL_NAME, ownerOnly).getOwner()).isEqualTo(PRINCIPAL_2);
+    assertThat(getTable(tables, TABLE_FULL_NAME).getOwner()).isEqualTo(PRINCIPAL_2);
+  }
+
+  @Test
+  @SneakyThrows
   void viewFunctionAndModelRecipientsRequireConsentOrAdmin() {
     DependencyList dependencies =
         new DependencyList()
@@ -894,8 +930,15 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
                   .viewDefinition("SELECT * FROM " + TABLE_FULL_NAME)
                   .viewDependencies(dependencies)
                   .properties(Map.of("team", "views")));
+      assertThat(new TablesApi(manager).tableExists(view).getTableExists()).isTrue();
       assertPermissionDenied(
           () -> new TablesApi(manager).updateTable(view, new UpdateTable().owner(PRINCIPAL_2)));
+      // A denied transfer writes none of the view changes sent with it.
+      assertPermissionDenied(
+          () ->
+              new TablesApi(manager)
+                  .updateTable(view, new UpdateTable().owner(PRINCIPAL_2).comment("changed")));
+      assertThat(getTable(new TablesApi(adminApiClient), view).getComment()).isNull();
       TableInfo transferred =
           new TablesApi(manager).updateTable(view, new UpdateTable().owner(PRINCIPAL_1));
       assertThat(transferred.getOwner()).isEqualTo(PRINCIPAL_1);
@@ -903,8 +946,13 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
       assertThat(transferred.getViewDependencies()).isEqualTo(dependencies);
       assertThat(transferred.getProperties()).containsEntry("team", "views");
       assertThat(getTable(new TablesApi(adminApiClient), view).getOwner()).isEqualTo(PRINCIPAL_1);
-      new TablesApi(adminApiClient).updateTable(view, new UpdateTable().owner(PRINCIPAL_2));
-      assertThat(getTable(new TablesApi(adminApiClient), view).getOwner()).isEqualTo(PRINCIPAL_2);
+      // An owner and a view change in one request apply together.
+      TableInfo updated =
+          new TablesApi(adminApiClient)
+              .updateTable(view, new UpdateTable().owner(PRINCIPAL_2).comment("changed"));
+      assertThat(updated.getOwner()).isEqualTo(PRINCIPAL_2);
+      assertThat(updated.getComment()).isEqualTo("changed");
+      assertThat(getTable(new TablesApi(adminApiClient), view)).isEqualTo(updated);
     }
     assertPermissionDenied(
         () ->

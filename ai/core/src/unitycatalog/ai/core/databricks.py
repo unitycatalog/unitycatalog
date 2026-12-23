@@ -1,11 +1,12 @@
 import base64
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from decimal import Decimal
 from io import StringIO
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
 from typing_extensions import override
 
@@ -35,12 +36,16 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_literal_default,
+    is_null_default,
     process_function_parameter_defaults,
 )
 from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    convert_to_json_value,
+    encode_nested_bytes,
     is_time_type,
     is_value_of_column_type,
 )
@@ -628,7 +633,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
     @override
     def _validate_param_type(self, value: Any, param_info: "FunctionParameterInfo") -> None:
         value_python_type = column_type_to_python_type(param_info.type_name.value)
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
         if value_python_type is Variant:
             Variant.validate(value)
@@ -794,13 +799,12 @@ class DatabricksFunctionClient(BaseFunctionClient):
         _logger.info("Using databricks connect to execute functions with serverless compute.")
         self.set_spark_session()
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
-
         sql_command = get_execute_function_sql_command(function_info, parameters)
         try:
             result = self.spark.sql(sqlQuery=sql_command.sql_query, args=sql_command.args or None)
             if is_scalar(function_info):
-                return FunctionExecutionResult(format="SCALAR", value=str(result.collect()[0][0]))
+                value = _spark_scalar_result_to_text(result.collect()[0][0])
+                return FunctionExecutionResult(format="SCALAR", value=value)
             else:
                 row_limit = UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT.get()
                 truncated = result.count() > row_limit
@@ -836,7 +840,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
             )
         _logger.info("Using local sandbox to execute functions.")
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
+        parameters = _fill_literal_parameter_defaults(function_info, parameters)
         python_def = get_callable_definition(function_info)
         succeeded, result = run_in_sandbox_subprocess(python_def, parameters)
         if not succeeded:
@@ -919,10 +923,121 @@ class DatabricksFunctionClient(BaseFunctionClient):
         )
 
 
+def _fill_literal_parameter_defaults(
+    function_info: "FunctionInfo", parameters: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Fills omitted parameters with their literal defaults for local execution, which runs only
+    the Python body and cannot evaluate a SQL expression default such as current_date().
+    """
+    arguments = process_function_parameter_defaults(function_info, parameters)
+    for param in (function_info.input_params and function_info.input_params.parameters) or []:
+        if param.name in parameters or param.parameter_default is None:
+            continue
+        default = param.parameter_default.strip()
+        if not is_literal_default(default, arguments[param.name]):
+            raise ValueError(
+                f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
+                f"its default `{default}` is not a literal value, so local execution cannot "
+                f"evaluate it. Pass a value for '{param.name}' or use 'serverless' execution mode."
+            )
+    return arguments
+
+
 def is_scalar(function: "FunctionInfo") -> bool:
     from databricks.sdk.service.catalog import ColumnTypeName
 
     return function.data_type != ColumnTypeName.TABLE_TYPE
+
+
+def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
+    """
+    Returns the text of a scalar function result that Spark returned, as the SQL warehouse
+    path returns text. ARRAY, MAP, STRUCT and VARIANT values, and BOOLEAN and number values,
+    become JSON text, such as `{"name": "Ann"}` or `true`. Other values are returned as their
+    text, which is not JSON: None for NULL, a string as it is, ISO 8601 text for DATE and
+    TIMESTAMP, base64 text for BINARY, and the text of DECIMAL and INTERVAL values, as in
+    `convert_to_json_value`. Inside a composite value those become JSON strings, VARIANT values
+    keep Spark's JSON text so that decimals such as 1.10 keep their digits, and NaN and infinite
+    floats become the strings "NaN", "Infinity" and "-Infinity", so the text is strict JSON.
+    A value of a type that has no JSON form, such as a TIME value, is returned as its str() text,
+    and inside a composite value as a JSON string of that text.
+    """
+    if _is_variant(value):
+        return value.toJson()
+    value = convert_to_json_value(_spark_value_to_python(value))
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        return _to_json_text(value)
+    if isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return str(value)
+
+
+def _spark_value_to_python(value: Any) -> Any:
+    try:
+        from pyspark.sql import Row
+    except ImportError:
+        # Without pyspark no result holds a Row, so nothing is an instance of the empty tuple.
+        Row = ()
+
+    if isinstance(value, Row):
+        # asDict() keeps only the last value of a duplicate field name, so reject one instead.
+        fields = value.__fields__
+        if len(fields) != len(set(fields)):
+            raise ValueError(f"STRUCT result has duplicate field names: {list(fields)}")
+        return {name: _spark_value_to_python(v) for name, v in zip(fields, value, strict=True)}
+    if isinstance(value, list):
+        return [_spark_value_to_python(v) for v in value]
+    if isinstance(value, dict):
+        return {
+            # A JSON object key must be a string, so a STRUCT map key becomes its JSON text.
+            (
+                _to_json_text(convert_to_json_value(_spark_value_to_python(k)))
+                if isinstance(k, Row)
+                else k
+            ): _spark_value_to_python(v)
+            for k, v in value.items()
+        }
+    # A VARIANT value is kept, so that _to_json_text writes Spark's own JSON text for it.
+    return value
+
+
+def _to_json_text(value: Any) -> str:
+    """
+    Returns the strict JSON text of a value that `convert_to_json_value` returned, writing a
+    VARIANT value as Spark's JSON text and a NaN or infinite float as a string.
+    """
+    if _is_variant(value):
+        return value.toJson()
+    if isinstance(value, dict):
+        items = (f"{json.dumps(_json_key(k))}: {_to_json_text(v)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_to_json_text(v) for v in value) + "]"
+    if isinstance(value, float) and not math.isfinite(value):
+        # Strict JSON has no NaN or Infinity, so they are written as strings.
+        return json.dumps(json.dumps(value))
+    if not _is_json_primitive(value):
+        return json.dumps(str(value))
+    return json.dumps(value, allow_nan=False)
+
+
+def _json_key(key: Any) -> str:
+    # The text json.dumps writes for a dict key, such as "1" for 1 and "true" for True.
+    if not _is_json_primitive(key):
+        return str(key)
+    return next(iter(json.loads(json.dumps({key: None}))))
+
+
+def _is_json_primitive(value: Any) -> bool:
+    return value is None or isinstance(value, (str, bool, int, float))
+
+
+def _is_variant(value: Any) -> bool:
+    # A VARIANT value is a pyspark VariantVal, which pyspark versions before 4.0 don't have.
+    return type(value).__name__ == "VariantVal"
 
 
 def job_pending(state: "StatementState") -> bool:
@@ -968,7 +1083,7 @@ def get_execute_function_sql_command(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json('{json_value_str}', '{param_info.type_text}')"
                 elif param_info.type_name == ColumnTypeName.VARIANT:
                     json_value_str = json.dumps(param_value)
@@ -990,11 +1105,15 @@ def get_execute_function_sql_command(
                         else param_value
                     )
                     arg_clause += interval_str
+                elif param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
+                    param_value, Decimal
+                ):
+                    # Bind the exact digits as text. A bound Decimal gets a literal type inferred
+                    # from its digits, which can exceed precision 38 before the cast to the
+                    # parameter's type.
+                    arg_clause += f"CAST(:{param_info.name} AS {param_info.type_text})"
+                    params_dict[param_info.name] = format(param_value, "f")
                 else:
-                    if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                        param_value, Decimal
-                    ):
-                        param_value = float(param_value)
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value
                 args.append(arg_clause)
@@ -1009,6 +1128,19 @@ class ParameterizedStatement:
     parameters: List["StatementParameterListItem"]
 
 
+def _unused_param_name(name: str, taken: Set[str]) -> str:
+    """
+    Returns `name` if it is not in `taken`, otherwise the first of `name_1`, `name_2`, ...
+    that is not. Adds the returned name to `taken`.
+    """
+    candidate, n = name, 0
+    while candidate in taken:
+        n += 1
+        candidate = f"{name}_{n}"
+    taken.add(candidate)
+    return candidate
+
+
 def get_execute_function_sql_stmt(
     function: "FunctionInfo", parameters: Dict[str, Any]
 ) -> ParameterizedStatement:
@@ -1017,18 +1149,23 @@ def get_execute_function_sql_stmt(
 
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
+    param_infos = (function.input_params and function.input_params.parameters) or []
+    # Reserve every declared name, even one the caller omits, so generated names do not
+    # depend on which arguments a call passes.
+    taken_names = {p.name for p in param_infos}
     if is_scalar(function):
-        parts.append("SELECT IDENTIFIER(:function_name)(")
+        function_name_marker = _unused_param_name("function_name", taken_names)
+        parts.append(f"SELECT IDENTIFIER(:{function_name_marker})(")
         output_params.append(
-            StatementParameterListItem(name="function_name", value=function.full_name)
+            StatementParameterListItem(name=function_name_marker, value=function.full_name)
         )
     else:
         parts.append(f"SELECT * FROM {function.full_name}(")
 
-    if parameters and function.input_params and function.input_params.parameters:
+    if parameters and param_infos:
         args: List[str] = []
         use_named_args = False
-        for param_info in function.input_params.parameters:
+        for param_info in param_infos:
             if param_info.name not in parameters:
                 use_named_args = True
             else:
@@ -1041,15 +1178,14 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
-                    arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
+                    type_marker = _unused_param_name(f"{param_info.name}_type", taken_names)
+                    arg_clause += f"from_json(:{param_info.name}, :{type_marker})"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
                     )
                     output_params.append(
-                        StatementParameterListItem(
-                            name=f"{param_info.name}_type", value=param_info.type_text
-                        )
+                        StatementParameterListItem(name=type_marker, value=param_info.type_text)
                     )
                 elif param_info.type_name == ColumnTypeName.BINARY:
                     if isinstance(param_value, bytes):
@@ -1083,7 +1219,7 @@ def get_execute_function_sql_stmt(
                     if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
                         param_value, Decimal
                     ):
-                        param_value = float(param_value)
+                        param_value = format(param_value, "f")
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(
