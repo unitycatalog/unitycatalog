@@ -23,6 +23,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -550,7 +551,7 @@ public class ExternalLocationRepository {
         session -> {
           ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
-            throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
+            throw externalLocationNotFound(name);
           }
           if (force) {
             warnIfInUse(
@@ -562,13 +563,23 @@ public class ExternalLocationRepository {
             ExternalLocationUtils.validateExternalLocationNotInUse(
                 session, storedUrlToCheckOrRefuse(existingLocation.getUrl(), name));
           }
-          session.remove(existingLocation);
+          // The lock above makes this match; deleting by id and name, as RepositoryUtils#lockByKey
+          // asks, keeps the delete failing closed if the lock ever stops covering the name.
+          RepositoryUtils.deleteByKey(
+              session,
+              existingLocation,
+              Map.of("name", name),
+              () -> externalLocationNotFound(name));
           LOGGER.info("Deleted external location: {}", name);
           return existingLocation;
         },
         "Failed to delete external location",
         /* readOnly= */ false,
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  private static BaseException externalLocationNotFound(String name) {
+    return new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
   }
 
   /**
