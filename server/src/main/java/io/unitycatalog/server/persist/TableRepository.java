@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -499,6 +500,22 @@ public class TableRepository {
       throw new BaseException(
           ErrorCode.UNSUPPORTED_TABLE_FORMAT,
           "Table is not a Delta table: " + catalog + "." + schema + "." + table);
+    }
+  }
+
+  /**
+   * Only a table created through the Iceberg REST catalog may be changed through it: a UniForm
+   * table is a Delta table that those endpoints only read.
+   */
+  private static void requireIcebergTable(
+      TableInfoDAO dao, String catalog, String schema, String table, String operation) {
+    if (!DataSourceFormat.ICEBERG.toString().equals(dao.getDataSourceFormat())) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Table %s.%s.%s was not created through the Iceberg REST catalog; %s it through the"
+                  + " Unity Catalog API instead.",
+              catalog, schema, table, operation));
     }
   }
 
@@ -1817,7 +1834,12 @@ public class TableRepository {
    */
   public TableInfoDAO deleteTable(String catalog, String schema, String table) {
     return deleteTable(
-        catalog, schema, table, dao -> {}, /* shouldCleanUpStorageAndCommits= */ true);
+        catalog,
+        schema,
+        table,
+        dao -> {},
+        () -> tableNotFound(table),
+        /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   /**
@@ -1830,6 +1852,21 @@ public class TableRepository {
         schema,
         table,
         dao -> requireDeltaTable(dao, catalog, schema, table),
+        () -> tableNotFound(table),
+        /* shouldCleanUpStorageAndCommits= */ true);
+  }
+
+  /**
+   * Variant of {@link #deleteTable(String, String, String)} for the Iceberg REST catalog: rejects a
+   * table not created through it in the same transaction that deletes it.
+   */
+  public TableInfoDAO deleteTableForIceberg(String catalog, String schema, String table) {
+    return deleteTable(
+        catalog,
+        schema,
+        table,
+        dao -> requireIcebergTable(dao, catalog, schema, table, "drop"),
+        () -> tableNotFound(catalog + "." + schema + "." + table),
         /* shouldCleanUpStorageAndCommits= */ true);
   }
 
@@ -1872,6 +1909,7 @@ public class TableRepository {
                     + "; retry unregister.");
           }
         },
+        () -> tableNotFound(table),
         /* shouldCleanUpStorageAndCommits= */ false);
   }
 
@@ -1898,13 +1936,15 @@ public class TableRepository {
       String schema,
       String table,
       Consumer<TableInfoDAO> check,
+      Supplier<BaseException> notFound,
       boolean shouldCleanUpStorageAndCommits) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           UUID schemaId =
               repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
-          return deleteTable(session, schemaId, table, check, shouldCleanUpStorageAndCommits);
+          return deleteTable(
+              session, schemaId, table, check, notFound, shouldCleanUpStorageAndCommits);
         },
         "Failed to delete table",
         /* readOnly= */ false,
@@ -1916,7 +1956,12 @@ public class TableRepository {
 
   TableInfoDAO deleteTable(Session session, UUID schemaId, String tableName) {
     return deleteTable(
-        session, schemaId, tableName, dao -> {}, /* shouldCleanUpStorageAndCommits= */ true);
+        session,
+        schemaId,
+        tableName,
+        dao -> {},
+        () -> tableNotFound(tableName),
+        /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   private TableInfoDAO deleteTable(
@@ -1924,11 +1969,11 @@ public class TableRepository {
       UUID schemaId,
       String tableName,
       Consumer<TableInfoDAO> check,
+      Supplier<BaseException> notFound,
       boolean shouldCleanUpStorageAndCommits) {
     // A commit rewrites the table's columns under this lock; waiting for it lets the column delete
     // below see the rows the commit wrote.
-    TableInfoDAO tableInfoDAO =
-        lockTable(session, schemaId, tableName, () -> tableNotFound(tableName));
+    TableInfoDAO tableInfoDAO = lockTable(session, schemaId, tableName, notFound);
     check.accept(tableInfoDAO);
     if (shouldCleanUpStorageAndCommits
         && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
@@ -1960,8 +2005,7 @@ public class TableRepository {
         .createMutationQuery("delete from ColumnInfoDAO where table.id = :id")
         .setParameter("id", tableInfoDAO.getId())
         .executeUpdate();
-    RepositoryUtils.deleteByKey(
-        session, tableInfoDAO, Map.of("name", tableName), () -> tableNotFound(tableName));
+    RepositoryUtils.deleteByKey(session, tableInfoDAO, Map.of("name", tableName), notFound);
     return tableInfoDAO;
   }
 
@@ -1997,7 +2041,7 @@ public class TableRepository {
    * schema, and storage location are all unchanged.
    */
   public void renameTable(String catalog, String schema, String table, String newName) {
-    renameTable(catalog, schema, table, newName, dao -> {});
+    renameTable(catalog, schema, table, newName, dao -> {}, () -> tableNotFound(table));
   }
 
   /**
@@ -2006,11 +2050,36 @@ public class TableRepository {
    */
   public void renameTableForDelta(String catalog, String schema, String table, String newName) {
     renameTable(
-        catalog, schema, table, newName, dao -> requireDeltaTable(dao, catalog, schema, table));
+        catalog,
+        schema,
+        table,
+        newName,
+        dao -> requireDeltaTable(dao, catalog, schema, table),
+        () -> tableNotFound(table));
+  }
+
+  /**
+   * Variant of {@link #renameTable(String, String, String, String)} for the Iceberg REST catalog:
+   * rejects a table not created through it in the same transaction that renames it, before the
+   * no-op and conflict checks.
+   */
+  public void renameTableForIceberg(String catalog, String schema, String table, String newName) {
+    renameTable(
+        catalog,
+        schema,
+        table,
+        newName,
+        dao -> requireIcebergTable(dao, catalog, schema, table, "rename"),
+        () -> tableNotFound(catalog + "." + schema + "." + table));
   }
 
   private void renameTable(
-      String catalog, String schema, String table, String newName, Consumer<TableInfoDAO> check) {
+      String catalog,
+      String schema,
+      String table,
+      String newName,
+      Consumer<TableInfoDAO> check,
+      Supplier<BaseException> notFound) {
     ValidationUtils.validateSqlObjectName(newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     TransactionManager.executeWithTransaction(
@@ -2018,8 +2087,7 @@ public class TableRepository {
         session -> {
           UUID schemaId =
               repositories.getSchemaRepository().lockSchemaIdOrThrow(session, catalog, schema);
-          TableInfoDAO tableInfoDAO =
-              lockTable(session, schemaId, table, () -> tableNotFound(table));
+          TableInfoDAO tableInfoDAO = lockTable(session, schemaId, table, notFound);
           check.accept(tableInfoDAO);
           // Do the no-op check after the table lookup. A missing table must still return
           // TABLE_NOT_FOUND rather than succeed as a no-op.
@@ -2027,10 +2095,13 @@ public class TableRepository {
             return null;
           }
           requireTableNameAvailable(session, schemaId, newName);
-          tableInfoDAO.setName(newName);
-          tableInfoDAO.setUpdatedAt(new Date());
-          tableInfoDAO.setUpdatedBy(callerId);
-          session.merge(tableInfoDAO);
+          // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
+          Map<String, Object> changes = new HashMap<>();
+          changes.put("name", newName);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session, tableInfoDAO, Map.of("name", table), changes, notFound);
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
