@@ -1,0 +1,1 @@
++ column uc_group_members.idp_added type=boolean size=1 nullable=NO default=FALSE

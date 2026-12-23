@@ -39,17 +39,37 @@ const GRANT_TYPE_TOKEN_EXCHANGE =
 const TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token";
 const TOKEN_TYPE_ID = "urn:ietf:params:oauth:token-type:id_token";
 
-function loginError(status: number, body: string): Error {
-  let detail = body.trim();
-  try {
-    const response = JSON.parse(body) as { message?: unknown };
-    if (typeof response.message === "string") detail = response.message;
-  } catch {
-    // Preserve a non-JSON upstream error as-is.
+// TokenExchangeError is the failed POST /auth/tokens, with the status and body so
+// the caller can tell "exchange is off" from a refused login.
+export class TokenExchangeError extends Error {
+  status: number;
+  body: string;
+  constructor(status: number, body: string) {
+    let detail = body.trim();
+    try {
+      const response = JSON.parse(body) as { message?: unknown };
+      if (typeof response.message === "string") detail = response.message;
+    } catch {
+      // Preserve a non-JSON upstream error as-is.
+    }
+    super(
+      `Login failed (HTTP ${status})${detail ? `: ${detail.slice(0, 500)}` : ""}`,
+    );
+    this.status = status;
+    this.body = body;
+    this.name = "TokenExchangeError";
   }
-  return new Error(
-    `Login failed (HTTP ${status})${detail ? `: ${detail.slice(0, 500)}` : ""}`,
-  );
+
+  // The server answers the exchange with 501 UNIMPLEMENTED when it runs in
+  // external mode and expects the IdP access token as the bearer instead.
+  isDisabledByServer(): boolean {
+    if (this.status !== 501) return false;
+    try {
+      return (JSON.parse(this.body) as { error_code?: string }).error_code === "UNIMPLEMENTED";
+    } catch {
+      return false;
+    }
+  }
 }
 
 // useLoginWithToken exchanges a provider id_token (e.g. Google) for a UC session
@@ -70,7 +90,7 @@ export function useLoginWithToken() {
         body: form,
         contentType: "application/x-www-form-urlencoded",
       });
-      if (!res.ok) throw loginError(res.httpStatus, res.body);
+      if (!res.ok) throw new TokenExchangeError(res.httpStatus, res.body);
     },
   });
 }
