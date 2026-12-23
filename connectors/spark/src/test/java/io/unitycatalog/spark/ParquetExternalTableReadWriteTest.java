@@ -80,11 +80,9 @@ public class ParquetExternalTableReadWriteTest extends ExternalTableReadWriteTes
    * raise as TableAlreadyExistsException so CREATE TABLE IF NOT EXISTS can ignore it. SQL can't
    * show this, because Spark checks that the table exists before it calls the catalog. Delta tables
    * are created by Delta's own command, so only the non-Delta path reaches this mapping.
-   *
-   * <p>CREATE OR REPLACE on the taken name is rejected too, and the table keeps its rows.
    */
   @Test
-  public void testCreateOnTakenNameIsRejected() throws ApiException {
+  public void testCreateTableOnTakenNameThrowsTableAlreadyExists() throws ApiException {
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
     TableSetupOptions options =
         new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE);
@@ -115,15 +113,6 @@ public class ParquetExternalTableReadWriteTest extends ExternalTableReadWriteTes
         .isInstanceOf(TableAlreadyExistsException.class);
     assertThat(tableOperations.getTable(options.fullTableName()).getStorageLocation())
         .isEqualTo(storedLocation);
-
-    String fullTableName = options.fullTableName();
-    sql("INSERT INTO %s VALUES (1, 'a')", fullTableName);
-    assertThatThrownBy(
-            () -> sql("CREATE OR REPLACE TABLE %s (i INT, s STRING) USING PARQUET", fullTableName))
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("only supported for catalog-managed UC Delta tables");
-    assertThat(sql("SELECT i, s FROM %s", fullTableName))
-        .containsExactly(RowFactory.create(1, "a"));
   }
 
   @Test

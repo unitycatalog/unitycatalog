@@ -428,8 +428,8 @@ public class UCSingleCatalogStagingTableTest {
     Map<String, String> props =
         explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "delta") : Map.of();
     StagedTable result;
-    // Without a provider, a Delta default source makes this a Delta table.
-    try (AutoCloseable restore = setDefaultSource("delta")) {
+    // An explicit provider wins over the default source. Without one, the default applies.
+    try (AutoCloseable restore = setDefaultSource(explicitProvider ? "parquet" : "delta")) {
       result = catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props);
     }
 
@@ -475,7 +475,7 @@ public class UCSingleCatalogStagingTableTest {
     TablesApi mockTablesApi = mock(TablesApi.class);
     mockMissingTableLookup(mockTablesApi);
     Map<String, String> props =
-        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "parquet") : Map.of();
+        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "csv") : Map.of();
     // The opposite default shows that an explicit provider wins.
     try (AutoCloseable restore = setDefaultSource(explicitProvider ? "delta" : "parquet")) {
       assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
