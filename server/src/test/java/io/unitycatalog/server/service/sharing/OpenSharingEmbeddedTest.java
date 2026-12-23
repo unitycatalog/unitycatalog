@@ -604,7 +604,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // A change that hasn't committed holds the object's row: it gives the object to bob and sets
     // its comment. The admin's transfer waits for the row and then replaces bob, the owner it
     // finds: also when it gives the object back to alice, its owner when the transfer arrived.
-    // It keeps the comment, which it read before the wait.
+    // The comment it read before the wait isn't written back, so the held change's comment stays.
     JsonNode transferred =
         runBlockedByHeldWrite(
             session -> {
