@@ -2,23 +2,38 @@ package io.unitycatalog.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
+import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpData;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpResponse;
+import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
+import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.JacksonRequestConverterFunction;
 import com.linecorp.armeria.server.annotation.RequestConverterFunction;
+import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
+import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.net.ServerSocket;
 import java.util.Properties;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -116,6 +131,71 @@ public class ArmeriaServerBuilderTest {
               assertThat(ex.getErrorMessage()).isEqualTo("Internal server error");
               assertThat(ex.getCause()).isInstanceOf(InvalidDefinitionException.class);
             });
+  }
+
+  @Test
+  public void unroutedRequestsKeepTheirStatusWithAuthorizationEnabled() throws Exception {
+    // With authorization enabled, the access decorator sits on every API path, including paths and
+    // methods no service handles. Those must still be answered 404 or 405, under the Iceberg API as
+    // an Iceberg error document, while routed requests stay authorized.
+    Properties properties = new Properties();
+    properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
+    ServerProperties serverProperties = new ServerProperties(properties);
+    Repositories repositories = mock();
+    when(repositories.getKeyMapper()).thenReturn(mock());
+    when(repositories.getUserRepository()).thenReturn(mock());
+    DecoratingHttpServiceFunction authenticated = (delegate, ctx, req) -> delegate.serve(ctx, req);
+    int port;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      port = socket.getLocalPort();
+    }
+    ArmeriaServerBuilder builder =
+        new ArmeriaServerBuilder(
+            port, "/api/", "/control/", serverProperties, blockingTaskExecutor);
+    builder.withSecurityDecorators(
+        new UnityAccessDecorator(mock(), repositories, serverProperties), authenticated);
+    builder.annotate("probe", new AuthorizedProbe());
+
+    Server server = builder.build();
+    server.start().join();
+    try {
+      WebClient client = WebClient.of("http://127.0.0.1:" + server.activeLocalPort());
+      assertThat(client.get("/api/probe/allowed").aggregate().join().status())
+          .isEqualTo(HttpStatus.OK);
+      assertThat(client.get("/api/probe/denied").aggregate().join().status())
+          .isEqualTo(HttpStatus.FORBIDDEN);
+
+      assertThat(client.get("/api/probe/missing").aggregate().join().status())
+          .isEqualTo(HttpStatus.NOT_FOUND);
+      assertThat(client.get("/api/no-such-service").aggregate().join().status())
+          .isEqualTo(HttpStatus.NOT_FOUND);
+      assertThat(client.delete("/api/probe/allowed").aggregate().join().status())
+          .isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+
+      AggregatedHttpResponse iceberg =
+          client.get("/api/iceberg/v1/catalogs/c/namespaces/s/views").aggregate().join();
+      assertThat(iceberg.status()).isEqualTo(HttpStatus.NOT_FOUND);
+      JsonNode error = new ObjectMapper().readTree(iceberg.contentUtf8()).path("error");
+      assertThat(error.path("type").asText()).isEqualTo("NotFoundException");
+      assertThat(error.path("code").asInt()).isEqualTo(404);
+    } finally {
+      server.stop().join();
+    }
+  }
+
+  private static final class AuthorizedProbe implements UnityCatalogRestService {
+
+    @Get("/allowed")
+    @AuthorizeExpression("true")
+    public HttpResponse allowed() {
+      return HttpResponse.of(HttpStatus.OK);
+    }
+
+    @Get("/denied")
+    @AuthorizeExpression("false")
+    public HttpResponse denied() {
+      return HttpResponse.of(HttpStatus.OK);
+    }
   }
 
   private interface AbstractDto {}
