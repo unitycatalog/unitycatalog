@@ -228,6 +228,9 @@ public class ExternalLocationUtils {
    * spelling as written and in the decoded or storage-alias spelling. External tables, volumes, and
    * registered models keep their path-credential ownership checks.
    *
+   * <p>The checks run at snapshot isolation so the managed-table lookup and the owner lookup cannot
+   * see different committed states of a table that is being created.
+   *
    * @param url the normalized request path
    */
   public void validatePathAccess(NormalizedURL url) {
@@ -241,7 +244,8 @@ public class ExternalLocationUtils {
           return null;
         },
         "Failed to check storage cleanup reservations",
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**

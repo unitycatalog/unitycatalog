@@ -437,30 +437,8 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
             new TestCase(readOnlyTempCredsApi, TestCase.READONLY),
             new TestCase(createTableTempCredsApi, TestCase.CREATE_EXTERNAL_TABLE)));
 
-    // Finally, the parent path now has data securables (a table and a volume) beneath it, so it
-    // resolves to more than one securable and is rejected outright -- even for the external
-    // location's own owner.
-    testPathCredentials(
-        List.of(TEST_EXTERNAL_LOCATION_URL),
-        List.of(new TestCase(locationOwnerTempCredsApi, Set.of())));
-  }
-
-  @Test
-  @SneakyThrows
-  public void testManagedTablePathCredentialsDeniedForEveryone() {
-    grantPermissions(
-        "admin",
-        SecurableType.EXTERNAL_LOCATION,
-        TEST_EXTERNAL_LOCATION_NAME,
-        Privileges.CREATE_MANAGED_STORAGE);
-    String managedRoot = TEST_EXTERNAL_LOCATION_URL + "/managed";
-    SchemaInfo managedSchema =
-        new SchemasApi(adminApiClient)
-            .createSchema(
-                new CreateSchema()
-                    .catalogName(CATALOG_NAME)
-                    .name("managed_table_schema")
-                    .storageRoot(managedRoot));
+    // 5. A committed managed table is reached only through table credentials: no path credential
+    // reaches its location, its files, or another spelling of them, whoever asks.
     String managedSchemaFullName = CATALOG_NAME + "." + managedSchema.getName();
     grantPermissions(
         TABLE_VOLUME_OWNER_EMAIL,
@@ -468,16 +446,15 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
         managedSchemaFullName,
         Privileges.USE_SCHEMA,
         Privileges.CREATE_TABLE);
-
-    TablesApi ownerTables = new TablesApi(tableVolumeCreatorApiClient);
-    StagingTableInfo staging =
-        ownerTables.createStagingTable(
+    TablesApi ownerTablesApi = new TablesApi(tableVolumeCreatorApiClient);
+    StagingTableInfo managedStaging =
+        ownerTablesApi.createStagingTable(
             new CreateStagingTable()
                 .catalogName(CATALOG_NAME)
                 .schemaName(managedSchema.getName())
                 .name("managed_table"));
-    TableInfo table =
-        ownerTables.createTable(
+    TableInfo managedTable =
+        ownerTablesApi.createTable(
             new CreateTable()
                 .name("managed_table")
                 .catalogName(CATALOG_NAME)
@@ -494,14 +471,9 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
                             .position(0)
                             .nullable(false)))
                 .tableType(TableType.MANAGED)
-                .storageLocation(staging.getStagingLocation())
+                .storageLocation(managedStaging.getStagingLocation())
                 .dataSourceFormat(DataSourceFormat.DELTA)
-                .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
-    assertThat(table.getTableType()).isEqualTo(TableType.MANAGED);
-
-    TemporaryCredentialsApi readWriteTempCredsApi =
-        createTempCredApiForNewUser(READWRITE_EMAIL, List.of());
-    grantPermissions(READWRITE_EMAIL, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+                .properties(Map.of(TableProperties.UC_TABLE_ID, managedStaging.getId())));
     grantPermissions(
         READWRITE_EMAIL, SecurableType.SCHEMA, managedSchemaFullName, Privileges.USE_SCHEMA);
     grantPermissions(
@@ -510,38 +482,44 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
         managedSchemaFullName + ".managed_table",
         Privileges.SELECT,
         Privileges.MODIFY);
-
-    TemporaryCredentialsApi tableOwnerTempCredsApi =
-        new TemporaryCredentialsApi(tableVolumeCreatorApiClient);
-    List<String> managedTablePaths =
-        List.of(
-            table.getStorageLocation(),
-            table.getStorageLocation() + "/_delta_log",
-            managedSchema.getStorageLocation(),
-            table.getStorageLocation().replace("__unitystorage", "%5F%5Funitystorage"));
+    String managedLocation = managedTable.getStorageLocation();
     clearInvocations(mockCloudCredentialVendor);
-    for (TemporaryCredentialsApi api :
+    testPathCredentials(
         List.of(
-            tableOwnerTempCredsApi,
-            readWriteTempCredsApi,
-            locationOwnerTempCredsApi,
-            adminTempCredsApi)) {
-      for (String path : managedTablePaths) {
-        for (PathOperation operation : List.of(PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE)) {
-          testPermissionDenied(api, path, operation);
-        }
-      }
-    }
+            managedLocation,
+            managedLocation + "/_delta_log",
+            managedLocation.replace("__unitystorage", "%5F%5Funitystorage")),
+        List.of(
+            new TestCase(new TemporaryCredentialsApi(tableVolumeCreatorApiClient), Set.of()),
+            new TestCase(readWriteTempCredsApi, Set.of()),
+            new TestCase(locationOwnerTempCredsApi, Set.of()),
+            new TestCase(adminTempCredsApi, Set.of())));
     verify(mockCloudCredentialVendor, never()).vendCredential(any());
-
-    for (TemporaryCredentialsApi api : List.of(tableOwnerTempCredsApi, readWriteTempCredsApi)) {
-      TemporaryCredentials credentials =
-          api.generateTemporaryTableCredentials(
-              new GenerateTemporaryTableCredential()
-                  .tableId(table.getTableId())
-                  .operation(TableOperation.READ_WRITE));
-      assertValidTemporaryCredentials(credentials);
+    for (ApiClient client : List.of(tableVolumeCreatorApiClient, readWriteUserApiClient)) {
+      assertValidTemporaryCredentials(
+          new TemporaryCredentialsApi(client)
+              .generateTemporaryTableCredentials(
+                  new GenerateTemporaryTableCredential()
+                      .tableId(managedTable.getTableId())
+                      .operation(TableOperation.READ_WRITE)));
     }
+    // Dropping the table leaves its location reserved by the storage cleanup it schedules.
+    ownerTablesApi.deleteTable(managedSchemaFullName + ".managed_table");
+    for (String path : List.of(managedLocation, managedLocation + "/_delta_log")) {
+      TestUtils.assertApiException(
+          () ->
+              locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+                  new GenerateTemporaryPathCredential().url(path).operation(PATH_READ_WRITE)),
+          ErrorCode.PERMISSION_DENIED,
+          "Input path overlaps pending storage cleanup");
+    }
+
+    // Finally, the parent path now has data securables (a table and a volume) beneath it, so it
+    // resolves to more than one securable and is rejected outright -- even for the external
+    // location's own owner.
+    testPathCredentials(
+        List.of(TEST_EXTERNAL_LOCATION_URL),
+        List.of(new TestCase(locationOwnerTempCredsApi, Set.of())));
   }
 
   @ParameterizedTest
