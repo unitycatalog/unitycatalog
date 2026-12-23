@@ -12,6 +12,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.auth0.jwt.JWT;
+import com.auth0.jwt.JWTCreator;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.exceptions.AlgorithmMismatchException;
 import com.auth0.jwt.exceptions.SignatureVerificationException;
@@ -44,6 +45,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -52,7 +55,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -148,6 +153,65 @@ class AuthDecoratorTest {
     assertDenied(ErrorCode.PERMISSION_DENIED, "User not allowed: " + EMAIL);
   }
 
+  static Stream<Arguments> tokensWithoutKnownTypeOrExpiry() {
+    String typeMessage =
+        "Access token has a missing or unknown type. Get a new token from this server.";
+    UnaryOperator<JWTCreator.Builder> expiring =
+        b -> b.withExpiresAt(Instant.now().plus(Duration.ofMinutes(5)));
+    return Stream.of(
+        Arguments.of("no type", expiring, typeMessage),
+        Arguments.of(
+            "unknown type",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> expiring.apply(b).withClaim(JwtClaim.TOKEN_TYPE.key(), "BOGUS"),
+            typeMessage),
+        Arguments.of(
+            "lower-case type",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> expiring.apply(b).withClaim(JwtClaim.TOKEN_TYPE.key(), "access"),
+            typeMessage),
+        Arguments.of(
+            "ACCESS without exp",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> b.withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name()),
+            "Access token has no expiry. Get a new token from this server."));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tokensWithoutKnownTypeOrExpiry")
+  void tokenWithoutKnownTypeOrExpiryIsUnauthenticated(
+      String name, UnaryOperator<JWTCreator.Builder> claims, String message) {
+    token = signedToken(claims);
+
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAUTHENTICATED);
+    verify(userRepository, never()).getUserByEmail(any(), any());
+    verifyNotDelegated();
+  }
+
+  @Test
+  void serviceTokenWithoutExpiryIsServed() throws Exception {
+    // The bootstrap admin token has no expiry; it is valid while the signing key is.
+    token = securityContext.createServiceToken();
+    when(userRepository.getUserByEmail(any(), eq("admin")))
+        .thenReturn(user("admin", User.StateEnum.ENABLED));
+    HttpResponse response = HttpResponse.of(200);
+    when(delegate.serve(any(), any())).thenReturn(response);
+
+    assertThat(serve()).isSameAs(response);
+  }
+
+  /** A token signed with the server's key, with the given type and expiry claims. */
+  private String signedToken(UnaryOperator<JWTCreator.Builder> claims) {
+    SecurityConfiguration keys = new SecurityConfiguration(configurationFolder);
+    JWTCreator.Builder builder =
+        JWT.create().withIssuer(INTERNAL).withClaim(JwtClaim.SUBJECT.key(), EMAIL);
+    return claims.apply(builder).sign(Algorithm.RSA512(keys.rsaPublicKey(), keys.rsaPrivateKey()));
+  }
+
   @Test
   void enabledUserIsServed() throws Exception {
     when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.ENABLED));
@@ -205,9 +269,13 @@ class AuthDecoratorTest {
   }
 
   private static UserDAO user(User.StateEnum state) {
+    return user(EMAIL, state);
+  }
+
+  private static UserDAO user(String email, User.StateEnum state) {
     return UserDAO.builder()
         .id(UUID.randomUUID())
-        .email(EMAIL)
+        .email(email)
         .state(state.name())
         .createdAt(new Date())
         .build();
