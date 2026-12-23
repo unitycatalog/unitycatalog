@@ -1209,7 +1209,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
   /**
    * A schema without columns must not delete the columns, whether or not another metadata field is
-   * set. The requests are raw JSON because the generated client always sends {@code columns}.
+   * set. The requests are raw JSON because the generated client cannot omit {@code columns}.
    */
   @Test
   public void testCommitWithSchemaWithoutColumnsIsRejected() throws Exception {

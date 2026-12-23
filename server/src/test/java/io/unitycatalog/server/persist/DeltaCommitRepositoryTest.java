@@ -140,12 +140,15 @@ public class DeltaCommitRepositoryTest {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
     List<ColumnInfo> before = columns();
-    DeltaCommit invalid = commit(2L, new DeltaMetadata().description("new").schema(invalidSchema));
-
-    assertThatThrownBy(() -> commits.postCommit(invalid))
-        .isInstanceOf(BaseException.class)
-        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
-        .hasMessage(message);
+    // An invalid schema gets the same error with and without another metadata field.
+    for (DeltaMetadata metadata :
+        List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
+      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema));
+      assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
+          .isInstanceOf(BaseException.class)
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+          .hasMessage(message);
+    }
     assertThat(before).extracting(ColumnInfo::getName).containsExactly("c");
     assertThat(columns()).isEqualTo(before);
     DeltaGetCommits getCommits =
