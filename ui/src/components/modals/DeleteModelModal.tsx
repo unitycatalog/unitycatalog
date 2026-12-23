@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { useNotification } from '../../utils/NotificationContext';
 import { useDeleteModel } from '../../hooks/models';
 import { SchemaTabs } from '../../pages/SchemaDetails';
+import { routePath } from '../../utils/routes';
 
 interface DeleteModelModalProps {
   open: boolean;
@@ -39,7 +40,7 @@ export function DeleteModelModal({
         },
         onSuccess: () => {
           setNotification(`${model} model successfully deleted`, 'success');
-          navigate(`/data/${catalog}/${schema}`, {
+          navigate(routePath('/data', catalog, schema), {
             state: { tab: SchemaTabs.Models },
           });
         },

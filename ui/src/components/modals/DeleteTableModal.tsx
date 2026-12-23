@@ -3,6 +3,7 @@ import React, { useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDeleteTable } from '../../hooks/tables';
 import { useNotification } from '../../utils/NotificationContext';
+import { routePath } from '../../utils/routes';
 
 interface DeleteTableModalProps {
   open: boolean;
@@ -39,7 +40,7 @@ export function DeleteTableModal({
         },
         onSuccess: () => {
           setNotification(`${table} table successfully deleted`, 'success');
-          navigate(`/data/${catalog}/${schema}`);
+          navigate(routePath('/data', catalog, schema));
         },
       },
     );

@@ -3,6 +3,7 @@ import React, { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDeleteVolume } from '../../hooks/volumes';
 import { useNotification } from '../../utils/NotificationContext';
+import { routePath } from '../../utils/routes';
 
 interface DeleteVolumeModalProps {
   open: boolean;
@@ -34,7 +35,7 @@ export function DeleteVolumeModal({
         },
         onSuccess: () => {
           setNotification(`${volume} volume successfully deleted`, 'success');
-          navigate(`/data/${catalog}/${schema}`);
+          navigate(routePath('/data', catalog, schema));
         },
       },
     );

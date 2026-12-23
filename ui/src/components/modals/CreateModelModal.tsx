@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { useNotification } from '../../utils/NotificationContext';
 import { CreateModelMutationParams, useCreateModel } from '../../hooks/models';
 import { SchemaTabs } from '../../pages/SchemaDetails';
+import { routePath } from '../../utils/routes';
 
 interface CreateModelModalProps {
   open: boolean;
@@ -50,9 +51,12 @@ export default function CreateModelModal({
             },
             onSuccess: (model) => {
               closeModal();
-              navigate(`/data/${model.catalog_name}/${model.schema_name}`, {
-                state: { tab: SchemaTabs.Models },
-              });
+              navigate(
+                routePath('/data', model.catalog_name, model.schema_name),
+                {
+                  state: { tab: SchemaTabs.Models },
+                },
+              );
               setNotification(
                 `Model ${model.name} successfully created`,
                 'success',

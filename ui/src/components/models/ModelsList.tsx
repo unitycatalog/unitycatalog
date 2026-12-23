@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { ReactNode } from 'react';
 import { DeploymentUnitOutlined } from '@ant-design/icons';
 import { useListModels } from '../../hooks/models';
+import { routePath } from '../../utils/routes';
 
 interface ModelsListProps {
   catalog: string;
@@ -31,7 +32,12 @@ export default function ModelsList({
       filters={filters}
       onRowClick={(record) =>
         navigate(
-          `/models/${record.catalog_name}/${record.schema_name}/${record.name}`,
+          routePath(
+            '/models',
+            record.catalog_name,
+            record.schema_name,
+            record.name,
+          ),
         )
       }
       rowKey={(record) => `model-${record.id}`}
