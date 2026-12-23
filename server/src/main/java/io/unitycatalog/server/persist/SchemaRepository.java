@@ -246,15 +246,18 @@ public class SchemaRepository {
     List<SchemaInfoDAO> schemaInfoDAOList =
         LISTING_HELPER.listEntity(session, maxResults, pageToken, catalogId);
     String nextPageToken = LISTING_HELPER.getNextPageToken(schemaInfoDAOList, maxResults);
+    Map<UUID, List<PropertyDAO>> propertiesBySchemaId =
+        PropertyRepository.findPropertiesByEntityIds(
+            session,
+            schemaInfoDAOList.stream().map(SchemaInfoDAO::getId).toList(),
+            Constants.SCHEMA);
     List<SchemaInfo> result = new ArrayList<>();
     for (SchemaInfoDAO schemaInfoDAO : schemaInfoDAOList) {
       SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
       RepositoryUtils.attachProperties(
           schemaInfo,
           SchemaInfo::setProperties,
-          schemaInfo.getSchemaId(),
-          Constants.SCHEMA,
-          session);
+          propertiesBySchemaId.getOrDefault(schemaInfoDAO.getId(), List.of()));
       addNamespaceData(schemaInfo, catalogName);
       result.add(schemaInfo);
     }

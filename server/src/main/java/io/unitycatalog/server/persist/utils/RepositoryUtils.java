@@ -420,10 +420,19 @@ public class RepositoryUtils {
       String uuid,
       String entityType,
       Session session) {
-    List<PropertyDAO> propertyDAOList =
-        PropertyRepository.findProperties(session, UUID.fromString(uuid), entityType);
-    if (!propertyDAOList.isEmpty()) {
-      setProperties.accept(entityInfo, PropertyDAO.toMap(propertyDAOList));
+    return attachProperties(
+        entityInfo,
+        setProperties,
+        PropertyRepository.findProperties(session, UUID.fromString(uuid), entityType));
+  }
+
+  /** Variant for properties that are already loaded, as when listing a page of entities. */
+  public static <T> T attachProperties(
+      T entityInfo,
+      BiConsumer<T, Map<String, String>> setProperties,
+      List<PropertyDAO> properties) {
+    if (!properties.isEmpty()) {
+      setProperties.accept(entityInfo, PropertyDAO.toMap(properties));
     }
     return entityInfo;
   }
