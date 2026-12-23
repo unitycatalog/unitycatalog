@@ -1233,7 +1233,7 @@ class UniqueStepsTest {
     UpgradeTestUtils.execute(
         db,
         "INSERT INTO os_shared_data_objects (created_at, updated_at, type, id, share_id, full_name,"
-            + " shared_as_schema, shared_as_table) VALUES "
+            + " shared_as_schema, shared_as_name) VALUES "
             + object.formatted(now, id(kind, 2), id(kind, 1), "Main.Sales.Orders", "a")
             + ", "
             + object.formatted(now, id(kind, 3), id(kind, 1), "main.sales.users", "b")
@@ -1243,7 +1243,7 @@ class UniqueStepsTest {
     // Two objects of the share that differ only in case would collide once lower-cased.
     assertThatThrownBy(migrator::upgradeSchema)
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("os_shared_data_objects (share_id, full_name)");
+        .hasMessageContaining("os_shared_data_objects (share_id, type, full_name)");
     assertThat(
             migrator.fixDuplicates(
                 new ByteArrayInputStream(

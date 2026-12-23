@@ -18,7 +18,8 @@ public final class V9__opensharing_lowercase_shared_object_names extends UniqueK
             List.of("full_name"),
             "full_name",
             "shared-object-name",
-            // The fixer repairs the covering key (share_id, full_name), whose rows share one share.
+            // The fixer repairs the covering key (share_id, type, full_name), whose rows share one
+            // share.
             /* describe= */ null,
             /* unique= */ false));
   }
