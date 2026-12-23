@@ -160,7 +160,12 @@ public class ColumnUtils {
       throw new IllegalStateException("Column " + column.getName() + " has null/empty typeJson");
     }
     try {
-      return TYPE_MAPPER.readValue(typeJson, DeltaStructField.class);
+      DeltaStructField field = TYPE_MAPPER.readValue(typeJson, DeltaStructField.class);
+      if (field == null) {
+        throw new IllegalStateException(
+            "Column " + column.getName() + " has typeJson null, expected a JSON object");
+      }
+      return field;
     } catch (JsonProcessingException e) {
       throw new IllegalStateException(
           "Failed to parse typeJson for column " + column.getName() + ": " + typeJson, e);
@@ -213,12 +218,19 @@ public class ColumnUtils {
   }
 
   /**
-   * Rejects a column that lacks {@code type_text}, {@code type_name} or {@code position}, which
-   * {@link ColumnInfoDAO#from} needs to store it. Call it after {@link #validateTypeJson}, which
-   * rejects a null column; this method does not check for one.
+   * Rejects a null column or one that lacks {@code name}, {@code type_text}, {@code type_json},
+   * {@code type_name}, or {@code position}, which {@link ColumnInfoDAO#from} and {@code uc_columns}
+   * need to store it.
    */
   public static void validateRequiredFields(ColumnInfo column) {
+    if (column == null) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Column cannot be null.");
+    }
+    if (column.getName() == null || column.getName().isBlank()) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Column name is required.");
+    }
     requireColumnField(column, column.getTypeText(), "type_text");
+    requireColumnField(column, column.getTypeJson(), "type_json");
     requireColumnField(column, column.getTypeName(), "type_name");
     requireColumnField(column, column.getPosition(), "position");
   }

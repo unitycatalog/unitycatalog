@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
@@ -38,6 +39,7 @@ import io.unitycatalog.server.persist.ModelRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Optional;
 import lombok.SneakyThrows;
 
@@ -121,7 +123,7 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
 
   @Get("/{full_name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getRegisteredModel(
       @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullNameArg,
@@ -197,11 +199,10 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
             @AuthorizeResourceKey(value = REGISTERED_MODEL, key = "model_name")
           })
           CreateModelVersion createModelVersion) {
-    assert createModelVersion != null;
-    assert createModelVersion.getModelName() != null;
-    assert createModelVersion.getCatalogName() != null;
-    assert createModelVersion.getSchemaName() != null;
-    assert createModelVersion.getSource() != null;
+    ValidationUtils.checkNotEmpty(createModelVersion.getModelName(), "model_name is required.");
+    ValidationUtils.checkNotEmpty(createModelVersion.getCatalogName(), "catalog_name is required.");
+    ValidationUtils.checkNotEmpty(createModelVersion.getSchemaName(), "schema_name is required.");
+    ValidationUtils.checkNotEmpty(createModelVersion.getSource(), "source is required.");
     ModelVersionInfo createModelVersionResponse =
         modelRepository.createModelVersion(createModelVersion);
     return HttpResponse.ofJson(createModelVersionResponse);

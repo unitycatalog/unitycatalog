@@ -84,6 +84,14 @@ License - https://github.com/OpenAPITools/jackson-databind-nullable/blob/master/
 snakeyaml/snakeyaml - https://github.com/snakeyaml/snakeyaml
 Copyright snakeyaml authors
 License - https://github.com/snakeyaml/snakeyaml/blob/master/LICENSE.txt
+
+hibernate/hibernate-orm - https://github.com/hibernate/hibernate-orm
+Copyright hibernate-orm authors
+License - https://github.com/hibernate/hibernate-orm/blob/main/LICENSE.txt
+
+hibernate/hibernate-models - https://github.com/hibernate/hibernate-models
+Copyright hibernate-models authors
+License - https://github.com/hibernate/hibernate-models/blob/main/LICENSE
 —--
 
 This Software contains code from the following open source projects, licensed under the MIT license:
@@ -144,12 +152,6 @@ jakartaee/jaf-api - https://github.com/jakartaee/jaf-api
 Copyright (c) 2018 Oracle and/or its affiliates. All rights reserved. 
 License - https://github.com/jakartaee/jaf-api/blob/master/LICENSE.md
 —--
-
-This Software contains code from the following open source projects, licensed under the GNU Lesser General Public license:
-
-hibernate-orm/hibernate-core - https://github.com/hibernate/hibernate-orm/tree/main/hibernate-core
-Copyright hibernate-core authors
-LIcense - https://github.com/hibernate/hibernate-orm/blob/main/lgpl.txt
 
 
 

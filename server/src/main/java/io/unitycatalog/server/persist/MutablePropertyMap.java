@@ -93,8 +93,19 @@ public final class MutablePropertyMap {
   /**
    * Persist only the keys that changed since {@link #load}: delete keys removed, insert keys added,
    * update keys whose value differs. No-op for keys whose value is unchanged.
+   *
+   * @throws io.unitycatalog.server.exception.BaseException with INVALID_ARGUMENT for an added or
+   *     changed property the table cannot store, before anything is written; see {@link
+   *     PropertyDAO#validate}
    */
   public void flush(Session session, UUID tableId) {
+    current.forEach(
+        (key, value) -> {
+          PropertyDAO existing = loadedByKey.get(key);
+          if (existing == null || !Objects.equals(existing.getValue(), value)) {
+            PropertyDAO.validate(key, value);
+          }
+        });
     // Deletions: loaded keys no longer present in the current view.
     for (Map.Entry<String, PropertyDAO> entry : loadedByKey.entrySet()) {
       if (!current.containsKey(entry.getKey())) {

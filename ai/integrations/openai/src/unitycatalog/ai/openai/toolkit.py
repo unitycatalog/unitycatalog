@@ -86,7 +86,8 @@ class UCFunctionToolkit(BaseModel):
             name=get_tool_name(function_name),
             description=function_info.comment or "",
         )
-        # strict is set to true only if all params are supported JSON schema types
+        # strict is set to true only if all params are supported JSON schema types and
+        # no object in the schema allows extra keys, as a MAP parameter does
         tool["function"]["strict"] = function_input_params_schema.strict
         return tool
 
