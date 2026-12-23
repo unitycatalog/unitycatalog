@@ -1,6 +1,7 @@
 package io.unitycatalog.cli;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -8,8 +9,10 @@ import com.sun.net.httpserver.HttpServer;
 import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
 import io.unitycatalog.client.auth.TokenProvider;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
@@ -23,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -204,6 +208,27 @@ public class UnityCatalogCliTest {
     assertThat(requestPaths.contains("/api/2.1/unity-catalog/temporary-path-credentials"))
         .isEqualTo(isPathCredentialRequested);
     assertThat(requestPaths).contains("/api/2.1/unity-catalog/tables");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "table create --full_name c.s --columns id",
+        "volume create --full_name c.s",
+        "function create --full_name c.s --input_params x --data_type INT"
+      })
+  public void testCreateWithInvalidFullNamePrintsHelpOfTheEntity(String command) {
+    String[] args = command.split(" ");
+    PrintStream originalOut = System.out;
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    System.setOut(new PrintStream(output));
+    try {
+      assertThatThrownBy(() -> UnityCatalogCli.main(args))
+          .hasMessage("Full name is not three level namespace: c.s");
+    } finally {
+      System.setOut(originalOut);
+    }
+    assertThat(output.toString()).startsWith("Usage: bin/uc " + args[0] + " create [options]");
   }
 
   private JsonNode runCli(String serverPath, String... args) {

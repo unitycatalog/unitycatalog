@@ -735,11 +735,11 @@ public class CliUtils {
     return properties.containsKey(key) && !properties.getProperty(key).isEmpty();
   }
 
-  public static void resolveFullNameToThreeLevelNamespace(JSONObject json) {
+  public static void resolveFullNameToThreeLevelNamespace(String entity, JSONObject json) {
     String fullName = json.getString(CliParams.FULL_NAME.getServerParam());
     List<String> threeLevelNamespace = CliUtils.parseFullName(fullName);
     if (threeLevelNamespace.size() != 3) {
-      printSubCommandHelp(TABLE, CREATE);
+      printSubCommandHelp(entity, CREATE);
       throw new RuntimeException("Full name is not three level namespace: " + fullName);
     }
     // Set fields in json object for seamless deserialization
