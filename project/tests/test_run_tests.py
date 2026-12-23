@@ -19,6 +19,10 @@ UC_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = UC_ROOT / "dev" / "run-tests.py"
 DURATIONS = UC_ROOT / "target" / "test-durations.csv"
 SEED_ROW = "zz.SeedSuite,1.0"
+# The only client suite listed, as slow: it gets a test JVM to itself only if the unlisted client
+# suites count as short ones.
+SLOW_SUITE = "io.unitycatalog.client.ApiClientBuilderTest"
+SLOW_ROW = f"{SLOW_SUITE},100000"
 
 
 def load_script():
@@ -217,19 +221,23 @@ def check_concurrency_limit() -> None:
 def check_parallel_run() -> None:
     # `clean` checks that the log and durations survive it: the seeded row is not a client suite, so
     # only a kept durations file still has it. An sbt heap below build/sbt's default -Xms of 1000m
-    # checks that sbt still starts.
+    # checks that sbt still starts. The client rows of an earlier run are left out (see SLOW_ROW),
+    # and the file is put back as it was afterwards.
     DURATIONS.parent.mkdir(parents=True, exist_ok=True)
-    with DURATIONS.open("a") as f:
-        f.write(SEED_ROW + "\n")
+    saved = DURATIONS.read_text() if DURATIONS.is_file() else None
+    earlier = [row for row in (saved or "").splitlines()
+               if not row.startswith("io.unitycatalog.client.")]
+    DURATIONS.write_text("".join(row + "\n" for row in earlier + [SEED_ROW, SLOW_ROW]))
     command = [sys.executable, str(SCRIPT), "-p", "2", "--sbt-heap", "900m", "--jvm-heap", "1g",
                "clean", "client/test"]
     try:
         result = subprocess.run(command, cwd=UC_ROOT, capture_output=True, text=True, check=False)
         rows = DURATIONS.read_text().splitlines()
     finally:
-        if DURATIONS.is_file():
-            kept = [row for row in DURATIONS.read_text().splitlines() if row != SEED_ROW]
-            DURATIONS.write_text("".join(row + "\n" for row in kept))
+        if saved is None:
+            DURATIONS.unlink(missing_ok=True)
+        else:
+            DURATIONS.write_text(saved)
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
 
@@ -240,12 +248,12 @@ def check_parallel_run() -> None:
         f"the client suites were not split across 2 test JVMs; see {log}")
     group_size = re.compile(r"unitycatalog-client test-group-\d+: (\d+) suites")
     sizes = [int(n) for n in group_size.findall(log_text)]
-    assert len(sizes) == 2 and min(sizes) > 0, f"suites not spread across both groups: {sizes}"
+    assert len(sizes) == 2 and min(sizes) == 1, f"{SLOW_SUITE} has no JVM to itself: {sizes}"
     summary = re.search(r"(\d+) suites, (\d+) tests, (\d+) failed", output)
     assert summary and int(summary.group(1)) > 1 and summary.group(3) == "0", output
     assert SEED_ROW in rows, f"{DURATIONS} lost its earlier rows across `clean`"
-    assert any(row.startswith("io.unitycatalog.client.") for row in rows), (
-        f"no client suites in {DURATIONS}")
+    assert any(row.startswith("io.unitycatalog.client.") and not row.startswith(SLOW_SUITE + ",")
+               for row in rows), f"no client suites in {DURATIONS}"
 
 
 def main() -> None:

@@ -15,9 +15,10 @@ import scala.util.Try
  *
  * Suites are assigned longest first to the least loaded group. Durations come from
  * TEST_DURATIONS_FILE (CSV of `suite,seconds`, as written by dev/run-tests.py); a suite missing
- * from it counts as the average known duration. A project gets no more groups than needed to
- * finish in the time of its longest suite, which leaves JVM slots to other projects. Each group
- * gets its own java.io.tmpdir under the project's target directory.
+ * from it counts as `unlistedSuiteSeconds`, a short suite's time, so a file only needs the slow
+ * suites (CI's project/test-durations.csv lists only those). A project gets no more groups than
+ * needed to finish in the time of its longest suite, which leaves JVM slots to other projects. Each
+ * group gets its own java.io.tmpdir under the project's target directory.
  *
  * TEST_SHARD=i/n (1 <= i <= n) keeps only the i-th of n shards of each project's suites, split the
  * same way, so that n CI jobs together run every suite once (`shardSettings`, on every project
@@ -82,6 +83,9 @@ object TestParallelization {
       Tags.limit(sbtassembly.Assembly.assemblyTag, 1))
   }
 
+  // About the mean of the suites that take under a minute on MySQL.
+  private val unlistedSuiteSeconds = 7.0
+
   /**
    * Splits tests into groups of roughly equal total duration. Uses at most `maxGroups` groups, and
    * no more than `total / longest`: more groups could not finish before the longest suite does.
@@ -91,9 +95,7 @@ object TestParallelization {
       tests: Seq[TestDefinition],
       maxGroups: Int): Seq[(Seq[TestDefinition], Double)] = {
     if (tests.isEmpty) return Seq.empty
-    val known = tests.flatMap(t => suiteDurations.get(t.name))
-    val defaultDuration = if (known.isEmpty) 1.0 else known.sum / known.size
-    def duration(t: TestDefinition) = suiteDurations.getOrElse(t.name, defaultDuration)
+    def duration(t: TestDefinition) = suiteDurations.getOrElse(t.name, unlistedSuiteSeconds)
 
     val sorted = tests.sortBy(t => (-duration(t), t.name))
     val total = sorted.map(duration).sum

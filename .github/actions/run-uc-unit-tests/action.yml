@@ -104,8 +104,9 @@ runs:
     # 4 CPUs and 16 GB.
     # The checked-in suite durations balance the shards and JVMs; every shard reads the same file,
     # so the shards split the same suites (project/scripts/check_test_shards.py checks it).
-    # project/test-durations.csv is the target/test-durations.csv that dev/run-tests.py writes on a
-    # MySQL run; refresh it when the shards' times drift apart.
+    # project/test-durations.csv lists the suites that take a minute or more on MySQL (from the
+    # target/test-durations.csv that dev/run-tests.py writes); other suites count as a few seconds.
+    # Add a suite when it gets that slow.
     - name: Run a shard of the other projects' tests
       if: inputs.validation-mode == 'server-tests'
       shell: bash
