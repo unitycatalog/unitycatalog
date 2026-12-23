@@ -280,13 +280,14 @@ public class DeltaKernelUtilsTest {
   public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(@TempDir Path tempDir)
       throws IOException {
     String tablePath = tempDir.resolve("external").toUri().toString();
-    // Kernel does not know the first property, and the other two are for managed tables, so a
-    // table cannot be created with any of them.
+    // Kernel does not know the first property, and the others are for managed tables (Kernel
+    // matches a feature name in any case), so a table cannot be created with any of them.
     Map<String, Class<? extends Exception>> rejected =
         Map.of(
             "delta.unknownToKernel", UnknownConfigurationException.class,
             "io.unitycatalog.tableId", CliException.class,
-            "delta.feature.catalogManaged", CliException.class);
+            "delta.feature.catalogManaged", CliException.class,
+            "delta.feature.catalogmanaged", CliException.class);
     rejected.forEach(
         (key, cause) -> {
           assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))

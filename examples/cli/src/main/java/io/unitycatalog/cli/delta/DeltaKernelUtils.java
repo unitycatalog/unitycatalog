@@ -132,9 +132,10 @@ public class DeltaKernelUtils {
           // it, and it may use delta.* properties Kernel does not know.
           txBuilder.build(engine);
           // These mark a catalog-managed table, which an external table never is.
-          for (String key :
-              List.of(UCCatalogManagedClient.UC_TABLE_ID_KEY, "delta.feature.catalogManaged")) {
-            if (userProperties.containsKey(key)) {
+          for (String key : userProperties.keySet()) {
+            // Kernel matches a feature name in any case.
+            if (key.equalsIgnoreCase(UCCatalogManagedClient.UC_TABLE_ID_KEY)
+                || key.equalsIgnoreCase("delta.feature.catalogManaged")) {
               throw new CliException("Property '" + key + "' cannot be set on an external table");
             }
           }
