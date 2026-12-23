@@ -1,5 +1,7 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
+
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateSchema;
@@ -28,7 +30,6 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
-import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -110,7 +111,7 @@ public class SchemaRepository {
         },
         "Failed to create schema",
         /* readOnly= */ false,
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private void addNamespaceData(SchemaInfo schemaInfo, String catalogName) {
@@ -129,11 +130,22 @@ public class SchemaRepository {
   public SchemaInfoDAO getSchemaDaoOrThrow(
       Session session, UUID catalogId, String catalogName, String schemaName) {
     return RepositoryUtils.getSchemaDaoOpt(session, catalogId, schemaName)
-        .orElseThrow(
-            () ->
-                new BaseException(
-                    ErrorCode.SCHEMA_NOT_FOUND,
-                    "Schema not found: " + catalogName + "." + schemaName));
+        .orElseThrow(() -> schemaNotFound(catalogName + "." + schemaName));
+  }
+
+  private static BaseException schemaNotFound(String fullName) {
+    return new BaseException(ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + fullName);
+  }
+
+  private void lockSchema(
+      Session session, SchemaInfoDAO schema, Map<String, Object> key, String fullName) {
+    RepositoryUtils.lockByKey(
+        session,
+        SchemaInfoDAO.class,
+        schema.getId(),
+        key,
+        "schema " + fullName,
+        () -> schemaNotFound(fullName));
   }
 
   public SchemaInfoDAO getSchemaDaoOrThrow(Session session, String catalogName, String schemaName) {
@@ -195,15 +207,12 @@ public class SchemaRepository {
   }
 
   private void validateSchemaNotExistInCatalog(
-      Session session, String catalogName, String schemaName) {
-    CatalogInfoDAO catalogDAO =
-        repositories.getCatalogRepository().getCatalogDaoOrThrow(session, catalogName);
-    validateSchemaNotExistInCatalog(session, catalogDAO, schemaName);
+      Session session, CatalogInfoDAO catalogDao, String schemaName) {
+    validateSchemaNotExistInCatalog(session, catalogDao.getId(), schemaName);
   }
 
-  private void validateSchemaNotExistInCatalog(
-      Session session, CatalogInfoDAO catalogDao, String schemaName) {
-    RepositoryUtils.getSchemaDaoOpt(session, catalogDao.getId(), schemaName)
+  private void validateSchemaNotExistInCatalog(Session session, UUID catalogId, String schemaName) {
+    RepositoryUtils.getSchemaDaoOpt(session, catalogId, schemaName)
         .ifPresent(
             schemaInfoDAO -> {
               throw new BaseException(
@@ -381,27 +390,33 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
-          if (updateSchema.getOwner() != null) {
-            schemaInfoDAO.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
-          }
-          if (isRename) {
-            validateSchemaNotExistInCatalog(session, names.catalogName(), newName);
-          }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
               && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
-          // Update the schema with new values
-          if (updateSchema.getComment() != null) {
-            schemaInfoDAO.setComment(updateSchema.getComment());
+          Map<String, Object> nameKey = Map.of("name", splitSchemaFullName(fullName).schemaName());
+          lockSchema(session, schemaInfoDAO, nameKey, fullName);
+          Map<String, Object> changes = new HashMap<>();
+          if (updateSchema.getOwner() != null) {
+            changes.put(
+                "owner",
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
           if (isRename) {
-            schemaInfoDAO.setName(newName);
+            // Check under the schema's own catalog id, after the source is locked: the catalog
+            // name may have changed since the schema was read.
+            validateSchemaNotExistInCatalog(session, schemaInfoDAO.getCatalogId(), newName);
+          }
+          // Update the schema with new values
+          if (updateSchema.getComment() != null) {
+            changes.put("comment", updateSchema.getComment());
+          }
+          if (isRename) {
+            changes.put("name", newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
             List<PropertyDAO> stored =
@@ -413,16 +428,23 @@ public class SchemaRepository {
             session.flush();
             replacement.forEach(session::persist);
           }
-          schemaInfoDAO.setUpdatedAt(new Date());
-          schemaInfoDAO.setUpdatedBy(callerId);
-          session.merge(schemaInfoDAO);
-          return convertFromDAO(session, schemaInfoDAO, fullName);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session, schemaInfoDAO, nameKey, changes, () -> schemaNotFound(fullName));
+          // Name the parent as it is now, not as the request did: it may have been renamed.
+          String catalogName =
+              session
+                  .createSelectionQuery(
+                      "select name from CatalogInfoDAO where id = :id", String.class)
+                  .setParameter("id", schemaInfoDAO.getCatalogId())
+                  .getSingleResult();
+          return convertFromDAO(
+              session, schemaInfoDAO, catalogName + "." + schemaInfoDAO.getName());
         },
         "Failed to update schema",
         /* readOnly= */ false,
-        updateSchema.getOwner() == null
-            ? Optional.empty()
-            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteSchema(String fullName, boolean force) {
@@ -439,7 +461,7 @@ public class SchemaRepository {
         },
         "Failed to delete schema",
         /* readOnly= */ false,
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private List<DeletedResource> deleteChildTables(
