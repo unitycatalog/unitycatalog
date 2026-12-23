@@ -604,7 +604,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // A change that hasn't committed holds the object's row: it gives the object to bob and sets
     // its comment. The admin's transfer waits for the row and then replaces bob, the owner it
     // finds: also when it gives the object back to alice, its owner when the transfer arrived.
-    // It keeps the comment, which it read before the wait.
+    // The comment it read before the wait isn't written back, so the held change's comment stays.
     JsonNode transferred =
         runBlockedByHeldWrite(
             session -> {
@@ -782,6 +782,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // Activation gives a profile file whose endpoint is the public URL's protocol path.
     JsonNode profile = expect(200, null, HttpMethod.GET, activation, null);
     assertThat(profile.path("endpoint").asText()).isEqualTo(PUBLIC_URL + PROTOCOL);
+    // It also names the Iceberg REST catalog that OpenSharing 0.2.0 serves under the protocol path.
+    assertThat(profile.path("icebergEndpoint").asText())
+        .isEqualTo(PUBLIC_URL + PROTOCOL + "/iceberg");
     // An activation link works only once.
     expect(404, null, HttpMethod.GET, activation, null);
     String token = profile.path("bearerToken").asText();
@@ -793,8 +796,18 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // It lists the share's table.
     assertThat(names(expect(200, token, HttpMethod.GET, tables, null))).containsExactly("orders");
     // It reads the table's metadata, a Delta table.
-    assertThat(expect(200, token, HttpMethod.GET, tables + "/orders", null).path("format").asText())
-        .isEqualTo("delta");
+    assertThat(expect(200, token, HttpMethod.GET, tables + "/orders", null).path("format"))
+        .hasToString("[\"delta\"]");
+    // The share holds no volume, and its Iceberg REST catalog has no Iceberg table.
+    assertThat(
+            names(expect(200, token, HttpMethod.GET, PROTOCOL + "/shares/sales/all-volumes", null)))
+        .isEmpty();
+    String icebergTables = PROTOCOL + "/iceberg/v1/shares/sales/namespaces/sales/tables";
+    assertThat(expect(200, token, HttpMethod.GET, icebergTables, null).path("identifiers"))
+        .isEmpty();
+    // Both take the recipient's token too.
+    expect(401, null, HttpMethod.GET, PROTOCOL + "/shares/sales/all-volumes", null);
+    expect(401, null, HttpMethod.GET, icebergTables, null);
 
     // Recipient tokens are OpenSharing's: UC does not take them, and the protocol needs one.
     expect(401, token, HttpMethod.GET, UC + "/catalogs", null);
