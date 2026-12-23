@@ -61,32 +61,48 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Metadata-only table listing for `SHOW TABLES`.
+   * Metadata-only table summaries, without view-like rows.
    *
-   * Spark 4.2 routes `SHOW TABLES` through `RelationCatalog.listRelationSummaries`, whose default
-   * unions this method's result with `listViews` (so views appear alongside tables, matching v1
-   * `SHOW TABLES` semantics). The default `TableCatalog.listTableSummaries` calls `loadTable` on
-   * every table just to read its type, and `UCProxy.loadTable` -> `loadV1Table` unconditionally
-   * vends storage credentials -- so a single non-externalizable (e.g. `TABLE_STANDARD`/managed)
-   * table would fail the whole listing with a 400 `EXTERNAL_ACCESS_NOT_ALLOWED_FOR_TABLE`.
+   * The default `TableCatalog.listTableSummaries` calls `loadTable` on every table just to read its
+   * type, and `UCProxy.loadTable` -> `loadV1Table` unconditionally vends storage credentials -- so
+   * a single non-externalizable (e.g. `TABLE_STANDARD`/managed) table would fail the whole listing
+   * with a 400 `EXTERNAL_ACCESS_NOT_ALLOWED_FOR_TABLE`.
    *
    * Override it to build each `TableSummary` straight from the single `listTables` RPC row (the
    * same rows `listTables` already reads for filtering), using the row's `getTableType()` and no
-   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here (they are
-   * contributed by `listViews`), exactly mirroring `UCProxy.listTables`. Loading such a table for a
-   * real read (e.g. `SELECT`) still correctly fails, since that genuinely needs credentials.
+   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here
+   * (`listViews` and `listRelationSummaries` return them), exactly mirroring `UCProxy.listTables`.
+   * Loading such a table for a real read (e.g. `SELECT`) still correctly fails, since that
+   * genuinely needs credentials.
    */
   override def listTableSummaries(namespace: Array[String]): Array[TableSummary] = {
     UCSingleCatalog.checkSingleLevelNamespace(namespace)
     listUCTableLikes(namespace)
       .filterNot(t => UCViewTypes.isViewLikeTableType(t.getTableType))
-      .map { table =>
-        TableSummary.of(
-          Identifier.of(namespace, table.getName),
-          UCViewTypes.ucTableTypeToSparkTableSummaryType(table.getTableType))
-      }
+      .map(tableSummary(namespace, _))
       .toArray
   }
+
+  /**
+   * Tables, then views, for `SHOW TABLES`. Same result as Spark's default, which calls
+   * [[listTableSummaries]] and [[listViews]] and so would list the whole schema twice. Built only
+   * from the `listTables` rows, so it never loads a table or vends credentials. Every view-like row
+   * is a `VIEW_TABLE_TYPE`.
+   */
+  override def listRelationSummaries(namespace: Array[String]): Array[TableSummary] = {
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
+    val (views, tables) = listUCTableLikes(namespace)
+      .partition(t => UCViewTypes.isViewLikeTableType(t.getTableType))
+    val viewSummaries = views.map { view =>
+      TableSummary.of(Identifier.of(namespace, view.getName), TableSummary.VIEW_TABLE_TYPE)
+    }
+    (tables.map(tableSummary(namespace, _)) ++ viewSummaries).toArray
+  }
+
+  private def tableSummary(namespace: Array[String], table: UCTableInfo): TableSummary =
+    TableSummary.of(
+      Identifier.of(namespace, table.getName),
+      UCViewTypes.ucTableTypeToSparkTableSummaryType(table.getTableType))
 
   // View-like rows are served through the RelationCatalog/ViewCatalog surface, so reject them from
   // the table surface. Carry the fetched row in the exception so `UCSingleCatalog.loadRelation`'s
