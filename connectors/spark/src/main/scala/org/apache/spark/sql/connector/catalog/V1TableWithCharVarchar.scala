@@ -11,7 +11,7 @@ import org.apache.spark.sql.types.StructType
  * types, for example for DESCRIBE TABLE.
  *
  * This relies on `V1Table.columns()` being the default `Table.columns()`, which is built from
- * `schema`, as it is in Spark 4.0 to 4.2. If a later Spark builds the columns from the catalog
+ * `schema`, as it is in Spark 4.0 to 4.3. If a later Spark builds the columns from the catalog
  * table instead, DESCRIBE would show STRING for these columns.
  */
 private class V1TableWithCharVarchar(table: CatalogTable)
