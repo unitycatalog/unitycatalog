@@ -1,6 +1,9 @@
+import base64
 import datetime
 import decimal
-from typing import Any, Dict, get_args, get_origin
+import json
+from types import UnionType
+from typing import Any, Dict, Union, get_args, get_origin
 
 from unitycatalog.ai.core.types import Variant
 
@@ -146,6 +149,98 @@ def convert_timedelta_to_interval_str(time_val: datetime.timedelta) -> str:
     return f"INTERVAL '{sign}{days} {hours}:{minutes}:{seconds}.{microseconds:06d}' DAY TO SECOND"
 
 
+def convert_to_json_value(value: Any) -> Any:
+    """
+    Convert a function's return value to the form that is sent to an LLM as JSON. DATE and
+    TIMESTAMP values become ISO 8601 strings, DECIMAL values become strings so that no precision
+    is lost, BINARY values become base64 strings and day-time INTERVAL values become
+    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts, and dict keys
+    that are such values, are converted too, and tuples become lists. Other values, including dict
+    keys of other types such as tuples, are returned unchanged.
+
+    Raises:
+        ValueError: If the value contains itself, or if two keys of a dict would be written as the
+            same JSON key, such as `Decimal("0.1")` and `0.1`, or `1` and `"1"`.
+    """
+    return _convert_to_json_value(value, frozenset())
+
+
+def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if not isinstance(value, (list, tuple, dict)):
+        return _convert_scalar_to_json_value(value)
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        raise_json_key_collision(value)
+        return {
+            _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
+            for k, v in value.items()
+        }
+    return [_convert_to_json_value(item, ancestor_ids) for item in value]
+
+
+def raise_json_key_collision(value: dict) -> None:
+    """
+    Raises ValueError if two keys of `value` would be written as the same JSON key by
+    `convert_to_json_value`, such as `1` and `"1"`.
+    """
+    keys_by_json_key = {}
+    for key in value:
+        json_key = _json_key_text(key)
+        if json_key in keys_by_json_key:
+            raise ValueError(
+                f"The dict keys {keys_by_json_key[json_key]!r} and {key!r} both convert "
+                f"to the key {json_key!r}, so the dict can't be converted to JSON"
+            )
+        keys_by_json_key[json_key] = key
+
+
+def _json_key_text(key: Any) -> Any:
+    converted = _convert_scalar_to_json_value(key)
+    if converted is None or isinstance(converted, (bool, int, float)):
+        return json.dumps(converted)
+    return converted
+
+
+def _convert_scalar_to_json_value(value: Any) -> Any:
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):
+        return convert_timedelta_to_interval_str(value)
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    return value
+
+
+def encode_nested_bytes(value: Any) -> Any:
+    """
+    Return `value` with every `bytes` or `bytearray` value replaced by its base64 text, which
+    Spark SQL `from_json` reads back as BINARY. Lists and tuples become lists, and dict values
+    are encoded recursively while dict keys are kept unchanged. Other values, including base64
+    text, are returned unchanged.
+
+    Raises:
+        ValueError: If a container contains itself.
+    """
+    return _encode_nested_bytes(value, frozenset())
+
+
+def _encode_nested_bytes(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        return {key: _encode_nested_bytes(item, ancestor_ids) for key, item in value.items()}
+    return [_encode_nested_bytes(item, ancestor_ids) for item in value]
+
+
 def python_type_to_sql_type(py_type: Any) -> str:
     """
     Convert a Python type to its SQL equivalent. Handles nested types (e.g., List[Dict[str, int]])
@@ -172,19 +267,36 @@ def python_type_to_sql_type(py_type: Any) -> str:
             raise ValueError(f"Unsupported Python type: typing.Dict requires key and value types.")
 
         key_type, value_type = get_args(py_type)
+        if get_origin(key_type) in (Union, UnionType) and type(None) in get_args(key_type):
+            raise ValueError(f"Unsupported Python type: {py_type}. MAP keys cannot be NULL.")
         key_sql_type = python_type_to_sql_type(key_type)
         value_sql_type = python_type_to_sql_type(value_type)
         return f"MAP<{key_sql_type}, {value_sql_type}>"
 
     elif origin in (list, tuple):
-        if not get_args(py_type):
+        args = get_args(py_type)
+        if not args:
             raise ValueError(
                 f"Unsupported Python type: typing.List or typing.Tuple requires an element type."
             )
+        if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+            args = args[:1]
+        if len(args) != 1:
+            raise ValueError(
+                f"Unsupported Python type: {py_type}. Expected List[T], Tuple[T] or "
+                "Tuple[T, ...]; a list or tuple annotation with more than one "
+                "element type is not supported."
+            )
 
-        (element_type,) = get_args(py_type)
-        element_sql_type = python_type_to_sql_type(element_type)
+        element_sql_type = python_type_to_sql_type(args[0])
         return f"ARRAY<{element_sql_type}>"
+
+    elif origin in (Union, UnionType):
+        # An element or value that can be None, such as Optional[int] in List[Optional[int]],
+        # since SQL arrays and maps can hold NULL.
+        non_none_types = [t for t in get_args(py_type) if t is not type(None)]
+        if len(non_none_types) == 1:
+            return python_type_to_sql_type(non_none_types[0])
 
     if sql_type := PYTHON_TO_SQL_TYPE_MAPPING.get(py_type):
         return sql_type

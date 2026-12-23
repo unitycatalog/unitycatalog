@@ -18,6 +18,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -60,7 +61,8 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-(key|previous-keys)"
+              + "|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   // One block per identity provider in external authentication mode; see getIdentityProviders.
@@ -396,6 +398,9 @@ public class ServerProperties {
     AWS_REGION("aws.region"),
     // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
     CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // Comma-separated earlier keys: values stored with them still read, and are re-encrypted with
+    // the current key at startup.
+    CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS("server.credential-encryption-previous-keys"),
     // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
     // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
     S3_COMPATIBLE_STATIC_KEY_VENDING(
@@ -405,7 +410,10 @@ public class ServerProperties {
             false,
             S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
             S3CompatibleStaticKeyVending.STATIC_KEY.value())),
-    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
+    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
+    OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR),
+    // The address recipients reach this server at; their activation links and profiles name it.
+    OPENSHARING_PUBLIC_URL("server.opensharing.public-url", URL_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
     // getS3Configurations.
@@ -539,18 +547,23 @@ public class ServerProperties {
   // Load properties from a configuration file
   private void readPropertiesFromFile(String propertiesFile) {
     Path path = Paths.get(propertiesFile);
-    if (path.toFile().exists()) {
-      try (InputStream input = Files.newInputStream(path)) {
-        properties.load(input);
-        // Remove empty values. In server.properties these lines are for demonstration purpose.
-        properties
-            .entrySet()
-            .removeIf(
-                entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
-        LOGGER.debug("Server properties loaded successfully: {}", path);
-      } catch (IOException ex) {
-        LOGGER.error("Exception during loading properties", ex);
-      }
+    // Open the file directly instead of checking File.exists() first: exists() also returns false
+    // when the file cannot be looked up at all, for example without permission on a parent folder,
+    // and only a file that is really missing may fall back to the defaults.
+    try (InputStream input = Files.newInputStream(path)) {
+      properties.load(input);
+      // Remove empty values. In server.properties these lines are for demonstration purpose.
+      properties
+          .entrySet()
+          .removeIf(
+              entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
+      LOGGER.debug("Server properties loaded successfully: {}", path);
+    } catch (NoSuchFileException ex) {
+      LOGGER.debug("Server properties file {} not found; using the defaults", path);
+    } catch (IOException ex) {
+      // The defaults would start the server with authorization disabled.
+      throw new IllegalStateException(
+          "Cannot read the server properties file " + path.toAbsolutePath() + ": " + ex, ex);
     }
   }
 
@@ -1137,7 +1150,7 @@ public class ServerProperties {
    * ErrorCode.INVALID_ARGUMENT if it's disabled.
    */
   public void checkManagedTableEnabled() {
-    if (!isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED))) {
+    if (!isManagedTableEnabled()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "MANAGED table is an is currently disabled. To enable it, set "
@@ -1160,6 +1173,11 @@ public class ServerProperties {
 
   public boolean isIcebergTableEnabled() {
     return isTrueOrEnable(get(Property.ICEBERG_TABLE_ENABLED));
+  }
+
+  /** Whether managed table operations are enabled. */
+  public boolean isManagedTableEnabled() {
+    return isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED));
   }
 
   /**
@@ -1290,6 +1308,11 @@ public class ServerProperties {
     return Paths.get(uri.getPath());
   }
 
+  /** The earlier credential encryption keys, which stored values may still be encrypted with. */
+  public List<String> getCredentialEncryptionPreviousKeys() {
+    return getCommaSeparatedList(Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.key);
+  }
+
   /**
    * Get the list of expected JWT audience values.
    *
@@ -1330,5 +1353,9 @@ public class ServerProperties {
       return List.of();
     }
     return Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+
+  public boolean isOpenSharingEnabled() {
+    return isTrueOrEnable(get(Property.OPENSHARING_ENABLED));
   }
 }

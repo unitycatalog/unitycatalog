@@ -1,3 +1,1 @@
-+ index uc_users.uc_users_link_key_index_* unique=true column=link_claim#2
-+ index uc_users.uc_users_link_key_index_* unique=true column=link_issuer#1
-+ index uc_users.uc_users_link_key_index_* unique=true column=link_value#3
++ column uc_group_members.idp_added type=boolean size=1 nullable=NO default=FALSE

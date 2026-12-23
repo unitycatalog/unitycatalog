@@ -271,14 +271,26 @@ class UCSingleCatalog
   override def tableExists(ident: Identifier): Boolean = {
     if (ident.namespace().isEmpty) {
       false
-    } else if (isDeltaOrIcebergPath(ident) || ident.namespace().length != 1) {
-      delegate.tableExists(ident)
-    } else if (!UCSingleCatalog.isAddressableTableName(ident)) {
+    } else if (!isDeltaOrIcebergPath(ident) && ident.namespace().length == 1 &&
+        !UCSingleCatalog.isAddressableTableName(ident)) {
       false
     } else {
-      delegate.tableExists(ident)
+      // With the Delta REST API on, `DeltaCatalog.tableExists` asks Delta's UC client, which also
+      // reports view rows, so recheck them the way `UCProxy.loadTable` does. This covers a schema
+      // named `delta` or `iceberg` too. A real path or nested name is not addressable, so
+      // `getUCTableLike` skips the call for it.
+      delegate.tableExists(ident) && !(deltaRestApiEnabled && isHiddenViewLike(ident))
     }
   }
+
+  /**
+   * True for a view-like row that the table surface does not load as a table on this Spark
+   * version. `tableExists` must be false for it: Spark's `DROP TABLE` otherwise calls `dropTable`,
+   * which returns false for such rows, and reports success without dropping anything instead of
+   * raising `WRONG_COMMAND_FOR_OBJECT_TYPE` or "table not found".
+   */
+  private def isHiddenViewLike(ident: Identifier): Boolean =
+    ucProxy.getUCTableLike(ident).exists(t => ucProxy.hideFromTableListing(t.getTableType))
 
   /** Matches DeltaCatalog's `hasDeltaNamespace` / `hasIcebergNamespace` path-table probe. */
   private def isDeltaOrIcebergPath(ident: Identifier): Boolean = {
@@ -580,6 +592,8 @@ class UCSingleCatalog
       throw new UnsupportedOperationException(
         "ALTER TABLE RENAME COLUMN is not supported for Unity Catalog tables yet")
     }
+    AlterTableAtomicity.validateAtomicTableChanges(
+      changes.toArray, loadTable(ident).columns().map(_.name()))
     delegate.alterTable(ident, changes: _*)
   }
 
@@ -587,9 +601,8 @@ class UCSingleCatalog
 
   override def invalidateTable(ident: Identifier): Unit = delegate.invalidateTable(ident)
 
-  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit = {
-    throw new UnsupportedOperationException("Renaming a table is not supported yet")
-  }
+  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit =
+    delegate.renameTable(oldIdent, newIdent)
 
   override def listNamespaces(): Array[Array[String]] = {
     namespaceCatalog.listNamespaces()
@@ -886,10 +899,10 @@ object UCSingleCatalog extends Logging {
     }
 
   /**
-   * Whether a table create failed because the name is taken: 400 with `TABLE_ALREADY_EXISTS`
-   * from UC REST, or 409.
+   * Whether a table create or rename failed because the name is taken: 400 with
+   * `TABLE_ALREADY_EXISTS` from UC REST, or 409.
    *
-   * @param e the error from a UC REST table create call
+   * @param e the error from a UC REST table create or update call
    * @return true when the error means a table or view already holds the name
    */
   private[spark] def isTableAlreadyExists(e: ApiException): Boolean =
@@ -1067,6 +1080,31 @@ object UCSingleCatalog extends Logging {
     ident.namespace().length == 1 &&
       !ident.namespace()(0).contains("/") &&
       !ident.name().contains("/")
+  }
+
+  /**
+   * Rejects a rename target outside the source's schema, which UC `updateTable` cannot move a table
+   * to. Spark hands the RENAME TO target over as written, without stripping a leading catalog name,
+   * so `table`, `schema.table` and `<catalogName>.schema.table` are all accepted when they name the
+   * source's schema.
+   */
+  private[spark] def requireSameSchemaRenameTarget(
+      catalogName: String,
+      oldIdent: Identifier,
+      newIdent: Identifier): Unit = {
+    checkSingleLevelNamespace(oldIdent)
+    val schema = oldIdent.namespace().head
+    val isSameSchema = newIdent.namespace() match {
+      case Array() => true
+      case Array(ns) => ns == schema
+      case Array(catalog, ns) => catalog == catalogName && ns == schema
+      case _ => false
+    }
+    if (!isSameSchema) {
+      throw new UnsupportedOperationException(
+        s"Renaming into another catalog or schema is not supported: " +
+          s"${oldIdent.namespace().mkString(".")} to ${newIdent.namespace().mkString(".")}")
+    }
   }
 
 }
@@ -1448,18 +1486,15 @@ private[spark] class UCProxy(
 
   override def dropTable(ident: Identifier): Boolean = {
     // Spark's `DROP TABLE` always lands in `TableCatalog.dropTable`, regardless of what kind
-    // of object actually sits at `ident`. `RelationCatalog` puts tables and views in a
-    // shared identifier namespace, and the spec requires `dropTable` to passive-filter
-    // view-like rows -- a `DROP TABLE <view>` must look like "nothing here" and return false
-    // rather than delete the view. (`dropView` is symmetric: returns false for a table.)
-    // We resolve the kind via UC `getTable` first so a view-like row never reaches
-    // `tablesApi.deleteTable`.
+    // of object actually sits at `ident`. We resolve the kind via UC `getTable` first so a
+    // view-like row never reaches `tablesApi.deleteTable`; the version-specific hook decides
+    // whether such a row is passively filtered (returns false) or rejected.
     val t = getUCTableLike(ident) match {
       case Some(t) => t
       case None => return false
     }
     if (UCViewTypes.isViewLikeTableType(t.getTableType)) {
-      return false
+      return dropViewLikeFromTableSurface(t)
     }
     // `deleteTable` returns the (empty) response body, not an HTTP status; a real failure throws
     // ApiException. Issue the delete for its side effect and report success.
@@ -1489,10 +1524,56 @@ private[spark] class UCProxy(
     }
   }
 
-  // UC OSS does not currently expose a rename endpoint for tables or views; stub until UC adds
-  // a rename API. `UCProxyViewSupport.renameView` mirrors this stub.
-  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit = {
-    throw new UnsupportedOperationException("Renaming a table is not supported yet")
+  /**
+   * Renames a table of any type or format within its schema through UC REST `updateTable` with
+   * `new_name`. The rename only changes the name in UC: the table ID and storage location stay the
+   * same.
+   */
+  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit =
+    renameInSchema(
+      oldIdent,
+      newIdent,
+      new NoSuchTableException(oldIdent),
+      new TableAlreadyExistsException(_))
+
+  /**
+   * Renames a table or view within its schema through UC REST `updateTable` with `new_name`.
+   *
+   * @param notFound thrown when the source does not exist
+   * @param alreadyExists builds the exception thrown when the target name is taken
+   */
+  private[spark] def renameInSchema(
+      oldIdent: Identifier,
+      newIdent: Identifier,
+      notFound: => Throwable,
+      alreadyExists: Identifier => Throwable): Unit = {
+    UCSingleCatalog.requireSameSchemaRenameTarget(this.name, oldIdent, newIdent)
+    // Path-style names are not UC tables: answer not-found without an RPC, as getUCTableLike does.
+    if (!UCSingleCatalog.isAddressableTableName(oldIdent)) throw notFound
+    try {
+      tablesApi.updateTable(
+        UCSingleCatalog.fullTableNameForApi(this.name, oldIdent),
+        new UpdateTable().newName(newIdent.name()))
+    } catch {
+      case e: ApiException if e.getCode == 404 => throw withServerError(notFound, e)
+      case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
+        throw withServerError(
+          alreadyExists(Identifier.of(oldIdent.namespace(), newIdent.name())),
+          e)
+      // A server from before `updateTable` supported `new_name` answers 501 UNIMPLEMENTED.
+      case e: ApiException if e.getCode == 501 =>
+        throw new UnsupportedOperationException(
+          "Renaming is not supported by this Unity Catalog server", e)
+    }
+  }
+
+  /**
+   * Attaches the server's error, which says whether a 404 was the table, schema or catalog. Spark's
+   * view exceptions take no cause and refuse `initCause`, so it is attached as suppressed.
+   */
+  private def withServerError(error: Throwable, serverError: ApiException): Throwable = {
+    error.addSuppressed(serverError)
+    error
   }
 
   override def listNamespaces(): Array[Array[String]] = {

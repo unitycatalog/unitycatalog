@@ -21,7 +21,7 @@ import org.hibernate.annotations.ColumnDefault;
     uniqueConstraints = {
       @UniqueConstraint(name = "uc_users_external_id_key", columnNames = "external_id"),
       @UniqueConstraint(
-          name = "uc_users_link_key",
+          name = "uc_users_link_issuer_link_claim_link_value_key",
           columnNames = {"link_issuer", "link_claim", "link_value"})
     })
 // Lombok annotations
