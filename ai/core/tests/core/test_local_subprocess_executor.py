@@ -931,6 +931,23 @@ def test_long_traceback_keeps_the_exception_line_when_notes_follow_it():
     assert result.endswith("\nValueError: the real cause")
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups are new in Python 3.11")
+def test_long_traceback_keeps_the_exception_group_line():
+    # `traceback` writes a group's own line before its sub-exceptions, so a long traceback
+    # keeps only the last ones at its end. It shows the first 15 sub-exceptions.
+    src = (
+        "def f():\n"
+        "    errors = [ValueError(f'error {i}: ' + 'x' * 6000) for i in range(20)]\n"
+        "    raise ExceptionGroup('the real cause', errors)\n"
+    )
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert len(result) <= 80_000
+    assert result.startswith("...")
+    assert "ValueError: error 14: " in result
+    assert result.endswith("\nExceptionGroup: the real cause (20 sub-exceptions)")
+
+
 def test_cyclic_result_is_reported_as_an_error():
     src = "def f():\n    x = [1]\n    x.append(x)\n    return x\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})

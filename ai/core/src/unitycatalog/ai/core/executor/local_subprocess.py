@@ -444,11 +444,15 @@ def write_error(result_path, error=None):
     # Called in an except block: unless given an error, the record holds the traceback of the
     # exception being handled. A long one keeps its end, which names the exception. Notes, such
     # as the ones pickle adds for each level of a deep result, follow that line and can fill the
-    # end, so then the line is added after the end that is kept.
+    # end, and an exception group's line comes before its sub-exceptions, so then the line is
+    # added after the end that is kept.
     if error is None:
         error = traceback.format_exc()
         handled = sys.exc_info()[1]
-        if len(error) > {_MAX_ERROR_CHARS} and getattr(handled, "__notes__", None):
+        if len(error) > {_MAX_ERROR_CHARS} and (
+            getattr(handled, "__notes__", None)
+            or (sys.version_info >= (3, 11) and isinstance(handled, BaseExceptionGroup))
+        ):
             line = exception_line(handled)[:{_MAX_ERROR_CHARS // 2}]
             tail = error.rstrip("\\n")[-({_MAX_ERROR_CHARS - 4} - len(line)):]
             error = "..." + tail + "\\n" + line
