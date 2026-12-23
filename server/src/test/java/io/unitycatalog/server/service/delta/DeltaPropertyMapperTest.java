@@ -15,10 +15,13 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Unit tests for {@link DeltaPropertyMapper}. This class is shared by create, update, and commit
@@ -59,6 +62,24 @@ public class DeltaPropertyMapperTest {
         .containsEntry(featureKey(TableFeature.DELETION_VECTORS.specName()), "supported")
         .containsEntry(featureKey(TableFeature.V2_CHECKPOINT.specName()), "supported")
         .containsEntry(featureKey(TableFeature.IN_COMMIT_TIMESTAMP.specName()), "supported");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"reader-features", "writer-features"})
+  public void deriveFromProtocolRejectsNullFeatureNames(String field) {
+    DeltaProtocol protocol = new DeltaProtocol().minReaderVersion(3).minWriterVersion(7);
+    List<String> features = Arrays.asList("deletionVectors", null);
+    if (field.equals("reader-features")) {
+      protocol.readerFeatures(features);
+    } else {
+      protocol.writerFeatures(features);
+    }
+
+    assertThatThrownBy(() -> DeltaPropertyMapper.deriveFromProtocol(new HashMap<>(), protocol))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("protocol.%s must not contain null.", field)
+        .extracting("errorCode")
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   @Test
@@ -192,6 +213,36 @@ public class DeltaPropertyMapperTest {
             .lastCommitTimestampMs(1700000000000L);
     assertThat(DeltaPropertyMapper.buildStoredProperties(req))
         .containsEntry(TableProperties.LAST_COMMIT_TIMESTAMP, "1700000000000");
+  }
+
+  @Test
+  public void mergeStripsClientSyntheticKeysWithoutStructuredSource() {
+    // With no protocol, domain metadata or timestamp to derive from, client-sent synthetic keys
+    // are dropped instead of persisted; real configuration entries pass through.
+    Map<String, String> props = new HashMap<>(clientRealProperties());
+    props.put(featureKey("unlistedFeature"), "supported");
+    props.put(TableProperties.MIN_READER_VERSION, "1");
+    props.put(TableProperties.MIN_WRITER_VERSION, "2");
+    props.put(TableProperties.CLUSTERING_COLUMNS, "[[\"x\"]]");
+    props.put(TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "7");
+    props.put(TableProperties.LAST_UPDATE_VERSION, "5");
+    props.put(TableProperties.LAST_COMMIT_TIMESTAMP, "999");
+    Map<String, String> expected = new HashMap<>(clientRealProperties());
+    expected.put(TableProperties.LAST_UPDATE_VERSION, "0");
+    assertThat(
+            DeltaPropertyMapper.buildStoredProperties(
+                new DeltaCreateTableRequest().properties(props)))
+        .isEqualTo(expected);
+  }
+
+  private static Map<String, String> clientRealProperties() {
+    return Map.of(
+        "custom.key",
+        "custom.value",
+        TableProperties.UC_TABLE_ID,
+        "uuid-x",
+        TableProperties.ENABLE_DELETION_VECTORS,
+        "true");
   }
 
   private static String featureKey(String feature) {

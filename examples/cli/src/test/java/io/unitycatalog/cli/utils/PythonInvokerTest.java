@@ -20,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class PythonInvokerTest {
 
@@ -186,17 +187,67 @@ public class PythonInvokerTest {
     assertThat(directory).exists();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"2.0", "2.5", "-0.0"})
+  public void testDoubleArgumentPreservesFloatType(String argument) throws ApiException {
+    assertThat(
+            PythonInvoker.invokePython(
+                    function("return [type(a).__name__, a]", ColumnTypeName.DOUBLE),
+                    PYTHON_ENGINE,
+                    argument)
+                .strip())
+        .isEqualTo("[\"float\", " + argument + "]");
+  }
+
+  @Test
+  public void testStringArgumentRoundTrip() throws IOException, ApiException {
+    String argument = "quote\" backslash\\ newline\né </script>";
+    String result =
+        PythonInvoker.invokePython(
+            function("return a", ColumnTypeName.STRING), PYTHON_ENGINE, argument);
+    assertThat(CliUtils.getObjectMapper().readValue(result, String.class)).isEqualTo(argument);
+  }
+
+  @Test
+  public void testNonAsciiStringArgumentIsSentEscaped() throws IOException, ApiException {
+    // The argument list reaches Python as ASCII, whatever charset the JVM encodes arguments in.
+    String result =
+        PythonInvoker.invokePython(
+            function("import sys\nreturn sys.argv[-1]", ColumnTypeName.STRING), PYTHON_ENGINE, "€");
+    assertThat(CliUtils.getObjectMapper().readValue(result, String.class))
+        .isEqualTo("[\"\\u20AC\"]");
+  }
+
+  @Test
+  public void testIntArgumentPassesPythonInt() throws ApiException {
+    assertThat(
+            PythonInvoker.invokePython(intFunction("return type(a).__name__"), PYTHON_ENGINE, "2")
+                .strip())
+        .isEqualTo("\"int\"");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"NaN", "Infinity", "-Infinity"})
+  public void testNonFiniteDoubleArgumentIsRejected(String argument) {
+    assertThatThrownBy(
+            () ->
+                PythonInvoker.invokePython(
+                    function("return a", ColumnTypeName.DOUBLE), PYTHON_ENGINE, argument))
+        .isInstanceOf(ApiException.class)
+        .hasMessage("Invalid non-finite double argument for parameter 'a': " + argument);
+  }
+
   private static FunctionInfo intFunction(String body) {
+    return function(body, ColumnTypeName.INT);
+  }
+
+  private static FunctionInfo function(String body, ColumnTypeName typeName) {
     return new FunctionInfo()
         .name("f")
         .routineDefinition(body)
         .inputParams(
             new FunctionParameterInfos()
                 .parameters(
-                    List.of(
-                        new FunctionParameterInfo()
-                            .name("a")
-                            .typeName(ColumnTypeName.INT)
-                            .position(0))));
+                    List.of(new FunctionParameterInfo().name("a").typeName(typeName).position(0))));
   }
 }

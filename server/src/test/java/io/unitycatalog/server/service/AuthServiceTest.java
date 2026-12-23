@@ -29,6 +29,7 @@ import io.unitycatalog.server.utils.JwksOperations;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
@@ -37,6 +38,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -228,6 +230,35 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
+  public void testTokenVerificationFailureLeavesOutLibraryDetails() throws IOException {
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String expired =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().minus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    String valid =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    String[] parts = valid.split("\\.");
+    String badSignature = parts[0] + "." + parts[1] + "." + new StringBuilder(parts[2]).reverse();
+
+    for (String token : Arrays.asList(expired, badSignature)) {
+      AggregatedHttpResponse response = exchangeToken(token);
+
+      assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      assertThat(response.contentUtf8())
+          .doesNotContain("expired on")
+          .doesNotContain("SHA512withRSA");
+      JsonNode body = MAPPER.readTree(response.contentUtf8());
+      assertThat(body.get("error_code").asText()).isEqualTo("UNAUTHENTICATED");
+      assertThat(body.get("message").asText()).isEqualTo("Token verification failed");
+    }
+  }
+
+  @Test
   public void testRevocationDatabaseFailuresLeaveOutTheDatabaseMessage() throws IOException {
     createEnabledUser(ENABLED_USER_EMAIL);
     String accessToken =
@@ -367,6 +398,58 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             + identityToken;
 
     return client.execute(headers, HttpData.ofUtf8(formBody)).aggregate().join();
+  }
+
+  @Test
+  public void testMalformedFormIsRejectedWithoutEchoingValues() throws Exception {
+    String exchange =
+        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange"
+            + "&requested_token_type=urn:ietf:params:oauth:token-type:access_token"
+            + "&subject_token_type=urn:ietf:params:oauth:token-type:id_token";
+    String structure = "Malformed request body: not the structure this endpoint accepts";
+    // Each entry is a form body and the message the endpoint must answer with.
+    Map<String, String> cases =
+        Map.of(
+            exchange + "&subject_token=LEAKME1&subject_token=LEAKME2",
+            "Malformed request body: duplicate form parameter",
+            "grant_type=LEAKME123",
+            structure,
+            exchange + "&subject_token=LEAKME1&unknown_field=LEAKME2",
+            structure);
+
+    RequestHeaders headers =
+        RequestHeaders.builder(HttpMethod.POST, TOKEN_ENDPOINT)
+            .contentType(MediaType.FORM_DATA)
+            .build();
+    for (Map.Entry<String, String> entry : cases.entrySet()) {
+      AggregatedHttpResponse response =
+          client.execute(headers, HttpData.ofUtf8(entry.getKey())).aggregate().join();
+
+      assertThat(response.status()).as(entry.getKey()).isEqualTo(HttpStatus.BAD_REQUEST);
+      JsonNode error = MAPPER.readTree(response.contentUtf8());
+      assertThat(error.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
+      assertThat(error.get("message").asText()).isEqualTo(entry.getValue());
+      assertThat(response.contentUtf8())
+          .doesNotContain("LEAKME")
+          .doesNotContainIgnoringCase("jackson")
+          .doesNotContain("io.unitycatalog");
+    }
+  }
+
+  @Test
+  public void testUndecodableSubjectTokenIsNotEchoed() throws Exception {
+    // Three parts, so it gets past the length check, but the first part is not JSON.
+    String header =
+        Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString("{\"x\":LEAKME123}".getBytes(StandardCharsets.UTF_8));
+
+    AggregatedHttpResponse response = exchangeToken(header + ".e30.sig");
+
+    assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    JsonNode error = MAPPER.readTree(response.contentUtf8());
+    assertThat(error.get("message").asText()).isEqualTo("Invalid token: malformed JWT");
+    assertThat(response.contentUtf8()).doesNotContain("LEAKME123");
   }
 
   @Test

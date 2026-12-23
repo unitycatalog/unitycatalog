@@ -30,10 +30,37 @@ import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
+  @Test
+  public void testExternalLocationWritesPreservePercentKeys() throws ApiException {
+    for (String scheme : List.of("s3", "gs")) {
+      String root = scheme + "://bucket/data%20lake/value=%2F%25";
+      String name = "percent_" + scheme;
+      create(name, root);
+      externalLocationOperations.updateExternalLocation(
+          name, new UpdateExternalLocation().url(root + "/child"));
+      assertThat(externalLocationOperations.getExternalLocation(name).getUrl())
+          .isEqualTo(root + "/child");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void testExternalLocationWritesRetainAzureEscapes(String scheme) throws ApiException {
+    String root = scheme + "://c@a.dfs.core.windows.net/data%20lake";
+    create("legacy_spelling", root);
+    externalLocationOperations.updateExternalLocation(
+        "legacy_spelling", new UpdateExternalLocation().url(root + "/child%2Dpath"));
+    assertThat(externalLocationOperations.getExternalLocation("legacy_spelling").getUrl())
+        .isEqualTo(root + "/child%2Dpath");
+  }
+
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
     return new SdkCatalogOperations(TestUtils.createApiClient(serverConfig));
@@ -122,16 +149,21 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /**
-   * The spec marks {@code url} required, but the generated model accepts null, so a body with a
-   * null or missing url must be rejected as the caller's fault, naming the field.
+   * The generated model accepts null for required fields. Missing or null values are the caller's
+   * fault, so return 400 (not 404 or 500) and name the field.
    */
   @Test
-  public void testCreateExternalLocationNullUrlRaw() {
+  public void testCreateExternalLocationMissingFieldsRaw() {
     WebClient client = WebClient.builder(serverConfig.getServerUrl()).build();
-    for (String body :
+    for (var request :
         List.of(
-            "{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}",
-            "{\"name\":\"e\",\"credential_name\":\"x\"}")) {
+            Map.entry("{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}", "url"),
+            Map.entry("{\"name\":\"e\",\"credential_name\":\"x\"}", "url"),
+            Map.entry("{\"name\":\"e\",\"url\":\"s3://test-bucket/path\"}", "credential_name"),
+            Map.entry(
+                "{\"name\":\"e\",\"url\":\"s3://test-bucket/path\",\"credential_name\":null}",
+                "credential_name"))) {
+      String body = request.getKey();
       AggregatedHttpResponse response =
           client
               .prepare()
@@ -145,7 +177,7 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
           .isEqualTo(HttpStatus.BAD_REQUEST);
       assertThat(response.contentUtf8())
           .contains(ErrorCode.INVALID_ARGUMENT.name())
-          .contains("url");
+          .contains(request.getValue());
     }
   }
 

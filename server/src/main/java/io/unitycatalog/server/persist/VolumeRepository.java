@@ -13,6 +13,8 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -46,6 +48,7 @@ public class VolumeRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(
                   session,
@@ -70,6 +73,14 @@ public class VolumeRepository {
                 ExternalLocationUtils.getManagedStorageLocation(catalogAndSchemaDao);
             storageLocation =
                 ExternalLocationUtils.getManagedLocationForVolume(parentStorageLocation, volumeId);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+            repositories
+                .getStorageLocationValidator()
+                .validateManagedLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           } else {
             // EXTERNAL volume.
             if (createVolumeRequest.getStorageLocation() == null) {
@@ -81,7 +92,14 @@ public class VolumeRepository {
                 !storageLocation.isCloudStorageRoot(),
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
-            ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
+            repositories
+                .getStorageLocationValidator()
+                .validateLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           }
           Date now = new Date();
 
@@ -108,7 +126,8 @@ public class VolumeRepository {
               createVolumeRequest.getCatalogName(), createVolumeRequest.getSchemaName());
         },
         "Failed to create volume",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public VolumeInfo getVolume(String fullName) {
@@ -148,10 +167,13 @@ public class VolumeRepository {
   }
 
   public VolumeInfo getVolumeById(String volumeId) {
+    // Parsed outside the transaction on purpose: inside it, the IllegalArgumentException for a
+    // malformed id would be wrapped as INTERNAL instead of mapping to INVALID_ARGUMENT.
+    UUID volumeUuid = UUID.fromString(volumeId);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, UUID.fromString(volumeId));
+          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, volumeUuid);
           if (volumeInfoDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Volume not found: " + volumeId);
           }
@@ -217,12 +239,14 @@ public class VolumeRepository {
 
   public VolumeInfo updateVolume(
       String name, UpdateVolumeRequestContent updateVolumeRequest, Runnable beforeCommit) {
-    if (updateVolumeRequest.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateVolumeRequest.getNewName());
+    String newName = updateVolumeRequest.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     String[] namespace = ValidationUtils.splitFullName(name, 3, "Invalid volume name: " + name);
     String catalog = namespace[0], schema = namespace[1], volume = namespace[2];
+    boolean isRename = ValidationUtils.isRename(volume, newName);
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -238,22 +262,17 @@ public class VolumeRepository {
                     .updateOwner(
                         session, volumeInfo, updateVolumeRequest.getOwner(), beforeCommit));
           }
-          if (updateVolumeRequest.getNewName() != null) {
-            VolumeInfoDAO existingVolume =
-                getVolumeDAO(session, catalog, schema, updateVolumeRequest.getNewName());
-            if (existingVolume != null) {
-              throw new BaseException(
-                  ErrorCode.RESOURCE_ALREADY_EXISTS,
-                  "Volume already exists: " + updateVolumeRequest.getNewName());
-            }
+          if (isRename && getVolumeDAO(session, catalog, schema, newName) != null) {
+            throw new BaseException(
+                ErrorCode.RESOURCE_ALREADY_EXISTS, "Volume already exists: " + newName);
           }
-          if (updateVolumeRequest.getNewName() == null
+          if (!isRename
               && updateVolumeRequest.getOwner() == null
               && updateVolumeRequest.getComment() == null) {
             return volumeInfo.toVolumeInfo(catalog, schema);
           }
-          if (updateVolumeRequest.getNewName() != null) {
-            volumeInfo.setName(updateVolumeRequest.getNewName());
+          if (isRename) {
+            volumeInfo.setName(newName);
           }
           if (updateVolumeRequest.getComment() != null) {
             volumeInfo.setComment(updateVolumeRequest.getComment());
