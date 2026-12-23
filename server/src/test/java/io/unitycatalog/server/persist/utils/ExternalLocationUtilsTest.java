@@ -1,6 +1,7 @@
 package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -886,6 +887,112 @@ public class ExternalLocationUtilsTest {
             modelsRoot + "/other",
             external + "/%6Dodels-root/other")) {
       externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void testPathAccessRejectsLiteralKeysOfStoredDotSegments(String bucket) {
+    // S3 and GCS keys have no '..' semantics: the catalog's keys stay under external/a/ even though
+    // its decoded path collapses to external/b/.
+    String external = bucket + "/external";
+    String catalogLocation = external + "/a/%2E%2E/b/__unitystorage/catalogs/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dotted")
+            .storageLocation(catalogLocation)
+            .createdAt(new Date())
+            .build());
+    // Only the authority check keeps this catalog apart: its bucket name extends the requested
+    // one, so the prefix query also returns it, and its literal key is under external/c.
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("other_bucket")
+            .storageLocation(
+                bucket + "2/external/c/%2E%2E/d/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+
+    // An escaped spelling of external/a gets a credential scope that covers the catalog's keys. The
+    // credential vendors also strip leading slashes, so an encoded one (%2F) reaches the same key.
+    for (String path :
+        List.of(
+            external + "/a",
+            external + "/%61",
+            external + "/%61/%2E%2E",
+            bucket + "/%2Fexternal/%61")) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
+    }
+    // Siblings that share only a name prefix, other folders, and external/a/ with an encoded
+    // trailing slash (its credential covers only external/a/ and keys under external/a//) stay
+    // reachable.
+    for (String path :
+        List.of(external + "/%61b", external + "/ab", external + "/c", external + "/%61%2F")) {
+      assertThatCode(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .doesNotThrowAnyException();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void registrationComparesLiteralKeysUnderStoredDotSegments(String bucket) {
+    // The table's keys stay under warehouse/a/%2E%2E/b/ as written. The first request's literal key
+    // is under them, while the decoded paths (warehouse/b and c) are disjoint.
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(bucket + "/warehouse")
+            .url(bucket + "/warehouse/a/%2E%2E/b")
+            .build());
+    assertInvalidRegistrationOverlap(
+        NormalizedURL.from(bucket + "/warehouse/%61/%2E%2E/b/%2E%2E/%2E%2E/c"));
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(bucket + "/c"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/x/a,s3://bucket/x/%61/%2E%2E/%2E%2E/y,true",
+    "s3://bucket/x/a/%2E%2E/b,s3://bucket/x/%61,false",
+    "gs://bucket/x/a,gs://bucket/x/%61/%2E%2E/%2E%2E/y,true",
+    "gs://bucket/x/a/%2E%2E/b,gs://bucket/x/%61,false"
+  })
+  public void testRawStorageRootComparesLiteralKeysOfCleanupTask(
+      String taskLocation, String root, boolean denied) {
+    // A raw storage root is refused when its literal key is under a pending cleanup's key, but a
+    // cleanup whose literal key is under the root does not block it (only the root is allocated).
+    session.beginTransaction();
+    createCleanupTask(taskLocation);
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(root);
+    if (denied) {
+      assertPendingCleanupDenied(() -> externalLocationUtils.getMapResourceIdsForPath(url, true));
+    } else {
+      assertThat(externalLocationUtils.getMapResourceIdsForPath(url, true)).isEmpty();
     }
   }
 
