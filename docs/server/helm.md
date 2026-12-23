@@ -72,6 +72,9 @@ server:
       passwordSecretKey: password
 ```
 
+To pass the server another environment variable, such as a property the chart has no value for, use
+`server.deployment.extraEnv` and `server.deployment.extraEnvFrom`.
+
 With authentication on (`auth.enabled: true`), PostgreSQL also needs `server.authorization.policy-refresh: "true"` under
 `server.config.extraProperties`. Replicas share the database, so a grant or revoke made through one server must reach
 the others. See
