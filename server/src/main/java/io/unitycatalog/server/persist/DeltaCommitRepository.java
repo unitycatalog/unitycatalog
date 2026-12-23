@@ -458,9 +458,8 @@ public class DeltaCommitRepository {
   private void postCommitInTransaction(DeltaCommit commit, boolean filesChecked) {
     serverProperties.checkManagedTableEnabled();
     validateCommit(commit);
-    // Extract + shape-validate uniform fields outside the transaction. The subpath check (which
-    // needs the table URL) happens later inside validateTableForCommit; everything else
-    // uniform-related is settled here.
+    // Extract + shape-validate uniform fields outside the transaction. The subpath, presence and
+    // base-version checks need the table, so they run inside the transaction.
     Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields =
         DeltaUniformUtils.getUniformFields(commit);
     TransactionManager.executeWithTransaction(
@@ -507,8 +506,9 @@ public class DeltaCommitRepository {
    * #handleNormalCommit} (prior commits + commit info present). A backfill-only request against an
    * empty commit log is rejected here directly with a caller-aware message.
    *
-   * <p>Both callers settle an add-commit at a taken version first, through {@link
-   * #readNewestCommitsOrThrowIfTaken}; {@link #handleNormalCommit} applies the same rule.
+   * <p>An add-commit at a taken version is settled before this runs, through {@link
+   * #readNewestCommitsOrThrowIfTaken}, on both the {@link #postCommit} path and the Delta update
+   * path ({@link TableRepository#updateTableForDelta}).
    */
   private void postCommitCore(
       Session session,
@@ -752,6 +752,8 @@ public class DeltaCommitRepository {
     long newCommitVersion = commitInfo.getVersion();
     if (newCommitVersion <= lastCommitVersion) {
       // This version is already taken: throw the outcome (replay, content-check, or conflict).
+      // The legacy and Delta paths both settle a taken version before this runs, so this only
+      // fails closed if a new caller skips that.
       throw exceptionForAlreadyTakenVersion(
           session,
           tableInfoDAO,
@@ -1553,8 +1555,9 @@ public class DeltaCommitRepository {
    *       must be a subpath of the table's storage root.
    * </ul>
    *
-   * <p>None of these depend on state that a later commit can change, so they also hold for a replay
-   * of an accepted commit. {@link #validateUniformMetadataPresence} does, so it runs separately.
+   * <p>A later commit cannot change the outcome of these checks, so they are safe to run on a
+   * replay. {@link #validateUniformMetadataPresence} reads the table's current properties, so it
+   * runs after the version is settled.
    *
    * <p>{@code uniformFields} is the already-validated, already-normalized output of {@link
    * DeltaUniformUtils#getUniformFields(DeltaCommit)}; this method only does the table-aware checks.
