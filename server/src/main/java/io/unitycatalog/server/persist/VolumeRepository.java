@@ -44,6 +44,7 @@ public class VolumeRepository {
 
   public VolumeInfo createVolume(CreateVolumeRequestContent createVolumeRequest) {
     ValidationUtils.validateSqlObjectName(createVolumeRequest.getName());
+    ValidationUtils.checkNotNull(createVolumeRequest.getVolumeType(), "volume_type is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
