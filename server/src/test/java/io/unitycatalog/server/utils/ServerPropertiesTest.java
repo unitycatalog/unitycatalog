@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
@@ -831,5 +832,25 @@ public class ServerPropertiesTest {
     } finally {
       System.clearProperty("server.allowed-issuers");
     }
+  }
+
+  @Test
+  void configurationFolderTreatsABlankVariableAsUnset() {
+    Path defaultFolder = Path.of("etc", "conf");
+    for (Map<String, String> env :
+        List.<Map<String, String>>of(
+            Map.of(),
+            Map.of("UC_SERVER_CONFIGURATION_FOLDER", " "),
+            Map.of("server.configuration-folder", ""))) {
+      assertThat(
+              UnityCatalogServer.configurationFolder(new ServerProperties(new Properties(), env)))
+          .as(env.toString())
+          .isEqualTo(defaultFolder);
+    }
+    assertThat(
+            UnityCatalogServer.configurationFolder(
+                new ServerProperties(
+                    new Properties(), Map.of("UC_SERVER_CONFIGURATION_FOLDER", "/srv/uc"))))
+        .isEqualTo(Path.of("/srv/uc"));
   }
 }

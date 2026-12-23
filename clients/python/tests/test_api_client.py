@@ -4,8 +4,12 @@ import importlib
 import inspect
 import json
 import pkgutil
+import subprocess
+import sys
 
 import pytest
+
+import conftest
 
 import unitycatalog.client.delta.api as delta_api
 import unitycatalog.client.delta.models as delta_models
@@ -337,3 +341,59 @@ def test_delta_update_table_request_rejects_a_malformed_set_columns_update(colum
 
     with pytest.raises(ValueError, match="Expected a struct type with 'fields'"):
         DeltaUpdateTableRequest.from_dict(request)
+
+
+def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server, etc_conf_before_server):
+    # The server must write its signing keys into the fixture's own folder; the checkout's
+    # etc/conf, including any files already there, stays as it was before startup.
+    assert (uc_server / "private_key.der").exists()
+    assert (uc_server / "public_key.der").exists()
+
+    assert conftest.snapshot_etc_conf() == etc_conf_before_server
+
+
+def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
+    # uc_server already holds the port, so a second launch must fail instead of reporting the
+    # first server as its own.
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match="already in use"):
+        next(fixture(etc_conf_before_server={}))
+
+
+def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
+        monkeypatch, tmp_path):
+    # Another server answers on the port once the port check is past, while our child never starts
+    # serving. The session's uc_server plays that other server. The fixture only polls its own
+    # observability port, so it must not report ready on that server's answer.
+    real_popen = subprocess.Popen
+    child = "import time\ntime.sleep(60)\n"
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        conftest.subprocess, "Popen",
+        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match="took too long"):
+        next(fixture(etc_conf_before_server={}))
+
+
+def test_nested_uc_server_fixture_keeps_the_session_server_log(monkeypatch, uc_server):
+    # The session server's JVM writes to its log while a nested fixture run starts and fails; the
+    # nested run must not truncate that log.
+    log_path = uc_server / "server_log.txt"
+    marker = "session-server-log-marker\n"
+    with open(log_path, "a") as f:
+        f.write(marker)
+    child = "import time\ntime.sleep(60)\n"
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        conftest.subprocess, "Popen",
+        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match="took too long"):
+        next(fixture(etc_conf_before_server={}))
+
+    with open(log_path) as f:
+        assert marker in f.read()

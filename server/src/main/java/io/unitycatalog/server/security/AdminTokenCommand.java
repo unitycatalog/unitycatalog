@@ -12,8 +12,8 @@ import org.apache.logging.log4j.core.config.Configurator;
 /**
  * Prints an admin token signed with the server's key, for creating the first users and grants:
  * {@code bin/uc --auth_token "$(bin/uc-admin-token)" user list}. It reads the key the server signs
- * with, from the token signing key file setting or {@code etc/conf}, and writes no key or token
- * files. Run it with the server's environment, which can hold that setting.
+ * with, from the token signing key file setting or the server's configuration folder, and writes no
+ * key or token files. Run it with the server's environment, which can hold that setting.
  */
 public final class AdminTokenCommand {
 
@@ -29,10 +29,9 @@ public final class AdminTokenCommand {
       Configurator.setRootLevel(Level.OFF);
     }
     try {
-      run(
-          new ServerProperties(UnityCatalogServer.SERVER_PROPERTIES_FILE),
-          Path.of("etc", "conf"),
-          System.out);
+      ServerProperties serverProperties =
+          new ServerProperties(UnityCatalogServer.SERVER_PROPERTIES_FILE);
+      run(serverProperties, UnityCatalogServer.configurationFolder(serverProperties), System.out);
     } catch (Exception e) {
       // One line, not a stack trace: a missing key, or one this user cannot read.
       System.err.println(
