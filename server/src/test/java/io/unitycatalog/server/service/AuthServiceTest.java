@@ -671,7 +671,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     }
     assertThat(appender.messages)
         .contains(
-            "Token exchange request: grant_type=urn:ietf:params:oauth:grant-type:token-exchange,"
+            "Got token exchange: grant_type=urn:ietf:params:oauth:grant-type:token-exchange,"
                 + " requested_token_type=urn:ietf:params:oauth:token-type:access_token,"
                 + " subject_token_type=urn:ietf:params:oauth:token-type:id_token");
     assertThat(String.join("\n", appender.messages)).doesNotContain(token);
