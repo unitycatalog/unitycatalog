@@ -49,6 +49,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 
 public class DeltaCommitRepositoryTest {
 
@@ -128,17 +129,18 @@ public class DeltaCommitRepositoryTest {
         "metadata.schema.columns[1]: Column name is required.");
   }
 
-  @Test
-  public void metadataCommitWithoutSchemaColumnsIsRejected() {
+  @ParameterizedTest
+  @NullAndEmptySource
+  public void metadataCommitWithoutSchemaColumnsIsRejected(List<ColumnInfo> columns) {
     assertInvalidSchemaCommitRejected(
-        new ColumnInfos(), "metadata.schema must contain at least one column");
+        new ColumnInfos().columns(columns), "metadata.schema must contain at least one column");
   }
 
   private void assertInvalidSchemaCommitRejected(ColumnInfos invalidSchema, String message) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
     List<ColumnInfo> before = columns();
-    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(invalidSchema));
+    DeltaCommit invalid = commit(2L, new DeltaMetadata().description("new").schema(invalidSchema));
 
     assertThatThrownBy(() -> commits.postCommit(invalid))
         .isInstanceOf(BaseException.class)
