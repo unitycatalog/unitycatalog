@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 /**
  * Unit tests for {@link MutablePropertyMap}'s diff-flush branches: unchanged-value no-op,
@@ -71,6 +73,36 @@ public class MutablePropertyMapTest {
         .doesNotContainKey("delta.feature.a")
         .doesNotContainKey("delta.feature.b")
         .containsEntry("user.custom", "v");
+  }
+
+  @Test
+  public void flushWritesDeletionsBeforeInserts() {
+    // Replacing a key with one that differs only in case would break the unique key on a database
+    // that ignores case, if the insert ran before the delete.
+    PropertyDAO tier = prop("Tier", "gold");
+    MutablePropertyMap map = MutablePropertyMap.wrap(List.of(tier));
+    map.remove("Tier");
+    map.put("tier", "gold");
+
+    Session session = mock(Session.class);
+    map.flush(session, UUID.randomUUID());
+
+    InOrder order = inOrder(session);
+    order.verify(session).remove(tier);
+    order.verify(session).flush();
+    order.verify(session).persist(any(PropertyDAO.class));
+  }
+
+  @Test
+  public void flushWithoutDeletionsDoesNotFlushTheSession() {
+    MutablePropertyMap map = MutablePropertyMap.wrap(List.of(prop("k", "v")));
+    map.put("added", "x");
+
+    Session session = mock(Session.class);
+    map.flush(session, UUID.randomUUID());
+
+    verify(session, never()).flush();
+    verify(session).persist(any(PropertyDAO.class));
   }
 
   @Test

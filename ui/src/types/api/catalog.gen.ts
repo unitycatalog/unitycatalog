@@ -2106,7 +2106,7 @@ export interface components {
       schema?: components['schemas']['ColumnInfos'];
       properties?: components['schemas']['DeltaCommitMetadataProperties'];
     };
-    /** @description The properties of the Delta table. Updated by UC if set. */
+    /** @description The properties of the Delta table. If set, they replace all stored properties. Every commit with metadata then sets delta.lastUpdateVersion and delta.lastCommitTimestamp to its version and timestamp. */
     DeltaCommitMetadataProperties: {
       properties?: components['schemas']['SecurablePropertiesMap'];
     };
