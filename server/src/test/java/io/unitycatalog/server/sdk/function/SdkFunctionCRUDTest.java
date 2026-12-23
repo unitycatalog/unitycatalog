@@ -449,6 +449,7 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
           pagesWithFunctions += page.getFunctions().isEmpty() ? 0 : 1;
           for (FunctionInfo f : page.getFunctions()) {
             String name = f.getName();
+            assertThat(listed).as("page size %s", pageSize).doesNotContainKey(name);
             listed.put(name, f.getProperties());
             if (!withParameters.contains(name)) {
               assertThat(f.getInputParams()).as(name).isNull();
@@ -468,8 +469,9 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
         assertThat(pagesWithFunctions)
             .as("page size %s", pageSize)
             .isEqualTo((expected.size() + pageSize - 1) / pageSize);
-        // A page loads the input parameters of all its functions in one fetch and their return
-        // parameters in another. Hibernate counts only the collection that starts each batch.
+        // A nonempty page loads the input parameters of all its functions in one fetch and their
+        // return parameters in another. Hibernate counts only the collection that starts each
+        // batch.
         assertThat(stats.getCollectionFetchCount() - fetchesBefore)
             .as("page size %s", pageSize)
             .isEqualTo(2L * pagesWithFunctions);
