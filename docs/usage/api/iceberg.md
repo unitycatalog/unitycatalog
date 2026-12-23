@@ -66,11 +66,20 @@ All paths below are relative to `/api/2.1/unity-catalog/iceberg`. The Operation 
 | Method | Path                                                       | Operation               | Description                         | Write |
 |--------|------------------------------------------------------------|-------------------------|-------------------------------------|-------|
 | GET    | `/v1/catalogs/{catalog}/namespaces`                        | `listNamespaces`        | List namespaces                     |       |
-| POST   | `/v1/catalogs/{catalog}/namespaces`                        | `createNamespace`       | Create a namespace                  | Yes   |
+| POST   | `/v1/catalogs/{catalog}/namespaces`                        | `createNamespace`       | Create a namespace (see below)      | Yes   |
 | HEAD   | `/v1/catalogs/{catalog}/namespaces/{namespace}`            | `namespaceExists`       | Check if a namespace exists         |       |
 | GET    | `/v1/catalogs/{catalog}/namespaces/{namespace}`            | `loadNamespaceMetadata` | Load a namespace and its properties |       |
 | DELETE | `/v1/catalogs/{catalog}/namespaces/{namespace}`            | `dropNamespace`         | Drop an empty namespace             | Yes   |
 | POST   | `/v1/catalogs/{catalog}/namespaces/{namespace}/properties` | `updateProperties`      | Set or remove namespace properties  | Yes   |
+
+A namespace is a Unity Catalog schema. Its `location` and `comment` properties are the schema's storage root and
+comment, as with `CREATE SCHEMA ... LOCATION ... COMMENT`, and `loadNamespaceMetadata` returns them as those
+properties. Managed tables in the namespace are stored under its location. A location needs `CREATE_MANAGED_STORAGE`
+(or `OWNER`) on the external location that holds it, as the `storage_root` of a UC REST create-schema request does.
+`updateProperties` sets or clears the schema comment through `comment`. A namespace's location cannot be changed:
+setting `location`, or removing it from a namespace that has one, fails with `501 Not Implemented`
+(which Iceberg's Java client raises as `UnsupportedOperationException`). A `null` update value or removal key fails
+with `400 Bad Request`.
 
 ### Tables
 

@@ -63,7 +63,7 @@ public abstract class AuthorizedService {
   protected boolean canTransferOwnerTo(String newOwner) {
     return newOwner == null
         || !serverProperties.isAuthorizationEnabled()
-        || Names.lower(newOwner).equals(Names.lower(IdentityUtils.findPrincipalEmailAddress()))
+        || Names.lower(newOwner).equals(IdentityUtils.findPrincipalEmailAddress())
         || accessEvaluator.evaluate(
             userRepository.findPrincipalId(),
             "#authorize(#principal, #metastore, OWNER)",

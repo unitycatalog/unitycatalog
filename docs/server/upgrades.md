@@ -133,6 +133,10 @@ the address. See [Upgrading](auth.md#upgrading) for how to change the key; every
 stops working. With Helm, point `server.jwtKeypairSecret.name` at a new Secret with `create: false` (see
 [Token signing key](helm.md#token-signing-key)).
 
+Rotating the key covers only the tokens this server signed. Signing in through an identity provider
+finds the account by the address in the provider's token, in any case, so it reaches the account that
+kept the address. Keep the address on the account of the person who signs in with it.
+
 The objects of the renamed account stay its own: in the same transaction as the rename, the command
 moves its old address to the new one in every `owner`, `created_by` and `updated_by` value that has
 it exactly, case included, so the account that keeps the address in another case gains none of them.
