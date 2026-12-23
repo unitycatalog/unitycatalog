@@ -1215,6 +1215,7 @@ public class IcebergRestCatalogServiceTest {
               "cat", "ns", "tbl", NormalizedURL.from(location), DataSourceFormat.ICEBERG);
       verify(tableConfigService, times(2))
           .getTableConfig(NormalizedURL.from(location), READ_WRITE, endpoint);
+      verify(externalLocationUtils, times(2)).validatePathAccess(NormalizedURL.from(location));
     } finally {
       server.stop().join();
     }

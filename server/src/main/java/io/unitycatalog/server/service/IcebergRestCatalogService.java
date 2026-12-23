@@ -562,10 +562,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
   /**
    * Renews access to the location of an external staged create, whose table is not registered until
-   * the create commits. An external staged create has no staging row, so the call is authorized as
-   * {@link AuthorizeExpressions#CREATE_EXTERNAL_TABLE}: the same catalog, schema, and storage
-   * checks the create and its later commit use. The access is always READ_WRITE so the transaction
-   * can write.
+   * the create commits. An external staged create has no staging row, so the call is not tied to
+   * the stage-create call: it is authorized as creating the table at the location ({@link
+   * AuthorizeExpressions#CREATE_EXTERNAL_TABLE}) and runs the location checks of {@link
+   * #createTable}, so any caller who could stage the same create can renew. The access is always
+   * READ_WRITE so the transaction can write.
    *
    * <p>It renews only until the create commits. After the commit the table name is taken, so this
    * endpoint answers 409 {@code AlreadyExistsException}. With authorization on, the committed table
@@ -596,15 +597,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("table") String table,
       @Param("location") @AuthorizeResourceKey(EXTERNAL_LOCATION) String location) {
     serverProperties.checkIcebergTableEnabled();
-    if (location == null || location.isBlank() || !location.contains("/")) {
+    // Without a "/" the authorization above reads the value as an external location name.
+    if (!location.contains("/")) {
       throw new BadRequestException("Invalid storage location: %s", location);
     }
     NormalizedURL normalizedLocation = NormalizedURL.from(location);
-    LocalStorageLocationValidator.validateLocalLocation(
-        normalizedLocation, serverProperties, externalLocationUtils);
-    tableRepository.validateExternalTableLocation(
-        catalog, namespace, table, normalizedLocation, DataSourceFormat.ICEBERG);
-    externalLocationUtils.validatePathAccess(normalizedLocation);
+    checkExternalTableLocation(catalog, namespace, table, normalizedLocation);
     String endpoint =
         externalStagedCredentialsEndpoint(catalog, namespace, table, normalizedLocation);
     Map<String, String> config =
@@ -619,6 +617,24 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                 .config(config)
                 .build())
         .build();
+  }
+
+  /**
+   * Checks an external table location before the server writes there or vends access to it. The
+   * response carries access to the location, so it gets the checks temporary path credentials get.
+   *
+   * @param catalog the catalog the table will be registered in
+   * @param namespace the schema the table will be registered in
+   * @param table the table name
+   * @param location the normalized external table location
+   */
+  private void checkExternalTableLocation(
+      String catalog, String namespace, String table, NormalizedURL location) {
+    LocalStorageLocationValidator.validateLocalLocation(
+        location, serverProperties, externalLocationUtils);
+    tableRepository.validateExternalTableLocation(
+        catalog, namespace, table, location, DataSourceFormat.ICEBERG);
+    externalLocationUtils.validatePathAccess(location);
   }
 
   private static String externalStagedCredentialsEndpoint(
@@ -754,11 +770,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     } else {
       tableType = TableType.EXTERNAL;
       location = NormalizedURL.from(request.location());
-      // Validate before the server creates a directory or writes metadata there.
-      LocalStorageLocationValidator.validateLocalLocation(
-          location, serverProperties, externalLocationUtils);
-      tableRepository.validateExternalTableLocation(
-          catalog, namespace, request.name(), location, DataSourceFormat.ICEBERG);
+      checkExternalTableLocation(catalog, namespace, request.name(), location);
     }
     // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =

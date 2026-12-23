@@ -1060,8 +1060,9 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   public void testExternalStagedCreateLocationAndReplayedCommit() throws ApiException, IOException {
     catalogOperations.createCatalog(
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
-    schemaOperations.createSchema(
-        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    SchemaInfo schemaInfo =
+        schemaOperations.createSchema(
+            new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
     Path root = Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-location-limit");
     String longest =
         locationOfLength(
@@ -1085,6 +1086,41 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         "Storage location is too long");
     assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
 
+    // A staged create and its renewal hand out access to the location, so both are refused at an
+    // uncommitted staging table stored outside __unitystorage, as older servers stored them.
+    String olderStaging = NormalizedURL.from(root.resolve("older_staging").toUri()).toString();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      StagingTableDAO stagingTable =
+          StagingTableDAO.builder()
+              .id(UUID.randomUUID())
+              .schemaId(UUID.fromString(schemaInfo.getSchemaId()))
+              .name("older")
+              .stagingLocation(olderStaging)
+              .build();
+      stagingTable.setDefaultFields();
+      session.persist(stagingTable);
+      tx.commit();
+    }
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName("older")
+                    .withSchema(schema)
+                    .withLocation(olderStaging)
+                    .stageCreate()
+                    .build()),
+        403);
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.refreshCredentials(
+                externalStagedCredentialsEndpoint(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "older", olderStaging)),
+        403);
+
     TableMetadata staged =
         icebergClient
             .createTable(
@@ -1099,6 +1135,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             .tableMetadata();
     assertThat(staged.location()).isEqualTo(longest);
     assertThat(Paths.get(URI.create(longest))).isDirectory();
+
+    // Until the commit the table is not registered, so renewal uses the staged location.
+    String refresh =
+        externalStagedCredentialsEndpoint(
+            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, longest);
+    assertThat(icebergClient.refreshCredentials(refresh).credentials()).isEmpty();
 
     // A staged create committed at a location the create rejects writes no metadata there.
     TestUtils.assertIcebergApiException(
@@ -1127,6 +1169,9 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     UpdateTableRequest commit = stagedCreateCommit(schema, longest);
     icebergClient.updateTable(
         TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+    // The commit registers the name, so the staged refresh endpoint stops renewing.
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(refresh), 409, AlreadyExistsException.class);
     // A replayed commit reports the name conflict before the location check, which the table's
     // own location would otherwise fail.
     assertErrorType(
@@ -1283,41 +1328,6 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
     return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
-  }
-
-  @Test
-  public void testExternalStagedCreateRenewsCredentialsUntilTheCommit() throws Exception {
-    createCatalogAndNamespace();
-    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
-    String location =
-        NormalizedURL.from(testDirectoryRoot.resolve("ext_staged_refresh").toUri()).toString();
-    TableMetadata staged =
-        icebergClient
-            .createTable(
-                TestUtils.CATALOG_NAME,
-                TestUtils.SCHEMA_NAME,
-                CreateTableRequest.builder()
-                    .withName(TestUtils.TABLE_NAME)
-                    .withSchema(schema)
-                    .withLocation(location)
-                    .stageCreate()
-                    .build())
-            .tableMetadata();
-    String endpoint =
-        externalStagedCredentialsEndpoint(
-            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, staged.location());
-
-    // Until the commit the table is not registered, so renewal uses the staged location.
-    assertThat(icebergClient.refreshCredentials(endpoint).credentials()).isEmpty();
-
-    icebergClient.updateTable(
-        TestUtils.CATALOG_NAME,
-        TestUtils.SCHEMA_NAME,
-        TestUtils.TABLE_NAME,
-        stagedCreateCommit(schema, staged.location()));
-    // The commit registers the name, so the staged refresh endpoint stops renewing.
-    assertErrorType(
-        () -> icebergClient.refreshCredentials(endpoint), 409, AlreadyExistsException.class);
   }
 
   private static String externalStagedCredentialsEndpoint(
