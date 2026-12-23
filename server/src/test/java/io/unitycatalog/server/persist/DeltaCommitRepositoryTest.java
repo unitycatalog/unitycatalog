@@ -49,6 +49,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 
 public class DeltaCommitRepositoryTest {
 
@@ -128,16 +129,26 @@ public class DeltaCommitRepositoryTest {
         "metadata.schema.columns[1]: Column name is required.");
   }
 
+  @ParameterizedTest
+  @NullAndEmptySource
+  public void metadataCommitWithoutSchemaColumnsIsRejected(List<ColumnInfo> columns) {
+    assertInvalidSchemaCommitRejected(
+        new ColumnInfos().columns(columns), "metadata.schema must contain at least one column");
+  }
+
   private void assertInvalidSchemaCommitRejected(ColumnInfos invalidSchema, String message) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
     List<ColumnInfo> before = columns();
-    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(invalidSchema));
-
-    assertThatThrownBy(() -> commits.postCommit(invalid))
-        .isInstanceOf(BaseException.class)
-        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
-        .hasMessage(message);
+    // An invalid schema gets the same error with and without another metadata field.
+    for (DeltaMetadata metadata :
+        List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
+      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema));
+      assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
+          .isInstanceOf(BaseException.class)
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+          .hasMessage(message);
+    }
     assertThat(before).extracting(ColumnInfo::getName).containsExactly("c");
     assertThat(columns()).isEqualTo(before);
     DeltaGetCommits getCommits =

@@ -2112,8 +2112,11 @@ export interface components {
     };
     /** @description The schema of the table. */
     ColumnInfos: {
-      /** @description The array of column descriptions. */
-      columns?: components['schemas']['ColumnInfo'][];
+      /**
+       * @description The columns that replace all existing columns of the table. At least one column is required.
+       *     Omit `metadata.schema` to leave the columns unchanged.
+       */
+      columns: components['schemas']['ColumnInfo'][];
     };
     /** @description Represents a Delta commit version. */
     DeltaCommitInfo: {

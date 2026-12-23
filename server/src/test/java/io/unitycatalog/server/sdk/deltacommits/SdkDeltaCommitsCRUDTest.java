@@ -1,11 +1,15 @@
 package io.unitycatalog.server.sdk.deltacommits;
 
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
+import static io.unitycatalog.server.utils.TestUtils.assertHttpApiException;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.DeltaCommitsApi;
 import io.unitycatalog.client.delta.api.DeltaTablesApi;
@@ -40,9 +44,11 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.IcebergRestClient;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -793,6 +799,48 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
+   * A schema without columns must not delete the columns, whether or not another metadata field is
+   * set. The requests are raw JSON because one of them omits {@code columns}, which the generated
+   * client cannot do.
+   */
+  private void checkCommitSchemaWithoutColumns() throws Exception {
+    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(before.getColumns().isEmpty()).isFalse();
+    ObjectMapper mapper = JsonUtils.getInstance();
+    List<String> metadataWithoutColumns =
+        List.of(
+            "{\"description\":\"new comment\",\"schema\":{}}",
+            "{\"description\":\"new comment\",\"schema\":{\"columns\":null}}",
+            "{\"description\":\"new comment\",\"schema\":{\"columns\":[]}}",
+            "{\"schema\":{\"columns\":[]}}",
+            "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
+                + "\"schema\":{\"columns\":[]}}");
+    for (String metadata : metadataWithoutColumns) {
+      ObjectNode commit =
+          mapper.valueToTree(
+              createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
+      commit.set("metadata", mapper.readTree(metadata.replace("TABLE_ID", tableInfo.getTableId())));
+
+      HttpResponse<String> response =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/delta/preview/commits",
+              commit.toString(),
+              "application/json");
+
+      assertAll(
+          metadata,
+          () ->
+              assertHttpApiException(
+                  response,
+                  ErrorCode.INVALID_ARGUMENT,
+                  "metadata.schema must contain at least one column"),
+          () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)),
+          () -> verifyDeltaCommits(/* expectedLatestTableVersion= */ 0));
+    }
+  }
+
+  /**
    * The first catalog commit of a managed table must be version 1, also for a table without a
    * staging table row, such as the sample database's.
    */
@@ -828,7 +876,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   @Test
-  public void testInvalidParameters() throws ApiException {
+  public void testInvalidParameters() throws Exception {
     checkCommitInvalidParameter(1L, c -> c.setTableId(null), "table_id");
     checkCommitInvalidParameter(1L, c -> c.setTableId(""), "table_id");
     // With a valid table ID but table doesn't exist
@@ -887,6 +935,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         1L,
         c -> c.setMetadata(deltaMetadataWithTableId(ZERO_UUID)),
         "does not match the properties io.unitycatalog.tableId");
+    checkCommitSchemaWithoutColumns();
 
     // Commit version 1 successfully
     DeltaCommit commit1 =
