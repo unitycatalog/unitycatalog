@@ -904,6 +904,11 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         2L,
         c -> c.setTableUri("s3://wrong-bucket/wrong-path"),
         "Table URI in commit s3://wrong-bucket/wrong-path does not match the table path");
+    // The table checks run before a taken version is settled, so version 1 gets the same answer.
+    checkCommitInvalidParameter(
+        1L,
+        c -> c.setTableUri("s3://wrong-bucket/wrong-path"),
+        "Table URI in commit s3://wrong-bucket/wrong-path does not match the table path");
 
     // Commit version 2 successfully even when the table URI isn't perfect standard
     DeltaCommit commit2 =
