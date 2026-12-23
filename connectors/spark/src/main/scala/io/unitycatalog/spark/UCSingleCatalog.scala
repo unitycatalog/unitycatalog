@@ -659,7 +659,8 @@ class UCSingleCatalog
       // Delta instead.
       return stagingCatalog.stageReplace(ident, schema, partitions, properties)
     }
-    // The following becomes dead code when Delta API is turned on
+    // With the UC Delta API on, only requests for a non-Delta provider get here. With it off,
+    // Delta requests do too.
     val existingTable = resolveExistingTableForReplace(ident, allowMissingTable = false)
     val newProps = loadExistingManagedTablePropsForReplace(
       ident,
@@ -702,7 +703,8 @@ class UCSingleCatalog
       // instead.
       return stagingCatalog.stageCreateOrReplace(ident, schema, partitions, properties)
     }
-    // The following becomes dead code when Delta API is turned on
+    // With the UC Delta API on, only requests for a non-Delta provider get here. With it off,
+    // Delta requests do too.
     val existingTable = resolveExistingTableForReplace(ident, allowMissingTable = true)
     val newProps = existingTable.map { tableInfo =>
       // Replacing existing table.
@@ -712,8 +714,12 @@ class UCSingleCatalog
         properties,
         "CREATE OR REPLACE TABLE")
     }.getOrElse {
-      // Creating a new table -- route through the same gate as `createTable` so a fresh
-      // CREATE OR REPLACE picks up the UC Delta API path when it's available.
+      if (!hasDeltaProvider(properties)) {
+        // Reject before a staging table is created or Delta gets a create without a location.
+        // Keep this after the lookup, so an existing table keeps its own errors and a managed
+        // Delta table can be replaced without USING.
+        throw new ApiException("Unity Catalog does not support non-Delta managed table.")
+      }
       managedDeltaCreatePropsForDelegate(ident, properties)
     }
     UCSingleCatalog.requireProviderSpecified("CREATE OR REPLACE TABLE", newProps)

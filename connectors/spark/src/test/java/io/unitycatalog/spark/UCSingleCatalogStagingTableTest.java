@@ -41,6 +41,7 @@ import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
@@ -407,9 +408,10 @@ public class UCSingleCatalogStagingTableTest {
     assertThat(result).isSameAs(mocks.staged);
   }
 
-  @Test
-  public void testStageCreateOrReplaceMissingManagedTableAutoDefaultsCatalogManagedFeature()
-      throws Exception {
+  @ParameterizedTest(name = "explicitProvider={0}")
+  @ValueSource(booleans = {true, false})
+  public void testStageCreateOrReplaceMissingManagedTableAutoDefaultsCatalogManagedFeature(
+      boolean explicitProvider) throws Exception {
     GenericCredentialFetcher mockCredApi = mock(GenericCredentialFetcher.class);
     when(mockCredApi.createCredentials())
         .thenReturn(singletonList(new GcsCredential("token", Long.MAX_VALUE, null)));
@@ -423,15 +425,20 @@ public class UCSingleCatalogStagingTableTest {
         .thenReturn(
             new StagingTableInfo().id("staging-id").stagingLocation("gs://uc-staging/table"));
 
-    StagedTable result =
-        catalog.stageCreateOrReplace(
-            IDENT, SCHEMA, PARTITIONS, Map.of(TableCatalog.PROP_PROVIDER, "delta"));
+    Map<String, String> props =
+        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "delta") : Map.of();
+    StagedTable result;
+    // An explicit provider wins over the default source. Without one, the default applies.
+    try (AutoCloseable restore = setDefaultSource(explicitProvider ? "parquet" : "delta")) {
+      result = catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props);
+    }
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, String>> propsCaptor = ArgumentCaptor.forClass((Class) Map.class);
     verify(mockDelegate).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), propsCaptor.capture());
     // catalog-managed is auto-defaulted when the caller omits it (new behavior).
     assertThat(propsCaptor.getValue())
+        .containsEntry(TableCatalog.PROP_PROVIDER, "delta")
         .containsEntry(
             UCTableProperties.DELTA_CATALOG_MANAGED_KEY,
             UCTableProperties.DELTA_CATALOG_MANAGED_VALUE);
@@ -455,6 +462,33 @@ public class UCSingleCatalogStagingTableTest {
                         UCTableProperties.DELTA_CATALOG_MANAGED_KEY, "bogus")))
         .isInstanceOf(ApiException.class)
         .hasMessageContaining("Invalid property value 'bogus'");
+
+    verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
+    verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
+  }
+
+  @ParameterizedTest(name = "deltaApiReady={0}, explicitProvider={1}")
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  public void testStageCreateOrReplaceMissingNonDeltaTableIsRejected(
+      boolean deltaApiReady, boolean explicitProvider) throws Exception {
+    setDeltaApiReady(deltaApiReady);
+    TablesApi mockTablesApi = mock(TablesApi.class);
+    mockMissingTableLookup(mockTablesApi);
+    // The invalid property shows that the provider is checked before the other properties.
+    Map<String, String> props =
+        explicitProvider
+            ? Map.of(
+                TableCatalog.PROP_PROVIDER,
+                "csv",
+                UCTableProperties.DELTA_CATALOG_MANAGED_KEY,
+                "bogus")
+            : Map.of();
+    // The opposite default shows that an explicit provider wins.
+    try (AutoCloseable restore = setDefaultSource(explicitProvider ? "delta" : "parquet")) {
+      assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
+          .isInstanceOf(ApiException.class)
+          .hasMessage("Unity Catalog does not support non-Delta managed table.");
+    }
 
     verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
     verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
@@ -843,8 +877,11 @@ public class UCSingleCatalogStagingTableTest {
             UCTableProperties.DELTA_CATALOG_MANAGED_VALUE);
   }
 
-  @Test
-  public void testStageCreateOrReplaceExistingManagedTableRejectsProviderChange() throws Exception {
+  @ParameterizedTest(name = "deltaApiReady={0}")
+  @ValueSource(booleans = {false, true})
+  public void testStageCreateOrReplaceExistingManagedTableRejectsProviderChange(
+      boolean deltaApiReady) throws Exception {
+    setDeltaApiReady(deltaApiReady);
     mockExistingManagedReplace(true);
 
     assertThatThrownBy(
@@ -971,6 +1008,29 @@ public class UCSingleCatalogStagingTableTest {
     verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
   }
 
+  @ParameterizedTest(name = "deltaApiReady={0}")
+  @ValueSource(booleans = {false, true})
+  public void testStageCreateOrReplaceExistingExternalParquetTableIsRejected(boolean deltaApiReady)
+      throws Exception {
+    setDeltaApiReady(deltaApiReady);
+    TableInfo externalParquet =
+        new TableInfo()
+            .tableType(TableType.EXTERNAL)
+            .dataSourceFormat(DataSourceFormat.PARQUET)
+            .storageLocation(EXTERNAL_LOCATION);
+    TablesApi mockTablesApi = mockExistingTableLookup(externalParquet);
+
+    assertThatThrownBy(
+            () ->
+                catalog.stageCreateOrReplace(
+                    IDENT, SCHEMA, PARTITIONS, Map.of(TableCatalog.PROP_PROVIDER, "parquet")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("only supported for catalog-managed UC Delta tables");
+
+    verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
+    verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
+  }
+
   private TablesApi mockExistingTableLookup(TableInfo tableInfo) throws Exception {
     TablesApi tablesApi = mock(TablesApi.class);
     mockExistingTableLookup(tablesApi, tableInfo);
@@ -993,6 +1053,21 @@ public class UCSingleCatalogStagingTableTest {
         .thenThrow(new ApiException(404, "not found"));
     setField(catalog, "tablesApi", tablesApi);
     setCatalogUri(catalog);
+  }
+
+  /** Sets {@code spark.sql.sources.default}. Closing the result puts it back as it was. */
+  private static AutoCloseable setDefaultSource(String source) {
+    SQLConf conf = SQLConf.get();
+    String key = SQLConf.DEFAULT_DATA_SOURCE_NAME().key();
+    String original = conf.contains(key) ? conf.getConfString(key) : null;
+    conf.setConfString(key, source);
+    return () -> {
+      if (original == null) {
+        conf.unsetConf(key);
+      } else {
+        conf.setConfString(key, original);
+      }
+    };
   }
 
   private void setDeltaApiReady(boolean ready) {
