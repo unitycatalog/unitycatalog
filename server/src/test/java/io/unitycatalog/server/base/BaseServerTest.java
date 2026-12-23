@@ -259,4 +259,10 @@ public abstract class BaseServerTest {
       throws Exception {
     return testDatabase.runBlockedByHeldWrite(heldWrite, operation);
   }
+
+  /** Sets one column of the {@code entity} row {@code id} in {@code session}, for a held write. */
+  protected static void setColumn(
+      Session session, Class<?> entity, UUID id, String attribute, Object value) {
+    TestDatabase.setColumn(session, entity, id, attribute, value);
+  }
 }
