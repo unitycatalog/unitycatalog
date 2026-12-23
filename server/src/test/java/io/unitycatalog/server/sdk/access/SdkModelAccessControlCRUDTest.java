@@ -9,6 +9,7 @@ import static io.unitycatalog.server.utils.TestUtils.assertPermissionDenied;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.ModelVersionsApi;
 import io.unitycatalog.client.api.RegisteredModelsApi;
@@ -28,6 +29,7 @@ import io.unitycatalog.client.model.UpdateRegisteredModel;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.UUID;
@@ -352,6 +354,39 @@ public class SdkModelAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
     assertThat(cascadeUpdated.getComment()).isEqualTo("via-catalog-owner");
     // Clean up mod_pr2 so the final list assertion (mod_pr1 only) is unaffected.
     principal1ModelsApi.deleteRegisteredModel("cat_pr1.sch_pr1.mod_pr2", false);
+
+    // Omitting or emptying any required field must return 400 with authorization enabled (before
+    // KeyMapper looks up a missing name, and before ModelService reaches the repository).
+    ObjectNode createVersionJson =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("catalog_name", "cat_pr1")
+            .put("schema_name", "sch_pr1")
+            .put("model_name", "mod_pr1")
+            .put("source", "model_source");
+    for (String field : List.of("source", "model_name", "catalog_name", "schema_name")) {
+      ObjectNode missing = createVersionJson.deepCopy();
+      missing.remove(field);
+      var missingResponse =
+          TestUtils.sendRawJsonPost(
+              principal1Config,
+              "/api/2.1/unity-catalog/models/versions",
+              missing.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          missingResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+
+      ObjectNode empty = createVersionJson.deepCopy();
+      empty.put(field, "");
+      var emptyResponse =
+          TestUtils.sendRawJsonPost(
+              principal1Config,
+              "/api/2.1/unity-catalog/models/versions",
+              empty.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          emptyResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+    }
 
     // TEST: Create model version as principal-1 (owner) - should succeed
     CreateModelVersion createVersion =

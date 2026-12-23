@@ -14,6 +14,7 @@ import io.opensharing.catalog.AssetType;
 import io.opensharing.catalog.CatalogConnector;
 import io.opensharing.catalog.CloudProvider;
 import io.opensharing.catalog.CredentialRequest;
+import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
@@ -131,9 +132,12 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     return new UserContext(user.getId(), null, user.getEmail(), false);
   }
 
-  /** Resolves a table the caller may read the data of. Shares hold only tables. */
+  /**
+   * Resolves a table the caller may read the data of. Shares hold only Delta tables, so {@code
+   * options}, which are about Iceberg tables, change nothing.
+   */
   @Override
-  public ResolvedAsset resolveAsset(Asset requested, AuthContext auth) {
+  public ResolvedAsset resolveAsset(Asset requested, ResolveOptions options, AuthContext auth) {
     Asset asset = new Asset(requested.type(), Names.lower(requested.fullName()));
     if (asset.type() != AssetType.TABLE) {
       throw new UnsupportedAssetTypeException(
@@ -176,12 +180,14 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     qualifiedName(asset);
     try {
       TableInfo table = tables.getTable(asset.fullName());
-      requireReadable(asset, table.getTableId(), auth);
-      requireShareable(asset, table);
+      // The name now belongs to another table than the one the request is for, which is gone,
+      // whether or not that table could be read or served.
       if (request.catalogAssetId() != null
           && !request.catalogAssetId().equals(table.getTableId())) {
-        throw new CatalogException("the recorded table id for '" + asset.fullName() + "' is stale");
+        throw new AssetNotFoundException(asset);
       }
+      requireReadable(asset, table.getTableId(), auth);
+      requireShareable(asset, table);
       NormalizedURL tableLocation = NormalizedURL.from(table.getStorageLocation());
       String requested = request.storageLocation();
       if (requested != null && !tableLocation.equals(NormalizedURL.from(requested))) {

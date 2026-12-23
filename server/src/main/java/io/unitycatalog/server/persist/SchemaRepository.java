@@ -31,6 +31,7 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -284,32 +285,66 @@ public class SchemaRepository {
    * <p>The read and the write happen in one transaction, so two callers patching different keys
    * cannot lose each other's change.
    *
+   * <p>{@code commentKey} names the key that stands for the schema's comment: setting it sets the
+   * comment, and removing it clears the comment. A plain property of that name, which a schema can
+   * hold from before, is dropped either way, so it cannot shadow the comment.
+   *
+   * <p>{@code locationKey} names the key that stands for the schema's storage root, which managed
+   * tables are stored under and which cannot be moved: setting it, or removing it from a schema
+   * that has a storage root, fails with {@link ErrorCode#UNIMPLEMENTED}. A schema without a storage
+   * root may still hold a plain property of that name from before, which can be removed like any
+   * other. The check runs on the schema read in this transaction, so a missing schema is reported
+   * first.
+   *
+   * <p>The property rows are deleted before the schema row is written, whether or not the comment
+   * changes, so two patches of one schema take their row locks in the same order.
+   *
+   * @param commentKey the key that is the schema's comment rather than a property
+   * @param locationKey the key that is the schema's storage root rather than a property
    * @return the keys that were set, the keys that were removed, and the keys asked to be removed
    *     that the schema did not have
    */
   public PropertyChanges applyPropertyChanges(
-      String fullName, Map<String, String> updates, Set<String> removals) {
+      String fullName,
+      Map<String, String> updates,
+      Collection<String> removals,
+      String commentKey,
+      String locationKey) {
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          if (updates.containsKey(locationKey)
+              || (removals.contains(locationKey) && schemaInfoDAO.getStorageRoot() != null)) {
+            throw new BaseException(
+                ErrorCode.UNIMPLEMENTED,
+                "The location of a namespace cannot be changed or removed: " + fullName);
+          }
           List<PropertyDAO> stored =
               PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
           Map<String, String> properties = new HashMap<>();
           stored.forEach(property -> properties.put(property.getKey(), property.getValue()));
 
+          // Split the comment key off the patch once; what is left are plain property changes.
+          Map<String, String> propertyUpdates = new HashMap<>(updates);
+          Set<String> propertyRemovals = new LinkedHashSet<>(removals);
+          boolean setsComment = propertyUpdates.containsKey(commentKey);
+          String comment = propertyUpdates.remove(commentKey);
+          boolean removesComment = propertyRemovals.remove(commentKey);
+
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
-          removals.forEach(
-              key -> {
-                if (properties.remove(key) != null) {
-                  removed.add(key);
-                } else {
-                  missing.add(key);
-                }
-              });
-          properties.putAll(updates);
+          if (setsComment || removesComment) {
+            boolean hadComment =
+                properties.remove(commentKey) != null || schemaInfoDAO.getComment() != null;
+            if (removesComment) {
+              (hadComment ? removed : missing).add(commentKey);
+            }
+          }
+          propertyRemovals.forEach(
+              key -> (properties.remove(key) != null ? removed : missing).add(key));
+          properties.putAll(propertyUpdates);
 
           // Only the properties this request sets are checked; the others are kept as stored.
           List<PropertyDAO> replacement =
@@ -317,6 +352,10 @@ public class SchemaRepository {
           stored.forEach(session::remove);
           session.flush();
           replacement.forEach(session::persist);
+          // Changed only after the flush above, so the property rows are always locked first.
+          if (setsComment || removesComment) {
+            schemaInfoDAO.setComment(comment);
+          }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
           session.merge(schemaInfoDAO);

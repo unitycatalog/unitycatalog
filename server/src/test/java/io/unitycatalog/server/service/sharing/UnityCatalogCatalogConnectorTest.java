@@ -19,6 +19,7 @@ import io.opensharing.catalog.Asset;
 import io.opensharing.catalog.AssetType;
 import io.opensharing.catalog.CloudProvider;
 import io.opensharing.catalog.CredentialRequest;
+import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
@@ -137,7 +138,7 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void tableTheUserMayReadResolves() {
     ordersTable(/* maySelect= */ true);
-    ResolvedAsset resolved = connector.resolveAsset(ORDERS, auth());
+    ResolvedAsset resolved = connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth());
     assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
     assertThat(resolved.catalogAssetId()).isEqualTo(TABLE_ID.toString());
     assertThat(resolved.location().storageLocation()).isEqualTo(ORDERS_LOCATION);
@@ -147,14 +148,15 @@ public class UnityCatalogCatalogConnectorTest {
   public void mixedCaseTableNameIsLowercasedBeforeLookup() {
     ordersTable(/* maySelect= */ true);
     ResolvedAsset resolved =
-        connector.resolveAsset(new Asset(AssetType.TABLE, "Main.SALES.Orders"), auth());
+        connector.resolveAsset(
+            new Asset(AssetType.TABLE, "Main.SALES.Orders"), ResolveOptions.DEFAULT, auth());
     assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
   }
 
   @Test
   public void tableTheUserMayNotReadIsDenied() {
     ordersTable(/* maySelect= */ false);
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
   }
 
@@ -169,7 +171,7 @@ public class UnityCatalogCatalogConnectorTest {
     when(authorizer.authorizeAny(PRINCIPAL, TABLE, swapped, Privileges.OWNER, Privileges.SELECT))
         .thenReturn(true);
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
     verify(keyMapper, never()).mapResourceKeys(Map.of(TABLE, ORDERS.fullName()));
@@ -178,7 +180,9 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void malformedTableNameIsBadRequest() {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.TABLE, "sales.orders"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(AssetType.TABLE, "sales.orders"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(IllegalArgumentException.class);
     CredentialRequest malformed =
         new CredentialRequest(
@@ -187,15 +191,17 @@ public class UnityCatalogCatalogConnectorTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  @Test
-  public void schemaIsNotShareable() {
+  @ParameterizedTest
+  @EnumSource(value = AssetType.class, mode = EnumSource.Mode.EXCLUDE, names = "TABLE")
+  public void onlyTablesAreShareable(AssetType type) {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.SCHEMA, "main.sales"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(type, "main.sales.x"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class);
-    CredentialRequest schema =
-        new CredentialRequest(
-            AssetType.SCHEMA, "main.sales", null, null, StorageOperation.READ, null);
-    assertRefused(schema, UnsupportedAssetTypeException.class);
+    CredentialRequest request =
+        new CredentialRequest(type, "main.sales.x", null, null, StorageOperation.READ, null);
+    assertRefused(request, UnsupportedAssetTypeException.class);
   }
 
   /**
@@ -205,14 +211,14 @@ public class UnityCatalogCatalogConnectorTest {
   public void tablesTheConnectorCannotServeAreRefused() {
     ordersTable(/* maySelect= */ true);
     when(tables.getTable(ORDERS.fullName())).thenReturn(orders(null, Map.of()));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("no storage location");
     assertRefused(read(TABLE_ID.toString(), null), UnsupportedAssetTypeException.class);
 
     when(tables.getTable(ORDERS.fullName()))
         .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("unsupported format");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -225,7 +231,7 @@ public class UnityCatalogCatalogConnectorTest {
   public void missingTableOrParentIsAssetNotFound(ErrorCode errorCode) {
     when(tables.getTable(ORDERS.fullName())).thenThrow(new BaseException(errorCode, "not found"));
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(AssetNotFoundException.class);
     assertThatThrownBy(
             () ->
@@ -238,7 +244,7 @@ public class UnityCatalogCatalogConnectorTest {
   public void invalidDataInUnityCatalogIsCatalogFailure() {
     when(tables.getTable(ORDERS.fullName()))
         .thenThrow(new IllegalArgumentException("malformed storage location"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(CatalogException.class)
         .hasCauseInstanceOf(IllegalArgumentException.class);
   }
@@ -249,7 +255,7 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.catalogManaged", "supported"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("catalog-managed");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -261,7 +267,8 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.deletionVectors", "supported"));
-    assertThat(connector.resolveAsset(ORDERS, auth()).fullName()).isEqualTo(ORDERS.fullName());
+    assertThat(connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).fullName())
+        .isEqualTo(ORDERS.fullName());
   }
 
   @Test
@@ -520,7 +527,13 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void credentialsForAStaleTableIdAreRefused() {
     ordersTable(/* maySelect= */ true);
-    assertRefused(read(UUID.randomUUID().toString(), ORDERS_LOCATION), CatalogException.class);
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
+    // Also when the table that took the name is one the connector can't serve.
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
   }
 
   @Test

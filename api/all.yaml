@@ -1428,21 +1428,23 @@ paths:
         Updates a credential.
         The caller must be a metastore admin, the credential owner,
         or have MANAGE on the credential.
-        Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
-        `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
-        merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
-        out `role_arn` removes it. Either one can change the credential's type only while no
-        external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
-        without either, such as of the name or comment, keep the stored credential.
+        Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
+        Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+        credential-specific fields in full, preserving the ID, owner, grants and external locations.
+        For `s3_compatible_access_key`, supply `secret_access_key` again;
+        omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+        `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
 
-        A `gcp_service_account_key` credential cannot change its type or private key through this
-        endpoint. Its name and comment can still be updated.
+        A credential cannot change to or from `gcp_service_account_key`. Other type changes are
+        allowed only while no external location uses the credential. A disallowed type change
+        fails with `INVALID_ARGUMENT`.
 
         Whoever may update a credential is trusted with how the data under it is
         reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
         moves where the credentials for every path under its external locations are issued,
         including for tables and volumes other principals own. The server itself connects to that
-        endpoint.
+        endpoint. Replacing the GCP key changes the identity used for every path under the
+        credential's external locations.
       requestBody:
         content:
           application/json:
@@ -3272,6 +3274,8 @@ components:
           $ref: '#/components/schemas/AwsIamRoleRequest'
         s3_compatible_access_key:
           $ref: '#/components/schemas/S3CompatibleAccessKeyRequest'
+        gcp_service_account_key:
+          $ref: '#/components/schemas/GcpServiceAccountKeyRequest'
         new_name:
           x-lowercase-name: true
           description: New name for the credential.
@@ -3452,8 +3456,8 @@ components:
         A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
         from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
         locations must be `gs://` paths. The server stores `private_key` encrypted with
-        `server.credential-encryption-key`, so it cannot create one without that key. It checks the
-        fields and that the private key parses, not that Google accepts the key.
+        `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+        checks the fields and that the private key parses, not that Google accepts the key.
       type: object
       required:
         - email

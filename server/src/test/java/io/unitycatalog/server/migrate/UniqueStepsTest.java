@@ -186,7 +186,7 @@ class UniqueStepsTest {
     Key standIn =
         new Key(
             "os_shared_data_objects",
-            List.of("share_id", "shared_as_schema", "shared_as_table"),
+            List.of("share_id", "type", "shared_as_schema", "shared_as_name"),
             List.of(),
             "shared_as_schema",
             "object-name",
