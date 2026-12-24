@@ -156,15 +156,20 @@ public final class DeltaUpdateTableMapper {
     return out;
   }
 
-  /** One slot per requirement subtype; enforces at-most-one per request. */
+  /**
+   * One slot per requirement subtype; enforces at-most-one per request. A filled slot always
+   * carries its value, which the two {@code check*Requirement} methods rely on.
+   */
   public static final class CollectedRequirements {
     private Optional<DeltaAssertTableUUID> assertTableUuid = Optional.empty();
     private Optional<DeltaAssertEtag> assertEtag = Optional.empty();
 
     void putOnce(DeltaTableRequirement req) {
       if (req instanceof DeltaAssertTableUUID u) {
+        ValidationUtils.checkNotNull(u.getUuid(), "assert-table-uuid requirement requires uuid.");
         assertTableUuid = fillOnce(assertTableUuid, u, DeltaTableRequirement::getType);
       } else if (req instanceof DeltaAssertEtag e) {
+        ValidationUtils.checkNotEmpty(e.getEtag(), "assert-etag requirement requires etag.");
         assertEtag = fillOnce(assertEtag, e, DeltaTableRequirement::getType);
       } else {
         throw new BaseException(
