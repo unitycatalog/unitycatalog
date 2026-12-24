@@ -126,16 +126,19 @@ org.hibernate.type.descriptor.sql.BasicBinder=TRACE
   - hibernate.hikari.schema, catalog: Hikari applies them to every connection; only this check stops them.
   - hibernate.default_schema, default_catalog: requireSchemaFromConnection refuses them at startup;
     this check fails the render instead.
-  Hikari finds a setter by upper-casing the first letter of the name, so these names match in any case.
-  Hikari passes hibernate.hikari.dataSource.* to the driver, where (in any case) the names below pick
-  another host, database, schema or user than the URL: Connector/J reads dbname over the URL's, and
-  PgJDBC sets the search_path from currentSchema or options. The schema is set with
-  postgresqlConfig.extraParams (currentSchema), the route the server's default_schema error names.
+  Hikari finds a setter by upper-casing the first letter of the name (or, failing that, the whole name),
+  so the check compares names in lower case and rejects every spelling.
+  Hikari passes hibernate.hikari.dataSource.* to the driver, where the names below pick another host,
+  database, schema or user than the URL: Connector/J reads dbname over the URL's, PgJDBC sets the
+  search_path from currentSchema or options, and H2 upper-cases the names and runs SET SCHEMA for schema.
+  Comparing in lower case covers H2 and is stricter than PgJDBC, which reads its names in exact case.
+  The schema is set with postgresqlConfig.extraParams (currentSchema), the route the server's
+  default_schema error names.
 */}}
 {{- $hikariProp := lower (trimPrefix "hibernate.hikari." $key) }}
 {{- $isHikariTarget := and (hasPrefix "hibernate.hikari." $key) (has $hikariProp (list "jdbcurl" "username" "password" "driverclassname" "datasourceclassname" "schema" "catalog")) }}
 {{- $dataSourceProp := lower (trimPrefix "hibernate.hikari.dataSource." $key) }}
-{{- $isDataSourceTarget := and (hasPrefix "hibernate.hikari.dataSource." $key) (has $dataSourceProp (list "url" "host" "port" "dbname" "user" "password" "servername" "portnumber" "databasename" "pghost" "pgport" "pgdbname" "currentschema" "options")) }}
+{{- $isDataSourceTarget := and (hasPrefix "hibernate.hikari.dataSource." $key) (has $dataSourceProp (list "url" "host" "port" "dbname" "user" "password" "servername" "portnumber" "databasename" "pghost" "pgport" "pgdbname" "currentschema" "options" "schema")) }}
 {{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) $isHikariTarget $isDataSourceTarget (has $key (list "hibernate.default_catalog" "hibernate.default_schema")) }}
 {{- fail (printf "server.db.extraProperties: %q would change the database connection the chart sets: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
 {{- end }}

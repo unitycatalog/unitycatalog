@@ -415,6 +415,7 @@ jobs:
           "hibernate.hikari.dataSource.PGDBNAME": x|"hibernate.hikari.dataSource.PGDBNAME" would change the database connection
           "hibernate.hikari.dataSource.currentSchema": x|"hibernate.hikari.dataSource.currentSchema" would change the database connection
           "hibernate.hikari.dataSource.options": "-c search_path=x"|"hibernate.hikari.dataSource.options" would change the database connection
+          "hibernate.hikari.dataSource.Schema": x|"hibernate.hikari.dataSource.Schema" would change the database connection
           "key": null|the value of "key" must be a string, number or boolean
           "key": {a: b}|the value of "key" must be a string, number or boolean
           "key": [a]|the value of "key" must be a string, number or boolean
