@@ -87,6 +87,25 @@ def check_durations_file(run_tests) -> None:
         assert [p.name for p in Path(tmp).iterdir()] == ["test-durations.csv"], "temp file left"
 
 
+def check_per_database_durations(run_tests) -> None:
+    # One suite reported by H2, PostgreSQL and MySQL keeps one duration per database.
+    saved_root, saved_file = run_tests.ROOT, run_tests.DURATIONS_FILE
+    with tempfile.TemporaryDirectory() as tmp:
+        for reports, seconds in (("test-reports", 1), ("postgres18-test-reports", 5),
+                                 ("mysql8-test-reports", 9)):
+            report = Path(tmp) / "server" / "target" / reports / "TEST-a.B.xml"
+            report.parent.mkdir(parents=True)
+            report.write_text(f'<testsuite name="a.B" time="{seconds}" tests="1"/>')
+        durations = Path(tmp) / "test-durations.csv"
+        run_tests.ROOT, run_tests.DURATIONS_FILE = tmp, str(durations)
+        try:
+            run_tests.update_durations(run_tests.collect_reports(0))
+        finally:
+            run_tests.ROOT, run_tests.DURATIONS_FILE = saved_root, saved_file
+        assert sorted(durations.read_text().splitlines()) == [
+            "[mysql8] a.B,9.0", "[postgres18] a.B,5.0", "a.B,1.0"], durations.read_text()
+
+
 def check_cgroup_memory(run_tests) -> None:
     gib = 1 << 30
     saved = run_tests.PROC_CGROUP, run_tests.CGROUP_MEMORY
@@ -214,6 +233,30 @@ def check_concurrency_limit() -> None:
         assert rule in output, f"{rule!r} missing from:\n{output}"
 
 
+def check_all_databases_h2_leg() -> None:
+    # testAllDatabases starts with the plain `test`, which must run on H2 whatever UC_TEST_DATABASE
+    # the caller exported (the fork's environment is the caller's plus the leg's forkOptions), while
+    # its PostgreSQL and MySQL legs keep their own database even after the alias's own
+    # `set every Test / envVars`.
+    sbt = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"]
+    env = {**os.environ, "UC_TEST_DATABASE": "MYSQL_8"}
+    aliases = subprocess.run(sbt + ["alias"], cwd=UC_ROOT, env=env, capture_output=True, text=True,
+                             check=False).stdout
+    alias = re.search(r"^\s*testAllDatabases = (.*)$", aliases, re.MULTILINE).group(1)
+    setup = alias[:alias.index("all test ")].strip(" ;")
+    legs = ["Test", "postgres18", "mysql8"]
+    command = sbt + ([setup] if setup else []) + [f"show server/{leg}:forkOptions" for leg in legs]
+    result = subprocess.run(command, cwd=UC_ROOT, env=env, capture_output=True, text=True,
+                            check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
+    forks = re.findall(r"^\[info\] ForkOptions\(.*$", output, re.MULTILINE)
+    databases = [(re.search(r"UC_TEST_DATABASE -> (\w+)", fork) or [None, ""])[1] for fork in forks]
+    assert databases == ["H2", "POSTGRES_18", "MYSQL_8"], (
+        f"fork environment of the Test, postgres18 and mysql8 legs of testAllDatabases: "
+        f"{databases}\n{output}")
+
+
 def check_parallel_run() -> None:
     # `clean` checks that the log and durations survive it: the seeded row is not a client suite, so
     # only a kept durations file still has it. An sbt heap below build/sbt's default -Xms of 1000m
@@ -255,11 +298,13 @@ def main() -> None:
     check_failure_summary(run_tests)
     check_sbt_errors_shown(run_tests)
     check_durations_file(run_tests)
+    check_per_database_durations(run_tests)
     check_cgroup_memory(run_tests)
     check_conf_stamps(run_tests)
     check_stop_process_group(run_tests)
     check_stop_process_group(run_tests, interrupt=True)
     check_concurrency_limit()
+    check_all_databases_h2_leg()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 
