@@ -22,6 +22,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.text.Normalizer;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -340,6 +341,27 @@ public class OntologyMcpToolsTest extends BaseServerTest {
     assertThat(results.size()).isEqualTo(2);
     assertThat(results.get(0).path("title").asText()).isEqualTo("Revenue");
     assertThat(results.get(1).path("title").asText()).isEqualTo("Revenue archive");
+  }
+
+  @Test
+  public void exactTitleWinsWhenItsUnicodeFormDiffersFromTheQuery() throws Exception {
+    post("/domains?domain_id=finance", "{\"tag_key\":\"finance\"}");
+    // macOS file names can spell Hangul with conjoining letters (NFD); keyboards type NFC.
+    String decomposed = Normalizer.normalize("이탈률", Normalizer.Form.NFD);
+    for (String title : List.of(decomposed, "이탈률 보고서")) {
+      post(
+          "/knowledge/pages",
+          JSON.createObjectNode()
+              .put("domain", "domains/finance")
+              .put("state", "PUBLISHED")
+              .put("display_name", title)
+              .toString());
+    }
+    var results =
+        call("ontology_search", JSON.createObjectNode().put("search_query", "이탈률"))
+            .path("results");
+    assertThat(results.size()).isEqualTo(2);
+    assertThat(results.get(0).path("title").asText()).isEqualTo(decomposed);
   }
 
   @Test
