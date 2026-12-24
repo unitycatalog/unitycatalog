@@ -5,6 +5,7 @@ import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.unboundid.scim2.common.exceptions.ScimException;
+import com.unboundid.scim2.common.exceptions.ServerErrorException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -28,6 +29,9 @@ public class GlobalExceptionHandler extends BaseExceptionHandler {
       ScimException scimException = (ScimException) cause.getCause();
       HttpStatus status = HttpStatus.valueOf(scimException.getScimError().getStatus());
       logIfServerError(ctx, status, cause);
+      if (status.isServerError() && status != HttpStatus.NOT_IMPLEMENTED) {
+        scimException = new ServerErrorException(INTERNAL_ERROR_MESSAGE);
+      }
       return HttpResponse.ofJson(status, scimException.getScimError());
     }
     return super.handleException(ctx, req, cause);
