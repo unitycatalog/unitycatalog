@@ -183,6 +183,23 @@ def test_generate_tool_call_messages_sends_date_result_as_json(
     }
 
 
+@pytest.mark.parametrize("truncated", [True, False, None])
+def test_generate_tool_call_messages_sends_truncated_flag(
+    client: DatabricksFunctionClient, truncated
+):
+    response = mock_chat_completion_response(
+        function=Function(name="ml__test__list_orders", arguments="{}"),
+    )
+    csv = 'order_id,note\n1,"late, ""rush"""\n'
+    result = FunctionExecutionResult(format="CSV", value=csv, truncated=truncated)
+
+    with mock.patch.object(client, "execute_function", return_value=result):
+        messages = generate_tool_call_messages(response=response, client=client)
+
+    expected = {"content": csv, "truncated": True} if truncated else {"content": csv}
+    assert json.loads(messages[1]["content"]) == expected
+
+
 @pytest.mark.parametrize("error", ["date is in the past", ""])
 def test_generate_tool_call_messages_reports_function_error(
     client: DatabricksFunctionClient, error

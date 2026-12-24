@@ -268,6 +268,25 @@ def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
     assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
 
 
+@pytest.mark.parametrize("truncated", [True, False, None])
+def test_tool_call_data_execute_sends_truncated_flag(mock_client, truncated):
+    csv = 'order_id,note\n1,"late, ""rush"""\n'
+    result = FunctionExecutionResult(format="CSV", value=csv, truncated=truncated)
+    mock_client.execute_function.return_value = result
+    tool_call = ToolCallData(
+        function_name="catalog__schema__list_orders",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    sent = tool_call.execute(mock_client)
+
+    if truncated:
+        assert json.loads(sent) == {"format": "CSV", "value": csv, "truncated": True}
+    else:
+        assert sent == csv
+
+
 def _self_referencing_list():
     looped = [1]
     looped.append(looped)
