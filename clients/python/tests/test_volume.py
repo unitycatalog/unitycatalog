@@ -53,7 +53,7 @@ async def test_volume_create(volumes_api):
     )
 
     try:
-        assert volume_info.name == "myVolume"
+        assert volume_info.name == "myvolume"
         assert volume_info.catalog_name == "unity"
         assert volume_info.schema_name == "default"
         assert volume_info.volume_type == VolumeType.EXTERNAL

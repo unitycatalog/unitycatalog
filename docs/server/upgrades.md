@@ -74,18 +74,19 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step of a track, and refuse when they find some, changing nothing in that
 track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
 checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
-For example, for a step V33 that makes schema names unique:
+For example, for a database that is at version 35, where the pending step V36 makes schema names
+lower-case and unique:
 
 ```
-Schema: version 32 -> 33 (1 pending step)
+Schema: version 35 -> 36 (1 pending step)
 
-  +------+---------------------+----------+
-  | Step | What it does        | Status   |
-  +------+---------------------+----------+
-  | V33  | unique schema names | will run |
-  +------+---------------------+----------+
+  +------+-----------------------------------+----------+
+  | Step | What it does                      | Status   |
+  +------+-----------------------------------+----------+
+  | V36  | lowercase and unique schema names | will run |
+  +------+-----------------------------------+----------+
 
-[x] Step V33 would leave existing rows that break a unique key
+[x] Step V36 would leave existing rows that break a unique key
   +-------------------------------+------------------+---------------+
   | unique key                    | duplicate groups | rows involved |
   +-------------------------------+------------------+---------------+
@@ -161,6 +162,29 @@ left as it is.`), and the command goes on to the next group. At the end it print
 left: run this command again to fix them.` and exits with 1. If the input ends before every group
 is fixed or skipped, the command stops there and exits with 1. Ctrl-C also stops the command. In
 every case the renames already made stay.
+
+### Object names become lower-case and unique
+
+Schema steps V33 to V40 make every object name lower-case and unique, one list per step:
+
+| Names | Unique within |
+|---|---|
+| catalogs, storage credentials, external locations | the metastore |
+| schemas | their catalog |
+| tables and views together, volumes, functions, registered models | their schema |
+
+A function and a registered model of one schema may share a name: each is unique among its own
+kind. The steps also lower-case the names that a view's dependencies and a staging table record,
+which need no key (two staging tables may share a name).
+
+Names that differ only in case (`Orders` and `orders` in one schema) become the same name, so
+`--check-schema` and `--upgrade-schema` refuse while they exist, with a message like the one above
+that lists each key (`uc_schemas (catalog_id, name)`, `uc_tables (schema_id, name)`, and so on).
+Run `--fix-duplicates` to rename rows until one row is left in each group, then run the upgrade again. Names that
+differ only in case in different catalogs or schemas are not duplicates, and need no change. After
+the upgrade the server stores and returns every name in lower-case, and a request that names an
+object in any case finds it. Column names, function parameter names, comments and storage paths
+keep their case. `owner`, `created_by` and `updated_by` keep the case they were stored with.
 
 ## The baseline release
 

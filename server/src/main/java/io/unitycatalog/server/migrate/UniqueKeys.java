@@ -59,10 +59,25 @@ final class UniqueKeys {
    * The rules a new value of a fix column can be checked with, by name. A declaration names one.
    */
   private static final Map<String, Consumer<String>> VALIDATORS =
-      Map.of("object-name", ValidationUtils::validateSqlObjectName);
+      Map.of(
+          "object-name", ValidationUtils::validateSqlObjectName,
+          "shared-object-name", UniqueKeys::validateSharedObjectName);
 
   private static final Pattern UNIQUE_INDEX =
       Pattern.compile("index (\\S+)\\.(\\S+) unique=true column=(\\S+)#(\\d+).*");
+
+  /**
+   * A shared object's name is a Unity Catalog full name, catalog.schema.table, which the column
+   * holds up to 512 characters; the sharing server can't resolve any other value.
+   */
+  private static void validateSharedObjectName(String value) {
+    if (value.isBlank() || value.length() > 512) {
+      throw new IllegalArgumentException("A shared object's name has 1 to 512 characters");
+    }
+    for (String part : ValidationUtils.splitFullName(value, 3, "Expected catalog.schema.table")) {
+      ValidationUtils.validateSqlObjectName(part);
+    }
+  }
 
   /**
    * Why {@code value} is no valid value for {@code validator}, or null when it is valid.

@@ -51,6 +51,7 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
@@ -147,7 +148,8 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
    * volumes, so {@code options}, which are about Iceberg tables, change nothing.
    */
   @Override
-  public ResolvedAsset resolveAsset(Asset asset, ResolveOptions options, AuthContext auth) {
+  public ResolvedAsset resolveAsset(Asset requested, ResolveOptions options, AuthContext auth) {
+    Asset asset = new Asset(requested.type(), Names.lower(requested.fullName()));
     requireShareableType(asset, "resolves");
     qualifiedName(asset);
     try {
@@ -183,7 +185,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       throw new CatalogException(
           "the Unity Catalog connector vends read-only credentials, not " + request.operation());
     }
-    Asset asset = new Asset(request.assetType(), request.assetFullName());
+    Asset asset = new Asset(request.assetType(), Names.lower(request.assetFullName()));
     requireShareableType(asset, "vends credentials for");
     qualifiedName(asset);
     try {

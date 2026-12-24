@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -23,6 +24,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -231,6 +233,7 @@ public class ExternalLocationRepository {
                   .createdBy(callerId)
                   .build();
           session.persist(externalLocationDAO);
+          flushNameKey(session, externalLocationDAO.getName());
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, externalLocationDAO.getId(), callerId);
@@ -389,6 +392,8 @@ public class ExternalLocationRepository {
                   "External location already exists: " + updateExternalLocation.getNewName());
             }
             existingLocation.setName(updateExternalLocation.getNewName());
+            // Before the checks below, whose queries would flush the new name unguarded.
+            flushNameKey(session, updateExternalLocation.getNewName());
           }
           if (updateExternalLocation.getUrl() != null) {
             NormalizedURL url = NormalizedURL.from(updateExternalLocation.getUrl());
@@ -477,6 +482,7 @@ public class ExternalLocationRepository {
           existingLocation.setUpdatedBy(callerId);
 
           session.merge(existingLocation);
+          flushNameKey(session, existingLocation.getName());
           LOGGER.info("Updated external location: {}", name);
           return existingLocation.toExternalLocationInfo(credentialName);
         },
@@ -691,5 +697,19 @@ public class ExternalLocationRepository {
                         + name
                         + "' cannot be checked for use, as it does not parse. Set force to true"
                         + " to skip this check."));
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_external_locations_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,
+                "External location already exists: " + name)));
   }
 }

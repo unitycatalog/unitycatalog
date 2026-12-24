@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -12,10 +14,14 @@ import io.unitycatalog.server.migrate.UniqueKeyMigration.Key;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.Names;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -30,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.flywaydb.core.api.migration.Context;
 import org.h2.api.Trigger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1065,6 +1072,302 @@ class UniqueStepsTest {
   }
 
   /**
+   * V33 to V40, the shipped steps that lower-case and key the object-name lists, on rows that break
+   * all eight keys ({@code db/unique-fixtures/<database>/V33.sql} holds them for every step): the
+   * upgrade refuses, {@code --fix-duplicates} renames one row of each group, and the upgrade then
+   * lower-cases every name and keys the lists. The fixture also holds names that differ in case in
+   * different parents, a function and a model with one name, and staging tables with one name; none
+   * of them collide.
+   */
+  @Test
+  void namesAreLowercasedAndUnique() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+
+    List<String> keys =
+        List.of(
+            "uc_catalogs (name)",
+            "uc_credentials (name)",
+            "uc_external_locations (name)",
+            "uc_schemas (catalog_id, name)",
+            "uc_tables (schema_id, name)",
+            "uc_volumes (schema_id, name)",
+            "uc_functions (schema_id, name)",
+            "uc_registered_models (schema_id, name)");
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .satisfies(
+            e ->
+                keys.forEach(
+                    k ->
+                        assertThat(e.getMessage())
+                            .containsPattern("\\| " + Pattern.quote(k) + " +\\| +1 \\| +2 \\|")))
+        .hasMessageNotContaining("uc_dependencies")
+        .hasMessageNotContaining("uc_staging_tables");
+
+    // A view whose recorded dependencies name the catalog, schema, table and function that the
+    // answers rename (each group's second row): the fixer lists it before each of those renames.
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_tables (id, name, schema_id, type) VALUES (%s, 'Report', %s, 'VIEW')"
+            .formatted(fixtureId(kind, 0x44), fixtureId(kind, 0x31)));
+    String dependency =
+        "INSERT INTO uc_dependencies (id, dependent_id, dependency_catalog, dependency_schema,"
+            + " dependency_name, dependency_type, dependent_type)"
+            + " VALUES (%s, %s, '%s', '%s', '%s', '%s', 'TABLE')";
+    String[][] named = {
+      {"main", "x", "y", "TABLE"},
+      {"Main", "sales", "y", "TABLE"},
+      {"Main", "Sales", "orders", "TABLE"},
+      {"Main", "Sales", "calc", "FUNCTION"}
+    };
+    for (int i = 0; i < named.length; i++) {
+      UpgradeTestUtils.execute(
+          db,
+          dependency.formatted(
+              fixtureId(kind, 0x82 + i),
+              fixtureId(kind, 0x44),
+              named[i][0],
+              named[i][1],
+              named[i][2],
+              named[i][3]));
+    }
+
+    String answers = "2\nrenamed\n".repeat(keys.size());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
+        .isZero();
+    String output = out.toString(StandardCharsets.UTF_8);
+    for (String name : List.of("main", "Main.sales", "Main.Sales.orders", "Main.Sales.calc")) {
+      assertThat(output).as(name).contains("These views name " + name + ". After the upgrade");
+    }
+    assertThat(output.split("Main\\.Sales\\.Report", -1)).hasSize(5);
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+
+    String[][] lowercased = {
+      {"uc_catalogs", "name"},
+      {"uc_credentials", "name"},
+      {"uc_external_locations", "name"},
+      {"uc_schemas", "name"},
+      {"uc_tables", "name"},
+      {"uc_volumes", "name"},
+      {"uc_functions", "name"},
+      {"uc_registered_models", "name"},
+      {"uc_dependencies", "dependency_catalog"},
+      {"uc_dependencies", "dependency_schema"},
+      {"uc_dependencies", "dependency_name"},
+      {"uc_staging_tables", "name"}
+    };
+    for (String[] column : lowercased) {
+      assertThat(values(column[0], column[1]))
+          .as(column[0] + "." + column[1])
+          .isNotEmpty()
+          .allMatch(v -> v.equals(Names.lower(v)));
+    }
+    // Names that differ in case in different parents, and across functions and models, stay.
+    assertThat(values("uc_catalogs", "name")).containsExactlyInAnyOrder("renamed", "main", "other");
+    assertThat(values("uc_schemas", "name")).containsExactlyInAnyOrder("renamed", "sales", "sales");
+    assertThat(values("uc_tables", "name"))
+        .containsExactlyInAnyOrder("renamed", "orders", "orders", "report");
+    assertThat(values("uc_functions", "name"))
+        .containsExactlyInAnyOrder("renamed", "calc", "shared");
+    assertThat(values("uc_registered_models", "name"))
+        .containsExactlyInAnyOrder("renamed", "model", "shared");
+    assertThat(values("uc_staging_tables", "name")).containsExactly("orders", "orders");
+
+    // Each list's key is on: the second of two rows of one scope cannot take the first's name.
+    int[][] pairs = {
+      {0x01, 0x02}, {0x11, 0x12}, {0x21, 0x22}, {0x31, 0x32},
+      {0x41, 0x42}, {0x51, 0x52}, {0x61, 0x62}, {0x71, 0x72}
+    };
+    String[] tables = {
+      "uc_catalogs",
+      "uc_credentials",
+      "uc_external_locations",
+      "uc_schemas",
+      "uc_tables",
+      "uc_volumes",
+      "uc_functions",
+      "uc_registered_models"
+    };
+    for (int i = 0; i < tables.length; i++) {
+      String rename = "UPDATE %s SET name = 'taken' WHERE id = %s";
+      UpgradeTestUtils.execute(db, rename.formatted(tables[i], fixtureId(kind, pairs[i][0])));
+      String clash = rename.formatted(tables[i], fixtureId(kind, pairs[i][1]));
+      assertThatThrownBy(() -> UpgradeTestUtils.execute(db, clash))
+          .as(tables[i])
+          .hasCauseInstanceOf(SQLException.class)
+          .satisfies(e -> assertThat(isUniqueViolation((SQLException) e.getCause())).isTrue());
+    }
+  }
+
+  /**
+   * OpenSharing's V9, a lower-casing with no key: the names of the objects in shares, stored in the
+   * case a share update sent, are lower-case after the upgrade, as the server now stores them; two
+   * of one share that differ only in case are refused and repaired first.
+   */
+  @Test
+  void sharedObjectNamesAreLowercased() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    UpgradeTestUtils.migrateTo(db, migrator, "8");
+    String now = "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP";
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO os_shares (created_at, updated_at, id, name, owner_id) VALUES (%s, %s,"
+                .formatted(now, id(kind, 1))
+            + " 'share1', 'owner')");
+    String object = "(%s, 'TABLE', %s, %s, '%s', 's', '%s')";
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO os_shared_data_objects (created_at, updated_at, type, id, share_id, full_name,"
+            + " shared_as_schema, shared_as_name) VALUES "
+            + object.formatted(now, id(kind, 2), id(kind, 1), "Main.Sales.Orders", "a")
+            + ", "
+            + object.formatted(now, id(kind, 3), id(kind, 1), "main.sales.users", "b")
+            + ", "
+            + object.formatted(now, id(kind, 4), id(kind, 1), "main.sales.orders", "c"));
+
+    // Two objects of the share that differ only in case would collide once lower-cased.
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("os_shared_data_objects (share_id, type, full_name)");
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(
+                    "2\nrenamed\n2\nmain.sales.orders_old\n".getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .isZero();
+
+    migrator.upgradeSchema();
+
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    assertThat(values("os_shared_data_objects", "full_name"))
+        .containsExactlyInAnyOrder(
+            "main.sales.orders", "main.sales.orders_old", "main.sales.users");
+  }
+
+  /**
+   * V37 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
+   * MySQL) has committed, and nothing recorded: the rerun finds the step's after-schema and records
+   * it without running. Every lower-casing of the step must therefore come before that key.
+   */
+  @Test
+  void stepStoppedAfterItsUniqueKeyIsStillLowercased() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    assumeTrue(kind != DatabaseKind.POSTGRESQL, "PostgreSQL rolls the stopped step back");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+    String answers = "2\nrenamed\n".repeat(8);
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .isZero();
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+
+    // Run V37 as Flyway does, and stop right after the ALTER of its unique key.
+    try (Connection real = db.dataSource().getConnection()) {
+      Connection stopping =
+          (Connection)
+              Proxy.newProxyInstance(
+                  getClass().getClassLoader(),
+                  new Class<?>[] {Connection.class},
+                  (proxy, method, args) -> {
+                    Object result = invoke(real, method, args);
+                    if (!method.getName().equals("createStatement")) {
+                      return result;
+                    }
+                    Statement statement = (Statement) result;
+                    return Proxy.newProxyInstance(
+                        getClass().getClassLoader(),
+                        new Class<?>[] {Statement.class},
+                        (p, m, a) -> {
+                          Object r = invoke(statement, m, a);
+                          if (m.getName().equals("execute")) {
+                            throw new SQLException("stopped after the unique key");
+                          }
+                          return r;
+                        });
+                  });
+      Context context = mock(Context.class);
+      when(context.getConnection()).thenReturn(stopping);
+      assertThatThrownBy(() -> new V37__lowercase_and_unique_table_names().migrate(context))
+          .hasMessage("stopped after the unique key");
+    }
+
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    for (String[] column :
+        new String[][] {
+          {"uc_dependencies", "dependency_catalog"},
+          {"uc_dependencies", "dependency_schema"},
+          {"uc_dependencies", "dependency_name"},
+          {"uc_staging_tables", "name"}
+        }) {
+      assertThat(values(column[0], column[1]))
+          .as(column[0] + "." + column[1])
+          .isNotEmpty()
+          .allMatch(v -> v.equals(Names.lower(v)));
+    }
+  }
+
+  /**
+   * A new shared-object name is a full name the sharing server can resolve, catalog.schema.table:
+   * any other value would make every read of its share fail.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "cat.sales.orders_old, true",
+    "renamed, false",
+    "cat.orders, false",
+    "cat..orders, false",
+    "cat.sales.orders.old, false",
+    "cat.sales.orders old, false",
+    "' ', false"
+  })
+  void sharedObjectNamesAreFullNames(String value, boolean valid) {
+    assertThat(UniqueKeys.validate("shared-object-name", value))
+        .as(value)
+        .matches(reason -> (reason == null) == valid);
+  }
+
+  /** Calls {@code method} on {@code target}, as the caller of a proxy sees its own exceptions. */
+  private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+    try {
+      return method.invoke(target, args);
+    } catch (InvocationTargetException e) {
+      throw e.getCause();
+    }
+  }
+
+  /** The id that the V33 fixture gives its row {@code n}. */
+  private static String fixtureId(DatabaseKind kind, int n) {
+    return kind == DatabaseKind.MYSQL
+        ? "UNHEX('%08x000000000000000000000000')".formatted(n)
+        : "'%08x-0000-0000-0000-000000000000'".formatted(n);
+  }
+
+  /**
    * The refusal lists at most 10 duplicate groups of a key and counts the rest, for a key the
    * database groups (V1002) and one that is grouped in Java because it lower-cases (V1003).
    */
@@ -1156,6 +1459,10 @@ class UniqueStepsTest {
   }
 
   private List<String> values(String column) throws SQLException {
+    return values(table, column);
+  }
+
+  private List<String> values(String table, String column) throws SQLException {
     List<String> values = new ArrayList<>();
     DataSource dataSource = db.dataSource();
     try (Connection connection = dataSource.getConnection();

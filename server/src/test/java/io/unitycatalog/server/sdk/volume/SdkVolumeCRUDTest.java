@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
+import io.unitycatalog.client.model.UpdateVolumeRequestContent;
+import io.unitycatalog.client.model.VolumeInfo;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -12,10 +14,14 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.volume.BaseVolumeCRUDTest;
 import io.unitycatalog.server.base.volume.VolumeOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
@@ -87,5 +93,71 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
+  }
+
+  private static CreateVolumeRequestContent externalVolume(String name, String schemaName) {
+    return new CreateVolumeRequestContent()
+        .name(name)
+        .catalogName(TestUtils.CATALOG_NAME)
+        .schemaName(schemaName)
+        .volumeType(VolumeType.EXTERNAL)
+        .storageLocation("s3://bucket/" + name.toLowerCase());
+  }
+
+  @Test
+  public void testMixedCaseNamesAreLowercased() throws ApiException {
+    String catalog = TestUtils.CATALOG_NAME.toUpperCase();
+    String schema = TestUtils.SCHEMA_NAME.toUpperCase();
+    assertThat(
+            volumeOperations
+                .createVolume(externalVolume("Raw", schema).catalogName(catalog))
+                .getFullName())
+        .isEqualTo(TestUtils.SCHEMA_FULL_NAME + ".raw");
+    assertThat(volumeOperations.getVolume(TestUtils.SCHEMA_FULL_NAME.toUpperCase() + ".RAW"))
+        .extracting(VolumeInfo::getName)
+        .isEqualTo("raw");
+    assertThat(volumeOperations.listVolumes(catalog, schema, Optional.empty()))
+        .extracting(VolumeInfo::getName)
+        .containsExactly("raw");
+    assertThat(
+            volumeOperations.updateVolume(
+                TestUtils.SCHEMA_FULL_NAME.toUpperCase() + ".Raw",
+                new UpdateVolumeRequestContent().newName("Curated")))
+        .extracting(VolumeInfo::getName)
+        .isEqualTo("curated");
+    volumeOperations.deleteVolume(TestUtils.SCHEMA_FULL_NAME + ".CURATED");
+    assertThat(volumeOperations.listVolumes(catalog, schema, Optional.empty())).isEmpty();
+  }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    VolumeInfo first =
+        volumeOperations.createVolume(externalVolume("first", TestUtils.SCHEMA_NAME));
+    volumeOperations.createVolume(externalVolume("second", TestUtils.SCHEMA_NAME));
+    assertLosesNameRace(
+        VolumeInfoDAO.class,
+        session ->
+            session.persist(
+                VolumeInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .schemaId(UUID.fromString(schemaId))
+                    .build()),
+        () -> volumeOperations.createVolume(externalVolume("raced", TestUtils.SCHEMA_NAME)),
+        ErrorCode.RESOURCE_ALREADY_EXISTS);
+    assertLosesNameRace(
+        VolumeInfoDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                VolumeInfoDAO.class,
+                UUID.fromString(first.getVolumeId()),
+                "name",
+                "renamed"),
+        () ->
+            volumeOperations.updateVolume(
+                TestUtils.SCHEMA_FULL_NAME + ".second",
+                new UpdateVolumeRequestContent().newName("renamed")),
+        ErrorCode.RESOURCE_ALREADY_EXISTS);
   }
 }

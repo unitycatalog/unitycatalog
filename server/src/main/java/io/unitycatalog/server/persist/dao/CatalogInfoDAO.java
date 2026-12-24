@@ -6,6 +6,7 @@ import io.unitycatalog.server.model.CatalogInfo;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
@@ -19,7 +20,13 @@ import org.hibernate.annotations.DynamicUpdate;
 
 @Entity
 @DynamicUpdate
-@Table(name = "uc_catalogs")
+@Table(
+    name = "uc_catalogs",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_catalogs_name_key",
+          columnNames = {"name"})
+    })
 // Lombok
 @Getter
 @Setter

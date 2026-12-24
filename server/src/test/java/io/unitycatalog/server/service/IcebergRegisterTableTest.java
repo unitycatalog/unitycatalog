@@ -160,6 +160,29 @@ public class IcebergRegisterTableTest extends BaseServerTest {
                 .credentialName("storage"));
   }
 
+  @Test
+  public void registerWithMixedCasePathAndBodyNamesReachesLockRegistrationNamespace()
+      throws Exception {
+    Path directory = testDirectoryRoot.resolve("__unitystorage").resolve("orders");
+    var source = IcebergTestUtils.createTable(directory, SCHEMA);
+    Path file;
+    try (var ignored = source.io()) {
+      file =
+          Path.of(
+              io.unitycatalog.server.service.iceberg.MetadataService.registrationMetadataLocation(
+                      source.operations().current().metadataFileLocation())
+                  .toUri());
+    }
+    var response =
+        client.registerTable(
+            CATALOG.toUpperCase(),
+            NAMESPACE.toUpperCase(),
+            request("Orders", file.toUri().toString()));
+    assertThat(response.metadataLocation()).isEqualTo(file.toString());
+    assertThat(tables.getTable(CATALOG + "." + NAMESPACE + ".orders", null, null, null).getName())
+        .isEqualTo("orders");
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"external", "catalog", "schema", "default"})
   public void registersAndDropsManagedTableInPlace(String storage) throws Exception {

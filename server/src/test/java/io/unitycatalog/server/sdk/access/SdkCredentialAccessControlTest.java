@@ -116,17 +116,17 @@ public class SdkCredentialAccessControlTest extends SdkAccessControlBaseCRUDTest
     assertCreateSuccess(adminApi, adminCredential);
 
     // UserA can create (has CREATE_STORAGE_CREDENTIAL permission)
-    String userACredential1 = "userA_credential1";
-    String userACredential2 = "userA_credential2";
+    String userACredential1 = "usera_credential1";
+    String userACredential2 = "usera_credential2";
     assertCreateSuccess(userAApi, userACredential1);
     assertCreateSuccess(userAApi, userACredential2);
 
     // UserB cannot create (no CREATE_STORAGE_CREDENTIAL permission)
-    String userBCredential = "userB_credential";
+    String userBCredential = "userb_credential";
     assertCreateFailure(userBApi, userBCredential);
 
     // UserC cannot create (no permissions)
-    String userCCredential = "userC_credential";
+    String userCCredential = "userc_credential";
     assertCreateFailure(userCApi, userCCredential);
 
     // Grant UserB CREATE_EXTERNAL_LOCATION permission on userACredential1

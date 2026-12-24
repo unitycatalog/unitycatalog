@@ -138,7 +138,7 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     assertCreateSuccess(adminApi, adminLocation);
 
     // UserA lacks permission on the named credential.
-    String userALocation = "userA_location";
+    String userALocation = "usera_location";
     assertCreateFailure(userAApi, userALocation);
 
     // For admin and UserA, validation rejects a missing credential_name after authorization.
@@ -160,7 +160,7 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
         "unknown_credential");
 
     // UserB cannot create (has credential permission but no permission on metastore)
-    String userBLocation = "userB_location";
+    String userBLocation = "userb_location";
     assertCreateFailure(userBApi, userBLocation);
 
     // Without metastore permission, omitting credential_name still yields PERMISSION_DENIED.
@@ -173,8 +173,8 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
         ErrorCode.PERMISSION_DENIED);
 
     // UserC can create (has permission on both metastore and credential).
-    String userCLocation = "userC_location";
-    String userCLocation2 = "userC_location2";
+    String userCLocation = "userc_location";
+    String userCLocation2 = "userc_location2";
     assertCreateSuccess(userCApi, userCLocation);
     assertCreateSuccess(userCApi, userCLocation2);
 

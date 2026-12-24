@@ -101,6 +101,7 @@ paths:
     parameters:
       - name: name
         in: path
+        x-lowercase-name: true
         description: The name of the catalog.
         required: true
         schema:
@@ -186,6 +187,7 @@ paths:
       parameters:
         - name: catalog_name
           in: query
+          x-lowercase-name: true
           description: Parent catalog for schemas of interest.
           required: true
           schema:
@@ -226,6 +228,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the schema.
         required: true
         schema:
@@ -347,12 +350,14 @@ paths:
       parameters:
         - name: catalog_name
           in: query
+          x-lowercase-name: true
           description: Name of parent catalog for tables of interest.
           required: true
           schema:
             type: string
         - name: schema_name
           in: query
+          x-lowercase-name: true
           description: Parent schema of tables.
           required: true
           schema:
@@ -392,6 +397,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the table.
         required: true
         schema:
@@ -480,6 +486,7 @@ paths:
       parameters:
         - name: full_name
           in: path
+          x-lowercase-name: true
           description: Full name of the table, in the form catalog.schema.table.
           required: true
           schema:
@@ -545,6 +552,7 @@ paths:
       parameters:
         - name: catalog_name
           in: query
+          x-lowercase-name: true
           description: The identifier of the catalog
           schema:
             type: string
@@ -556,6 +564,7 @@ paths:
               value: main
         - name: schema_name
           in: query
+          x-lowercase-name: true
           description: The identifier of the schema
           schema:
             type: string
@@ -620,6 +629,7 @@ paths:
     parameters:
       - name: name
         in: path
+        x-lowercase-name: true
         description: The three-level (fully qualified) name of the volume
         schema:
           type: string
@@ -796,12 +806,14 @@ paths:
       parameters:
         - name: catalog_name
           in: query
+          x-lowercase-name: true
           description: Name of parent catalog for functions of interest.
           required: true
           schema:
             type: string
         - name: schema_name
           in: query
+          x-lowercase-name: true
           description: Parent schema of functions.
           required: true
           schema:
@@ -842,6 +854,7 @@ paths:
     parameters:
       - name: name
         in: path
+        x-lowercase-name: true
         description: The fully-qualified name of the function (of the form __catalog_name__.__schema_name__.__function__name__).
         required: true
         schema:
@@ -921,12 +934,14 @@ paths:
       parameters:
         - name: catalog_name
           in: query
+          x-lowercase-name: true
           description: Name of parent catalog for models of interest.
           required: false
           schema:
             type: string
         - name: schema_name
           in: query
+          x-lowercase-name: true
           description: Name of parent schema for models of interest.
           required: false
           schema:
@@ -966,6 +981,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the model.
         required: true
         schema:
@@ -1050,6 +1066,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the registered model.
         required: true
         schema:
@@ -1091,6 +1108,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the model.
         required: true
         schema:
@@ -1152,6 +1170,7 @@ paths:
     parameters:
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of the model.
         required: true
         schema:
@@ -1210,6 +1229,7 @@ paths:
           $ref: '#/components/schemas/SecurableType'
       - name: full_name
         in: path
+        x-lowercase-name: true
         description: Full name of securable.
         required: true
         schema:
@@ -1379,6 +1399,7 @@ paths:
     parameters:
       - name: name
         in: path
+        x-lowercase-name: true
         description: Name of the credential.
         required: true
         schema:
@@ -1520,6 +1541,7 @@ paths:
     parameters:
       - name: name
         in: path
+        x-lowercase-name: true
         description: Name of the external location.
         required: true
         schema:
@@ -1720,12 +1742,15 @@ components:
       type: object
       properties:
         catalog_name:
+          x-lowercase-name: true
           type: string
           description: The name of the catalog where the schema and the volume are
         schema_name:
+          x-lowercase-name: true
           type: string
           description: The name of the schema where the volume is
         name:
+          x-lowercase-name: true
           type: string
           description: The name of the volume
         volume_type:
@@ -1770,6 +1795,7 @@ components:
           minLength: 1
           description: The comment attached to the volume
         new_name:
+          x-lowercase-name: true
           description: New name for the volume.
           type: string
     VolumeInfo:
@@ -1779,12 +1805,15 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         catalog_name:
+          x-lowercase-name: true
           type: string
           description: The name of the catalog where the schema and the volume are
         schema_name:
+          x-lowercase-name: true
           type: string
           description: The name of the schema where the volume is
         name:
+          x-lowercase-name: true
           type: string
           description: The name of the volume
         comment:
@@ -1818,6 +1847,7 @@ components:
           type: string
           description: The storage location of the volume
         full_name:
+          x-lowercase-name: true
           type: string
           description: Full name of volume, in form of __catalog_name__.__schema_name__.__volume_name__.
     ColumnTypeName:
@@ -1916,12 +1946,15 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: Name of table, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         table_type:
@@ -1973,12 +2006,15 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of table, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         table_type:
@@ -2019,12 +2055,15 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of table, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         id:
@@ -2037,12 +2076,15 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of table, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
       required:
@@ -2077,9 +2119,11 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: Name of schema, relative to parent catalog.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         comment:
@@ -2088,6 +2132,7 @@ components:
         properties:
           $ref: '#/components/schemas/SecurablePropertiesMap'
         full_name:
+          x-lowercase-name: true
           description: Full name of schema, in form of __catalog_name__.__schema_name__.
           type: string
         owner:
@@ -2126,9 +2171,11 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of schema, relative to parent catalog.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         comment:
@@ -2162,6 +2209,7 @@ components:
         properties:
           $ref: '#/components/schemas/SecurablePropertiesMap'
         new_name:
+          x-lowercase-name: true
           description: New name for the schema.
           type: string
     ListSchemasResponse:
@@ -2184,6 +2232,7 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: Name of catalog.
           type: string
         comment:
@@ -2226,6 +2275,7 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of catalog.
           type: string
         comment:
@@ -2256,6 +2306,7 @@ components:
         properties:
           $ref: '#/components/schemas/SecurablePropertiesMap'
         new_name:
+          x-lowercase-name: true
           description: New name for the catalog.
           type: string
     ListCatalogsResponse:
@@ -2355,6 +2406,7 @@ components:
       type: object
       properties:
         new_name:
+          x-lowercase-name: true
           description: New name for the table or view.
           type: string
         comment:
@@ -2382,6 +2434,7 @@ components:
         - function_full_name
       properties:
         function_full_name:
+          x-lowercase-name: true
           description: Full name of the dependent function, in the form of __catalog_name__.__schema_name__.__function_name__.
           type: string
     TableDependency:
@@ -2391,6 +2444,7 @@ components:
         - table_full_name
       properties:
         table_full_name:
+          x-lowercase-name: true
           description: Full name of the dependent table, in the form of __catalog_name__.__schema_name__.__table_name__.
           type: string
     Dependency:
@@ -2430,12 +2484,15 @@ components:
         - specific_name
       properties:
         name:
+          x-lowercase-name: true
           description: Name of function, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         input_params:
@@ -2505,12 +2562,15 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: Name of function, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         input_params:
@@ -2570,6 +2630,7 @@ components:
           description: JSON-serialized key-value pair map, encoded (escaped) as a string.
           type: string
         full_name:
+          x-lowercase-name: true
           description: Full name of function, in form of __catalog_name__.__schema_name__.__function__name__
           type: string
         owner:
@@ -2617,16 +2678,19 @@ components:
         operation: null
       properties:
         catalog_name:
+          x-lowercase-name: true
           description: |
             Catalog name for which temporary credentials are generated. 
             Can be obtained from models/{full_name} (get model info) API.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: |
             Schema name for which temporary credentials are generated. 
             Can be obtained from models/{full_name} (get model info) API.
           type: string
         model_name:
+          x-lowercase-name: true
           description: |
             Model name for which temporary credentials are generated. 
             Can be obtained from models/{full_name} (get model info) API.
@@ -2724,18 +2788,22 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: The name of the registered model
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: The name of the catalog where the schema and the registered model reside
           type: string
         schema_name:
+          x-lowercase-name: true
           description: The name of the schema where the registered model resides
           type: string
         storage_location:
           description: The storage location on the cloud under which model version data files are stored
           type: string
         full_name:
+          x-lowercase-name: true
           description: The three-level (fully qualified) name of the registered model
           type: string
         comment:
@@ -2765,12 +2833,15 @@ components:
       type: object
       properties:
         model_name:
+          x-lowercase-name: true
           description: The name of the parent registered model of the model version, relative to parent schema
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: The name of the catalog containing the model version
           type: string
         schema_name:
+          x-lowercase-name: true
           description: The name of the schema containing the model version, relative to parent catalog
           type: string
         version:
@@ -2828,12 +2899,15 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: Name of model, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         comment:
@@ -2853,6 +2927,7 @@ components:
           description: User-provided free-form text description.
           type: string
         new_name:
+          x-lowercase-name: true
           description: New name for the model.
           type: string
     ListRegisteredModelsResponse:
@@ -2872,12 +2947,15 @@ components:
       type: object
       properties:
         model_name:
+          x-lowercase-name: true
           description: Name of registered model, relative to parent schema.
           type: string
         catalog_name:
+          x-lowercase-name: true
           description: Name of parent catalog.
           type: string
         schema_name:
+          x-lowercase-name: true
           description: Name of parent schema relative to its parent catalog.
           type: string
         source:
@@ -2919,6 +2997,7 @@ components:
       type: object
       properties:
         full_name:
+          x-lowercase-name: true
           description: The full name of the registered model to finalize.
           type: string
         version:
@@ -3123,6 +3202,7 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           description: The credential name. The name must be unique within the metastore.
           type: string
         aws_iam_role:
@@ -3138,6 +3218,7 @@ components:
           description: Username of current owner of credential.
           type: string
         full_name:
+          x-lowercase-name: true
           description: The full name of the credential.
           type: string
         id:
@@ -3166,6 +3247,7 @@ components:
         - purpose
       properties:
         name:
+          x-lowercase-name: true
           description: The credential name. The name must be unique within the metastore.
           type: string
         comment:
@@ -3195,6 +3277,7 @@ components:
         gcp_service_account_key:
           $ref: '#/components/schemas/GcpServiceAccountKeyRequest'
         new_name:
+          x-lowercase-name: true
           description: New name for the credential.
           type: string
     AwsIamRoleArn:
@@ -3425,6 +3508,7 @@ components:
           description: True when the response contains only discovery metadata authorized by BROWSE.
           type: boolean
         name:
+          x-lowercase-name: true
           description: Name of the external location.
           type: string
         id:
@@ -3434,6 +3518,7 @@ components:
           description: Path URL of the external location.
           type: string
         credential_name:
+          x-lowercase-name: true
           description: Name of the storage credential used with this location. Omitted when the credential no longer exists, for example after it was force-deleted. Updating the external location with a new credential_name repairs it.
           type: string
         comment:
@@ -3471,6 +3556,7 @@ components:
         - credential_name
       properties:
         name:
+          x-lowercase-name: true
           description: Name of the external location.
           type: string
         url:
@@ -3480,6 +3566,7 @@ components:
             storage limits that also apply.
           type: string
         credential_name:
+          x-lowercase-name: true
           description: Name of the storage credential used with this location.
           type: string
         endpoint:
@@ -3499,6 +3586,7 @@ components:
             storage limits that also apply.
           type: string
         credential_name:
+          x-lowercase-name: true
           description: Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location.
           type: string
         endpoint:
@@ -3518,6 +3606,7 @@ components:
           description: Username of the new owner. The user must already exist.
           type: string
         new_name:
+          x-lowercase-name: true
           description: New name for the external location.
           type: string
         force:

@@ -27,6 +27,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -57,7 +58,13 @@ import org.hibernate.annotations.DynamicUpdate;
  */
 @Entity
 @DynamicUpdate
-@Table(name = "uc_credentials")
+@Table(
+    name = "uc_credentials",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_credentials_name_key",
+          columnNames = {"name"})
+    })
 // Lombok
 @Getter
 @Setter

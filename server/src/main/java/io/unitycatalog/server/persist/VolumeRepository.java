@@ -13,6 +13,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -22,6 +23,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -118,6 +120,7 @@ public class VolumeRepository {
                   .volumeType(createVolumeRequest.getVolumeType().getValue())
                   .build();
           session.persist(volumeInfoDAO);
+          flushNameKey(session, volumeInfoDAO.getName());
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, volumeInfoDAO.getId(), callerId, schemaId);
@@ -280,6 +283,7 @@ public class VolumeRepository {
           volumeInfo.setUpdatedAt(new Date());
           volumeInfo.setUpdatedBy(callerId);
           session.merge(volumeInfo);
+          flushNameKey(session, volumeInfo.getName());
           LOGGER.info("Updated volume: {}", volumeInfo.getName());
           return volumeInfo.toVolumeInfo(catalog, schema);
         },
@@ -334,5 +338,18 @@ public class VolumeRepository {
             volumeInfoDAO.getId(),
             volumeInfoDAO.getName(),
             volumeInfoDAO.getStorageLocation());
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_volumes_schema_id_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.RESOURCE_ALREADY_EXISTS, "Volume already exists: " + name)));
   }
 }

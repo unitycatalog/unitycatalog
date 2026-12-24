@@ -41,6 +41,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationSt
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
@@ -1293,6 +1294,7 @@ public class TableRepository {
             CooperativeDeadline.checkRequestCancelled();
           }
           session.persist(tableInfoDAO);
+          flushNameKey(session, tableInfoDAO.getName());
           if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
             // Only staged managed creates already have a persisted owner grant.
             repositories
@@ -1655,8 +1657,8 @@ public class TableRepository {
             requireTableNameAvailable(session, schemaId, newName);
             dao.setName(newName);
             // Validate the view fields against the renamed row, so a dependency on the old name
-            // finds no table.
-            session.flush();
+            // finds no table. The guarded flush makes a lost name race a conflict.
+            flushNameKey(session, newName);
           }
           if (updatesView) {
             updateView(session, dao, targetParts, updateTable);
@@ -2031,6 +2033,7 @@ public class TableRepository {
           tableInfoDAO.setUpdatedAt(new Date());
           tableInfoDAO.setUpdatedBy(callerId);
           session.merge(tableInfoDAO);
+          flushNameKey(session, newName);
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
@@ -2042,5 +2045,18 @@ public class TableRepository {
     if (findBySchemaIdAndName(session, schemaId, name) != null) {
       throw new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name);
     }
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_tables_schema_id_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name)));
   }
 }

@@ -1,0 +1,1 @@
++ index uc_catalogs.uc_catalogs_name_key unique=true column=name#1

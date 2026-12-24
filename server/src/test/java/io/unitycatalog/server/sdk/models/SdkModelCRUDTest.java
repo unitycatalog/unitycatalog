@@ -13,17 +13,22 @@ import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.model.CreateRegisteredModel;
 import io.unitycatalog.client.model.ListRegisteredModelsResponse;
 import io.unitycatalog.client.model.RegisteredModelInfo;
+import io.unitycatalog.client.model.UpdateRegisteredModel;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.model.BaseModelCRUDTest;
 import io.unitycatalog.server.base.model.ModelOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 public class SdkModelCRUDTest extends BaseModelCRUDTest {
@@ -102,5 +107,73 @@ public class SdkModelCRUDTest extends BaseModelCRUDTest {
             .catalogName(catalogName)
             .schemaName(schemaName)
             .comment(COMMENT));
+  }
+
+  @Test
+  public void testMixedCaseNamesAreLowercased() throws ApiException {
+    createCommonResources();
+    String catalog = CATALOG_NAME.toUpperCase();
+    String schema = SCHEMA_NAME.toUpperCase();
+    assertThat(
+            modelOperations
+                .createRegisteredModel(
+                    new CreateRegisteredModel()
+                        .name("Churn")
+                        .catalogName(catalog)
+                        .schemaName(schema))
+                .getFullName())
+        .isEqualTo(CATALOG_NAME + "." + SCHEMA_NAME + ".churn");
+    String upper = (CATALOG_NAME + "." + SCHEMA_NAME + ".Churn").toUpperCase();
+    assertThat(modelOperations.getRegisteredModel(upper).getName()).isEqualTo("churn");
+    assertThat(
+            modelOperations.listRegisteredModels(
+                Optional.of(catalog), Optional.of(schema), Optional.empty()))
+        .extracting(RegisteredModelInfo::getName)
+        .containsExactly("churn");
+    assertThat(
+            modelOperations.updateRegisteredModel(
+                upper, new UpdateRegisteredModel().newName("Retention")))
+        .extracting(RegisteredModelInfo::getName)
+        .isEqualTo("retention");
+    modelOperations.deleteRegisteredModel(
+        (CATALOG_NAME + "." + SCHEMA_NAME + ".RETENTION"), Optional.empty());
+  }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    createCommonResources();
+    UUID schemaId =
+        UUID.fromString(schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NAME).getSchemaId());
+    RegisteredModelInfo first = modelOperations.createRegisteredModel(newModel("first"));
+    modelOperations.createRegisteredModel(newModel("second"));
+    assertLosesNameRace(
+        RegisteredModelInfoDAO.class,
+        session ->
+            session.persist(
+                RegisteredModelInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .schemaId(schemaId)
+                    .build()),
+        () -> modelOperations.createRegisteredModel(newModel("raced")),
+        ErrorCode.ALREADY_EXISTS);
+    assertLosesNameRace(
+        RegisteredModelInfoDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                RegisteredModelInfoDAO.class,
+                UUID.fromString(first.getId()),
+                "name",
+                "renamed"),
+        () ->
+            modelOperations.updateRegisteredModel(
+                CATALOG_NAME + "." + SCHEMA_NAME + ".second",
+                new UpdateRegisteredModel().newName("renamed")),
+        ErrorCode.ALREADY_EXISTS);
+  }
+
+  private static CreateRegisteredModel newModel(String name) {
+    return new CreateRegisteredModel().name(name).catalogName(CATALOG_NAME).schemaName(SCHEMA_NAME);
   }
 }

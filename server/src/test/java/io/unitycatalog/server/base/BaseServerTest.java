@@ -1,7 +1,10 @@
 package io.unitycatalog.server.base;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
@@ -25,6 +28,15 @@ import java.util.function.Consumer;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.event.service.spi.EventListenerRegistry;
+import org.hibernate.event.spi.EventType;
+import org.hibernate.event.spi.PreInsertEvent;
+import org.hibernate.event.spi.PreInsertEventListener;
+import org.hibernate.event.spi.PreUpdateEvent;
+import org.hibernate.event.spi.PreUpdateEventListener;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -234,6 +246,82 @@ public abstract class BaseServerTest {
       unityCatalogServer.close();
       // Null out so tearDown is idempotent if a subclass @AfterEach also invokes it.
       unityCatalogServer = null;
+    }
+  }
+
+  /**
+   * Makes {@code operation}, a create or a rename to a name, lose a race to a unique name. Both
+   * pass the name check; just before the first insert or update of an {@code entity} row that
+   * {@code operation} writes, {@code competitor} commits the same name in a session of its own. The
+   * operation then loses to the unique key, and must fail as {@code code}, as a client error, and
+   * not as a failed commit.
+   */
+  protected void assertLosesNameRace(
+      Class<?> entity, Consumer<Session> competitor, Callable<?> operation, ErrorCode code) {
+    if (raceListener == null) {
+      raceListener = new NameRaceListener(testDatabase.sessionFactory());
+      EventListenerRegistry registry =
+          testDatabase
+              .sessionFactory()
+              .unwrap(SessionFactoryImplementor.class)
+              .getServiceRegistry()
+              .requireService(EventListenerRegistry.class);
+      registry.appendListeners(EventType.PRE_INSERT, raceListener);
+      registry.appendListeners(EventType.PRE_UPDATE, raceListener);
+    }
+    raceListener.arm(entity, competitor);
+    TestUtils.assertApiException(operation::call, code, "already exists");
+    assertThat(raceListener.armed()).as("the competing write ran").isFalse();
+  }
+
+  private NameRaceListener raceListener;
+
+  /** Runs a competing write just before the armed entity's next insert or update. */
+  private static final class NameRaceListener
+      implements PreInsertEventListener, PreUpdateEventListener {
+    private final SessionFactory sessionFactory;
+    private Class<?> entity;
+    private Consumer<Session> competitor;
+
+    NameRaceListener(SessionFactory sessionFactory) {
+      this.sessionFactory = sessionFactory;
+    }
+
+    synchronized void arm(Class<?> entity, Consumer<Session> competitor) {
+      this.entity = entity;
+      this.competitor = competitor;
+    }
+
+    synchronized boolean armed() {
+      return competitor != null;
+    }
+
+    @Override
+    public boolean onPreInsert(PreInsertEvent event) {
+      compete(event.getEntity());
+      return false;
+    }
+
+    @Override
+    public boolean onPreUpdate(PreUpdateEvent event) {
+      compete(event.getEntity());
+      return false;
+    }
+
+    private void compete(Object written) {
+      Consumer<Session> toRun;
+      synchronized (this) {
+        if (competitor == null || !entity.isInstance(written)) {
+          return;
+        }
+        toRun = competitor;
+        competitor = null;
+      }
+      try (Session other = sessionFactory.openSession()) {
+        Transaction transaction = other.beginTransaction();
+        toRun.accept(other);
+        transaction.commit();
+      }
     }
   }
 
