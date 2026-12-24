@@ -1670,8 +1670,7 @@ public class UCViewProxySuite {
     assertThat(mixed[0].dataType()).isEqualTo(DataTypes.IntegerType);
     assertThat(mixed[0].metadataInJSON()).isEqualTo("{\"mixed\":[1,\"a\"]}");
     assertThat(mixed[1].dataType()).isEqualTo(DataTypes.StringType);
-    assertThat(mixed[1].metadataInJSON())
-        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+    assertThat(mixed[1].metadataInJSON()).contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
@@ -1719,36 +1718,36 @@ public class UCViewProxySuite {
   /** Builds a UC {@code VIEW} row named {@code v1} with CHAR, VARCHAR and nested CHAR columns. */
   private static TableInfo charVarcharViewRow() {
     return plainViewRow()
-            .columns(
-                List.of(
-                    new ColumnInfo()
-                        .name("c")
-                        .typeName(ColumnTypeName.CHAR)
-                        .typeText("char(5)")
-                        .typeJson(
-                            "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
-                                + "\"metadata\":{}}")
-                        .nullable(true)
-                        .position(0)
-                        .comment("fixed"),
-                    new ColumnInfo()
-                        .name("v")
-                        .typeName(ColumnTypeName.STRING)
-                        .typeText("varchar(10)")
-                        .typeJson(
-                            "{\"name\":\"v\",\"type\":\"varchar(10)\",\"nullable\":false,"
-                                + "\"metadata\":{\"k\":\"x\"}}")
-                        .nullable(false)
-                        .position(1),
-                    new ColumnInfo()
-                        .name("nested")
-                        .typeName(ColumnTypeName.STRUCT)
-                        .typeText("struct<s:char(3)>")
-                        .typeJson(
-                            "{\"name\":\"nested\",\"type\":{\"type\":\"struct\",\"fields\":["
-                                + "{\"name\":\"s\",\"type\":\"char(3)\",\"nullable\":true,"
-                                + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
-                        .nullable(true)
-                        .position(2)));
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeName(ColumnTypeName.CHAR)
+                    .typeText("char(5)")
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+                            + "\"metadata\":{}}")
+                    .nullable(true)
+                    .position(0)
+                    .comment("fixed"),
+                new ColumnInfo()
+                    .name("v")
+                    .typeName(ColumnTypeName.STRING)
+                    .typeText("varchar(10)")
+                    .typeJson(
+                        "{\"name\":\"v\",\"type\":\"varchar(10)\",\"nullable\":false,"
+                            + "\"metadata\":{\"k\":\"x\"}}")
+                    .nullable(false)
+                    .position(1),
+                new ColumnInfo()
+                    .name("nested")
+                    .typeName(ColumnTypeName.STRUCT)
+                    .typeText("struct<s:char(3)>")
+                    .typeJson(
+                        "{\"name\":\"nested\",\"type\":{\"type\":\"struct\",\"fields\":["
+                            + "{\"name\":\"s\",\"type\":\"char(3)\",\"nullable\":true,"
+                            + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(2)));
   }
 }

@@ -327,7 +327,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     verifyCharView(unpaddedView, "hi", List.of());
   }
 
-  /** Checks the one row of a view and which of the literals 'hi' and 'hi   ' its CHAR(5) equals. */
+  /** Checks a view's one row, and whether its CHAR(5) equals 'hi' and a space-padded 'hi'. */
   private void verifyCharView(String view, String value, List<String> matchingLiterals) {
     assertThat(sql("SELECT c, v FROM %s", view))
         .extracting(r -> r.getString(0), r -> r.getString(1))
@@ -368,8 +368,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .typeText(type)
         .typeJson(
             String.format(
-                "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":true,\"metadata\":{}}",
-                name, type))
+                "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":true,\"metadata\":{}}", name, type))
         .nullable(true)
         .position(position);
   }
