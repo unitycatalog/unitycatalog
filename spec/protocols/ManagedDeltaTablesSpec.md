@@ -445,14 +445,12 @@ fields | array of DeltaStructField | The table's columns (or nested fields, for 
 
 ##### Create recovery
 
-A staging table can be finalized at most once, and only by the principal that created it. A `createTable` retried after an unknown outcome (timeout, network failure) therefore names a staging table that the original attempt may already have finalized. The server recognizes such a retry and returns 200 with the existing table, as [Load a Table](#load-a-table) would, changing nothing, when all of the following hold:
+A staging table can be finalized at most once, and only by the principal that created it. A `createTable` retried after an unknown outcome (timeout, network failure) therefore names a staging table that the original attempt may already have finalized. The server recognizes such a retry and returns 200 with the existing table, as [Load a Table](#load-a-table) would, changing nothing, when both of the following hold:
 
-- a table of the requested name exists;
-- the request's `location` and `properties["io.unitycatalog.tableId"]` are that table's;
-- the caller created the table and still owns it;
-- the request still describes the table: its columns, comment and properties are the table's.
+- The table is exactly what the request describes: a table of the requested name exists, its location and `io.unitycatalog.tableId` are the request's `location` and `properties["io.unitycatalog.tableId"]`, its columns, comment, properties and UniForm metadata are the request's, and the caller created it and still owns it.
+- Nothing has happened to the table since it was created: no commit beyond version 0, and no update of its metadata.
 
-Every other request for a name that is taken gets `AlreadyExistsException`, including a retry that arrives after the table changed or after its owner changed. A retry whose table was dropped in the meantime fails too: with `PermissionDeniedException` while the dropped table's storage awaits cleanup, and with `InvalidParameterValueException` afterwards. A server that predates this behavior rejects every retry. In each of these cases the client disambiguates the rejection as follows:
+Every other request for a name that is taken gets `AlreadyExistsException`. Any commit or update of the table ends the recognition, even one that is later undone, such as an owner change that is changed back. A retry whose table was dropped in the meantime fails, and the table is not created again. A server that predates this behavior rejects every retry. In each of these cases the client disambiguates the rejection as follows:
 
 1. Call [`loadTable`](#load-a-table) with the target name.
 2. If the table exists and its `metadata.table-uuid` equals the staging `table-id`, the original `createTable` succeeded: only the staging table's creator can finalize it, so no other principal could have produced this table. Treat the create as complete.

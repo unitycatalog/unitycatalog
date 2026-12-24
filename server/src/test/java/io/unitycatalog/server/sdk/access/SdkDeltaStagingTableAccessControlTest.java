@@ -60,11 +60,13 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
 
   @Override
   protected FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception {
+      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception {
     DeltaLoadTableResponse resp =
         deltaTablesApi(config)
             .createTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, buildCreateRequest(staging, name));
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                buildCreateRequest(staging, name).comment(comment));
     return new FinalizedTable(
         resp.getMetadata().getTableUuid().toString(), resp.getMetadata().getLocation());
   }

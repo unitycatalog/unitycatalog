@@ -1178,11 +1178,23 @@ public class TableRepository {
           if (existingTable != null) {
             if (registrationStorage.isEmpty()
                 && isCommittedStagedCreate(callerId, createTable, existingTable)) {
+              // Commits and updates lock the table's row, so it stays as checked here until the
+              // response is built.
+              TableInfoDAO locked =
+                  lockTable(
+                      session,
+                      schemaId,
+                      createTable.getName(),
+                      () ->
+                          new BaseException(
+                              ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName));
               TableInfo current =
-                  toTableInfoWithProperties(session, existingTable, catalogName, schemaName);
-              if (isDescribedBy(current, createTable, columnInfos)) {
+                  toTableInfoWithProperties(session, locked, catalogName, schemaName);
+              if (isCommittedStagedCreate(callerId, createTable, locked)
+                  && isUnchangedSinceCreate(session, current)
+                  && isDescribedBy(current, locked, createTable, columnInfos, uniformFields)) {
                 return new Persisted<>(
-                    mapper.apply(session, existingTable, current), /* isReplay= */ true);
+                    mapper.apply(session, locked, current), /* isReplay= */ true);
               }
             }
             throw new BaseException(
@@ -1370,16 +1382,49 @@ public class TableRepository {
   }
 
   /**
-   * Whether {@code createTable} still describes {@code table}: same columns, comment and
-   * properties. A resent create that differs gets the usual create conflict instead of the table.
+   * Whether {@code table} is still as its create left it: no commit has been made to it through the
+   * catalog, and none of its metadata has been updated.
+   */
+  private boolean isUnchangedSinceCreate(Session session, TableInfo table) {
+    return Objects.equals(table.getCreatedAt(), table.getUpdatedAt())
+        && repositories
+                .getDeltaCommitRepository()
+                .getUnbackfilledCommits(session, UUID.fromString(table.getTableId()))
+                .latestTableVersion()
+            == 0L;
+  }
+
+  /**
+   * Whether {@code table} holds exactly what {@code createTable} stores: the name, the columns as
+   * they are stored and read back, the comment, the view definition, the properties and the UniForm
+   * metadata. A resent create that differs gets the usual create conflict instead of the table.
    */
   private static boolean isDescribedBy(
-      TableInfo table, CreateTable createTable, List<ColumnInfo> columnInfos) {
-    return columnInfos.equals(table.getColumns())
+      TableInfo table,
+      TableInfoDAO dao,
+      CreateTable createTable,
+      List<ColumnInfo> columnInfos,
+      Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
+    List<ColumnInfo> storedColumns =
+        ColumnInfoDAO.toList(ColumnInfoDAO.fromList(columnInfos)).stream()
+            .sorted(Comparator.comparing(ColumnInfo::getPosition))
+            .toList();
+    TableInfoDAO uniform = new TableInfoDAO();
+    DeltaUniformUtils.applyToDao(uniform, uniformFields);
+    return createTable.getName().equals(table.getName())
+        && storedColumns.equals(table.getColumns())
         && Objects.equals(createTable.getComment(), table.getComment())
+        && Objects.equals(createTable.getViewDefinition(), table.getViewDefinition())
         && Optional.ofNullable(createTable.getProperties())
             .orElse(Map.of())
-            .equals(table.getProperties());
+            .equals(table.getProperties())
+        && Objects.equals(uniform.getIcebergMetadataLocation(), dao.getIcebergMetadataLocation())
+        && Objects.equals(
+            uniform.getUniformIcebergConvertedDeltaVersion(),
+            dao.getUniformIcebergConvertedDeltaVersion())
+        && Objects.equals(
+            uniform.getUniformIcebergConvertedDeltaTimestamp(),
+            dao.getUniformIcebergConvertedDeltaTimestamp());
   }
 
   private static TableInfo toTableInfoWithProperties(
