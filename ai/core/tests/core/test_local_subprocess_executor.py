@@ -4,9 +4,11 @@ import json
 import logging
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -1077,6 +1079,81 @@ def test_function_execution_timeout(monkeypatch):
     succeeded, result = run_in_sandbox_subprocess(src, {"seconds": 2})
     assert not succeeded
     assert "The function execution has timed out and has been canceled" in result
+
+
+def start_child_process(seconds: int, wait: bool, pid_path: str) -> int:
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})"])
+    with open(pid_path, "w") as f:
+        f.write(str(child.pid))
+    if wait:
+        child.wait()
+    return child.pid
+
+
+def _stop_process(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def test_function_that_leaves_a_process_running_returns_its_result(monkeypatch, tmp_path):
+    # The process that the function starts inherits the runner's stdout and stderr.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "20")
+    pid_path = tmp_path / "pid"
+    src = inspect.getsource(start_child_process)
+    start = time.monotonic()
+    try:
+        succeeded, result = run_in_sandbox_subprocess(
+            src, {"seconds": 90, "wait": False, "pid_path": str(pid_path)}
+        )
+        elapsed = time.monotonic() - start
+    finally:
+        if pid_path.exists():
+            _stop_process(int(pid_path.read_text()))
+    assert (succeeded, result) == (True, int(pid_path.read_text()))
+    assert elapsed < 30
+
+
+def _process_is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A killed process that nothing has reaped yet is a zombie, which no longer runs.
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def test_timeout_applies_to_a_function_that_waits_for_a_child_process(monkeypatch, tmp_path):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "8")
+    pid_path = tmp_path / "pid"
+    src = inspect.getsource(start_child_process)
+    start = time.monotonic()
+    try:
+        succeeded, result = run_in_sandbox_subprocess(
+            src, {"seconds": 90, "wait": True, "pid_path": str(pid_path)}
+        )
+        elapsed = time.monotonic() - start
+        child_pid = int(pid_path.read_text())
+        if os.name == "posix":
+            # The child process runs in the runner's session, which is killed with the runner.
+            deadline = time.monotonic() + 10
+            while _process_is_running(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert not _process_is_running(child_pid)
+    finally:
+        if pid_path.exists():
+            _stop_process(int(pid_path.read_text()))
+    assert not succeeded
+    assert result.startswith("The function execution has timed out and has been canceled")
+    assert elapsed < 30
 
 
 def test_no_op_function():
