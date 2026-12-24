@@ -81,6 +81,12 @@ setting `location`, or removing it from a namespace that has one, fails with `50
 (which Iceberg's Java client raises as `UnsupportedOperationException`). A `null` update value or removal key fails
 with `400 Bad Request`.
 
+A namespace `comment` that contains the NUL character (`\u0000`), or that is longer than 65,536 characters (an emoji
+or another character outside the Basic Multilingual Plane counts as two), fails with `400 Bad Request` on
+`createNamespace` and `updateProperties`, and nothing in the request is applied. These limits hold on every database,
+so the same request behaves the same everywhere. A schema comment set through the UC REST API is not checked this way:
+there the database decides, so H2 stores a NUL character and MySQL accepts a longer comment.
+
 ### Tables
 
 | Method | Path                                                                       | Operation         | Description                                                                                                                     | Write |

@@ -2444,6 +2444,35 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
         .isEqualTo("notes");
 
+    // A comment the schema cannot store is a 400 on create and on update. The create leaves no
+    // namespace, and the update applies nothing, not even the other property sent with it.
+    Map<String, String> beforeComment = namespaceProperties("located");
+    for (String comment : List.of("a\0b", "x".repeat(65537))) {
+      Map<String, String> properties = Map.of("comment", comment, "purpose", "demo");
+      assertErrorType(
+          postJson(
+              TEST_BASE_PREFIX + "/namespaces",
+              IcebergObjectMapper.mapper()
+                  .writeValueAsString(
+                      Map.of(
+                          "namespace", List.of("unstorable_comment"), "properties", properties))),
+          400,
+          BadRequestException.class);
+      assertErrorType(
+          client.get(TEST_BASE_PREFIX + "/namespaces/unstorable_comment").aggregate().join(),
+          404,
+          NoSuchNamespaceException.class);
+      assertErrorType(
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", properties))),
+          400,
+          BadRequestException.class);
+      assertThat(namespaceProperties("located")).isEqualTo(beforeComment);
+      assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+          .isEqualTo("notes");
+    }
+
     // The location cannot be changed or removed, and a patch that tries changes nothing.
     Map<String, String> before = namespaceProperties("located");
     assertThat(before)

@@ -28,10 +28,13 @@ import org.hibernate.annotations.DynamicUpdate;
 @NoArgsConstructor
 @EqualsAndHashCode(callSuper = true)
 public class SchemaInfoDAO extends IdentifiableDAO {
+  /** The length of the comment column, varchar(65536) on H2 and PostgreSQL. */
+  public static final int MAX_COMMENT_LENGTH = 65536;
+
   @Column(name = "catalog_id")
   private UUID catalogId;
 
-  @Column(name = "comment", length = 65536)
+  @Column(name = "comment", length = MAX_COMMENT_LENGTH)
   private String comment;
 
   @Column(name = "owner")
