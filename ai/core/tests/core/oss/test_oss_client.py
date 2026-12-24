@@ -17,6 +17,7 @@ import textwrap
 import threading
 import time
 import warnings
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -4385,6 +4386,29 @@ def test_a_client_that_is_not_closed_closes_at_exit(not_found_server):
     assert (result.returncode, result.stdout.strip()) == (0, "not found")
     assert "Error while closing" not in result.stderr
     assert "Unclosed client session" not in result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["close", "close_async", "with"])
+async def test_closed_clients_are_freed(not_found_server, close):
+    # An agent server that builds a client per request and closes it must not keep them all.
+    async def use_and_close() -> list[weakref.ref]:
+        api_client = ApiClient(configuration=Configuration(host=not_found_server))
+        client = UnitycatalogFunctionClient(api_client=api_client, execution_mode="local")
+        if close == "with":
+            with client:
+                with pytest.raises(NotFoundException):
+                    await client.delete_function_async("catalog.schema.missing")
+        else:
+            with pytest.raises(NotFoundException):
+                await client.delete_function_async("catalog.schema.missing")
+            await client.close_async() if close == "close_async" else client.close()
+        return [weakref.ref(client), weakref.ref(client.uc), weakref.ref(api_client.rest_client)]
+
+    refs = [ref for _ in range(20) for ref in await use_and_close()]
+    gc.collect()
+
+    assert [ref for ref in refs if ref() is not None] == []
 
 
 @pytest.mark.asyncio
