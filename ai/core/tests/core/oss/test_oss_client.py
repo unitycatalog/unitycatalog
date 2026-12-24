@@ -1825,6 +1825,24 @@ async def test_same_function_name_in_different_schemas_executes_own_definition(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("name", ["get-weather", "fn@v2", "2fa_check", "lambda"])
+async def test_function_named_unlike_a_python_function_executes(
+    mocked_store_client, use_async, name
+):
+    # The server accepts hyphens, at signs and a leading digit in a function name, and keywords.
+    full_name = f"{CATALOG}.{SCHEMA}.{name}"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(full_name, "return a + 1", "INT", [int_param("a")]),
+    )
+
+    result = await execute(mocked_store_client, use_async, full_name, {"a": 1})
+
+    assert (result.error, result.value) == (None, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 async def test_function_with_list_argument_runs_on_repeated_calls(mocked_store_client, use_async):
     xs_param = FunctionParameterInfo(
         name="xs",

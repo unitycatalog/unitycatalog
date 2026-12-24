@@ -21,6 +21,7 @@ from unitycatalog.ai.core.utils.callable_utils import (
     construct_dependency_statement,
     construct_secrets_statement,
     dynamically_construct_python_function,
+    execution_function_name,
     extract_function_metadata,
     format_default_value,
     generate_sql_function_body,
@@ -441,6 +442,38 @@ Bye.
 
     assert body == '    note = """Hi {name},\nBye.\n"""\n    return note.format(name=name)'
     assert namespace["render_note"]("Bo") == "Hi Bo,\nBye.\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "defined_as"),
+    [
+        ("add_one", "add_one"),
+        ("get-weather", "_uc_function"),
+        ("fn@v2", "_uc_function"),
+        ("2fa_check", "_uc_function"),
+        ("lambda", "_uc_function"),
+    ],
+)
+def test_get_callable_definition_compiles_for_any_function_name(name, defined_as):
+    function_info = FunctionInfo(
+        name=name,
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="a", type_text="INT", type_name="INT", type_json="", position=0
+                )
+            ]
+        ),
+        full_data_type="INT",
+        routine_body="EXTERNAL",
+        routine_definition="return a + 1",
+    )
+    namespace = {}
+
+    exec(get_callable_definition(function_info), namespace)
+
+    assert execution_function_name(name) == defined_as
+    assert namespace[defined_as](1) == 2
 
 
 def stored_letter(name: str) -> str:
