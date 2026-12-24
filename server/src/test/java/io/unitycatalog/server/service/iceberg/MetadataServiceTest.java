@@ -6,7 +6,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -60,6 +62,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 @ExtendWith(S3MockExtension.class)
 public class MetadataServiceTest {
@@ -429,6 +433,41 @@ public class MetadataServiceTest {
     assertThatThrownBy(
             () -> metadataService.readTableMetadata(metadataLocation, persistedTableLocation))
         .isInstanceOf(RuntimeException.class);
+  }
+
+  @SneakyThrows
+  @Test
+  public void writeTableMetadataOnS3WhenHeadOfAMissingKeyIsForbidden() {
+    // Dedicated bucket: the S3Mock extension is static and shared across this class's tests.
+    String bucket = "metadata-write-head-forbidden";
+    mockS3Client.createBucket(builder -> builder.bucket(bucket).build());
+
+    // Some S3-compatible stores answer HEAD of a missing key with 403 under a vended session.
+    S3Client headForbidden = spy(mockS3Client);
+    S3Exception forbidden =
+        (S3Exception) S3Exception.builder().statusCode(403).message("Access Denied").build();
+    doThrow(forbidden).when(headForbidden).headObject(any(HeadObjectRequest.class));
+    when(mockFileOperations.getFileIO(any(), any())).thenReturn(new S3FileIO(() -> headForbidden));
+
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    String tableLocation = "s3://" + bucket + "/write-without-head";
+    TableMetadata tableMetadata =
+        TableMetadata.newTableMetadata(
+            schema, PartitionSpec.unpartitioned(), tableLocation, Map.of());
+    NormalizedURL persistedTableLocation = NormalizedURL.from(tableLocation);
+    String fileName = "00000-" + UUID.randomUUID() + ".metadata.json";
+    NormalizedURL metadataLocation = NormalizedURL.from(tableLocation + "/metadata/" + fileName);
+
+    metadataService.writeTableMetadata(tableMetadata, metadataLocation, persistedTableLocation);
+
+    // Read through the un-stubbed client: FileIO reads may HEAD the object too.
+    String stored =
+        mockS3Client
+            .getObjectAsBytes(
+                builder ->
+                    builder.bucket(bucket).key("write-without-head/metadata/" + fileName).build())
+            .asUtf8String();
+    assertThat(TableMetadataParser.fromJson(stored).uuid()).isEqualTo(tableMetadata.uuid());
   }
 
   @Test

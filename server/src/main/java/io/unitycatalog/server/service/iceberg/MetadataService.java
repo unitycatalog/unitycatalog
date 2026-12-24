@@ -328,7 +328,11 @@ public class MetadataService {
     validateMetadataLocation(metadataLocation, persistedTableLocation);
     try (FileIO fileIO =
         fileOperations.getFileIO(persistedTableLocation, CredentialContext.READ_WRITE)) {
-      TableMetadataParser.write(tableMetadata, fileIO.newOutputFile(metadataLocation.toString()));
+      // The name is unique (UUID). TableMetadataParser.write uses OutputFile.create(), whose
+      // existence check is a HEAD; some S3-compatible storage answers HEAD of a missing key with
+      // 403 under a vended session that grants s3:ListBucket only with s3:prefix.
+      TableMetadataParser.overwrite(
+          tableMetadata, fileIO.newOutputFile(metadataLocation.toString()));
     }
   }
 
