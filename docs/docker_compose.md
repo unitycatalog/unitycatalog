@@ -86,12 +86,11 @@ them when it starts, so run `docker compose restart server` to apply a change.
 
 On Linux Docker Engine, a bind mount keeps the file's owner and mode from the
 host, and the server runs as uid 100 and gid 101, so it can't read a mounted file
-with mode 0600, or with 0640 when another group owns it. An unreadable `hibernate.properties` stops the
-start with `AccessDeniedException`. An unreadable `server.properties` or
-`server.log4j2.properties` doesn't: the server logs the error, if it can, and
-starts without that file's settings, so with an unreadable `server.properties`
-authorization stays disabled. Give configuration files mode 0644. Give a file
-that holds a secret, such as a private key, group 101 and mode 0640:
+with mode 0600, or with 0640 when another group owns it. An unreadable
+`server.properties` or `hibernate.properties` stops the start with
+`AccessDeniedException`. An unreadable `server.log4j2.properties` doesn't: the
+server starts without that file's settings. Give configuration files mode 0644.
+Give a file that holds a secret, such as a private key, group 101 and mode 0640:
 
 ```sh
 sudo chgrp 101 private_key.der && chmod 0640 private_key.der

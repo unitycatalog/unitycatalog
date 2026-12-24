@@ -749,6 +749,13 @@ When your agent requests a tool to be executed, a request will be made with the 
 to successfully execute the function. This remote code execution helps to ensure that callables with excessive computational complexity will not
 impact the functionality of your agent or impact the VM that it is running within.
 
+For a scalar function, `FunctionExecutionResult.value` holds the result as text, or `None` for `NULL`, as in the SQL warehouse execution:
+
+- `ARRAY`, `MAP`, `STRUCT` and `VARIANT` values, and `BOOLEAN` and number values, are JSON text, for example `{"name": "Ann", "age": 3}` for a `STRUCT`, `[1, 2]` for an `ARRAY` and `true` for a `BOOLEAN`.
+- Other values are plain text, not JSON: a `STRING` as it is, ISO 8601 text for `DATE` and `TIMESTAMP`, base64 text for `BINARY`, the text of a `DECIMAL` value, such as `12.50`, and `INTERVAL '...' DAY TO SECOND` text for a day-time `INTERVAL`. Inside an `ARRAY`, `MAP` or `STRUCT`, these values are JSON strings.
+- A `VARIANT` value keeps Spark's JSON text, also inside another value, so decimals such as `1.10` keep their digits. NaN and infinite floats inside an `ARRAY`, `MAP` or `STRUCT` are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so the text is strict JSON, and a `STRUCT` map key becomes its JSON text, since a JSON object key must be a string.
+- A value of a type that has no JSON form, such as a `TIME` value, is returned as its text, and inside another value as a JSON string of that text.
+
 #### Local Mode
 
 ```python
@@ -778,6 +785,8 @@ the callable. Based on system scheduling and concurrent process activity, this i
 than the wall clock execution time.
 
 Output that the callable writes to stdout, for example with `print()`, is not part of its result. It is logged at debug level by the `unitycatalog.ai.core.executor.local_subprocess` logger when the run finishes. A run that times out logs nothing.
+
+The value that the callable returns keeps its Python type, so a `DATE` function returns a `datetime.date`, a `DECIMAL` function a `Decimal` and a `BINARY` function `bytes`, also inside an `ARRAY` or a `MAP`. The `"serverless"` mode returns the value as text instead. The value is passed back pickled, and the calling process reads only built-in values such as strings, numbers, lists and dicts, and `datetime.date`, `datetime.datetime`, `datetime.time`, `datetime.timedelta`, `datetime.timezone` and `Decimal` values, so reading it runs no code from the callable. A value of any other class, such as a class the callable defines, an `OrderedDict` or a `datetime` with a `zoneinfo` time zone, is reported as unreadable, and a value that can't be pickled, such as a generator or a list that contains itself, is reported as an error. The result is also reported as an error unless `FunctionExecutionResult.to_json()` can send it: it may hold only `str`, `bytes`, `bytearray`, `int`, `float`, `bool`, `None`, `datetime.date`, `datetime.datetime`, `datetime.timedelta` and `Decimal` values, and lists, tuples and dicts of them, with dict keys of these types that don't convert to the same JSON key, such as `1` and `"1"`. So a set, a frozenset, a `datetime.time` or a dict with a tuple key is an error. A result nested more than 100 lists, tuples or dicts deep is reported as an error. So is an `int` with more digits than `sys.get_int_max_str_digits()` allows (4300 by default), which JSON can't hold. A result whose pickled form is larger than `EXECUTOR_MAX_MEMORY_LIMIT` is reported as an error without being read, and the process stops writing it at that size. Since a value that appears more than once, such as the inner list of `[[]] * 1000`, is passed back once for each time it appears, the lists, tuples, dicts and sets of a result and the items in them are counted before it is read, at 64 bytes for each list, tuple, dict or set and 8 bytes for each item, and a result that would take more than `EXECUTOR_MAX_MEMORY_LIMIT` that way is also reported as an error without being read. The nesting depth is checked before the result is read too, also for a result file that the callable writes itself. A result file that uses a pickle opcode the process never writes for these values, such as `BUILD` or `OBJ`, is reported as unreadable without being read. An error that the callable raises is reported with at most the last 80000 characters of its traceback. If exception notes follow the line that names the exception, that line is kept at the end.
 
 ## Execute a UC Python function locally
 

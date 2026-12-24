@@ -502,7 +502,7 @@ lazy val server = (project in file("server"))
       // Embedded OpenSharing: shares and recipients, and the Delta Sharing protocol. It runs on the
       // Hibernate and the Armeria server above, and brings Delta Kernel's defaults, Parquet, and
       // Hadoop's S3, Azure and GCS file systems, which read the shared tables.
-      "io.opensharing" % "opensharing-server-core" % "0.1.1",
+      "io.opensharing" % "opensharing-server-core" % "0.2.0",
 
       // Auth dependencies
       "com.unboundid.product.scim2" % "scim2-sdk-common" % "3.2.0",
@@ -1070,18 +1070,21 @@ lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
   case (testConfig, database) =>
     // Defined here, forkOptions reads this configuration's envVars; delegated, it reads Test's.
     // Its working directory is Test's, which a project may override (cli runs from the repo root).
+    // The database goes into the fork's environment here and not into envVars, so that
+    // `set every Test / envVars` (testOnDatabase, testAllDatabases) cannot override it.
     inConfig(testConfig)(Defaults.testTasks :+ (forkOptions := Defaults.forkOptionsTask.value
-      .withWorkingDirectory((Test / forkOptions).value.workingDirectory))) ++
+      .withWorkingDirectory((Test / forkOptions).value.workingDirectory)
+      .withEnvVars(envVars.value + ("UC_TEST_DATABASE" -> database)))) ++
       Seq(
         // Test's suites come from sbt-jupiter-interface; sbt's discovery finds no JUnit 5 tests.
         testConfig / definedTests := (Test / definedTests).value,
-        testConfig / envVars := (Test / envVars).value + ("UC_TEST_DATABASE" -> database),
         // Test's report listener writes target/test-reports/<suite>.xml, as does the H2 run of the
         // same suite.
+        testConfig / testReportsDirectory := target.value / s"${testConfig.name}-test-reports",
         testConfig / testListeners := (Test / testListeners).value.map {
           case _: JUnitXmlTestsListener =>
             new JUnitXmlTestsListener(
-              target.value / s"${testConfig.name}-test-reports",
+              (testConfig / testReportsDirectory).value,
               sbt.internal.SysProp.legacyTestReport,
               streams.value.log)
           case other => other
@@ -1090,13 +1093,15 @@ lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
 }
 
 // Every project's tests on H2 and the database projects' tests on PostgreSQL and MySQL, in one sbt.
-// They run at the same time only with TEST_PARALLELISM set, as dev/run-tests.py does.
+// They run at the same time only with TEST_PARALLELISM set, as dev/run-tests.py does. The plain
+// test runs on H2 whatever UC_TEST_DATABASE the shell has.
 addCommandAlias(
   "testAllDatabases",
-  ("test" +: (for {
-    (testConfig, _) <- databaseTestConfigs
-    project <- Seq("server", "cli", "spark")
-  } yield s"$project/${testConfig.name}:test")).mkString("all ", " ", ""))
+  ("""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "H2") ; """ +
+    ("test" +: (for {
+      (testConfig, _) <- databaseTestConfigs
+      project <- Seq("server", "cli", "spark")
+    } yield s"$project/${testConfig.name}:test")).mkString("all ", " ", "")))
 
 // Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
 // every database. PostgreSQL and MySQL need Docker.

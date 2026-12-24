@@ -96,8 +96,7 @@ public final class AuthorizeExpressions {
 
   /**
    * Catalog tier for creating a schema: catalog {@code OWNER}, or {@code USE_CATALOG} + {@code
-   * CREATE_SCHEMA}. Used directly by Iceberg {@code createNamespace} (no storage root); {@link
-   * #CREATE_SCHEMA_WITH_STORAGE_ROOT} wraps it for the UC REST endpoint.
+   * CREATE_SCHEMA}. {@link #CREATE_SCHEMA_WITH_STORAGE_ROOT} wraps it for the create endpoints.
    */
   public static final String CREATE_SCHEMA =
       """
@@ -106,9 +105,10 @@ public final class AuthorizeExpressions {
       """;
 
   /**
-   * UC REST create-schema policy: the {@link #CREATE_SCHEMA} catalog tier plus, when a {@code
-   * storage_root} is supplied, {@code OWNER}/{@code CREATE_MANAGED_STORAGE} on the covering
-   * (non-overlapping) external location. Mirrors the createCatalog storage-root gate.
+   * Create-schema policy of UC REST {@code createSchema} and Iceberg REST {@code createNamespace}
+   * (whose {@code location} property is the storage root): the {@link #CREATE_SCHEMA} catalog tier
+   * plus, when a {@code storage_root} is supplied, {@code OWNER}/{@code CREATE_MANAGED_STORAGE} on
+   * the covering (non-overlapping) external location. Mirrors the createCatalog storage-root gate.
    */
   public static final String CREATE_SCHEMA_WITH_STORAGE_ROOT =
       "("

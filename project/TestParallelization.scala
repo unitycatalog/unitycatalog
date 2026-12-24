@@ -14,10 +14,11 @@ import scala.util.Try
  * `settings` goes on every project; `globalSettings` goes once on the build.
  *
  * Suites are assigned longest first to the least loaded group. Durations come from
- * TEST_DURATIONS_FILE (CSV of `suite,seconds`, as written by dev/run-tests.py); a suite missing
- * from it counts as the average known duration. A project gets no more groups than needed to
- * finish in the time of its longest suite, which leaves JVM slots to other projects. Each group
- * gets its own java.io.tmpdir under the project's target directory.
+ * TEST_DURATIONS_FILE (CSV of `suite,seconds`, as written by dev/run-tests.py; a per-database
+ * configuration's suites are `[<config>] <suite>`); a suite missing from it counts as the average
+ * known duration. A project gets no more groups than needed to finish in the time of its longest
+ * suite, which leaves JVM slots to other projects. Each group gets its own java.io.tmpdir under
+ * the project's target directory.
  */
 object TestParallelization {
 
@@ -56,7 +57,7 @@ object TestParallelization {
         IO.delete(tmpRoot)
         // Test keeps its log text; a per-database configuration adds its name.
         val label = if (config == Test) name.value else s"${name.value} / ${config.name}"
-        val groups = balance(tests, maxJvms)
+        val groups = balance(tests, maxJvms, durationKey(config))
         val estimate = groups.map(_._2).foldLeft(0.0)(math.max)
         streams.value.log.info(
           f"$label: ${tests.size} suites in ${groups.size} test JVMs, " +
@@ -86,6 +87,10 @@ object TestParallelization {
       Tags.limit(sbtassembly.Assembly.assemblyTag, 1))
   }
 
+  /** The name under which dev/run-tests.py records `config`'s duration of a suite. */
+  private def durationKey(config: Configuration)(test: TestDefinition): String =
+    if (config == Test) test.name else s"[${config.name}] ${test.name}"
+
   /**
    * Splits tests into groups of roughly equal total duration. Uses at most `maxGroups` groups, and
    * no more than `total / longest`: more groups could not finish before the longest suite does.
@@ -93,11 +98,12 @@ object TestParallelization {
    */
   private def balance(
       tests: Seq[TestDefinition],
-      maxGroups: Int): Seq[(Seq[TestDefinition], Double)] = {
+      maxGroups: Int,
+      key: TestDefinition => String): Seq[(Seq[TestDefinition], Double)] = {
     if (tests.isEmpty) return Seq.empty
-    val known = tests.flatMap(t => suiteDurations.get(t.name))
+    val known = tests.flatMap(t => suiteDurations.get(key(t)))
     val defaultDuration = if (known.isEmpty) 1.0 else known.sum / known.size
-    def duration(t: TestDefinition) = suiteDurations.getOrElse(t.name, defaultDuration)
+    def duration(t: TestDefinition) = suiteDurations.getOrElse(key(t), defaultDuration)
 
     val sorted = tests.sortBy(t => (-duration(t), t.name))
     val total = sorted.map(duration).sum

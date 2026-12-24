@@ -315,7 +315,11 @@ def describe_failure(case, suite_name):
 
 
 def collect_reports(since):
-    """Returns (suite, seconds, tests, failures) for each JUnit XML report written since `since`."""
+    """Returns (suite, seconds, tests, failures) for each JUnit XML report written since `since`.
+
+    A suite run on a database configuration is named `[<config>] <suite>`, so each database keeps
+    its own duration.
+    """
     results = []
     # Modules live one or two levels deep (server/, connectors/spark/).
     # target/test-reports holds Test's reports, target/<database>-test-reports the per-database
@@ -338,8 +342,7 @@ def collect_reports(since):
             for case in suite.iter("testcase")
             if case.find("failure") is not None or case.find("error") is not None
         ]
-        results.append(
-            (suite.get("name"), float(suite.get("time", 0)), int(suite.get("tests", 0)), failed))
+        results.append((label, float(suite.get("time", 0)), int(suite.get("tests", 0)), failed))
     return results
 
 
