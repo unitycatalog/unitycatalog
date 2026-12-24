@@ -74,18 +74,18 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step of a track, and refuse when they find some, changing nothing in that
 track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
 checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
-For example, for a step V33 that makes schema names unique:
+For example, for a hypothetical step V50 that makes schema names unique:
 
 ```
-Schema: version 32 -> 33 (1 pending step)
+Schema: version 49 -> 50 (1 pending step)
 
   +------+---------------------+----------+
   | Step | What it does        | Status   |
   +------+---------------------+----------+
-  | V33  | unique schema names | will run |
+  | V50  | unique schema names | will run |
   +------+---------------------+----------+
 
-[x] Step V33 would leave existing rows that break a unique key
+[x] Step V50 would leave existing rows that break a unique key
   +-------------------------------+------------------+---------------+
   | unique key                    | duplicate groups | rows involved |
   +-------------------------------+------------------+---------------+
@@ -101,6 +101,10 @@ Schema: version 32 -> 33 (1 pending step)
 The output is plain ASCII like this when it does not go to a terminal (a pipe, a file, Kubernetes
 logs) or when the environment variable `NO_COLOR` is set. On a terminal it draws the tables with box
 characters and colors the marks.
+
+Step V33 is one of these: it lower-cases `uc_users.email` and makes it unique, so two users whose emails
+differ only in case (`Bob@x.com` and `bob@x.com`) are a group, and `--fix-duplicates` changes the email of the
+row you pick.
 
 A group is the rows that would share one key value. Rows with no value in a key column never
 share one. The refusal and `--check-schema` list the first 10 duplicate groups of each key, with
@@ -122,6 +126,27 @@ OpenSharing's, and stops at the first track that still has a group left.
 With the Helm chart, scale the server deployment to zero, then run the server image once with the
 same configuration and Secret mounts as the server and `--fix-duplicates` on an interactive terminal
 (or with the answers on standard input), then redeploy.
+
+If the command renamed a user's email, rotate the token signing key before you start the servers. Access
+tokens name the user by email, so an unexpired token of the renamed account would act as the account that kept
+the address. See [Upgrading](auth.md#upgrading) for how to change the key; every token signed with the old key then
+stops working. With Helm, point `server.jwtKeypairSecret.name` at a new Secret with `create: false` (see
+[Token signing key](helm.md#token-signing-key)).
+
+Rotating the key covers only the tokens this server signed. Signing in through an identity provider
+finds the account by the address in the provider's token, in any case, so it reaches the account that
+kept the address. Keep the address on the account of the person who signs in with it.
+
+The objects of the renamed account stay its own: in the same transaction as the rename, the command
+moves its old address to the new one in every `owner`, `created_by` and `updated_by` value that has
+it exactly, case included, so the account that keeps the address in another case gains none of them.
+That includes a staging table not yet committed, which only its creator can commit, and a model
+version still pending, which with authorization enabled only its creator can finalize. Before such a
+rename it shows the rows that move, a table for each table, and asks `Rename and move these rows?
+[y/N]`; any answer but `y` or `Y` changes nothing and goes back to picking a row (or `s` to skip
+the group). When two accounts have the
+very same address, the server never told them apart, so the values stay with the address while one
+of them still has it, and the command says so.
 
 ```
 $ bin/start-uc-server --fix-duplicates

@@ -10,10 +10,15 @@
 # Also fails on any new step when <base-branch> is a release branch (branch-*): the step's number
 # could clash with a different step on main, and the next upgrade would break.
 #
+# A shared helper is frozen only once a step of a release (a v* tag, release candidates included)
+# uses it: only then can a database have run it. Until then it may change like any unreleased code;
+# a deployment of an unreleased main gets no such promise. Without release tags every helper counts
+# as released, so a checkout without tags can't loosen the check.
+#
 # Usage: dev/check-migration-steps.sh <base-ref> [<base-branch>]
 # Needs the history back to the merge base of <base-ref> and HEAD (CI passes HEAD^1, the merge
-# commit's first parent, so fetch-depth: 2 is enough). CI passes the pull request's base branch
-# name as <base-branch>.
+# commit's first parent, so fetch-depth: 2 is enough), and the release tags. CI passes the pull
+# request's base branch name as <base-branch>.
 
 set -euo pipefail
 # The paths below are relative to the repository root.
@@ -34,7 +39,7 @@ java_step_glob="$java_steps_dir/V*.java"
 # A SQL step's declaration of the unique keys it adds, a file per step: merged ones can't change.
 unique_keys_dirs=(
   server/src/main/resources/db/unique-keys server/src/main/resources/db/unique-keys-opensharing)
-# The helpers whose generated SQL is part of the steps that use them.
+# The helpers whose generated SQL or lower-casing is part of the steps that use them.
 java_helpers=("$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java")
 
 if ! merge_base=$(git merge-base "$1" HEAD); then
@@ -42,9 +47,34 @@ if ! merge_base=$(git merge-base "$1" HEAD); then
   exit 2
 fi
 
+# The helpers that a released step names.
+release_tags=$(git tag -l 'v[0-9]*')
+if [[ -z "$release_tags" ]]; then
+  echo "No release tags (v*) to tell released helpers from new ones; every helper counts as released." >&2
+fi
+released_helpers=()
+for helper in "${java_helpers[@]}"; do
+  released=${release_tags:+no}
+  for tag in $release_tags; do
+    # 0 is a match, 1 none; anything else (such as a tag whose commit wasn't fetched) is an error.
+    status=0
+    git grep -qw "$(basename "$helper" .java)" "$tag" -- "$java_step_glob" || status=$?
+    if [[ $status -eq 0 ]]; then
+      released=yes
+      break
+    elif [[ $status -ne 1 ]]; then
+      echo "Can't read the steps of release tag $tag; fetch it." >&2
+      exit 2
+    fi
+  done
+  if [[ "$released" != no ]]; then
+    released_helpers+=("$helper")
+  fi
+done
+
 changed=$(git diff --diff-filter=MDRT --name-status "$merge_base" HEAD -- \
   "$steps_dir" "$effects_dir" "$os_steps_dir" "$os_effects_dir" "$java_step_glob" \
-  "${unique_keys_dirs[@]}" "${java_helpers[@]}")
+  "${unique_keys_dirs[@]}" ${released_helpers[@]+"${released_helpers[@]}"})
 if [[ -n "$changed" ]]; then
   echo "These merged migration steps, helpers, or effect files changed since $1:" >&2
   echo "$changed" >&2

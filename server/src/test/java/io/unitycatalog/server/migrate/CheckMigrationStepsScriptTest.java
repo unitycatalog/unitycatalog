@@ -65,6 +65,31 @@ class CheckMigrationStepsScriptTest {
     assertThat(r.output()).contains(helper);
   }
 
+  @Test
+  void refusesEditingAHelperThatAReleasedStepUses() throws Exception {
+    initBaseRepo();
+    git("tag", "v1.0.0");
+    write(JAVA_DIR + "DropRangeCheckMigration.java", "// edited helper\n");
+    commit("edit helper");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("DropRangeCheckMigration.java");
+  }
+
+  @Test
+  void acceptsEditingAHelperThatNoReleasedStepUses() throws Exception {
+    // V18 of release v1.0.0 extends DropRangeCheckMigration only, so UniqueKeyMigration is
+    // unreleased.
+    initBaseRepo();
+    git("tag", "v1.0.0");
+    write(JAVA_DIR + "UniqueKeyMigration.java", "public class UniqueKeyMigration {}\n");
+    commit("edit helper");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).as(r.output()).isEqualTo(0);
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"db/unique-keys/V17", "db/unique-keys-opensharing/V2"})
   void refusesEditingAMergedUniqueKeyDeclaration(String declaration) throws Exception {
@@ -167,7 +192,9 @@ class CheckMigrationStepsScriptTest {
     write(EFFECTS + "V17.txt", "+ check uc_functions a\n");
     write(JAVA_DIR + "DropRangeCheckMigration.java", "class DropRangeCheckMigration {}\n");
     write(JAVA_DIR + "UniqueKeyMigration.java", "class UniqueKeyMigration {}\n");
-    write(JAVA_DIR + "V18__drop_old_check.java", "class V18__drop_old_check {}\n");
+    write(
+        JAVA_DIR + "V18__drop_old_check.java",
+        "class V18__drop_old_check extends DropRangeCheckMigration {}\n");
     write(EFFECTS + "V18.txt", "- check uc_functions a\n");
     write(SQL_STEP + "V20__later_sql.sql", "SELECT 1;\n");
     write(EFFECTS + "V20.txt", "+ check uc_functions b\n");

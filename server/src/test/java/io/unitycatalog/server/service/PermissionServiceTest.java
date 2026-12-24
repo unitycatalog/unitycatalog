@@ -102,8 +102,11 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
         SecurableType.CATALOG,
         CATALOG_NAME,
         addPrivileges(REGULAR_1, Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA));
+    // The principal's case does not matter: the grant goes to the user, stored by lower-case email.
     grantsApi.update(
-        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_2, Privilege.USE_CATALOG));
+        SecurableType.CATALOG,
+        CATALOG_NAME,
+        addPrivileges(REGULAR_2.toUpperCase(), Privilege.USE_CATALOG));
 
     // Schema-level privileges for regular-1.
     grantsApi.update(
@@ -132,7 +135,7 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
     assertThat(privilegesFor(catalogPermissions, REGULAR_1))
         .containsExactlyInAnyOrder(Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA);
     assertThat(privilegesFor(catalogPermissions, REGULAR_2)).containsExactly(Privilege.USE_CATALOG);
-    assertThat(grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2))
+    assertThat(grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2.toUpperCase()))
         .isEqualTo(
             new PermissionsList()
                 .privilegeAssignments(
