@@ -141,6 +141,15 @@ def main() -> None:
         (report / "TEST-io.uc.CliTest.xml").write_text('<testsuite tests="1" skipped="0"/>')
     expect(two_projects, 0, "")
 
+    def suite_in_two_projects(root: Path) -> None:
+        # One report would satisfy both projects' entries, so the repeat is reported.
+        two_shards(root)
+        for index, mine in ((1, "io.uc.ATest\n"), (2, "")):
+            listing = root / f"test-shard-MYSQL_8-{index}" / "target" / "test-shard"
+            (listing / "cli.all").write_text("io.uc.ATest\n")
+            (listing / "cli.mine").write_text(mine)
+    expect(suite_in_two_projects, 1, "MYSQL_8: io.uc.ATest is listed by cli and server")
+
     # Each database's shards are checked on their own: one database's clean report of a required
     # suite does not cover another's.
     expect(lambda root: (two_shards(root), h2_shards(root)), 0, "", "MYSQL_8:2,H2:2")
@@ -154,10 +163,10 @@ def main() -> None:
     expect(required_only_on_h2, 1, f"MYSQL_8: {REQUIRED} did not run: no test report",
            "MYSQL_8:1,H2:2")
     print("PASS: check_test_shards.py fails on suites run in no shard, in two, in a shard that "
-          "does not own them or outside every suite list, missing reports, differing suite lists, "
-          "missing or extra shards, missing suite lists, and required suites that ran no tests or "
-          "skipped some, on any database; the shards' sbt command tests the root aggregate but "
-          "spark")
+          "does not own them, that two projects list, or outside every suite list, missing "
+          "reports, differing suite lists, missing or extra shards, missing suite lists, and "
+          "required suites that ran no tests or skipped some, on any database; the shards' sbt "
+          "command tests the root aggregate but spark")
 
 
 if __name__ == "__main__":

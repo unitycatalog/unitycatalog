@@ -8,8 +8,9 @@ usage:
 database's number of shards. Each holds the suite lists its TEST_SHARD run wrote
 (target/test-shard/<project>.all and .mine, see project/TestParallelization.scala) and its JUnit
 reports (TEST-<suite>.xml). For each database, every shard must list the same suites for a
-project, and each suite must be in exactly one shard's list, which must have its report while no
-other shard does. Each named suite must have run tests and skipped none, on every database.
+project, and each suite must be in exactly one project's and one shard's list, which must have
+its report while no other shard does. Each named suite must have run tests and skipped none, on
+every database.
 """
 
 import re
@@ -54,6 +55,7 @@ def check(root, expected, required):
     for database, database_shards in sorted(shards.items()):
         everything = defaultdict(dict)  # project -> shard -> all suites
         owner = {}  # (project, suite) -> shard that ran it
+        listed_by = {}  # suite -> project; a report is per suite, so only one project may list it
         found = {}
         for shard in database_shards:
             found[shard.name] = reports(shard)
@@ -66,6 +68,9 @@ def check(root, expected, required):
                 everything[project][shard.name] = read_suites(listing)
                 mine = listing.with_suffix(".mine")
                 for suite in read_suites(mine) if mine.exists() else set():
+                    if listed_by.setdefault(suite, project) != project:
+                        problems.append(
+                            f"{database}: {suite} is listed by {listed_by[suite]} and {project}")
                     if (project, suite) in owner:
                         problems.append(
                             f"{database}: {suite} ran in {owner[project, suite]} and {shard.name}")

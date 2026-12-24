@@ -48,7 +48,7 @@ on:
 permissions:
   contents: read
 
-# The test matrix is inlined below. Each row sets spark-source-build, which controls ONLY how
+# The test matrices are inlined below. Each row sets spark-source-build, which controls ONLY how
 # Spark is provided (it has no effect on Delta):
 #   - false: run against published Spark artifacts.
 #   - true:  the test job restores the Spark Maven cache, builds Spark from the metadata
@@ -71,123 +71,140 @@ permissions:
 # build_spark.sh changes, a new key is used; older entries are orphaned and GitHub evicts
 # them by LRU.
 jobs:
-  test:
+  # Each database runs every project's tests but the Spark connector's here, split into shards by
+  # project/TestParallelization.scala (TEST_SHARD); spark-tests runs the Spark connector's. It is
+  # a job of its own so that tests-complete, which waits for these shards only, does not wait for
+  # the Spark rows.
+  server-tests:
     runs-on: ubuntu-latest
 
     # Build a human-readable job name from the matrix entry, e.g.:
     #   "Server tests 1/2 (Spark 4.0.0, Delta 4.4.1, H2)"
+    #   "Server tests 2/2 (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
+    name: >-
+      Server tests ${{ matrix.test-shard }}
+      (Spark ${{ matrix.spark-version }}, Delta ${{ matrix.delta-version }}, ${{ matrix.test-database }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
+    # The schema step checks run only with this set.
+    env:
+      UC_TEST_MIGRATION_CHECKS: 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # PostgreSQL 18 also covers JDK 25, and MySQL 8 JDK 21, since the database path does not
+        # depend on the JDK; rows without java-version run on JDK 17. PostgreSQL runs Spark 4.2
+        # because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and
+        # Spark 4.2.0 upgrades to Hadoop 3.5.0. tests-complete checks that the shards of a database
+        # ran every suite once. Keep the shard counts the same as tests-complete expects.
+        include:
+          - test-shard: "1/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "H2"
+            spark-source-build: false
+          - test-shard: "2/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "H2"
+            spark-source-build: false
+          - test-shard: "1/2"
+            spark-version: "4.2.0"
+            delta-version: "4.4.1"
+            test-database: "POSTGRES_18"
+            java-version: "25"
+            spark-source-build: false
+          - test-shard: "2/2"
+            spark-version: "4.2.0"
+            delta-version: "4.4.1"
+            test-database: "POSTGRES_18"
+            java-version: "25"
+            spark-source-build: false
+          - test-shard: "1/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "MYSQL_8"
+            java-version: "21"
+            spark-source-build: false
+          - test-shard: "2/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "MYSQL_8"
+            java-version: "21"
+            spark-source-build: false
+
+    steps:
+      # Local composite actions require checkout before uses: ./.github/actions/...
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Run UC unit tests
+        uses: ./.github/actions/run-uc-unit-tests
+        with:
+          spark-version: ${{ matrix.spark-version }}
+          delta-version: ${{ matrix.delta-version }}
+          validation-mode: server-tests
+          test-database: ${{ matrix.test-database }}
+          use-spark-source-cache: ${{ matrix.spark-source-build }}
+          # Rows without java-version pass an empty string, not the action's default, so fall back
+          # to JDK 17 here.
+          java-version: ${{ matrix.java-version || '17' }}
+          test-shard: ${{ matrix.test-shard }}
+
+  # The Spark connector's tests, on each database and the Spark and Delta versions it supports.
+  spark-tests:
+    runs-on: ubuntu-latest
+
+    # Build a human-readable job name from the matrix entry, e.g.:
+    #   "Spark tests (Spark 4.0.0, Delta 4.4.1)"
     #   "Spark tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
     #   "[Non Blocking] Spark tests (Spark 4.2.0, Delta master-SNAPSHOT)"
     # Keep this event list the same as the one in continue-on-error below.
     name: >-
       ${{ matrix.non-blocking && contains(fromJSON('["push", "pull_request"]'), github.event_name) && '[Non Blocking]' || '' }}
-      ${{ matrix.validation-mode == 'spark-tests' && 'Spark tests' || format('Server tests {0}', matrix.test-shard) }}
-      (Spark ${{ matrix.spark-version }}${{ matrix.delta-version != '' && format(', Delta {0}', matrix.delta-version) || '' }}${{ matrix.test-database && format(', {0}', matrix.test-database) || '' }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
+      Spark tests
+      (Spark ${{ matrix.spark-version }}, Delta ${{ matrix.delta-version }}${{ matrix.test-database && format(', {0}', matrix.test-database) || '' }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
     # Delta master-SNAPSHOT rows stay informational on push/pull_request; schedule and
     # workflow_dispatch both block, so a maintainer dispatching the workflow by hand sees the
     # same failure a nightly run would surface.
     continue-on-error: ${{ contains(fromJSON('["push", "pull_request"]'), github.event_name) && (matrix.non-blocking || false) }}
-    # The server-tests rows also run the schema step checks, which run only with this set.
     env:
-      UC_TEST_MIGRATION_CHECKS: ${{ matrix.validation-mode == 'server-tests' && 'true' || 'false' }}
+      UC_TEST_MIGRATION_CHECKS: 'false'
     strategy:
       fail-fast: false
       matrix:
-        # Each database runs every project's tests: the server-tests shards run all projects but the
-        # Spark connector, split by project/TestParallelization.scala (TEST_SHARD), and a spark-tests
-        # row runs the Spark connector. tests-complete checks that the shards ran every suite once.
-        # PostgreSQL 18 also covers JDK 25, and MySQL 8 JDK 21, since the database path does not
-        # depend on the JDK; rows without java-version run on JDK 17. PostgreSQL runs Spark 4.2
-        # because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and
-        # Spark 4.2.0 upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark
-        # connector's Iceberg suites are not compiled there; they run on the Spark 4.0 and 4.1 rows.
-        # Keep the shard counts the same as tests-complete expects.
+        # PostgreSQL runs Spark 4.2 on JDK 25 and MySQL Spark 4.0 on JDK 21, for the reasons given
+        # in the server-tests matrix. Spark 4.2 has no Iceberg support, so the Spark connector's
+        # Iceberg suites are not compiled there; they run on the Spark 4.0 and 4.1 rows.
         include:
-          - validation-mode: server-tests
-            test-shard: "1/2"
-            spark-version: "4.0.0"
-            delta-version: "4.4.1"
-            test-database: "H2"
-            non-blocking: false
-            spark-source-build: false
-          - validation-mode: server-tests
-            test-shard: "2/2"
-            spark-version: "4.0.0"
-            delta-version: "4.4.1"
-            test-database: "H2"
-            non-blocking: false
-            spark-source-build: false
-          - validation-mode: server-tests
-            test-shard: "1/2"
-            spark-version: "4.2.0"
-            delta-version: "4.4.1"
-            test-database: "POSTGRES_18"
-            java-version: "25"
-            non-blocking: false
-            spark-source-build: false
-          - validation-mode: server-tests
-            test-shard: "2/2"
-            spark-version: "4.2.0"
-            delta-version: "4.4.1"
-            test-database: "POSTGRES_18"
-            java-version: "25"
-            non-blocking: false
-            spark-source-build: false
-          - validation-mode: server-tests
-            test-shard: "1/2"
-            spark-version: "4.0.0"
-            delta-version: "4.4.1"
-            test-database: "MYSQL_8"
-            java-version: "21"
-            non-blocking: false
-            spark-source-build: false
-          - validation-mode: server-tests
-            test-shard: "2/2"
-            spark-version: "4.0.0"
-            delta-version: "4.4.1"
-            test-database: "MYSQL_8"
-            java-version: "21"
-            non-blocking: false
-            spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            validation-mode: "spark-tests"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.2.0"
             delta-version: "4.4.1"
-            validation-mode: "spark-tests"
             test-database: "POSTGRES_18"
             java-version: "25"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            validation-mode: "spark-tests"
             test-database: "MYSQL_8"
             java-version: "21"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.1.0"
             delta-version: "4.4.1"
-            validation-mode: "spark-tests"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.1.0"
             delta-version: "master-SNAPSHOT"
             # Cross-version testing with Delta master is informational; failures indicate
             # upcoming incompatibilities but should not block PRs.
-            validation-mode: "spark-tests"
             non-blocking: true
             spark-source-build: false
           - spark-version: "4.2.0"
             delta-version: "master-SNAPSHOT"
-            validation-mode: "spark-tests"
             non-blocking: true
             spark-source-build: false
           - spark-version: "4.3.0"
             delta-version: "master-SNAPSHOT"
-            validation-mode: "spark-tests"
             non-blocking: true
             spark-source-build: false
 
@@ -199,7 +216,7 @@ jobs:
         with:
           spark-version: ${{ matrix.spark-version }}
           delta-version: ${{ matrix.delta-version }}
-          validation-mode: ${{ matrix.validation-mode }}
+          validation-mode: spark-tests
           # Rows without test-database pass an empty string, not the action's default, so fall back
           # to H2 here; an empty value would fail the database lookup.
           test-database: ${{ matrix.test-database || 'H2' }}
@@ -207,12 +224,11 @@ jobs:
           # Rows without java-version pass an empty string, not the action's default, so fall back
           # to JDK 17 here.
           java-version: ${{ matrix.java-version || '17' }}
-          test-shard: ${{ matrix.test-shard }}
 
   # The server-tests shards of each database together must run every suite once, and the schema
   # step checks without skips: both classes skip their tests without UC_TEST_MIGRATION_CHECKS.
   tests-complete:
-    needs: test
+    needs: server-tests
     # Also after a shard fails; not when the run is cancelled, which leaves shards without output.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -224,7 +240,7 @@ jobs:
           pattern: test-shard-*
           path: shards
       - name: Check the shards
-        # Keep the shard counts the same as the server-tests rows of the test matrix.
+        # Keep the shard counts the same as the server-tests matrix.
         run: >-
           python3 project/scripts/check_test_shards.py shards H2:2,POSTGRES_18:2,MYSQL_8:2
           io.unitycatalog.server.migrate.MigrationStepRulesTest
@@ -248,7 +264,7 @@ jobs:
           path: ~/.ivy2/cache
           key: license-ivy-${{ hashFiles('build.sbt', 'project/**.scala', 'project/**.sbt', 'project/build.properties') }}
           restore-keys: license-ivy-
-      # The versions of the first spark-tests row of the test matrix; keep them the same.
+      # The versions of the first spark-tests row; keep them the same.
       - name: Run license check
         run: build/sbt -DsparkVersion=4.0.0 -DdeltaVersion=4.4.1 licenseCheck
 
