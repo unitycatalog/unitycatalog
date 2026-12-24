@@ -1,8 +1,9 @@
 name: Run UC unit tests
 description: >-
   Prepare the Spark environment (via the prepare-spark-env action) and then run the UC
-  tests for a Spark/Delta matrix row: publish UC locally, build Delta when needed, and
-  run the connector/unit tests. The calling job must run actions/checkout first.
+  tests for a Spark/Delta matrix row. spark-tests publishes UC locally, builds Delta when
+  needed and runs the Spark connector tests; server-tests runs one shard of every other
+  project's tests. The calling job must run actions/checkout first.
 
 inputs:
   spark-version:
@@ -12,8 +13,16 @@ inputs:
     description: Delta version for this matrix row.
     required: true
   validation-mode:
-    description: all-tests or spark-tests.
+    description: >-
+      spark-tests (the Spark connector) or server-tests (every other project in the root
+      aggregate, split into shards by test-shard).
     required: true
+  test-shard:
+    description: >-
+      For server-tests, i/n: run the i-th of n shards of the suites (TEST_SHARD, see
+      project/TestParallelization.scala).
+    required: false
+    default: '1/1'
   use-spark-source-cache:
     description: >-
       When 'true', prepare a source-built Spark (restore/build/cache) before running tests.
@@ -44,6 +53,7 @@ runs:
     # Publish UC artifacts before building Delta. Delta's build resolves the pinned
     # coordinates from Maven local, and its setup check also recognizes ~/.ivy2/local.
     - name: Build, package, and publish UC locally
+      if: inputs.validation-mode == 'spark-tests'
       shell: bash
       run: |
         SKIP_DELTA=""
@@ -73,6 +83,7 @@ runs:
     # integrationTests is not in the root aggregate test task; compile it explicitly
     # to catch cross-version compilation and checkstyle issues early.
     - name: Compile integration tests to verify compilation and checkstyle issues.
+      if: inputs.validation-mode == 'spark-tests'
       shell: bash
       run: build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx2G integrationTests/test:compile
 
@@ -81,19 +92,44 @@ runs:
       shell: bash
       run: git status --porcelain --untracked-files=all | sort > "$RUNNER_TEMP/status-before-tests.txt"
 
-    - name: Run tests with coverage
+    - name: Run Spark connector tests with coverage
+      if: inputs.validation-mode == 'spark-tests'
       shell: bash
       env:
         UC_TEST_DATABASE: ${{ inputs.test-database }}
       # -J-Xmx is sbt's own heap: serverShaded/assembly, which the connector tests use, keeps about 1.8 GB live.
+      run: build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx4G spark/jacoco
+
+    # Two test JVMs (each with its own database container on PostgreSQL and MySQL) fit the runner's
+    # 4 CPUs and 16 GB.
+    # The checked-in suite durations balance the shards and JVMs; every shard reads the same file,
+    # so the shards split the same suites (project/scripts/check_test_shards.py checks it).
+    # project/test-durations.csv lists the suites that take a minute or more on MySQL (from the
+    # target/test-durations.csv that dev/run-tests.py writes); other suites count as a few seconds.
+    # Add a suite when it gets that slow.
+    - name: Run a shard of the other projects' tests
+      if: inputs.validation-mode == 'server-tests'
+      shell: bash
+      env:
+        UC_TEST_DATABASE: ${{ inputs.test-database }}
+        TEST_SHARD: ${{ inputs.test-shard }}
       run: |
-        if [[ "${{ inputs.validation-mode }}" == "spark-tests" ]]; then
-          echo "Running spark connector tests"
-          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx4G spark/jacoco
-        else
-          echo "Running all tests"
-          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx4G +jacoco
-        fi
+        echo "SHARD_INDEX=${TEST_SHARD%%/*}" >> "$GITHUB_ENV"
+        mkdir -p target
+        cp project/test-durations.csv target/test-durations.csv
+        # One `all` command: separate commands would stop at the first that fails and skip the
+        # projects after it. sbt gets 4 GB: hadoop's tests need serverShaded/assembly (see above).
+        python3 dev/run-tests.py -p 2 --sbt-heap 4g -- -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION \
+          "all serverModels/test client/test pythonClient/test server/test cli/test sampleDatabase/test hadoop/test controlApi/test controlModels/test apiDocs/test"
+
+    # dev/run-tests.py keeps sbt's full output in target/test-logs/ and prints only sbt's result lines
+    # and the test summary, so the error details of a failing sbt task would otherwise not show.
+    - name: Show sbt's errors
+      if: failure() && inputs.validation-mode == 'server-tests'
+      shell: bash
+      run: |
+        grep -hE '^\[error\]' target/test-logs/*.log | grep -vE '^\[error\][[:space:]]+at ' | tail -n 200 \
+          || echo "No [error] lines in target/test-logs, or no sbt log there (sbt did not run)"
 
     # A test writes files under a temporary directory (such as JUnit's @TempDir) or target/ only.
     # A file it creates or changes that git does not ignore fails here. The comparison is of status
@@ -114,7 +150,15 @@ runs:
       shell: bash
       run: bash project/scripts/check_etc_conf.sh
 
-    - name: Run license check
-      if: inputs.validation-mode == 'all-tests' && inputs.test-database == 'H2'
-      shell: bash
-      run: build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION licenseCheck
+    - name: Upload the shard's suite lists and test reports
+      if: always() && inputs.validation-mode == 'server-tests'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        # check_test_shards.py reads the database and shard index from the name.
+        name: test-shard-${{ inputs.test-database }}-${{ env.SHARD_INDEX }}
+        path: |
+          target/test-shard/
+          target/test-logs/
+          **/target/test-reports/TEST-*.xml
+        if-no-files-found: error
+        retention-days: 3

@@ -1,0 +1,16 @@
+io.unitycatalog.server.migrate.SchemaMigratorTest,875.4
+io.unitycatalog.server.sdk.delta.SdkUpdateTableTest,230.0
+io.unitycatalog.server.service.IcebergRegisterTableTest,181.6
+io.unitycatalog.server.migrate.SchemaGateTest,148.9
+io.unitycatalog.server.service.IcebergRestCatalogTest,127.2
+io.unitycatalog.cli.table.CliTableCreationTest,109.3
+io.unitycatalog.server.persist.OwnershipRepositoryTest,94.4
+io.unitycatalog.server.service.sharing.OpenSharingEmbeddedTest,91.5
+io.unitycatalog.cli.externallocation.CliExternalLocationCRUDTest,88.2
+io.unitycatalog.server.UnityCatalogServerTest,85.2
+io.unitycatalog.server.sdk.externallocation.SdkExternalLocationCRUDTest,83.2
+io.unitycatalog.server.sdk.tables.SdkViewCRUDTest,79.0
+io.unitycatalog.server.sdk.access.SdkManageAccessControlTest,73.0
+io.unitycatalog.server.sdk.deltacommits.SdkDeltaCommitsCRUDTest,69.9
+io.unitycatalog.server.sdk.tables.SdkTableCRUDTest,68.9
+io.unitycatalog.server.sdk.tempcredential.SdkTemporaryPathCredentialTest,63.7

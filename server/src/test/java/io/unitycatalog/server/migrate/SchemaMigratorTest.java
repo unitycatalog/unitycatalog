@@ -339,6 +339,40 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void readsTheStepsOnce() {
+    // Reading the steps sends queries; the effect schemas come from the classpath and are kept.
+    List<String> sent = new CopyOnWriteArrayList<>();
+    SchemaMigrator migrator = new SchemaMigrator(sending(sent));
+    List<String> steps = migrator.steps();
+    SchemaSnapshot latest = migrator.expected(migrator.latestVersion());
+    sent.clear();
+
+    assertThat(migrator.steps()).isEqualTo(steps);
+    assertThat(migrator.expected(migrator.latestVersion())).isSameAs(latest);
+    assertThat(sent).isEmpty();
+  }
+
+  @Test
+  void readsTheStepsAgainAfterTheirReadFails() {
+    AtomicBoolean failing = new AtomicBoolean();
+    DataSource flaky =
+        UpgradeTestUtils.proxy(
+            DataSource.class,
+            (proxy, method, args) -> {
+              if (failing.get() && method.getName().equals("getConnection")) {
+                throw new SQLException("Test: no connection");
+              }
+              return method.invoke(db.dataSource(), args);
+            });
+    SchemaMigrator migrator = new SchemaMigrator(flaky);
+    failing.set(true);
+    assertThatThrownBy(migrator::steps).hasStackTraceContaining("Test: no connection");
+
+    failing.set(false);
+    assertThat(migrator.steps()).isEqualTo(new SchemaMigrator(db.dataSource()).steps());
+  }
+
+  @Test
   void adoptsADatabaseAtAnEarlierStepsSchemaWithoutHistory() {
     // What Hibernate leaves when it updates a database but makes only some steps' changes: the
     // schema of a step before the last, and no schema history. Here, this release's schema, under
