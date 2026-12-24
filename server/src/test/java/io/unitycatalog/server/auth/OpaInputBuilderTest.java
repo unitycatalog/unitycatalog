@@ -13,6 +13,9 @@ import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import io.opensharing.recipient.AuthenticationType;
 import io.opensharing.recipient.RecipientEntity;
@@ -48,6 +51,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -314,11 +319,64 @@ public class OpaInputBuilderTest {
             .name("missing_catalog")
             .schemaId(orphanSchema.getId())
             .build();
-    persist(orphanSchema, missingSchemaTable, missingCatalogTable);
+    // The staging row of a dropped table stays behind as committed.
+    StagingTableDAO droppedTableStaging =
+        StagingTableDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dropped_table")
+            .schemaId(schema.getId())
+            .stagingLocation("s3://test-bucket/dropped")
+            .build();
+    droppedTableStaging.setDefaultFields();
+    droppedTableStaging.setStageCommitted(true);
+    persist(orphanSchema, missingSchemaTable, missingCatalogTable, droppedTableStaging);
 
     assertNotFound(user.getId(), SCHEMA, orphanSchema.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingSchemaTable.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingCatalogTable.getId(), missingId);
+    assertNotFound(user.getId(), TABLE, droppedTableStaging.getId(), droppedTableStaging.getId());
+  }
+
+  @Test
+  void resolvesTableCreatedBetweenTableAndStagingLookups() {
+    StagingTableDAO staging =
+        StagingTableDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .schemaId(schema.getId())
+            .stagingLocation("s3://test-bucket/orders")
+            .build();
+    staging.setDefaultFields();
+    persist(staging);
+    TableInfoDAO table =
+        TableInfoDAO.builder().id(staging.getId()).name("orders").schemaId(schema.getId()).build();
+    // The create commits after the builder missed the table and before it reads the staging row.
+    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
+    SessionFactory racing = mock(SessionFactory.class, delegatesTo(sessionFactory));
+    doAnswer(
+            open -> {
+              Session real = sessionFactory.openSession();
+              Session session = mock(Session.class, delegatesTo(real));
+              doAnswer(
+                      get -> {
+                        sessionFactory.inTransaction(
+                            create -> {
+                              create
+                                  .get(StagingTableDAO.class, staging.getId())
+                                  .setStageCommitted(true);
+                              create.persist(table);
+                            });
+                        return real.get(StagingTableDAO.class, staging.getId());
+                      })
+                  .when(session)
+                  .get(StagingTableDAO.class, staging.getId());
+              return session;
+            })
+        .when(racing)
+        .openSession();
+    inputBuilder = new OpaInputBuilder(racing);
+
+    assertInput(TABLE, table, List.of(identity(SCHEMA, schema), identity(CATALOG, catalog)));
   }
 
   private static Map<String, String> identity(SecurableType type, IdentifiableDAO resource) {

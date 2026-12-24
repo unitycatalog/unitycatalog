@@ -1,2 +1,1 @@
-- column uc_catalogs.comment type=character varying size=255 nullable=YES default=null
-+ column uc_catalogs.comment type=character varying size=65536 nullable=YES default=null
++ index uc_users.uc_users_email_key_index_* unique=true column=email#1

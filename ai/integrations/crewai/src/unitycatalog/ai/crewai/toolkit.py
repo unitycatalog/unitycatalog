@@ -24,10 +24,17 @@ else:
 _logger = logging.getLogger(__name__)
 
 
-# CrewAI dumps every field, so omitted arguments would get their stored default text.
+# CrewAI dumps every field, so omitted arguments would get their stored default text. Fields
+# are dumped by alias, the parameter name, which differs from the field name for names that
+# pydantic reserves, such as `_id`.
 def _dump_passed_arguments(self: BaseModel, **kwargs: Any) -> Dict[str, Any]:
-    dumped = BaseModel.model_dump(self, **kwargs)
-    return {name: value for name, value in dumped.items() if name in self.model_fields_set}
+    dumped = BaseModel.model_dump(self, **{**kwargs, "by_alias": True})
+    passed = {
+        field.alias or name
+        for name, field in type(self).model_fields.items()
+        if name in self.model_fields_set
+    }
+    return {name: value for name, value in dumped.items() if name in passed}
 
 
 def _drop_crewai_security_context(cls: type[BaseModel], data: Any) -> Any:

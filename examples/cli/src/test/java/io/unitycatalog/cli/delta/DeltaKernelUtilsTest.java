@@ -1,25 +1,108 @@
 package io.unitycatalog.cli.delta;
 
+import static io.delta.kernel.internal.util.Utils.toCloseableIterator;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.delta.kernel.DataWriteContext;
+import io.delta.kernel.Operation;
+import io.delta.kernel.Table;
+import io.delta.kernel.Transaction;
+import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.data.ColumnarBatch;
+import io.delta.kernel.data.FilteredColumnarBatch;
+import io.delta.kernel.data.Row;
+import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
+import io.delta.kernel.defaults.internal.data.vector.DefaultArrayVector;
+import io.delta.kernel.defaults.internal.data.vector.DefaultBinaryVector;
+import io.delta.kernel.defaults.internal.data.vector.DefaultIntVector;
+import io.delta.kernel.defaults.internal.data.vector.DefaultMapVector;
+import io.delta.kernel.defaults.internal.data.vector.DefaultStructVector;
+import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
+import io.delta.kernel.exceptions.UnknownConfigurationException;
+import io.delta.kernel.types.ArrayType;
+import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.MapType;
+import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.CloseableIterable;
+import io.delta.kernel.utils.CloseableIterator;
+import io.delta.kernel.utils.DataFileStatus;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.ExternalLocationSettings;
 import io.unitycatalog.client.model.S3CompatibleSettings;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TemporaryCredentials;
+import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 public class DeltaKernelUtilsTest {
   private static final String COMPAT_TABLE = "s3://bucket/t";
+
+  @Test
+  public void testMalformedLocalUri() {
+    String location = "file:/sales%";
+    assertThatThrownBy(() -> DeltaKernelUtils.decodeLocalFileUri(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(location);
+  }
+
+  @Test
+  public void testEncodedDirectoryWithoutALogDirectory(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    // A file, not a directory, named _delta_log in the encoded directory is not a log.
+    Files.createFile(Files.createDirectories(root.resolve("sales%20data")).resolve("_delta_log"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    // A table with its own log is not checked against the encoded directory.
+    Files.write(
+        Files.createDirectories(decoded.resolve("_delta_log")).resolve("00000000000000000000.json"),
+        new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
+
+  @Test
+  public void testCheckpointAtEncodedLocation(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    Path encodedLog = Files.createDirectories(root.resolve("sales%20data/_delta_log"));
+    Files.createFile(encodedLog.resolve("_last_checkpoint"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    Files.write(
+        encodedLog.resolve("00000000000000000010.checkpoint.0000000001.0000000002.parquet"),
+        new byte[] {1});
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    // Delta Kernel ignores an empty checkpoint, so it is not a log at the decoded location.
+    Path decodedLog = Files.createDirectories(decoded.resolve("_delta_log"));
+    Files.createFile(
+        decodedLog.resolve(
+            "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"));
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    Files.write(decodedLog.resolve("00000000000000000010.checkpoint.parquet"), new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
 
   @Test
   public void testS3CompatibleConfigurationUsesTheVendedEndpoint() {
@@ -180,5 +263,139 @@ public class DeltaKernelUtilsTest {
         .containsEntry("io.unitycatalog.tableId", customTableId)
         .containsEntry("custom.prop", "custom-value")
         .containsEntry("delta.enableRowTracking", "true");
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableWritesUserProperties(@TempDir Path tempDir) {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    Map<String, String> properties = Map.of("delta.appendOnly", "true", "custom.prop", "value");
+    createExternalTable(tablePath, properties);
+
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
+    assertThat(Table.forPath(engine, tablePath).getLatestSnapshot(engine).getTableProperties())
+        .containsAllEntriesOf(properties);
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(@TempDir Path tempDir)
+      throws IOException {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    // Kernel does not know the first property, and the others are for managed tables (Kernel
+    // matches a feature name in any case), so a table cannot be created with any of them.
+    Map<String, Class<? extends Exception>> rejected =
+        Map.of(
+            "delta.unknownToKernel", UnknownConfigurationException.class,
+            "io.unitycatalog.tableId", CliException.class,
+            "delta.feature.catalogManaged", CliException.class,
+            "delta.feature.catalogmanaged", CliException.class);
+    rejected.forEach(
+        (key, cause) -> {
+          assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+              .hasCauseInstanceOf(cause)
+              .hasStackTraceContaining(key);
+          assertThat(tempDir.resolve("external")).doesNotExist();
+        });
+
+    // A table that is already there is only registered, whatever the properties.
+    createExternalTable(tablePath, null);
+    Path log = tempDir.resolve("external").resolve("_delta_log");
+    Path commit = log.resolve("00000000000000000000.json");
+    String commitBefore = Files.readString(commit);
+    for (String key : rejected.keySet()) {
+      assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+          .hasCauseInstanceOf(TableAlreadyExistsException.class);
+    }
+    // The log of the table that is already there is left as it was.
+    assertThat(commit).hasContent(commitBefore);
+    assertThat(log).isDirectoryNotContaining("glob:**/*1.json");
+  }
+
+  private static void createExternalTable(String tablePath, Map<String, String> properties) {
+    DeltaKernelUtils.createDeltaTable(
+        tablePath,
+        List.of(new ColumnInfo().name("id").typeName(ColumnTypeName.INT)),
+        null,
+        /* tableId= */ null,
+        null,
+        null,
+        properties);
+  }
+
+  @Test
+  public void testReadDeltaTableShowsNullValues(@TempDir Path tempDir) throws IOException {
+    String tablePath = tempDir.resolve("nulls").toUri().toString();
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
+    ArrayType arrayType = new ArrayType(StringType.STRING, true);
+    MapType mapType = new MapType(StringType.STRING, IntegerType.INTEGER, true);
+    StructType structType = new StructType().add("x", IntegerType.INTEGER);
+    StructType schema =
+        new StructType()
+            .add("id", IntegerType.INTEGER)
+            .add("num", IntegerType.INTEGER)
+            .add("arr", arrayType)
+            .add("m", mapType)
+            .add("s", structType)
+            .add("val", IntegerType.INTEGER);
+    // Row 1 holds a value in each nullable column, row 2 a null.
+    Optional<boolean[]> secondIsNull = Optional.of(new boolean[] {false, true});
+    ColumnVector[] vectors = {
+      intVector(1, 2),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {10, 0}),
+      new DefaultArrayVector(2, arrayType, secondIsNull, new int[] {0, 1, 1}, stringVector("a")),
+      new DefaultMapVector(
+          2, mapType, secondIsNull, new int[] {0, 1, 1}, stringVector("k"), intVector(3)),
+      new DefaultStructVector(2, structType, secondIsNull, new ColumnVector[] {intVector(4, 0)}),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {5, 0})
+    };
+    writeTable(engine, tablePath, new DefaultColumnarBatch(2, schema, vectors));
+
+    String rendered =
+        DeltaKernelUtils.readDeltaTable(
+            new TableInfo().storageLocation(tablePath), null, 100, null, null);
+    assertThat(rendered)
+        .containsPattern(
+            "1\\s*\\W\\s*10\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\":"
+                + " 4}\\s*\\W\\s*5\\s*\\W");
+    assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){5}");
+  }
+
+  private static ColumnVector intVector(int... values) {
+    return new DefaultIntVector(IntegerType.INTEGER, values.length, Optional.empty(), values);
+  }
+
+  private static ColumnVector stringVector(String... values) {
+    byte[][] bytes =
+        Arrays.stream(values).map(v -> v.getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
+    return new DefaultBinaryVector(StringType.STRING, values.length, bytes);
+  }
+
+  /** Creates an unpartitioned Delta table at {@code tablePath} holding the rows of {@code data}. */
+  private static void writeTable(Engine engine, String tablePath, ColumnarBatch data)
+      throws IOException {
+    Transaction txn =
+        Table.forPath(engine, tablePath)
+            .createTransactionBuilder(engine, "test", Operation.CREATE_TABLE)
+            .withSchema(engine, data.getSchema())
+            .build(engine);
+    Row txnState = txn.getTransactionState(engine);
+    CloseableIterator<FilteredColumnarBatch> physicalData =
+        Transaction.transformLogicalData(
+            engine,
+            txnState,
+            toCloseableIterator(
+                List.of(new FilteredColumnarBatch(data, Optional.empty())).iterator()),
+            Map.of());
+    DataWriteContext writeContext = Transaction.getWriteContext(engine, txnState, Map.of());
+    CloseableIterator<DataFileStatus> dataFiles =
+        engine
+            .getParquetHandler()
+            .writeParquetFiles(
+                writeContext.getTargetDirectory(),
+                physicalData,
+                writeContext.getStatisticsColumns());
+    txn.commit(
+        engine,
+        CloseableIterable.inMemoryIterable(
+            Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)));
   }
 }

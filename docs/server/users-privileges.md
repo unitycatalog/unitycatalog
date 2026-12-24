@@ -74,7 +74,7 @@ inference, temporary credentials, writes, or permission changes.
 one principal's grants:
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) permission get --securable_type catalog --name unity --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission get --securable_type catalog --name unity --principal bobbie@rocinante
 ```
 
 `--principal` takes a user's email, the same way `permission create` does. Grants to groups are not

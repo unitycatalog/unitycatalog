@@ -1,2 +1,2 @@
-- column uc_credentials.comment type=varchar size=255 nullable=YES default=null
-+ column uc_credentials.comment type=mediumtext size=16777215 nullable=YES default=null
+- column uc_catalogs.comment type=varchar size=255 nullable=YES default=null
++ column uc_catalogs.comment type=mediumtext size=16777215 nullable=YES default=null

@@ -566,6 +566,24 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
   }
 
   @Test
+  void transferOwnerMatchesTheEmailWhateverItsCase() throws Exception {
+    Target function =
+        targets.stream().filter(t -> t.type() == SecurableType.FUNCTION).findFirst().orElseThrow();
+
+    grantPermissions(PRINCIPAL_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(PRINCIPAL_1, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+
+    // The new owner is found in any case, and the owner is then the stored email.
+    transferOwner(adminApiClient, function, PRINCIPAL_1.toUpperCase());
+    assertThat(ownerOf(function)).isEqualTo(PRINCIPAL_1);
+    // A function's owner may hand it to themselves only: the check lower-cases both sides, so it
+    // does not need the metastore admin's right.
+    transferOwner(manager, function, PRINCIPAL_1.toUpperCase());
+    assertThat(ownerOf(function)).isEqualTo(PRINCIPAL_1);
+    assertPermissionDenied(() -> transferOwner(manager, function, PRINCIPAL_2.toUpperCase()));
+  }
+
+  @Test
   void rejectedTransfersLeaveOwnershipAndAccessUnchanged() throws Exception {
     CatalogsApi catalogs = new CatalogsApi(adminApiClient);
     String owner = catalogs.getCatalog(CATALOG_NAME, false).getOwner();

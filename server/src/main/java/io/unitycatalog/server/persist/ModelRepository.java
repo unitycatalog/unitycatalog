@@ -23,6 +23,7 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -399,8 +400,10 @@ public class ModelRepository {
       String registeredModelName = parts[2];
       tx = session.beginTransaction();
       try {
+        boolean isRename =
+            ValidationUtils.isRename(registeredModelName, updateRegisteredModel.getNewName());
         // Verify that the new model name does not already exist in the database
-        if (updateRegisteredModel.getNewName() != null) {
+        if (isRename) {
           String newFullName =
               getRegisteredModelFullName(
                   catalogName, schemaName, updateRegisteredModel.getNewName());
@@ -428,7 +431,7 @@ public class ModelRepository {
                       updateRegisteredModel.getOwner(),
                       beforeCommit));
         }
-        if (updateRegisteredModel.getNewName() != null) {
+        if (isRename) {
           origRegisteredModelInfoDAO.setName(updateRegisteredModel.getNewName());
         }
         if (updateRegisteredModel.getComment() != null) {
@@ -845,7 +848,8 @@ public class ModelRepository {
 
         // Check the creator here so the check and status update use the same stored version.
         if (serverProperties.isAuthorizationEnabled()
-            && (callerId == null || !callerId.equals(origModelVersionInfoDAO.getCreatedBy()))) {
+            && (callerId == null
+                || !callerId.equals(Names.lower(origModelVersionInfoDAO.getCreatedBy())))) {
           throw new BaseException(
               ErrorCode.PERMISSION_DENIED, "Only model version creator can finalize model version");
         }

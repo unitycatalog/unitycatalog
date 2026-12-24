@@ -292,7 +292,11 @@ class BaseFunctionClient(ABC):
 def get_uc_function_client() -> Optional[BaseFunctionClient]:
     global _uc_function_client
 
-    if _uc_function_client is None and _is_databricks_client_available():
+    with _client_lock:
+        if _uc_function_client is not None:
+            return _uc_function_client
+
+    if _is_databricks_client_available():
         try:
             from unitycatalog.ai.core.databricks import DatabricksFunctionClient
 
@@ -305,10 +309,17 @@ def get_uc_function_client() -> Optional[BaseFunctionClient]:
                 f"Error: {e}"
             )
         else:
-            set_uc_function_client(client)
-            _logger.info(
-                "Setting global UC Function client to DatabricksFunctionClient with default configuration."
-            )
+            installed = False
+            with _client_lock:
+                if _uc_function_client is None:
+                    _uc_function_client = client
+                    installed = True
+                current_client = _uc_function_client
+            if installed:
+                _logger.info(
+                    "Setting global UC Function client to DatabricksFunctionClient with default configuration."
+                )
+            return current_client
 
     with _client_lock:
         return _uc_function_client

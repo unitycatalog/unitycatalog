@@ -1,2 +1,1 @@
-- column uc_catalogs.comment type=varchar size=255 nullable=YES default=null
-+ column uc_catalogs.comment type=mediumtext size=16777215 nullable=YES default=null
++ index uc_users.uc_users_email_key unique=true column=email#1
