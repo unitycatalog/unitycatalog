@@ -37,6 +37,7 @@ import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.ExternalLocationInfo;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
+import io.unitycatalog.client.model.GenerateTemporaryTableCredential;
 import io.unitycatalog.client.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.PermissionsChange;
@@ -45,6 +46,7 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
+import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.client.model.UpdatePermissions;
@@ -62,11 +64,13 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialGenerator;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -432,6 +436,83 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
             new TestCase(readWriteTempCredsApi, TestCase.READ_WRITE),
             new TestCase(readOnlyTempCredsApi, TestCase.READONLY),
             new TestCase(createTableTempCredsApi, TestCase.CREATE_EXTERNAL_TABLE)));
+
+    // 5. A committed managed table is reached only through table credentials: no path credential
+    // reaches its location, its files, or another spelling of them, whoever asks.
+    String managedSchemaFullName = CATALOG_NAME + "." + managedSchema.getName();
+    grantPermissions(
+        TABLE_VOLUME_OWNER_EMAIL,
+        SecurableType.SCHEMA,
+        managedSchemaFullName,
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+    TablesApi ownerTablesApi = new TablesApi(tableVolumeCreatorApiClient);
+    StagingTableInfo managedStaging =
+        ownerTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(managedSchema.getName())
+                .name("managed_table"));
+    TableInfo managedTable =
+        ownerTablesApi.createTable(
+            new CreateTable()
+                .name("managed_table")
+                .catalogName(CATALOG_NAME)
+                .schemaName(managedSchema.getName())
+                .columns(
+                    List.of(
+                        new ColumnInfo()
+                            .name("id")
+                            .typeText("INTEGER")
+                            .typeJson(
+                                "{\"name\":\"id\",\"type\":\"integer\","
+                                    + "\"nullable\":false,\"metadata\":{}}")
+                            .typeName(ColumnTypeName.INT)
+                            .position(0)
+                            .nullable(false)))
+                .tableType(TableType.MANAGED)
+                .storageLocation(managedStaging.getStagingLocation())
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .properties(Map.of(TableProperties.UC_TABLE_ID, managedStaging.getId())));
+    grantPermissions(
+        READWRITE_EMAIL, SecurableType.SCHEMA, managedSchemaFullName, Privileges.USE_SCHEMA);
+    grantPermissions(
+        READWRITE_EMAIL,
+        SecurableType.TABLE,
+        managedSchemaFullName + ".managed_table",
+        Privileges.SELECT,
+        Privileges.MODIFY);
+    String managedLocation = managedTable.getStorageLocation();
+    clearInvocations(mockCloudCredentialVendor);
+    testPathCredentials(
+        List.of(
+            managedLocation,
+            managedLocation + "/_delta_log",
+            managedLocation.replace("__unitystorage", "%5F%5Funitystorage")),
+        List.of(
+            new TestCase(new TemporaryCredentialsApi(tableVolumeCreatorApiClient), Set.of()),
+            new TestCase(readWriteTempCredsApi, Set.of()),
+            new TestCase(locationOwnerTempCredsApi, Set.of()),
+            new TestCase(adminTempCredsApi, Set.of())));
+    verify(mockCloudCredentialVendor, never()).vendCredential(any());
+    for (ApiClient client : List.of(tableVolumeCreatorApiClient, readWriteUserApiClient)) {
+      assertValidTemporaryCredentials(
+          new TemporaryCredentialsApi(client)
+              .generateTemporaryTableCredentials(
+                  new GenerateTemporaryTableCredential()
+                      .tableId(managedTable.getTableId())
+                      .operation(TableOperation.READ_WRITE)));
+    }
+    // Dropping the table leaves its location reserved by the storage cleanup it schedules.
+    ownerTablesApi.deleteTable(managedSchemaFullName + ".managed_table");
+    for (String path : List.of(managedLocation, managedLocation + "/_delta_log")) {
+      TestUtils.assertApiException(
+          () ->
+              locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+                  new GenerateTemporaryPathCredential().url(path).operation(PATH_READ_WRITE)),
+          ErrorCode.PERMISSION_DENIED,
+          "Input path overlaps pending storage cleanup");
+    }
 
     // Finally, the parent path now has data securables (a table and a volume) beneath it, so it
     // resolves to more than one securable and is rejected outright -- even for the external
