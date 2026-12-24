@@ -14,6 +14,7 @@ import com.linecorp.armeria.common.Http1HeaderNaming;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.SessionProtocol;
+import com.linecorp.armeria.common.logging.RequestLog;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.common.util.Exceptions;
@@ -32,6 +33,12 @@ import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.opensharing.http.ApiJson;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.instrumentation.api.instrumenter.AttributesExtractor;
+import io.opentelemetry.instrumentation.armeria.v1_3.ArmeriaServerTelemetry;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
@@ -57,6 +64,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -431,6 +439,62 @@ public class ArmeriaServerBuilder {
     apiVirtualHost.decorator(
         MetricCollectingService.newDecorator(MeterIdPrefixFunction.ofDefault("http.server")));
     return this;
+  }
+
+  /**
+   * Installs a decorator on the API virtual host that opens one OpenTelemetry server span per
+   * request, named after the route pattern ({@code http.route}) and carrying the method and
+   * response status. Register it last so it wraps the auth, exception and metrics decorators:
+   * rejected requests get spans too, with the status the client saw. Not on the observability
+   * virtual host, so probes and scrapes are not traced.
+   *
+   * <p>The route is written the way the OpenAPI specs write it ({@code /catalogs/{name}}, not
+   * Armeria's {@code /catalogs/:name}), so tracing backends group requests by the same endpoint
+   * names the spec documents.
+   *
+   * <p>With a no-op {@link OpenTelemetry} the decorator records nothing. The server passes {@link
+   * io.opentelemetry.api.GlobalOpenTelemetry}, so spans are recorded only when an OpenTelemetry
+   * agent or SDK registers itself there (for example the OpenTelemetry Java agent, or dd-java-agent
+   * with {@code DD_TRACE_OTEL_ENABLED=true}).
+   */
+  ArmeriaServerBuilder withRequestTracing(OpenTelemetry openTelemetry) {
+    ArmeriaServerTelemetry telemetry =
+        ArmeriaServerTelemetry.builder(openTelemetry)
+            .addAttributesExtractor(new OpenApiRouteExtractor())
+            .setSpanNameExtractorCustomizer(
+                unused -> ctx -> ctx.method().name() + " " + openApiRoute(ctx))
+            .build();
+    apiVirtualHost.decorator(telemetry.createDecorator());
+    return this;
+  }
+
+  private static final AttributeKey<String> HTTP_ROUTE = AttributeKey.stringKey("http.route");
+  private static final Pattern PATH_PARAMETER = Pattern.compile("/:([^/]+)");
+
+  /** The matched route with path parameters as {@code {name}}, e.g. {@code /catalogs/{name}}. */
+  static String openApiRoute(ServiceRequestContext ctx) {
+    return PATH_PARAMETER.matcher(ctx.config().route().patternString()).replaceAll("/{$1}");
+  }
+
+  /**
+   * Overwrites the {@code http.route} the instrumentation set with {@link #openApiRoute}. Runs
+   * after the built-in HTTP extractor, so its value wins.
+   */
+  private static final class OpenApiRouteExtractor
+      implements AttributesExtractor<ServiceRequestContext, RequestLog> {
+    @Override
+    public void onStart(
+        AttributesBuilder attributes, Context parentContext, ServiceRequestContext ctx) {
+      attributes.put(HTTP_ROUTE, openApiRoute(ctx));
+    }
+
+    @Override
+    public void onEnd(
+        AttributesBuilder attributes,
+        Context context,
+        ServiceRequestContext ctx,
+        RequestLog log,
+        Throwable error) {}
   }
 
   /** Registers a server lifecycle listener (used to start/stop background probes). */

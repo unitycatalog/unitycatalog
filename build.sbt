@@ -48,6 +48,10 @@ lazy val awsSdkV2Version = "2.54.18"
 lazy val armeriaVersion = "1.41.1"
 // Keep in lockstep with Armeria's Micrometer line.
 lazy val micrometerVersion = "1.17.0"
+// The OpenTelemetry API the server resolves through google-cloud-storage, and the instrumentation
+// release built on it; bump them together.
+lazy val openTelemetryVersion = "1.67.0"
+lazy val openTelemetryInstrumentationVersion = "2.33.1"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
 // parquet-hadoop (via delta-kernel-defaults) brings an older snappy-java with decompression
@@ -418,6 +422,10 @@ lazy val server = (project in file("server"))
       "com.linecorp.armeria" %  "armeria" % armeriaVersion,
       "com.linecorp.armeria" % "armeria-prometheus1" % armeriaVersion,
       "io.micrometer" % "micrometer-registry-prometheus" % micrometerVersion,
+      // One OpenTelemetry server span per API request. Records nothing unless an agent or SDK
+      // registers GlobalOpenTelemetry.
+      "io.opentelemetry.instrumentation" % "opentelemetry-armeria-1.3" %
+        s"$openTelemetryInstrumentationVersion-alpha",
       "org.apache.commons" % "commons-lang3" % "3.19.0",
 
       // Netty dependencies. Armeria 1.33+ requires Netty 4.2; 4.2.x OpenSSL engine
@@ -525,6 +533,8 @@ lazy val server = (project in file("server"))
       "org.mockito" % "mockito-core" % mockitoVersion % Test,
       "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
+      // An in-memory span exporter for RequestTracingTest.
+      "io.opentelemetry" % "opentelemetry-sdk-testing" % openTelemetryVersion % Test,
       "com.adobe.testing" % "s3mock-junit5" % "3.9.1" % Test
         exclude("ch.qos.logback", "logback-classic")
         exclude("org.apache.logging.log4j", "log4j-to-slf4j"),

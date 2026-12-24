@@ -112,6 +112,9 @@ public abstract class BaseServerTest {
     return fileOperations;
   }
 
+  /** Subclasses can override this to set extra server options before each server is built. */
+  protected void customizeServerBuilder(UnityCatalogServer.Builder builder) {}
+
   @SneakyThrows
   @BeforeEach
   public void setUp() {
@@ -196,6 +199,7 @@ public abstract class BaseServerTest {
       if (observabilityEnabled) {
         serverBuilder.observabilityPort(observabilityPort);
       }
+      customizeServerBuilder(serverBuilder);
       unityCatalogServer = serverBuilder.build();
       try {
         unityCatalogServer.start();

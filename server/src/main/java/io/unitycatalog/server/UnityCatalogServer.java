@@ -8,6 +8,8 @@ import com.linecorp.armeria.server.ServerListener;
 import com.linecorp.armeria.server.healthcheck.HealthCheckService;
 import com.linecorp.armeria.server.prometheus.PrometheusExpositionService;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.OpenTelemetry;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.auth.AllowingAuthorizer;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
@@ -384,12 +386,16 @@ public class UnityCatalogServer implements AutoCloseable {
     addSecurityDecorators(
         armeriaServerBuilder, unityCatalogServerBuilder.serverProperties, authorizer, repositories);
     // Armeria runs decorators in reverse registration order. Register request logging after
-    // security so it wraps authentication (logging 401/403 as well), and metrics last so it wraps
-    // both and records rejected requests.
+    // security so it wraps authentication (logging 401/403 as well), then metrics so it wraps
+    // both and records rejected requests, and tracing last so each span covers the whole request.
     armeriaServerBuilder.withRequestLogging();
     if (metrics != null) {
       armeriaServerBuilder.meterRegistry(metrics.registry());
     }
+    armeriaServerBuilder.withRequestTracing(
+        unityCatalogServerBuilder.openTelemetry != null
+            ? unityCatalogServerBuilder.openTelemetry
+            : GlobalOpenTelemetry.get());
     initializeCleanup(unityCatalogServerBuilder.serverProperties, repositories, domainMetrics);
 
     return armeriaServerBuilder.build();
@@ -776,6 +782,7 @@ public class UnityCatalogServer implements AutoCloseable {
     private UnaryOperator<FileOperations> fileOperationsDecorator = UnaryOperator.identity();
     private Path configurationFolder = Path.of("etc", "conf");
     private Path hibernatePropertiesFile = Path.of("etc", "conf", "hibernate.properties");
+    private OpenTelemetry openTelemetry;
 
     private Builder() {}
 
@@ -847,6 +854,15 @@ public class UnityCatalogServer implements AutoCloseable {
      */
     public UnityCatalogServer.Builder configurationFolder(Path configurationFolder) {
       this.configurationFolder = Objects.requireNonNull(configurationFolder, "configurationFolder");
+      return this;
+    }
+
+    /**
+     * Records API request spans with this {@link OpenTelemetry} instead of {@link
+     * GlobalOpenTelemetry}. Lets tests capture spans with an in-memory SDK.
+     */
+    public UnityCatalogServer.Builder openTelemetry(OpenTelemetry openTelemetry) {
+      this.openTelemetry = Objects.requireNonNull(openTelemetry, "openTelemetry");
       return this;
     }
 
