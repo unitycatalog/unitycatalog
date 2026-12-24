@@ -303,7 +303,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
             .readTree(sql("DESCRIBE TABLE EXTENDED %s AS JSON", sqlView).get(0).getString(0));
     assertThat(described.get("columns"))
         .extracting(c -> c.get("name").asText(), c -> c.at("/type/name").asText())
-        .contains(tuple("c", "string"));
+        .contains(tuple("c", "string"), tuple("v", "string"));
 
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", sqlView);
     TableInfo altered = getServerTable(sqlView);
