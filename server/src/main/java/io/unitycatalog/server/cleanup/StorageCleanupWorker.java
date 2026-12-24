@@ -97,13 +97,23 @@ public final class StorageCleanupWorker implements AutoCloseable {
               thread.setDaemon(true);
               return thread;
             });
+    ScheduledExecutorService started = executor;
     long millis = pollInterval.toMillis();
-    executor.scheduleWithFixedDelay(this::pollQuietly, millis, millis, TimeUnit.MILLISECONDS);
+    started.scheduleWithFixedDelay(
+        () -> pollQuietly(started), millis, millis, TimeUnit.MILLISECONDS);
   }
 
-  private void pollQuietly() {
+  /**
+   * Cleans ready tasks one after another until none is ready, an attempt fails, or {@code owner}
+   * shuts down. Taking only one task per poll would let a backlog of more drops than polls grow
+   * without bound. A failure ends the poll so a task that keeps failing is not retried in a tight
+   * loop. The owner is checked rather than the interrupt flag, which a cancelled attempt clears.
+   */
+  void pollQuietly(ScheduledExecutorService owner) {
     try {
-      runOnce();
+      while (!owner.isShutdown() && attempt() == Attempt.SUCCEEDED) {
+        // Claim the next ready task.
+      }
     } catch (Throwable t) {
       LOGGER.warn("Storage cleanup poll failed; will retry on the next interval", t);
     }
@@ -142,9 +152,19 @@ public final class StorageCleanupWorker implements AutoCloseable {
    * @return false if no task was claimed; true if a task was claimed, even if it needs a retry
    */
   boolean runOnce() {
+    return attempt() != Attempt.NONE;
+  }
+
+  private enum Attempt {
+    NONE,
+    SUCCEEDED,
+    FAILED
+  }
+
+  private Attempt attempt() {
     Optional<Claim> maybeClaim = taskRepository.claim(leaseDuration, initialDelay);
     if (maybeClaim.isEmpty()) {
-      return false;
+      return Attempt.NONE;
     }
 
     Claim claim = maybeClaim.get();
@@ -156,6 +176,7 @@ public final class StorageCleanupWorker implements AutoCloseable {
       // Counted by this attempt's outcome, even when finish() returns false because the lease
       // expired: the files were deleted, and a later attempt records its own result.
       metrics.recordSuccess(claim.resourceType());
+      return Attempt.SUCCEEDED;
     } catch (Exception exception) {
       // Surface the failure to operators: the DB only keeps a sanitized class-name string, so
       // without this a stuck cleanup is invisible. Location/id are the resource's own managed
@@ -175,8 +196,8 @@ public final class StorageCleanupWorker implements AutoCloseable {
         // Count the failure even when reporting it to the database fails.
         metrics.recordFailure(claim.resourceType());
       }
+      return Attempt.FAILED;
     }
-    return true;
   }
 
   /** Deletes the claimed location and verifies that no descendants remain. */
