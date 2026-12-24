@@ -910,6 +910,19 @@ public class ExternalLocationUtilsTest {
     assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
   }
 
+  /** A storage root is checked without subdirectories, so only its identity's parents match. */
+  @ParameterizedTest
+  @ValueSource(strings = {"s3", "gs"})
+  public void escapedRawStorageRootIsDeniedAboveParentPendingCleanup(String scheme) {
+    session.beginTransaction();
+    createCleanupTask(scheme + "://bucket/root");
+    session.getTransaction().commit();
+    assertPendingCleanupDenied(
+        () ->
+            externalLocationUtils.getMapResourceIdsForPath(
+                NormalizedURL.from(scheme + "://bucket/ro%6Ft/new"), true));
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
   public void storedAzurePercentPathsResolveForPathAccess(String scheme) {
@@ -1450,7 +1463,9 @@ public class ExternalLocationUtilsTest {
             "s3://bucket/root/plain/child",
             "s3://bucket/other",
             "s3://other-bucket/root/orders-current",
-            "gs://bucket/root/gcs%2Dtable");
+            "gs://bucket/root/gcs%2Dtable",
+            // The bucket prefix LIKE pattern escapes the underscore.
+            "gs://my_bucket/root/t%2Dx");
     pending.forEach(this::createCleanupTask);
     createCleanupTask("s3://bucket/root/done%2Dtable").setCompletedAt(new Date());
 
@@ -1473,7 +1488,8 @@ public class ExternalLocationUtilsTest {
             "s3://bucket/root/done-table",
             "s3://other-bucket/root/orders%2Dcurrent",
             "gs://bucket/root/gcs-table",
-            "gs://bucket/root/gcs%2Dtable/data");
+            "gs://bucket/root/gcs%2Dtable/data",
+            "gs://my_bucket/root/t-x");
     for (String path : paths) {
       NormalizedURL url = NormalizedURL.from(path);
       assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, url))
@@ -1486,7 +1502,8 @@ public class ExternalLocationUtilsTest {
             "s3://bucket/root/pl%61in",
             "s3://bucket/ro%6Ft/plain",
             "s3://bucket/root/pl%61in/child/z",
-            "s3://bucket/root/a/b/c")) {
+            "s3://bucket/root/a/b/c",
+            "gs://my_bucket/root/t-x")) {
       assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
           .as(path)
           .isTrue();
