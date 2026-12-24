@@ -15,9 +15,11 @@ reader puts the statements at `PRIMARY_INDENT` and moves the string lines that a
 the same number of columns, which restores their values for every body in that layout.
 """
 
+import ast
 import io
 import logging
 import os
+import textwrap
 import tokenize
 
 _logger = logging.getLogger(__name__)
@@ -217,6 +219,30 @@ def to_databricks_body(body: str, indent_unit: int) -> str:
     )
 
 
+def _parses_as_function_body(body: str) -> bool:
+    lines = textwrap.dedent(body).split("\n")
+    try:
+        ast.parse("def _body():\n" + "\n".join(PRIMARY_INDENT + line for line in lines))
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def split_escaped_line_breaks(body: str) -> str:
+    """
+    Read a body written on one line with the two characters `\\n` between its lines, the form that
+    `bin/uc function create --def "c=a*b\\nreturn c"` stores and the CLI's `function call` runs.
+
+    Such a body is split at each `\\n` when it has no real line break other than at its end, does
+    not parse as written, and parses once split. Any other body is returned unchanged, so a `\\n`
+    escape inside a string literal of a body that parses as written stays part of the string.
+    """
+    if "\\n" not in body or "\n" in body.rstrip("\r\n") or _parses_as_function_body(body):
+        return body
+    split_body = body.replace("\\n", "\n")
+    return split_body if _parses_as_function_body(split_body) else body
+
+
 def shift_stored_body(body: str) -> str:
     """
     Move a stored body so that its statements start at `PRIMARY_INDENT`, and move its string lines
@@ -226,8 +252,10 @@ def shift_stored_body(body: str) -> str:
     were dedented together with the code. In a body written by hand with a margin other than 4
     spaces, string lines move by the difference. A margin that contains a tab has no width in
     columns, so string lines stay as written then. A body that does not tokenize is logged as a
-    warning, since it was read from storage.
+    warning, since it was read from storage. A one-line body with `\\n` line separators, as the
+    CLI writes it, is first split into lines with `split_escaped_line_breaks`.
     """
+    body = split_escaped_line_breaks(body)
     string_lines, statement_lines = classify_lines(
         body, failure_log_level=logging.WARNING, read_with_margin=True
     )

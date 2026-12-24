@@ -3787,6 +3787,74 @@ async def test_execute_function_async_preserves_falsy_result(
     assert type(result.value) is type(expected)
 
 
+def cli_function_info(name: str, routine_definition: str) -> FunctionInfo:
+    # The shape `bin/uc function create --input_params "a int, b int" --def ...` stores.
+    return FunctionInfo(
+        name=name,
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        full_name=f"{CATALOG}.{SCHEMA}.{name}",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name=param,
+                    type_name="INT",
+                    type_text="int",
+                    type_json=json.dumps(
+                        {"name": param, "type": "integer", "nullable": True, "metadata": {}}
+                    ),
+                    position=position,
+                )
+                for position, param in enumerate(["a", "b"])
+            ]
+        ),
+        data_type="INT",
+        full_data_type="INT",
+        routine_body="EXTERNAL",
+        routine_definition=routine_definition,
+        external_language="python",
+    )
+
+
+CLI_BODY_CASES = [
+    ("c=a*b\\nreturn c", 12),
+    ("t = a + b\\nif t > 5:\\n    t = t * 10\\nreturn t\n", 70),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(("routine_definition", "expected"), CLI_BODY_CASES)
+async def test_execute_function_runs_body_with_cli_line_separators(
+    offline_uc_client, use_async, routine_definition, expected
+):
+    offline_uc_client.uc.functions_client.get_function.return_value = cli_function_info(
+        "my_function", routine_definition
+    )
+
+    result = await execute(
+        offline_uc_client, use_async, f"{CATALOG}.{SCHEMA}.my_function", {"a": 3, "b": 4}
+    )
+
+    assert (result.error, result.value) == (None, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("routine_definition", "expected"), CLI_BODY_CASES)
+async def test_function_as_callable_runs_body_with_cli_line_separators(
+    offline_uc_client, routine_definition, expected
+):
+    offline_uc_client.uc.functions_client.get_function.return_value = cli_function_info(
+        "my_function", routine_definition
+    )
+
+    func = offline_uc_client.get_function_as_callable(
+        f"{CATALOG}.{SCHEMA}.my_function", register_function=False
+    )
+
+    assert func(3, 4) == expected
+
+
 @pytest.mark.asyncio
 async def test_execute_function_async_local_none_result_returns_no_output_message(
     offline_uc_client,
