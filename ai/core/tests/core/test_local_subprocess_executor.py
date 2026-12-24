@@ -249,6 +249,22 @@ def test_stdout_of_a_timed_out_run_is_not_logged(monkeypatch, caplog):
     assert not [r for r in caplog.records if r.getMessage().startswith("Subprocess stdout")]
 
 
+def start_thread_and_return(seconds: int) -> str:
+    import threading
+    import time
+
+    threading.Thread(target=time.sleep, args=(seconds,)).start()
+    return "returned"
+
+
+def test_function_that_leaves_a_thread_running_returns_its_result(monkeypatch):
+    # The thread runs past the timeout, so waiting for it would time the call out.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    src = inspect.getsource(start_thread_and_return)
+
+    assert run_in_sandbox_subprocess(src, {"seconds": 60}) == (True, "returned")
+
+
 def test_undecodable_function_stdout_is_logged_at_debug_level(caplog):
     assert len(_stdout_debug_messages(caplog, undecodable_stdout_function)) == 1
 

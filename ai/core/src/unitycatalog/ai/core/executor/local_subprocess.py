@@ -507,6 +507,14 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # The result file is written. Exit without waiting for threads that the function left
+    # running, as a normal exit would, since the calling process waits for this one to exit.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(0)
 """
     return script
 
