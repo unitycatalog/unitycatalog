@@ -1501,6 +1501,75 @@ def test_execute_function_with_local_returns_dict_shaped_like_a_decimal_marker_u
     assert (result.error, result.value) == (None, returned)
 
 
+def local_typed_arguments_function_info() -> FunctionInfo:
+    function_info = generate_function_info_with_params(
+        {
+            "day": ("date", "date"),
+            "at": ("timestamp", "timestamp"),
+            "data": ("binary", "binary"),
+            "amount": ("decimal(10,2)", "decimal(10,2)"),
+            "days": (
+                "array<date>",
+                {"type": "array", "elementType": "date", "containsNull": True},
+            ),
+            "since": ("date", "date"),
+        },
+        routine_definition="return repr((day, at, data, amount, days, since))",
+    )
+    function_info.input_params.parameters[-1].parameter_default = "'2023-12-31'"
+    return function_info
+
+
+def test_execute_function_with_local_converts_json_arguments():
+    # The arguments as an LLM tool call sends them: JSON text for DATE, TIMESTAMP and BINARY
+    # (base64), and a JSON number for DECIMAL. Databricks gives the body Python values for them,
+    # and so must local execution.
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=local_typed_arguments_function_info())
+
+    result = client.execute_function(
+        "catalog.schema.test",
+        {
+            "day": "2024-01-15",
+            "at": "2024-01-15T10:30:00",
+            "data": "aGk=",
+            "amount": 12.5,
+            "days": ["2024-02-01"],
+        },
+    )
+
+    expected = (
+        datetime.date(2024, 1, 15),
+        datetime.datetime(2024, 1, 15, 10, 30),
+        b"hi",
+        Decimal("12.5"),
+        [datetime.date(2024, 2, 1)],
+        datetime.date(2023, 12, 31),
+    )
+    assert (result.error, result.value) == (None, repr(expected))
+
+
+def test_execute_function_with_local_rejects_invalid_json_argument():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=local_typed_arguments_function_info())
+
+    with (
+        patch("unitycatalog.ai.core.databricks.run_in_sandbox_subprocess") as run,
+        pytest.raises(ValueError, match=r"Parameter days\[0\] should be of type DATE"),
+    ):
+        client.execute_function(
+            "catalog.schema.test",
+            {
+                "day": "2024-01-15",
+                "at": "2024-01-15T10:30:00",
+                "data": "aGk=",
+                "amount": 12.5,
+                "days": ["15/01/2024"],
+            },
+        )
+    run.assert_not_called()
+
+
 def test_to_dict_includes_warehouse_id(mock_workspace_client, mock_spark_session):
     """to_dict round-trips warehouse_id so from_dict can restore it."""
     client = DatabricksFunctionClient(client=mock_workspace_client, warehouse_id="wh-rt")

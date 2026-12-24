@@ -40,6 +40,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     is_null_default,
     process_function_parameter_defaults,
 )
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
@@ -840,7 +841,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
             )
         _logger.info("Using local sandbox to execute functions.")
 
-        parameters = _fill_literal_parameter_defaults(function_info, parameters)
+        parameters = _local_execution_arguments(function_info, parameters)
         python_def = get_callable_definition(function_info)
         succeeded, result = run_in_sandbox_subprocess(python_def, parameters)
         if not succeeded:
@@ -923,15 +924,23 @@ class DatabricksFunctionClient(BaseFunctionClient):
         )
 
 
-def _fill_literal_parameter_defaults(
+def _local_execution_arguments(
     function_info: "FunctionInfo", parameters: Dict[str, Any]
 ) -> Dict[str, Any]:
     """
-    Fills omitted parameters with their literal defaults for local execution, which runs only
-    the Python body and cannot evaluate a SQL expression default such as current_date().
+    Returns the arguments for local execution. Omitted parameters get their literal defaults,
+    since local execution runs only the Python body and cannot evaluate a SQL expression default
+    such as current_date().
+
+    Each argument is then converted from its JSON form with `convert_json_argument`, so the body
+    gets the Python types it gets when Databricks runs it: a DATE or TIMESTAMP string becomes a
+    `datetime.date` or `datetime.datetime`, a BINARY string, which the client reads as base64,
+    becomes `bytes`, and a DECIMAL number becomes a `Decimal`, also inside ARRAY, MAP and STRUCT
+    arguments.
     """
+    params = (function_info.input_params and function_info.input_params.parameters) or []
     arguments = process_function_parameter_defaults(function_info, parameters)
-    for param in (function_info.input_params and function_info.input_params.parameters) or []:
+    for param in params:
         if param.name in parameters or param.parameter_default is None:
             continue
         default = param.parameter_default.strip()
@@ -941,7 +950,11 @@ def _fill_literal_parameter_defaults(
                 f"its default `{default}` is not a literal value, so local execution cannot "
                 f"evaluate it. Pass a value for '{param.name}' or use 'serverless' execution mode."
             )
-    return arguments
+    param_types = {param.name: _parameter_type(param) for param in params}
+    return {
+        name: convert_json_argument(name, value, param_types.get(name))
+        for name, value in arguments.items()
+    }
 
 
 def is_scalar(function: "FunctionInfo") -> bool:
