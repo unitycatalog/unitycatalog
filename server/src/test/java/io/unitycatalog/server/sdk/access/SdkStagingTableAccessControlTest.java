@@ -2,9 +2,12 @@ package io.unitycatalog.server.sdk.access;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.api.DeltaCommitsApi;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.DeltaCommit;
+import io.unitycatalog.client.model.DeltaCommitInfo;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
@@ -46,8 +49,14 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
       ServerConfig config, String catalog, String schema, String name) throws Exception;
 
   /** Surface-specific {@code createTable} RPC that finalizes a managed table from a staging. */
+  protected FinalizedTable finalizeManagedTable(
+      ServerConfig config, StagingHandle staging, String name) throws Exception {
+    return finalizeManagedTable(config, staging, name, /* comment= */ null);
+  }
+
+  /** As {@link #finalizeManagedTable(ServerConfig, StagingHandle, String)}, with a comment. */
   protected abstract FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception;
+      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception;
 
   /**
    * Surface-specific temporary-credentials RPC for the table identified by {@code tableId} (which
@@ -246,11 +255,46 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
         () -> finalizeManagedTable(userAConfig, staging, "other_name"),
         ErrorCode.FAILED_PRECONDITION,
         "Staging table already committed");
+    // A resend that no longer describes the table conflicts too.
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME, "a comment"),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
     // Once the table has another owner, User A can no longer read it, and the resend conflicts.
     TablesApi adminTablesApi = new TablesApi(adminApiClient);
     adminTablesApi.updateTable(TestUtils.TABLE_FULL_NAME, new UpdateTable().owner(userBEmail));
     assertErrorInSurfaceFormat(
         () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    // An update ends it for good: with User A the owner again the table reads as it was
+    // created, but it has been updated since.
+    adminTablesApi.updateTable(TestUtils.TABLE_FULL_NAME, new UpdateTable().owner(userAEmail));
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    // So does a commit, here to a second table: its resend is answered only before the commit.
+    String committedName = "committed_table";
+    StagingHandle committedStaging =
+        createStaging(userAConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, committedName);
+    FinalizedTable committed = finalizeManagedTable(userAConfig, committedStaging, committedName);
+    assertThat(finalizeManagedTable(userAConfig, committedStaging, committedName))
+        .isEqualTo(committed);
+    new DeltaCommitsApi(TestUtils.createApiClient(userAConfig))
+        .commit(
+            new DeltaCommit()
+                .tableId(committed.tableId())
+                .tableUri(committed.storageLocation())
+                .commitInfo(
+                    new DeltaCommitInfo()
+                        .version(1L)
+                        .fileName("file1")
+                        .fileSize(100L)
+                        .timestamp(1700000001L)
+                        .fileModificationTimestamp(1700000001L)));
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, committedStaging, committedName),
         ErrorCode.TABLE_ALREADY_EXISTS,
         exists);
 
