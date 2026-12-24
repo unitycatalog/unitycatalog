@@ -1,4 +1,14 @@
 {{- if .Values.server.enabled -}}
+{{- if .Values.auth.enabled }}
+{{- /* server.config.override replaces the whole file, the lines auth.enabled adds too, and extraProperties can set the
+key again. The server reads the last line that sets it, and without one it runs with authorization off. */}}
+{{- $config := include "unitycatalog.server.configTemplate" . }}
+{{- $line := "(?m)^[ \\t\\f]*server\\.authorization(?:[ \\t\\f]*[=:]|[ \\t\\f]+)[ \\t\\f]*(.*)$" }}
+{{- $authorization := regexReplaceAll $line (regexFindAll $line $config -1 | last | default "") "${1}" | trim | lower }}
+{{- if ne $authorization "enable" }}
+{{- fail "auth.enabled is true, but with server.config.override and server.config.extraProperties, server.properties does not end up with server.authorization=enable, so the server would accept every request without authentication. Add server.authorization=enable and the other server.* auth settings to the override, or set auth.enabled=false." }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
