@@ -419,34 +419,86 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   @Test
-  public void testListPagesKeepEachFunctionsProperties() throws ApiException {
+  public void testListPagesKeepEachFunctionsPropertiesAndParameters() throws ApiException {
     createCommonResources();
     Map<String, String> expected = new HashMap<>();
     expected.put("fn_a", "{\"a\":\"1\"}");
     expected.put("fn_b", null);
     expected.put("fn_c", "{\"c\":\"3\",\"x\":\"y\"}");
     expected.put("fn_d", null);
-    createFunction("fn_a", "{\"a\": \"1\"}");
+    List<String> withParameters = List.of("fn_a", "fn_c");
+    createFunction(functionWithParameters("fn_a").properties("{\"a\": \"1\"}"));
     createFunction("fn_b", null);
-    createFunction("fn_c", "{\"x\": \"y\", \"c\": 3}");
+    createFunction(functionWithParameters("fn_c").properties("{\"x\": \"y\", \"c\": 3}"));
     createFunction("fn_d", "{}");
 
     FunctionsApi functionsApi = new FunctionsApi(TestUtils.createApiClient(serverConfig));
-    Map<String, String> listed = new HashMap<>();
-    int pages = 0;
-    String pageToken = null;
-    do {
-      ListFunctionsResponse page =
-          functionsApi.listFunctions(
-              CATALOG_NAME, SCHEMA_NAME, 1, pageToken, /* includeBrowse= */ false);
-      pages++;
-      for (FunctionInfo f : page.getFunctions()) {
-        listed.put(f.getName(), f.getProperties());
+    var stats = hibernateConfigurator.getSessionFactory().getStatistics();
+    boolean enabled = stats.isStatisticsEnabled();
+    stats.setStatisticsEnabled(true);
+    try {
+      for (int pageSize : List.of(1, 3, 100)) {
+        Map<String, String> listed = new HashMap<>();
+        int pagesWithFunctions = 0;
+        long fetchesBefore = stats.getCollectionFetchCount();
+        String pageToken = null;
+        do {
+          ListFunctionsResponse page =
+              functionsApi.listFunctions(
+                  CATALOG_NAME, SCHEMA_NAME, pageSize, pageToken, /* includeBrowse= */ false);
+          pagesWithFunctions += page.getFunctions().isEmpty() ? 0 : 1;
+          for (FunctionInfo f : page.getFunctions()) {
+            String name = f.getName();
+            assertThat(listed).as("page size %s", pageSize).doesNotContainKey(name);
+            listed.put(name, f.getProperties());
+            if (!withParameters.contains(name)) {
+              assertThat(f.getInputParams()).as(name).isNull();
+              assertThat(f.getReturnParams()).as(name).isNull();
+              continue;
+            }
+            assertThat(f.getInputParams().getParameters())
+                .extracting(FunctionParameterInfo::getName)
+                .containsExactly("first_" + name, "second_" + name);
+            assertThat(f.getReturnParams().getParameters())
+                .extracting(FunctionParameterInfo::getName)
+                .containsExactly("out_first_" + name, "out_second_" + name);
+          }
+          pageToken = page.getNextPageToken();
+        } while (pageToken != null && !pageToken.isEmpty());
+        assertThat(listed).as("page size %s", pageSize).isEqualTo(expected);
+        assertThat(pagesWithFunctions)
+            .as("page size %s", pageSize)
+            .isEqualTo((expected.size() + pageSize - 1) / pageSize);
+        // A nonempty page loads the input parameters of all its functions in one fetch and their
+        // return parameters in another. Hibernate counts only the collection that starts each
+        // batch.
+        assertThat(stats.getCollectionFetchCount() - fetchesBefore)
+            .as("page size %s", pageSize)
+            .isEqualTo(2L * pagesWithFunctions);
       }
-      pageToken = page.getNextPageToken();
-    } while (pageToken != null && !pageToken.isEmpty());
-    assertThat(listed).isEqualTo(expected);
-    assertThat(pages).isGreaterThanOrEqualTo(expected.size());
+    } finally {
+      stats.setStatisticsEnabled(enabled);
+    }
+  }
+
+  private static CreateFunction functionWithParameters(String name) {
+    return function(name)
+        .inputParams(parameters(parameter("second_" + name, 1), parameter("first_" + name, 0)))
+        .returnParams(
+            parameters(parameter("out_second_" + name, 1), parameter("out_first_" + name, 0)));
+  }
+
+  private static FunctionParameterInfos parameters(FunctionParameterInfo... params) {
+    return new FunctionParameterInfos().parameters(List.of(params));
+  }
+
+  private static FunctionParameterInfo parameter(String name, int position) {
+    return new FunctionParameterInfo()
+        .name(name)
+        .typeName(ColumnTypeName.INT)
+        .typeText("int")
+        .typeJson("{\"type\":\"integer\"}")
+        .position(position);
   }
 
   @Test

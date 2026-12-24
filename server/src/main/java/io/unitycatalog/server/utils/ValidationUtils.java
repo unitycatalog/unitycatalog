@@ -12,6 +12,10 @@ public class ValidationUtils {
   // Regex to allow only alphanumeric characters, underscores, hyphens, and @ signs
   private static final Pattern VALID_FORMAT = Pattern.compile("[a-zA-Z0-9_@-]+");
   private static final Integer MAX_NAME_LENGTH = 255;
+  // A user's email is whatever the IdP sends (the bootstrap admin's is the plain "admin"), so the
+  // only rule is that it can be compared: no whitespace or control characters.
+  private static final Pattern VALID_EMAIL =
+      Pattern.compile("[^\\s\\p{Cntrl}]+", Pattern.UNICODE_CHARACTER_CLASS);
 
   public static void validateSqlObjectName(String name) {
     if (name == null || name.isEmpty()) {
@@ -29,6 +33,27 @@ public class ValidationUtils {
               "Invalid name '%s': a name can contain only ASCII letters, digits, underscores (_),"
                   + " hyphens (-) and at signs (@)",
               name));
+    }
+  }
+
+  /** Checks a user's email as {@code --fix-duplicates} accepts a new one: the column is 255. */
+  public static void validateEmail(String email) {
+    if (email == null || email.isEmpty()) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Email cannot be empty");
+    }
+    validateEmailLength(email);
+    if (!VALID_EMAIL.matcher(email).matches()) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Email cannot contain whitespace or control characters");
+    }
+  }
+
+  /** Checks that a stored (lower-cased) email fits its column, which is 255 characters. */
+  public static void validateEmailLength(String email) {
+    if (email != null && email.length() > MAX_NAME_LENGTH) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Email cannot be longer than " + MAX_NAME_LENGTH + " characters");
     }
   }
 
