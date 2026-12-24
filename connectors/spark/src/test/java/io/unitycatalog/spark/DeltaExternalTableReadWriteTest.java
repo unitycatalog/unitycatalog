@@ -57,6 +57,10 @@ public class DeltaExternalTableReadWriteTest extends ExternalTableReadWriteTest 
     testTableReadWrite(tableName);
   }
 
+  /**
+   * A partitioned Delta table keeps its declared column order, and its generated and identity
+   * columns, which the catalog rejects for every other format, are created and computed.
+   */
   @Test
   public void testPartitionedTableKeepsDeclaredColumnOrder() {
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
@@ -64,13 +68,15 @@ public class DeltaExternalTableReadWriteTest extends ExternalTableReadWriteTest 
         new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE);
     String fullTableName = options.fullTableName();
     sql(
-        "CREATE TABLE %s (a INT, p INT, b STRING) USING DELTA PARTITIONED BY (p) LOCATION '%s'",
+        "CREATE TABLE %s (a INT, p INT, b STRING, g INT GENERATED ALWAYS AS (a + 1),"
+            + " i BIGINT GENERATED ALWAYS AS IDENTITY) USING DELTA PARTITIONED BY (p)"
+            + " LOCATION '%s'",
         fullTableName, getLocation(options));
-    sql("INSERT INTO %s VALUES (1, 2, 'x')", fullTableName);
+    sql("INSERT INTO %s (a, p, b) VALUES (1, 2, 'x')", fullTableName);
 
-    assertThat(session.table(fullTableName).columns()).containsExactly("a", "p", "b");
+    assertThat(session.table(fullTableName).columns()).containsExactly("a", "p", "b", "g", "i");
     assertThat(sql("SELECT * FROM %s", fullTableName))
-        .containsExactly(RowFactory.create(1, 2, "x"));
+        .containsExactly(RowFactory.create(1, 2, "x", 2, 1L));
   }
 
   @Override

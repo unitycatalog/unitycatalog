@@ -347,7 +347,7 @@ class UCSingleCatalog
     }
     if (generated.nonEmpty) {
       throw new ApiException(
-        s"Generated and identity columns are only supported for Delta tables, but " +
+        "Generated and identity columns are only supported for Delta tables, but " +
           s"${UCSingleCatalog.fullTableNameForApi(name(), ident)} is not one: " +
           generated.map(_.name()).mkString(", "))
     }

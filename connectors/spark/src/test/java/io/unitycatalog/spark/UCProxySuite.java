@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -724,12 +725,19 @@ public class UCProxySuite {
   // -- create conflict tests --
 
   /**
-   * UC REST rejects a taken table name with 400 TABLE_ALREADY_EXISTS, for example when another
-   * writer creates the table after Spark's existence check, or when a view holds the name. CREATE
-   * TABLE IF NOT EXISTS must then do nothing, and a plain CREATE TABLE must fail as already exists.
+   * CREATE TABLE on a non-Delta table that must fail, or do nothing.
+   *
+   * <ul>
+   *   <li>Only Delta computes generated and identity columns, so a table of another format with one
+   *       fails before any call to UC, instead of making a table that never computes it.
+   *   <li>UC REST rejects a taken table name with 400 TABLE_ALREADY_EXISTS, for example when
+   *       another writer creates the table after Spark's existence check, or when a view holds the
+   *       name. CREATE TABLE IF NOT EXISTS must then do nothing, and a plain CREATE TABLE must fail
+   *       as already exists.
+   * </ul>
    */
   @Test
-  public void testCreateTableOnTakenNameHonorsIfNotExists(@TempDir Path dir) throws Exception {
+  public void testCreateNonDeltaTableFailures(@TempDir Path dir) throws Exception {
     when(mockTablesApi.getTable(anyString(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenThrow(new ApiException(404, "not found"));
     when(mockTablesApi.createTable(any()))
@@ -741,12 +749,31 @@ public class UCProxySuite {
     try {
       routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
       String createSql =
-          "CREATE TABLE %s test_catalog.test_schema.t1 (c STRING) USING PARQUET LOCATION '"
+          "CREATE TABLE %s test_catalog.test_schema.t1 (%s) USING PARQUET LOCATION '"
               + dir.toUri()
               + "'";
 
-      spark.sql(String.format(createSql, "IF NOT EXISTS"));
-      assertThatThrownBy(() -> spark.sql(String.format(createSql, "")))
+      // Each entry is a column list and the columns the error names.
+      Map<String, String> computedColumns =
+          Map.of(
+              "a INT, b INT GENERATED ALWAYS AS (a + 1)",
+              "b",
+              "a INT, b BIGINT GENERATED ALWAYS AS IDENTITY",
+              "b",
+              "a INT, b INT GENERATED ALWAYS AS (a + 1), c BIGINT GENERATED ALWAYS AS IDENTITY",
+              "b, c");
+      computedColumns.forEach(
+          (columns, rejected) ->
+              assertThatThrownBy(() -> spark.sql(String.format(createSql, "", columns)))
+                  .isInstanceOf(ApiException.class)
+                  .hasMessage(
+                      "Generated and identity columns are only supported for Delta tables, but"
+                          + " test_catalog.test_schema.t1 is not one: "
+                          + rejected));
+      verify(mockTablesApi, never()).createTable(any());
+
+      spark.sql(String.format(createSql, "IF NOT EXISTS", "c STRING"));
+      assertThatThrownBy(() -> spark.sql(String.format(createSql, "", "c STRING")))
           .isInstanceOf(TableAlreadyExistsException.class);
       verify(mockTablesApi, times(2)).createTable(any());
     } finally {
@@ -953,39 +980,6 @@ public class UCProxySuite {
       assertThat(spark.catalog().getTable(optionOnly).description()).isNull();
       assertThat(spark.catalog().getTable(withComment).description()).isEqualTo("Exported rows");
       assertThat(spark.catalog().getTable(withEqualComment).description()).isNull();
-    } finally {
-      spark.stop();
-    }
-  }
-
-  /**
-   * Only Delta computes generated and identity columns, so creating a table of another format with
-   * one fails, instead of making a table that never computes it.
-   */
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "a INT, b INT GENERATED ALWAYS AS (a + 1)",
-        "a INT, b BIGINT GENERATED ALWAYS AS IDENTITY"
-      })
-  public void testCreateNonDeltaTableRejectsGeneratedColumns(String columns, @TempDir Path dir)
-      throws Exception {
-    Map<String, TableInfo> tables = new HashMap<>();
-    fakeTableStore(mockTablesApi, tables);
-    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
-    try {
-      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
-      assertThatThrownBy(
-              () ->
-                  spark.sql(
-                      String.format(
-                          "CREATE TABLE test_catalog.test_schema.t (%s) USING PARQUET"
-                              + " LOCATION '%s'",
-                          columns, dir.toUri())))
-          .isInstanceOf(ApiException.class)
-          .hasMessageContaining("only supported for Delta tables")
-          .hasMessageEndingWith(": b");
-      assertThat(tables).isEmpty();
     } finally {
       spark.stop();
     }
