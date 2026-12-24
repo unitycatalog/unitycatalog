@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateTable;
@@ -274,6 +276,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
   public void testViewsWithCharVarcharColumns() {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     String src = CATALOG_NAME + "." + SCHEMA_NAME + ".char_src";
+    // CREATE VIEW fails on a CHAR default if the connector rebuilds the columns from the schema.
     sql(
         "CREATE TABLE %s (c CHAR(5) DEFAULT 'hi', v VARCHAR(5) DEFAULT 'world',"
             + " tags ARRAY<CHAR(3)>) USING parquet LOCATION '%s'",
@@ -295,8 +298,12 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("DESCRIBE %s", sqlView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
         .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"), tuple("tags", "array<char(3)>"));
-    assertThat(sql("DESCRIBE TABLE EXTENDED %s AS JSON", sqlView).get(0).getString(0))
-        .contains("{\"name\":\"c\",\"type\":{\"name\":\"string\"");
+    JsonNode described =
+        new ObjectMapper()
+            .readTree(sql("DESCRIBE TABLE EXTENDED %s AS JSON", sqlView).get(0).getString(0));
+    assertThat(described.get("columns"))
+        .extracting(c -> c.get("name").asText(), c -> c.at("/type/name").asText())
+        .contains(tuple("c", "string"));
 
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", sqlView);
     TableInfo altered = getServerTable(sqlView);
@@ -321,6 +328,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("SELECT c, v FROM %s", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
         .containsExactly(tuple("hi", "world"));
+    // Spark pads the literal to CHAR(5) but not the value the view returns, so they differ.
     assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", restView)).isEmpty();
     assertThat(sql("DESCRIBE %s", restView))
         .extracting(r -> r.getString(0), r -> r.getString(1))

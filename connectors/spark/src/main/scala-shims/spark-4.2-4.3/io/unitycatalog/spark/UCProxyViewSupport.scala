@@ -445,8 +445,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    // A caller may pass a loaded view back through the `ViewCatalog` API. Its `columns()` are
-    // STRING by default, so storing them would lose the CHAR/VARCHAR types.
+    // A caller may pass a loaded view back through the `ViewCatalog` API. By default its
+    // `columns()` have STRING for CHAR/VARCHAR, so storing them would lose the declared types.
     val columns = view match {
       case loaded: CharVarcharView => loaded.declaredColumns
       case _ => view.columns()
@@ -466,19 +466,19 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 }
 
 /**
- * A loaded view with CHAR/VARCHAR columns. By default Spark cannot execute a view whose `columns()`
- * have these types, so `columns()` returns STRING with the declared type in the metadata, as
- * Spark's session catalog does. With `spark.sql.preserveCharVarcharTypeInfo=true` Spark keeps the
- * types, and so does `columns()`. `schema()` always has the declared types, which
- * `ALTER VIEW ... SET TBLPROPERTIES` and plain `DESCRIBE` read; `DESCRIBE ... AS JSON` reads
- * `columns()`.
+ * A loaded view with CHAR/VARCHAR columns. By default Spark cannot execute most views whose
+ * `columns()` have these types, so `columns()` returns STRING with the declared type in the
+ * metadata, as Spark's session catalog does. With `spark.sql.preserveCharVarcharTypeInfo=true`
+ * Spark keeps the types, and so does `columns()`. `View.schema()` reads the stored columns, not
+ * this override, so it always has the declared types.
  */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
 
   /** The columns as Unity Catalog stores them. */
   def declaredColumns: Array[Column] = super.columns()
 
-  // Not built from `schema()`, which fails if any column has metadata Spark cannot represent.
+  // Not built from `schema()`, which fails if any column has metadata Spark cannot represent. Such
+  // a view still has to load, for example so that `DROP TABLE` can report that it is a view.
   override def columns(): Array[Column] = declaredColumns.map { c =>
     if (CharVarcharUtils.hasCharVarchar(c.dataType)) {
       val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
