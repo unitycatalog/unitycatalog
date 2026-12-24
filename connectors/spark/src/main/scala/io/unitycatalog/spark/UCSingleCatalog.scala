@@ -1248,7 +1248,8 @@ private[spark] class UCProxy(
     val sortedPartitionCols = partitionCols.sortBy(_.getPartitionIndex.intValue)
     // Spark's file sources read and write a table as its data columns followed by its partition
     // columns, the order Spark's own catalog stores. Other formats keep the declared order.
-    val fields = (if (UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)) {
+    val isFileSource = UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)
+    val fields = (if (isFileSource) {
       dataCols ++ sortedPartitionCols
     } else {
       columns
@@ -1318,8 +1319,10 @@ private[spark] class UCProxy(
     )
     // Spark separates table lookup and data source resolution. To support Spark native data
     // sources, here we return the `V1Table` which only contains the table metadata. Spark will
-    // resolve the data source and create scan node later.
-    asV1Table(sparkTable)
+    // resolve the data source and create scan node later. File sources read CHAR and VARCHAR as
+    // STRING and need the catalog table to hold them that way, as Spark's session catalog does.
+    // Other formats keep the declared types.
+    if (isFileSource) V1TableWithCharVarchar(sparkTable) else asV1Table(sparkTable)
   }
 
   private[spark] def toStructField(col: ColumnInfo): StructField =
