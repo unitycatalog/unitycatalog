@@ -59,7 +59,11 @@ from unitycatalog.client import (
     SchemaInfo,
     SchemasApi,
 )
-from unitycatalog.client.exceptions import NotFoundException, ServiceException
+from unitycatalog.client.exceptions import (
+    ForbiddenException,
+    NotFoundException,
+    ServiceException,
+)
 from unitycatalog.client.rest import RESTClientObject
 
 nest_asyncio.apply()
@@ -112,6 +116,23 @@ SQL_TYPE_TO_PYTHON_TYPE_MAPPING_UC_OSS = {
 }
 
 _logger = logging.getLogger(__name__)
+
+
+class FunctionPermissionError(ForbiddenException, PermissionError):
+    """
+    Raised when the server denies access to a function (HTTP 403).
+
+    It is both the `ForbiddenException` the generated client raises and the `PermissionError`
+    that `DatabricksFunctionClient` raises, so the toolkits' `filter_accessible_functions`
+    option leaves the function out with either client.
+    """
+
+    @classmethod
+    def from_forbidden(cls, e: ForbiddenException) -> "FunctionPermissionError":
+        error = cls(status=e.status, reason=e.reason, body=e.body, data=e.data)
+        error.headers = e.headers
+        return error
+
 
 _SESSION_CLOSED = "Session is closed"
 _REPLACED_CLOSE_TIMEOUT = 30
@@ -980,12 +1001,17 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Returns:
             The FunctionInfo object representing the function.
+
+        Raises:
+            FunctionPermissionError: If the caller is not allowed to access the function.
         """
 
         try:
             return await self.uc.functions_client.get_function(
                 function_name, _request_timeout=timeout
             )
+        except ForbiddenException as e:
+            raise FunctionPermissionError.from_forbidden(e) from e
         except NotFoundException as e:
             _logger.warning(
                 f"Failed to retrieve function {function_name} from Unity Catalog, the function may not exist. "
