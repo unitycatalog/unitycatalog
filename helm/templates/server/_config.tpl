@@ -42,6 +42,9 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
+{{- if and .Values.server.db.overrideConfig .Values.server.db.extraProperties }}
+{{- fail "server.db.extraProperties is not used with server.db.overrideConfig: put the properties in overrideConfig" }}
+{{- end }}
 {{- if .Values.server.db.overrideConfig -}}
 {{ .Values.server.db.overrideConfig }}
 {{- else if eq .Values.server.db.type "file" -}}
@@ -110,6 +113,51 @@ hibernate.archive.autodetection=class
 hibernate.use_sql_comments=true
 org.hibernate.SQL=INFO
 org.hibernate.type.descriptor.sql.BasicBinder=TRACE
+
+{{- range $key, $value := .Values.server.db.extraProperties }}
+{{- /*
+  Names that would change the connection the chart sets. Keep these in step with
+  HibernateConfigurator (hikariConfig, createSessionFactory, requireSchemaFromConnection):
+  - hibernate.connection.*, jakarta.persistence.*, javax.persistence.*: the server builds the pool's
+    connection from hibernate.connection.*, and passes other keys to Hibernate, where a connection
+    or JPA setting would bypass the pool.
+  - hibernate.hikari.jdbcUrl, username, password, driverClassName: hikariConfig overwrites them.
+  - hibernate.hikari.dataSourceClassName: Hikari refuses it together with the chart's driver class.
+  - hibernate.hikari.schema, catalog: Hikari applies them to every connection; only this check stops them.
+  - hibernate.default_schema, default_catalog: requireSchemaFromConnection refuses them at startup;
+    this check fails the render instead.
+  Hikari finds a setter by upper-casing the first letter of the name (or, failing that, the whole name),
+  so the check compares names in lower case and rejects every spelling.
+  Hikari passes hibernate.hikari.dataSource.* to the driver, where the names below pick another host,
+  database, schema or user than the URL: Connector/J reads dbname over the URL's, PgJDBC sets the
+  search_path from currentSchema or options, and H2 upper-cases the names and runs SET SCHEMA for schema.
+  Comparing in lower case covers H2 and is stricter than PgJDBC, which reads its names in exact case.
+  The schema is set with postgresqlConfig.extraParams (currentSchema), the route the server's
+  default_schema error names.
+*/}}
+{{- $hikariProp := lower (trimPrefix "hibernate.hikari." $key) }}
+{{- $isHikariTarget := and (hasPrefix "hibernate.hikari." $key) (has $hikariProp (list "jdbcurl" "username" "password" "driverclassname" "datasourceclassname" "schema" "catalog")) }}
+{{- $dataSourceProp := lower (trimPrefix "hibernate.hikari.dataSource." $key) }}
+{{- $isDataSourceTarget := and (hasPrefix "hibernate.hikari.dataSource." $key) (has $dataSourceProp (list "url" "host" "port" "dbname" "user" "password" "servername" "portnumber" "databasename" "pghost" "pgport" "pgdbname" "currentschema" "options" "schema")) }}
+{{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) $isHikariTarget $isDataSourceTarget (has $key (list "hibernate.default_catalog" "hibernate.default_schema")) }}
+{{- fail (printf "server.db.extraProperties: %q would change the database connection the chart sets: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
+{{- end }}
+{{- if not (has (kindOf $value) (list "string" "bool" "float64" "int64" "int")) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must be a string, number or boolean: write a dotted property name as one key, not as nested maps" $key) }}
+{{- end }}
+{{- /*
+  The init container runs envsubst on the file, and the server reads it with Properties.load, which
+  decodes ISO-8859-1, drops a leading space in a value, and reads a line starting with # or ! as a comment.
+*/}}
+{{- if regexMatch "^$|^[#!]|[\\s=:$\\\\]|[^ -~]" $key }}
+{{- fail (printf "server.db.extraProperties: the name %q must not be empty or start with # or !, and must be printable ASCII without whitespace, =, :, $ or a backslash" $key) }}
+{{- end }}
+{{- if regexMatch "^ |[$\\\\]|[^ -~]" (toString $value) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must not start with a space, and must be printable ASCII without $ or a backslash" $key) }}
+{{- end }}
+{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06; toJson prints 1800000. */}}
+{{ $key }}={{ if kindIs "float64" $value }}{{ toJson $value }}{{ else }}{{ $value }}{{ end }}
+{{- end }}
 {{- end }}
 
 {{- define "unitycatalog.server.log4j2ConfigTemplate" -}}

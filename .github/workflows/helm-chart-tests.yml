@@ -402,6 +402,90 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # server.db.extraProperties follow the chart's hibernate properties, with whole numbers as integers.
+          extra_file="$(mktemp)"
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n' > "$extra_file"
+          for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
+            out="$(helm template uc helm $values -f "$extra_file" --show-only templates/server/configmap.yaml)"
+            grep -qE '^ *hibernate\.hikari\.maxLifetime=1800000$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.dataSource\.cachePrepStmts=true$' <<<"$out"
+            [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
+          done
+          # The connection properties come from the database's values, and the file is read with Properties.load.
+          # A values file, since --set reads = and a backslash itself. Each line: a YAML entry, then | and
+          # a fragment of the message it must fail with.
+          while IFS='|' read -r entry want; do
+            printf 'server:\n  db:\n    extraProperties:\n      %s\n' "$entry" > "$extra_file"
+            if err="$(helm template uc helm -f helm/ci/postgresql-values.yaml -f "$extra_file" 2>&1)"; then
+              echo "::error::server.db.extraProperties accepted $entry"; exit 1
+            fi
+            grep -qF "$want" <<<"$err" || { echo "::error::$entry failed without '$want': $err"; exit 1; }
+          done <<'EOF'
+          "hibernate.connection.driver_class": x|"hibernate.connection.driver_class" would change the database connection
+          "hibernate.connection.url": x|"hibernate.connection.url" would change the database connection
+          "hibernate.connection.user": x|"hibernate.connection.user" would change the database connection
+          "hibernate.connection.username": x|"hibernate.connection.username" would change the database connection
+          "hibernate.connection.password": x|"hibernate.connection.password" would change the database connection
+          "hibernate.connection.provider_class": x|"hibernate.connection.provider_class" would change the database connection
+          "hibernate.connection.datasource": x|"hibernate.connection.datasource" would change the database connection
+          "jakarta.persistence.jdbc.url": x|"jakarta.persistence.jdbc.url" would change the database connection
+          "javax.persistence.jdbc.user": x|"javax.persistence.jdbc.user" would change the database connection
+          "hibernate.hikari.jdbcUrl": x|"hibernate.hikari.jdbcUrl" would change the database connection
+          "hibernate.hikari.username": x|"hibernate.hikari.username" would change the database connection
+          "hibernate.hikari.password": x|"hibernate.hikari.password" would change the database connection
+          "hibernate.hikari.driverClassName": x|"hibernate.hikari.driverClassName" would change the database connection
+          "hibernate.hikari.dataSourceClassName": x|"hibernate.hikari.dataSourceClassName" would change the database connection
+          "hibernate.hikari.schema": x|"hibernate.hikari.schema" would change the database connection
+          "hibernate.hikari.catalog": x|"hibernate.hikari.catalog" would change the database connection
+          "hibernate.default_schema": x|"hibernate.default_schema" would change the database connection
+          "hibernate.default_catalog": x|"hibernate.default_catalog" would change the database connection
+          "hibernate.hikari.dataSource.dbname": x|"hibernate.hikari.dataSource.dbname" would change the database connection
+          "hibernate.hikari.dataSource.DatabaseName": x|"hibernate.hikari.dataSource.DatabaseName" would change the database connection
+          "hibernate.hikari.dataSource.PGHOST": x|"hibernate.hikari.dataSource.PGHOST" would change the database connection
+          "hibernate.hikari.dataSource.url": x|"hibernate.hikari.dataSource.url" would change the database connection
+          "hibernate.hikari.JdbcUrl": x|"hibernate.hikari.JdbcUrl" would change the database connection
+          "hibernate.hikari.Username": x|"hibernate.hikari.Username" would change the database connection
+          "hibernate.hikari.Password": x|"hibernate.hikari.Password" would change the database connection
+          "hibernate.hikari.DriverClassName": x|"hibernate.hikari.DriverClassName" would change the database connection
+          "hibernate.hikari.DataSourceClassName": x|"hibernate.hikari.DataSourceClassName" would change the database connection
+          "hibernate.hikari.Schema": x|"hibernate.hikari.Schema" would change the database connection
+          "hibernate.hikari.Catalog": x|"hibernate.hikari.Catalog" would change the database connection
+          "hibernate.hikari.dataSource.host": x|"hibernate.hikari.dataSource.host" would change the database connection
+          "hibernate.hikari.dataSource.port": x|"hibernate.hikari.dataSource.port" would change the database connection
+          "hibernate.hikari.dataSource.user": x|"hibernate.hikari.dataSource.user" would change the database connection
+          "hibernate.hikari.dataSource.Password": x|"hibernate.hikari.dataSource.Password" would change the database connection
+          "hibernate.hikari.dataSource.serverName": x|"hibernate.hikari.dataSource.serverName" would change the database connection
+          "hibernate.hikari.dataSource.portNumber": x|"hibernate.hikari.dataSource.portNumber" would change the database connection
+          "hibernate.hikari.dataSource.PGPORT": x|"hibernate.hikari.dataSource.PGPORT" would change the database connection
+          "hibernate.hikari.dataSource.PGDBNAME": x|"hibernate.hikari.dataSource.PGDBNAME" would change the database connection
+          "hibernate.hikari.dataSource.currentSchema": x|"hibernate.hikari.dataSource.currentSchema" would change the database connection
+          "hibernate.hikari.dataSource.options": "-c search_path=x"|"hibernate.hikari.dataSource.options" would change the database connection
+          "hibernate.hikari.dataSource.Schema": x|"hibernate.hikari.dataSource.Schema" would change the database connection
+          "key": null|the value of "key" must be a string, number or boolean
+          "key": {a: b}|the value of "key" must be a string, number or boolean
+          "key": [a]|the value of "key" must be a string, number or boolean
+          "": x|the name "" must not
+          "#key": x|the name "#key" must not
+          "!key": x|the name "!key" must not
+          "bad key": x|the name "bad key" must not
+          "key=x": x|the name "key=x" must not
+          "key:x": x|the name "key:x" must not
+          "key$x": x|the name "key$x" must not
+          "key\\x": x|the name "key\\x" must not
+          "key\u0001": x|the name "key\x01" must not
+          "kéy": x|the name "kéy" must not
+          "key": " x"|the value of "key" must not
+          "key": "a$b"|the value of "key" must not
+          "key": "a\\b"|the value of "key" must not
+          "key": "a\nb"|the value of "key" must not
+          "key": "é"|the value of "key" must not
+          EOF
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maximumPoolSize: 5\n' > "$extra_file"
+          if err="$(helm template uc helm -f "$extra_file" \
+            --set-string 'server.db.overrideConfig=hibernate.connection.url=jdbc\:h2\:mem\:uc' 2>&1)"; then
+            exit 1
+          fi
+          grep -qF 'server.db.extraProperties is not used with server.db.overrideConfig' <<<"$err"
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
