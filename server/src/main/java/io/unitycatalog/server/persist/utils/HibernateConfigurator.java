@@ -285,8 +285,42 @@ public class HibernateConfigurator implements AutoCloseable {
     if (hikariConfig.getPoolName() == null) {
       hikariConfig.setPoolName("unity-catalog");
     }
+    // Hibernate's own pool gave the driver every other hibernate.connection.<name> as <name>, such
+    // as sslmode or sslrootcert, so this pool does too. hibernate.hikari.dataSource.<name> wins.
+    for (String name : hibernateProperties.stringPropertyNames()) {
+      if (!name.startsWith(CONNECTION_PREFIX)) {
+        continue;
+      }
+      String driverName = name.substring(CONNECTION_PREFIX.length());
+      if (!NOT_DRIVER_PROPERTIES.contains(driverName)
+          && !hikariConfig.getDataSourceProperties().containsKey(driverName)) {
+        hikariConfig.addDataSourceProperty(driverName, hibernateProperties.getProperty(name));
+      }
+    }
     return hikariConfig;
   }
+
+  private static final String CONNECTION_PREFIX = "hibernate.connection.";
+
+  /**
+   * The hibernate.connection names that are Hibernate's own settings, or that the pool sets itself
+   * (the user name and password), and so are not passed to the driver.
+   */
+  private static final Set<String> NOT_DRIVER_PROPERTIES =
+      Set.of(
+          "autocommit",
+          "datasource",
+          "driver_class",
+          "handling_mode",
+          "isolation",
+          "login_timeout",
+          "password",
+          "pool_size",
+          "provider_class",
+          "provider_disables_autocommit",
+          "url",
+          "user",
+          "username");
 
   /**
    * Prefers {@code hibernate.connection.username} and falls back to {@code
