@@ -205,6 +205,12 @@ Service integrations exchange an upstream OAuth access token on `POST /auth/toke
 
 Create UC users with a human-readable `email` for grants and set `externalId` to the OAuth client id for programmatic exchange. The issued UC access token always uses the resolved user's `email`.
 
+User emails are stored in lower case and are unique, so `Alice@Example.com` and `alice@example.com` are one
+user. Wherever an email is an input (SCIM create and `filter`, the token's `email` or `sub`, a grant's principal, a
+new owner), it is compared in lower case, and the user's email is shown in lower case. Creating a user whose email
+differs from an existing one only in case is a 409. Existing databases get this in schema step V33; see
+[Steps that add a unique key](upgrades.md#steps-that-add-a-unique-key).
+
 #### Browser cookie authentication
 
 The authentication cookie uses `Secure`, `HttpOnly`, and `SameSite=Strict`.
@@ -764,6 +770,9 @@ refresh endpoint are included only when the caller has read access. `loadCredent
 requests without read access.
 
 `READ METADATA` alone does not permit table credentials.
+
+Temporary path credentials are refused for a path at, under or above a managed table's location,
+whoever asks, the table owner included. Use table credentials for managed tables.
 
 ## Spark and Java client authentication types
 

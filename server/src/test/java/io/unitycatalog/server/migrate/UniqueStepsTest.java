@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -302,6 +303,169 @@ class UniqueStepsTest {
     assertThatThrownBy(() -> UpgradeTestUtils.execute(db, insert))
         .hasCauseInstanceOf(SQLException.class)
         .satisfies(e -> assertThat(isUniqueViolation((SQLException) e.getCause())).isTrue());
+  }
+
+  /**
+   * V33, the shipped step that lower-cases and keys {@code uc_users.email}, on emails that differ
+   * only in case (ASCII and non-ASCII): the upgrade refuses, {@code --fix-duplicates} renames one
+   * row per group, and the upgrade then stores every email lower-case and enforces the key.
+   */
+  @Test
+  void userEmailsAreLowercasedAndUnique() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+    table = "uc_users";
+    // The carry-over covers every column there is that names a user by email, and each of its
+    // tables has the column its preview labels rows with.
+    List<String> columns = columns();
+    assertThat(UniqueKeys.EMAIL_REFERENCES.stream().map(Object::toString))
+        .containsExactlyInAnyOrderElementsOf(
+            columns.stream().filter(c -> c.matches(".*\\.(owner|created_by|updated_by)")).toList());
+    assertThat(columns)
+        .containsAll(
+            UniqueKeys.EMAIL_REFERENCES.stream().map(r -> r.table() + "." + r.label()).toList());
+    // Rows that name a user by email. The renamed users (ids 2 and 4, below) are bob@x.com and
+    // josé@x.com; Bob@X.com and JOSÉ@x.com are the users who keep their address.
+    insertCatalog(kind, 11, "of_b", "'bob@x.com'", "'bob@x.com'", "NULL");
+    insertCatalog(kind, 12, "of_a", "'Bob@X.com'", "'Bob@X.com'", "'bob@x.com'");
+    insertCatalog(kind, 13, "of_jose", "'josé@x.com'", "'JOSÉ@x.com'", "'josé@x.com'");
+    insertStagingTable(kind, 14, "'bob@x.com'");
+    insertStagingTable(kind, 15, "'Bob@X.com'");
+    // Only a staging table's creator may commit it, and (with authorization) only a model version's
+    // creator may finalize it.
+    // Two versions numbered 1 (of different models) are two rows in the preview.
+    String modelVersion =
+        "INSERT INTO uc_model_versions (id, version, created_by) VALUES (%s, 1, %s)";
+    UpgradeTestUtils.execute(db, modelVersion.formatted(id(kind, 16), "'bob@x.com'"));
+    UpgradeTestUtils.execute(db, modelVersion.formatted(id(kind, 18), "'bob@x.com'"));
+    UpgradeTestUtils.execute(db, modelVersion.formatted(id(kind, 17), "'Bob@X.com'"));
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Step V33 would leave existing rows that break a unique key")
+        .hasMessageContaining("| uc_users (email) |                2 |             4 |")
+        .hasMessageContaining("--fix-duplicates");
+    assertThat(migrator.recordedVersion()).isEqualTo("32");
+
+    // Declining a rename leaves the email and every value that names it as they were (this run
+    // then ends with the input).
+    assertThatThrownBy(
+            () ->
+                migrator.fixDuplicates(
+                    new ByteArrayInputStream("2\nbob2@X.com\nn\n".getBytes(StandardCharsets.UTF_8)),
+                    new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .hasMessageContaining("The input ended before every group was fixed or skipped");
+    assertThat(values("email")).contains("bob@x.com").doesNotContain("bob2@x.com");
+    assertThat(rows("SELECT owner, created_by FROM uc_catalogs WHERE name = 'of_b'"))
+        .containsExactly("bob@x.com|bob@x.com");
+
+    // One row per group is renamed: a bad address, one that another user holds and one that is
+    // too long once lower-cased (each İ lower-cases to two characters) are refused.
+    String tooLongLowered = "İ".repeat(249) + "@x.com";
+    String answers =
+        "2\nbad email\nCAROL@x.com\n"
+            + tooLongLowered
+            + "\nbob2@X.com\nn\n2\nbob2@X.com\ny\n2\nbad email\njosé2@x.com\ny\n";
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
+        .isZero();
+    // Before a rename that moves rows, the fixer shows them, a table per table, and asks: the first
+    // answer n declines, and the row is picked again.
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .contains("Not valid: ")
+        .contains("carol@x.com is taken")
+        .contains("The rename moves bob@x.com to bob2@x.com in these rows:")
+        .contains(
+            "uc_catalogs", "of_b", "owner, created_by", "uc_staging_tables", "uc_model_versions")
+        .contains("Not renamed.")
+        .doesNotContain("created_by, created_by");
+    // A rename carries over to the rows that named the renamed user, compared exactly: the other
+    // user's rows, the same address in another case, keep it.
+    assertThat(rows("SELECT name, owner, created_by, updated_by FROM uc_catalogs ORDER BY name"))
+        .containsExactly(
+            "of_a|Bob@X.com|Bob@X.com|bob2@x.com",
+            "of_b|bob2@x.com|bob2@x.com|null",
+            "of_jose|josé2@x.com|JOSÉ@x.com|josé2@x.com");
+    assertThat(rows("SELECT created_by FROM uc_staging_tables ORDER BY created_by"))
+        .containsExactlyInAnyOrder("bob2@x.com", "Bob@X.com");
+    assertThat(rows("SELECT created_by FROM uc_model_versions"))
+        .containsExactlyInAnyOrder("bob2@x.com", "bob2@x.com", "Bob@X.com");
+
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    assertThat(values("email"))
+        .containsExactlyInAnyOrder(
+            "bob@x.com", "bob2@x.com", "josé@x.com", "josé2@x.com", "carol@x.com");
+    String duplicate =
+        "INSERT INTO uc_users (id, name, email, state) VALUES (%s, 'Dup', 'carol@x.com', 'ENABLED')"
+            .formatted(id(kind, 99));
+    assertThatThrownBy(() -> UpgradeTestUtils.execute(db, duplicate))
+        .hasCauseInstanceOf(SQLException.class)
+        .satisfies(e -> assertThat(isUniqueViolation((SQLException) e.getCause())).isTrue());
+  }
+
+  /**
+   * When two users have the very same address, its rows stay with the address while one of them
+   * still has it, and the fixer says so; they move with the last of them to lose the address. (The
+   * fixer runs only on a known schema, where every carried-over column exists from the baseline
+   * on.) On H2 the database ignores case when it compares, as a MySQL database with a case-ignoring
+   * collation would: the rows are still compared exactly.
+   */
+  @Test
+  void renamedEmailIsCarriedOverOnlyWhereItCanBe() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    if (kind == DatabaseKind.H2) {
+      // H2 takes a collation only while the database is empty.
+      UpgradeTestUtils.execute(db, "SET COLLATION ENGLISH STRENGTH SECONDARY");
+    }
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    String user =
+        "INSERT INTO uc_users (id, name, email, state) VALUES (%s, '%s', '%s', 'ENABLED')";
+    UpgradeTestUtils.execute(db, user.formatted(id(kind, 1), "Ann A", "Ann@x.com"));
+    UpgradeTestUtils.execute(db, user.formatted(id(kind, 2), "Ann B", "ann@x.com"));
+    UpgradeTestUtils.execute(db, user.formatted(id(kind, 3), "Dup A", "dup@x.com"));
+    UpgradeTestUtils.execute(db, user.formatted(id(kind, 4), "Dup B", "dup@x.com"));
+    UpgradeTestUtils.execute(db, user.formatted(id(kind, 5), "Dup C", "Dup@x.com"));
+    insertCatalog(kind, 11, "of_ann", "'ann@x.com'", "'ann@x.com'", "NULL");
+    for (int n = 0; n < 20; n++) {
+      insertCatalog(kind, 100 + n, "ann_" + n, "'ann@x.com'", "NULL", "NULL");
+    }
+    insertCatalog(kind, 12, "of_dup", "'dup@x.com'", "'dup@x.com'", "NULL");
+
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(
+                    "2\nann2@x.com\ny\n1\ndup1@x.com\n2\ndup2@x.com\ny\n"
+                        .getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
+        .isZero();
+
+    // Renaming Dup A leaves of_dup with the address, which Dup B still has. Renaming Dup B, now the
+    // only one with it, moves of_dup to Dup B: the server could never tell the two apart, so Dup B
+    // gains nothing it could not do. Dup C, whose address differs in case, never gains it.
+    assertThat(
+            out.toString(StandardCharsets.UTF_8).split("is also the address of another user", -1))
+        .hasSize(2);
+    // Ann B's rename moves 21 catalogs: the preview lists 20 and counts the rest.
+    assertThat(out.toString(StandardCharsets.UTF_8)).contains("... and 1 more");
+    assertThat(
+            rows(
+                "SELECT name, owner, created_by FROM uc_catalogs"
+                    + " WHERE name IN ('of_ann', 'of_dup') ORDER BY name"))
+        .containsExactly("of_ann|ann2@x.com|ann2@x.com", "of_dup|dup2@x.com|dup2@x.com");
   }
 
   /**
@@ -1153,6 +1317,64 @@ class UniqueStepsTest {
   /** PostgreSQL and H2 report 23505, MySQL 1062 (state 23000, shared with foreign keys). */
   private static boolean isUniqueViolation(SQLException e) {
     return "23505".equals(e.getSQLState()) || e.getErrorCode() == 1062;
+  }
+
+  /** A catalog whose owner, created_by and updated_by are SQL literals. */
+  private void insertCatalog(
+      DatabaseKind kind, int n, String name, String owner, String createdBy, String updatedBy) {
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_catalogs (id, name, owner, created_by, updated_by) VALUES (%s, '%s', %s, %s, %s)"
+            .formatted(id(kind, n), name, owner, createdBy, updatedBy));
+  }
+
+  /** Every column of the database, as table.column, lower-cased. */
+  private List<String> columns() throws SQLException {
+    List<String> columns = new ArrayList<>();
+    try (Connection connection = db.dataSource().getConnection()) {
+      DatabaseMetaData metaData = connection.getMetaData();
+      try (ResultSet rs =
+          metaData.getColumns(
+              connection.getCatalog(),
+              SchemaMigrator.exactPattern(metaData, connection.getSchema()),
+              null,
+              null)) {
+        while (rs.next()) {
+          columns.add(
+              (rs.getString("TABLE_NAME") + "." + rs.getString("COLUMN_NAME"))
+                  .toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+    return columns;
+  }
+
+  private void insertStagingTable(DatabaseKind kind, int n, String createdBy) {
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO uc_staging_tables (id, name, staging_location, created_by,"
+                + " num_cleanup_retries, purge_state, stage_committed, accessed_at, created_at)"
+                + " VALUES (%s, 't%d', 's3://bucket/t%d', %s, 0, 0, FALSE, CURRENT_TIMESTAMP,"
+                + " CURRENT_TIMESTAMP)")
+            .formatted(id(kind, n), n, n, createdBy));
+  }
+
+  /** Each row of {@code query}, its columns joined by {@code |}. */
+  private List<String> rows(String query) throws SQLException {
+    List<String> rows = new ArrayList<>();
+    try (Connection connection = db.dataSource().getConnection();
+        Statement statement = connection.createStatement();
+        ResultSet rs = statement.executeQuery(query)) {
+      int columns = rs.getMetaData().getColumnCount();
+      while (rs.next()) {
+        List<String> row = new ArrayList<>();
+        for (int i = 1; i <= columns; i++) {
+          row.add(String.valueOf(rs.getString(i)));
+        }
+        rows.add(String.join("|", row));
+      }
+    }
+    return rows;
   }
 
   private List<String> values(String column) throws SQLException {

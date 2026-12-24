@@ -657,6 +657,10 @@ public class ExternalLocationUtilsTest {
     String droppedStaging = external + "/dropped/" + droppedId;
     UUID liveId = UUID.randomUUID();
     String liveStaging = external + "/live/" + liveId;
+    UUID cleanedId = UUID.randomUUID();
+    String cleanedStaging = external + "/cleaned/" + cleanedId;
+    // Nested so `%2E%2E` stays under the location and does not decode onto a cleanup reservation.
+    String externalTable = external + "/ext/ext_table";
     // A location stored with an escape, found through its decoded path.
     String escapedRoot = external + "/escaped";
     String escapedStaging = external + "/%65scaped/tables/" + UUID.randomUUID();
@@ -669,6 +673,8 @@ public class ExternalLocationUtilsTest {
     String escapedBucket = bucket.replace("://c", "://%63");
     UUID hostCatalogId = UUID.randomUUID();
     String localRoot = NormalizedURL.from(tempDir.toUri().toString()).toString();
+    String localManagedRoot = localRoot + "/local-tables";
+    String localManagedTable = localManagedRoot + "/local-managed-table";
     session.beginTransaction();
     session.persist(
         ExternalLocationDAO.builder()
@@ -736,13 +742,40 @@ public class ExternalLocationUtilsTest {
             .url(escapedTable)
             .createdAt(new Date())
             .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("external_table")
+            .type("EXTERNAL")
+            .dataSourceFormat("DELTA")
+            .url(externalTable)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("local_managed")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(localManagedTable)
+            .createdAt(new Date())
+            .build());
     Map<String, UUID> stagingRows =
         Map.of(
-            staging, UUID.randomUUID(),
-            orphanStaging, UUID.randomUUID(),
-            escapedStaging, UUID.randomUUID(),
-            droppedStaging, droppedId,
-            liveStaging, liveId);
+            staging,
+            UUID.randomUUID(),
+            orphanStaging,
+            UUID.randomUUID(),
+            escapedStaging,
+            UUID.randomUUID(),
+            droppedStaging,
+            droppedId,
+            liveStaging,
+            liveId,
+            cleanedStaging,
+            cleanedId);
     stagingRows.forEach(
         (location, id) -> {
           StagingTableDAO stagingTable =
@@ -753,9 +786,12 @@ public class ExternalLocationUtilsTest {
                   .stagingLocation(location)
                   .build();
           stagingTable.setDefaultFields();
-          stagingTable.setStageCommitted(id.equals(droppedId) || id.equals(liveId));
+          stagingTable.setStageCommitted(
+              id.equals(droppedId) || id.equals(liveId) || id.equals(cleanedId));
           session.persist(stagingTable);
         });
+    new StorageCleanupTaskRepository(sessionFactory)
+        .create(session, ManagedResourceType.TABLE, droppedId, "dropped", droppedStaging);
     session.getTransaction().commit();
 
     for (String path :
@@ -781,14 +817,18 @@ public class ExternalLocationUtilsTest {
             orphanRoot,
             orphanStaging,
             orphanStaging + "/_delta_log",
-            external + "/dropped",
-            droppedStaging,
-            droppedStaging + "/_delta_log",
             escapedRoot,
             escapedRoot + "/tables",
             // Above a live table's staging location, also through an escape.
             external + "/live",
             external + "/l%69ve",
+            // Live managed tables, including a table stored with an escape.
+            table,
+            table + "/_delta_log",
+            liveStaging,
+            liveStaging + "/_delta_log",
+            escapedTable,
+            escapedTable + "/_delta_log",
             // Above a catalog through the other spelling of its container.
             external + "/hostroot",
             escapedBucket + "/external/catalogroot",
@@ -796,6 +836,13 @@ public class ExternalLocationUtilsTest {
             escapedTable.replace("%2A", "*"),
             // An escaped dot segment that leads out of the owning table.
             liveStaging + "/%2E%2E",
+            // An escaped dot segment that leads out of an external table.
+            externalTable + "/%2E%2E",
+            // A local managed table outside __unitystorage, at, under, above, and escaped.
+            localManagedRoot,
+            localManagedTable,
+            localManagedTable + "/_delta_log",
+            localRoot + "/local%2Dtables/local-managed-table",
             // Local file paths are checked by their decoded path too.
             localRoot,
             localRoot + "/%5F%5Funitystorage",
@@ -810,17 +857,20 @@ public class ExternalLocationUtilsTest {
                   + NormalizedURL.from(path)
                   + "' is not accessible through an external location.");
     }
-    // Paths owned by a table resolve to it, including a live table at its committed staging
-    // location and a table stored with an escape, and the rest of the location stays open: a
-    // storage root outside its managed directory, and names that only contain __unitystorage.
+    // Dropped managed tables stay covered by their cleanup reservation.
+    for (String path :
+        List.of(external + "/dropped", droppedStaging, droppedStaging + "/_delta_log")) {
+      assertPendingCleanupDenied(
+          () -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)));
+    }
+    // External tables keep their path-credential ownership checks, committed staging rows alone
+    // are no longer scanned, and the rest of the location stays open: a storage root outside its
+    // managed directory, and names that only contain __unitystorage.
     for (String path :
         List.of(
-            table,
-            table + "/_delta_log",
-            liveStaging,
-            liveStaging + "/_delta_log",
-            escapedTable,
-            escapedTable + "/_delta_log",
+            externalTable,
+            externalTable + "/_delta_log",
+            cleanedStaging,
             external + "/other",
             root + "/other",
             root + "/not__unitystorage",
@@ -1108,7 +1158,18 @@ public class ExternalLocationUtilsTest {
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
-        .hasMessageContaining(retired ? "storage cleanup" : "different storage resource");
+        .hasMessageContaining(
+            retired ? "storage cleanup" : "not accessible through an external location");
+    if (!retired) {
+      for (String path : List.of(table, table + "/data")) {
+        assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+            .as(path)
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+            .hasMessageContaining("not accessible through an external location");
+      }
+    }
   }
 
   @ParameterizedTest

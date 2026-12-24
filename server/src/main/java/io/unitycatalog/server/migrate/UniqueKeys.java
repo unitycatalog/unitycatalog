@@ -30,6 +30,7 @@ import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The unique keys that schema steps add, found from each step's effect file, and the SQL that
@@ -55,11 +56,58 @@ final class UniqueKeys {
   /** One row of a group: its primary key, as the database returns it, and its fix column. */
   record Row(Object id, String fixValue) {}
 
+  /** A column that names a user by email, and the column that labels its rows in a preview. */
+  record Reference(String table, String column) {
+    String label() {
+      return table.equals("uc_model_versions") ? "version" : "name";
+    }
+
+    @Override
+    public String toString() {
+      return table + "." + column;
+    }
+  }
+
+  /**
+   * The columns that name a user by email, which a rename of {@code uc_users.email} carries over,
+   * so the renamed user's objects stay theirs and the user who keeps the address gains none. All of
+   * them exist from the baseline on, and the fixer runs only on a known schema.
+   */
+  static final List<Reference> EMAIL_REFERENCES =
+      Stream.concat(
+              Stream.of(
+                      "uc_catalogs",
+                      "uc_schemas",
+                      "uc_tables",
+                      "uc_volumes",
+                      "uc_functions",
+                      "uc_registered_models",
+                      "uc_model_versions",
+                      "uc_credentials",
+                      "uc_external_locations")
+                  .flatMap(
+                      t ->
+                          Stream.of(
+                              new Reference(t, "owner"),
+                              new Reference(t, "created_by"),
+                              new Reference(t, "updated_by"))),
+              Stream.of(new Reference("uc_staging_tables", "created_by")))
+          .toList();
+
+  /** The columns that a rename of {@code key}'s fix column carries over to. */
+  static List<Reference> references(Key key) {
+    return key.table().equals("uc_users") && key.fix().equals("email")
+        ? EMAIL_REFERENCES
+        : List.of();
+  }
+
   /**
    * The rules a new value of a fix column can be checked with, by name. A declaration names one.
    */
   private static final Map<String, Consumer<String>> VALIDATORS =
-      Map.of("object-name", ValidationUtils::validateSqlObjectName);
+      Map.of(
+          "object-name", ValidationUtils::validateSqlObjectName,
+          "email", ValidationUtils::validateEmail);
 
   private static final Pattern UNIQUE_INDEX =
       Pattern.compile("index (\\S+)\\.(\\S+) unique=true column=(\\S+)#(\\d+).*");
