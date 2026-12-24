@@ -39,12 +39,26 @@ class KnowledgeTokenizerTest {
   @Test
   void splits_korean_words_joined_by_an_interpunct() {
     // U+00B7 is the standard interpunct; Korean text also uses the letter U+318D for it.
-    for (String text : List.of("매출·환불", "매출ㆍ환불")) {
-      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.tokens(text));
-      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.queryTokens(text));
+    List<String> texts =
+        List.of(
+            "매출\u00B7환불", // ·
+            "매출\u318D환불", // ㆍ
+            "\u318D매출\u318D\u318D환불\u318D"); // ㆍ
+    for (String text : texts) {
+      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.tokens(text), text);
+      assertEquals(List.of("매출", "환불"), KnowledgeTokenizer.queryTokens(text), text);
     }
-    // In old Hangul spelled with conjoining letters, the same vowel (U+119E) is part of the word.
-    assertEquals(List.of("ᄒᆞᆫ글"), KnowledgeTokenizer.tokens("ᄒᆞᆫ글"));
+  }
+
+  @Test
+  void keeps_old_hangul_whole_unless_it_is_typed_with_the_interpunct_letter() {
+    String conjoining = "\u1112\u119E\u11AB글"; // ᄒᆞᆫ글
+    assertEquals(List.of(conjoining), KnowledgeTokenizer.tokens(conjoining));
+    assertEquals(List.of(conjoining), KnowledgeTokenizer.queryTokens(conjoining));
+    // U+318D is always a separator, so this spelling of the same word is split.
+    assertEquals(
+        List.of("\u1112", "\u1102글"), // ᄒ, ᄂ글
+        KnowledgeTokenizer.tokens("\u314E\u318D\u3134글")); // ㅎㆍㄴ글
   }
 
   @Test

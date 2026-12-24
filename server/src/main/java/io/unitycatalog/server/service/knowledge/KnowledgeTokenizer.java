@@ -23,7 +23,7 @@ public final class KnowledgeTokenizer {
   private static List<String> tokenize(String text, boolean query) {
     // Korean text uses the letter U+318D as an interpunct. Replace it before NFKC turns it into a
     // vowel that joins the words around it.
-    String separated = text.replace('ㆍ', ' ');
+    String separated = text.replace('\u318D', ' '); // ㆍ
     String normalized =
         Normalizer.normalize(separated, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
     BreakIterator words = BreakIterator.getWordInstance(Locale.ROOT);
