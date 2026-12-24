@@ -5,6 +5,7 @@ import inspect
 import logging
 import multiprocessing
 import multiprocessing.connection
+import os
 import pickle
 import sys
 import traceback
@@ -189,6 +190,11 @@ def _sandboxed_wrapper(
     The send happens on the calling thread, because starting a new thread
     (as `multiprocessing.Queue.put` does) needs a fresh stack mapping that the
     memory limit may not leave room for.
+
+    Once the result is sent, the process exits at once, stopping any thread that the
+    function left running. Its normal exit would wait for those threads, and the calling
+    process waits for it to exit, so such a thread would hold back a result that was
+    already sent until the timeout discarded it.
     """
     try:
         _limit_resources(cpu_time_limit, memory_limit)
@@ -201,6 +207,17 @@ def _sandboxed_wrapper(
     except Exception:
         tb = traceback.format_exc()
         sender.send((False, tb))
+    _exit_after_result()
+
+
+def _exit_after_result():
+    """Flushes the standard streams and exits without waiting for other threads."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(0)
 
 
 def _receive_result(
