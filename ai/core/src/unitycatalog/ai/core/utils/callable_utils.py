@@ -10,7 +10,7 @@ import re
 import sys
 import warnings
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, InvalidOperation
 from textwrap import fill
 from types import UnionType
 from typing import (
@@ -718,6 +718,9 @@ def format_default_value(default: Any) -> str:
     Returns:
         str: The formatted default value suitable for SQL.
 
+    Raises:
+        ValueError: If a Decimal default does not fit DECIMAL(38, 18) exactly.
+
     Examples:
         >>> format_default_value(None)
         'NULL'
@@ -761,9 +764,29 @@ def format_default_value(default: Any) -> str:
     elif isinstance(default, Decimal):
         # str(Decimal) can use exponent form (1.2345E+19), which Spark parses as
         # DOUBLE and rounds before the cast to DECIMAL. Fixed-point keeps every digit.
+        _check_decimal_fits_sql_type(default)
         return format(default, "f")
     else:
         return str(default)
+
+
+def _check_decimal_fits_sql_type(value: Decimal) -> None:
+    """
+    Raises a ValueError unless the value is exact as DECIMAL(38, 18), the SQL type of
+    every Decimal parameter.
+    """
+    # Precision 38 leaves 20 integer digits; the default context allows only 28 digits in total.
+    context = Context(prec=38, traps=[Inexact, InvalidOperation])
+    try:
+        value.quantize(Decimal("1E-18"), context=context)
+        fits = value.is_finite()  # quantize returns NaN unchanged
+    except (Inexact, InvalidOperation):
+        fits = False
+    if not fits:
+        raise ValueError(
+            f"Decimal default '{value}' cannot be represented exactly as DECIMAL(38, 18), which "
+            "allows at most 20 integer digits and 18 fraction digits."
+        )
 
 
 def is_collection_type(type_hint: Any) -> bool:

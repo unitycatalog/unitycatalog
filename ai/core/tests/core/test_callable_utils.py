@@ -1707,12 +1707,24 @@ $$;
         (decimal.Decimal("1E-18"), "0.000000000000000001"),
         (decimal.Decimal("1.2300"), "1.2300"),
         (decimal.Decimal("-0"), "-0"),
+        (
+            decimal.Decimal("-99999999999999999999.999999999999999999"),
+            "-99999999999999999999.999999999999999999",
+        ),
         (1.5, "1.5"),
         (True, "True"),
     ],
 )
 def test_format_default_value(default, expected):
     assert format_default_value(default) == expected
+
+
+@pytest.mark.parametrize(
+    "default", ["1E-19", "1.0000000000000000001", "1E+20", "NaN", "sNaN", "Infinity", "-Infinity"]
+)
+def test_format_default_value_rejects_decimal_outside_sql_type(default):
+    with pytest.raises(ValueError, match=rf"'{re.escape(default)}'.*DECIMAL\(38, 18\)"):
+        format_default_value(decimal.Decimal(default))
 
 
 def test_function_with_default_string_containing_quote():
