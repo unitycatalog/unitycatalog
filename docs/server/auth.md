@@ -771,6 +771,9 @@ requests without read access.
 
 `READ METADATA` alone does not permit table credentials.
 
+Temporary path credentials are refused for a path at, under or above a managed table's location,
+whoever asks, the table owner included. Use table credentials for managed tables.
+
 ## Spark and Java client authentication types
 
 The Java and Spark clients always construct a token provider (`TokenProvider.create`).
