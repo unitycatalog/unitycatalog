@@ -47,7 +47,8 @@ public class UnityAccessEvaluator {
 
   private final UnityCatalogAuthorizer authorizer;
   private final boolean strictPrivilegeChecks;
-  // Share parsed rules and reflection metadata. Each batch binds its own authorization functions.
+  // Parsed rules and the accessor's reflection caches hold no request state, so requests share
+  // them. Each batch still gets its own context, variables, functions and decisions.
   private final LoadingCache<String, Expression> expressions =
       Caffeine.newBuilder()
           .maximumSize(1_000)
