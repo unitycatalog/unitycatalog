@@ -427,6 +427,36 @@ public class UnityCatalogServerTest extends BaseServerTest {
     assertThat(CapturingAuditSink.CLOSE_COUNT.get()).isEqualTo(1);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void startupLogNamesTheListeningPorts(boolean withObservability) throws Exception {
+    CapturingAppender appender = new CapturingAppender();
+    Logger serverLogger = (Logger) LogManager.getLogger(UnityCatalogServer.class);
+    Level previousLevel = serverLogger.getLevel();
+    try {
+      Configurator.setLevel(serverLogger.getName(), Level.INFO);
+      appender.start();
+      serverLogger.addAppender(appender);
+      observabilityEnabled = withObservability;
+      restartServer();
+    } finally {
+      serverLogger.removeAppender(appender);
+      Configurator.setLevel(serverLogger.getName(), previousLevel);
+      appender.stop();
+    }
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
+    String expected =
+        withObservability
+            ? "Unity Catalog server started, listening on port "
+                + port
+                + " (observability on port "
+                + observabilityPort
+                + ")."
+            : "Unity Catalog server started, listening on port " + port + ".";
+    assertThat(appender.events()).extracting(CapturedEvent::message).containsOnlyOnce(expected);
+  }
+
   @Test
   public void leavesObservabilityPortUnboundWhenDisabled() throws Exception {
     int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
