@@ -342,7 +342,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   /**
    * Rejects a namespace comment the schema's comment column cannot store. The comment is written to
    * that column rather than as a property, so the property checks do not cover it. The length is
-   * counted in UTF-16 code units, as H2 counts it, which no database exceeds.
+   * counted in UTF-16 code units, as H2 counts it, which no database exceeds. The limits are the
+   * same on every database; a schema comment set through the UC REST API is not checked here, so H2
+   * keeps a NUL character and MySQL a longer comment there (see docs/usage/api/iceberg.md).
    */
   private static void validateNamespaceComment(String comment) {
     if (comment == null) {
