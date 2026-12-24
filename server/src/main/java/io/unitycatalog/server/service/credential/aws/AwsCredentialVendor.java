@@ -385,7 +385,9 @@ public class AwsCredentialVendor implements AutoCloseable {
           == CredentialDAO.CredentialType.AWS_IAM_ROLE;
     }
     S3StorageConfig config = perBucketS3Configs.get(context.getStorageBase());
-    return config != null && config.getCredentialGenerator() == null;
+    return config != null
+        && config.getCredentialGenerator() == null
+        && config.getEndpoint() == null;
   }
 
   private record AwsStsRole(String roleArn, Region region) {}
