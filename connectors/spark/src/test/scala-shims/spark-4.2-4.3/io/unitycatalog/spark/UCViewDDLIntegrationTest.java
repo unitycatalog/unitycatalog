@@ -85,6 +85,9 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
         .extracting(dependency -> dependency.getTable().getTableFullName())
         .containsExactly(DEP_SRC_TABLE_FULL_NAME);
+
+    // CHAR/VARCHAR views are checked here to share this test's server.
+    verifyCharVarcharViews();
   }
 
   @Test
@@ -270,13 +273,11 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(getServerTable(VIEW_FULL_NAME).getTableType()).isEqualTo(TableType.VIEW);
   }
 
-  /** Reads CHAR/VARCHAR columns through a view Spark created and one a REST client created. */
-  @Test
+  /** Reads CHAR/VARCHAR columns through a view Spark created and two a REST client created. */
   @SneakyThrows
-  public void testViewsWithCharVarcharColumns() {
-    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+  private void verifyCharVarcharViews() {
     String src = CATALOG_NAME + "." + SCHEMA_NAME + ".char_src";
-    // CREATE VIEW fails on a CHAR default if the connector rebuilds the columns from the schema.
+    // The defaults check that CREATE VIEW accepts a CHAR column that has one.
     sql(
         "CREATE TABLE %s (c CHAR(5) DEFAULT 'hi', v VARCHAR(5) DEFAULT 'world',"
             + " tags ARRAY<CHAR(3)>) USING parquet LOCATION '%s'",
@@ -285,19 +286,25 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
 
     String sqlView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_char";
     sql("CREATE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
-    assertThat(sql("SELECT c, v, tags FROM %s", sqlView))
-        .extracting(r -> r.getString(0), r -> r.getString(1), r -> r.getList(2))
-        .containsExactly(tuple("hi   ", "world", List.of("ab ")));
-    // The literal is padded to CHAR(5), as it is for the table.
-    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", sqlView))
-        .extracting(r -> r.getString(0))
-        .containsExactly("world");
+    // As for the table, the literal is padded to CHAR(5).
+    verifyCharView(sqlView, "hi   ", List.of("hi", "hi   "));
+    assertThat(sql("SELECT tags FROM %s", sqlView))
+        .extracting(r -> r.getList(0))
+        .containsExactly(List.of("ab "));
+    session.conf().set("spark.sql.preserveCharVarcharTypeInfo", "true");
+    try {
+      assertThat(sql("SELECT c, v FROM %s", sqlView))
+          .extracting(r -> r.getString(0), r -> r.getString(1))
+          .containsExactly(tuple("hi   ", "world"));
+    } finally {
+      session.conf().unset("spark.sql.preserveCharVarcharTypeInfo");
+    }
     assertThat(getServerTable(sqlView).getColumns())
         .extracting(ColumnInfo::getTypeText)
         .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
     assertThat(sql("DESCRIBE %s", sqlView))
         .extracting(r -> r.getString(0), r -> r.getString(1))
-        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"), tuple("tags", "array<char(3)>"));
+        .contains(tuple("tags", "array<char(3)>"));
     JsonNode described =
         new ObjectMapper()
             .readTree(sql("DESCRIBE TABLE EXTENDED %s AS JSON", sqlView).get(0).getString(0));
@@ -312,27 +319,45 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .extracting(ColumnInfo::getTypeText)
         .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
 
-    // This query returns unpadded strings, and reading them through the view does not pad them.
+    String restView = createRestCharView("v_rest_char", "SELECT c, v FROM " + src);
+    verifyCharView(restView, "hi   ", List.of("hi", "hi   "));
+    // Deliberate: the query returns an unpadded string, not the declared CHAR(5), so neither
+    // literal matches. Spark's own catalog gives the same result for such a view.
+    String unpaddedView = createRestCharView("v_rest_unpadded", "SELECT 'hi' AS c, 'world' AS v");
+    verifyCharView(unpaddedView, "hi", List.of());
+  }
+
+  /** Checks the one row of a view and which of the literals 'hi' and 'hi   ' its CHAR(5) equals. */
+  private void verifyCharView(String view, String value, List<String> matchingLiterals) {
+    assertThat(sql("SELECT c, v FROM %s", view))
+        .extracting(r -> r.getString(0), r -> r.getString(1))
+        .containsExactly(tuple(value, "world"));
+    for (String literal : List.of("hi", "hi   ")) {
+      assertThat(sql("SELECT v FROM %s WHERE c = '%s'", view, literal))
+          .as("%s WHERE c = '%s'", view, literal)
+          .extracting(r -> r.getString(0))
+          .isEqualTo(matchingLiterals.contains(literal) ? List.of("world") : List.of());
+    }
+    assertThat(sql("DESCRIBE %s", view))
+        .extracting(r -> r.getString(0), r -> r.getString(1))
+        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"));
+  }
+
+  /** Creates a view that declares {@code c CHAR(5), v VARCHAR(5)} whatever the query returns. */
+  @SneakyThrows
+  private String createRestCharView(String name, String query) {
     tableOperations.createTable(
         new CreateTable()
-            .name("v_rest_char")
+            .name(name)
             .catalogName(CATALOG_NAME)
             .schemaName(SCHEMA_NAME)
             .tableType(TableType.VIEW)
-            .viewDefinition("SELECT 'hi' AS c, 'world' AS v")
+            .viewDefinition(query)
             .columns(
                 List.of(
                     restColumn("c", ColumnTypeName.CHAR, "char(5)", 0),
                     restColumn("v", ColumnTypeName.STRING, "varchar(5)", 1))));
-    String restView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_rest_char";
-    assertThat(sql("SELECT c, v FROM %s", restView))
-        .extracting(r -> r.getString(0), r -> r.getString(1))
-        .containsExactly(tuple("hi", "world"));
-    // Spark pads the literal to CHAR(5) but not the value the view returns, so they differ.
-    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", restView)).isEmpty();
-    assertThat(sql("DESCRIBE %s", restView))
-        .extracting(r -> r.getString(0), r -> r.getString(1))
-        .contains(tuple("c", "char(5)"), tuple("v", "varchar(5)"));
+    return CATALOG_NAME + "." + SCHEMA_NAME + "." + name;
   }
 
   private static ColumnInfo restColumn(

@@ -3,7 +3,6 @@ package io.unitycatalog.spark
 import java.util
 
 import scala.collection.JavaConverters._
-import scala.util.{Failure, Success, Try}
 
 import io.unitycatalog.client.ApiException
 import io.unitycatalog.client.model.{
@@ -467,30 +466,25 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 }
 
 /**
- * A loaded view with CHAR/VARCHAR columns. By default Spark cannot execute a view in the default
- * schema mode if its `columns()` have these types, so `columns()` returns STRING with the declared
+ * A loaded view with CHAR/VARCHAR columns. With default settings Spark fails a query that returns
+ * such a column if `columns()` has these types, so `columns()` returns STRING with the declared
  * type in the metadata, as Spark's session catalog does. With
  * `spark.sql.preserveCharVarcharTypeInfo=true` Spark keeps the types, and so does `columns()`.
- * `View.schema()` reads the stored columns, not this override, so it keeps the declared types. It
- * throws if a column has metadata Spark cannot represent.
+ * `View.schema()` reads the stored columns, not this override, so it keeps the declared types.
+ * `columns()`, like `schema()`, throws if a converted column has metadata Spark cannot represent.
  */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
 
   /** The columns as Unity Catalog stores them. */
   def declaredColumns: Array[Column] = super.columns()
 
-  // Not built from `schema()`: a view for which that throws still has to load, for example so that
-  // `DROP TABLE` can report that it is a view.
+  // Not built from `schema()`, which also parses the metadata of columns this does not convert.
   override def columns(): Array[Column] = declaredColumns.map {
     case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
-      Try(Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)) match {
-        case Success(metadata) =>
-          val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
-            new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
-          Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
-        // Spark cannot query a view with such metadata either way, so keep the column as stored.
-        case Failure(_) => c
-      }
+      val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
+      val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+        new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
+      Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
     case c => c
   }
 }

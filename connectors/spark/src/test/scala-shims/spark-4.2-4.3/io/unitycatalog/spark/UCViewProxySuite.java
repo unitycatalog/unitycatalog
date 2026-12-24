@@ -1651,7 +1651,7 @@ public class UCViewProxySuite {
         .containsExactly("char(5)", "varchar(10)", "struct<s:char(3)>");
   }
 
-  /** Columns without CHAR/VARCHAR, or with metadata Spark cannot parse, come back as stored. */
+  /** A column without CHAR/VARCHAR comes back as stored, even with metadata Spark cannot parse. */
   @Test
   public void testLoadViewKeepsOtherColumnsOfCharVarcharView() throws Exception {
     ColumnInfo intColumn =
@@ -1663,15 +1663,7 @@ public class UCViewProxySuite {
                 "{\"name\":\"i\",\"type\":\"integer\",\"nullable\":true,"
                     + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
     ColumnInfo charColumn = charVarcharViewRow().getColumns().get(0);
-    ColumnInfo unparseableCharColumn =
-        charVarcharViewRow()
-            .getColumns()
-            .get(0)
-            .name("u")
-            .typeJson(
-                "{\"name\":\"u\",\"type\":\"char(5)\",\"nullable\":true,"
-                    + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
-    stubPlainView().columns(List.of(intColumn, charColumn, unparseableCharColumn));
+    stubPlainView().columns(List.of(intColumn, charColumn));
 
     Column[] mixed = proxyViews.loadView(Identifier.of(NAMESPACE, "v1")).columns();
 
@@ -1680,8 +1672,6 @@ public class UCViewProxySuite {
     assertThat(mixed[1].dataType()).isEqualTo(DataTypes.StringType);
     assertThat(mixed[1].metadataInJSON())
         .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
-    assertThat(mixed[2].dataType()).isEqualTo(DataType.fromDDL("char(5)"));
-    assertThat(mixed[2].metadataInJSON()).isEqualTo("{\"mixed\":[1,\"a\"]}");
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
