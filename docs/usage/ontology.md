@@ -123,6 +123,8 @@ The endpoint offers five tools:
 
 A `tools/list` request returns each tool's parameters. The tool descriptions ask agents to prefer published pages when sources disagree, to cite what they use, and to send feedback once.
 
+`ontology_search` returns at most `max_results` pages and snippets together, 5 by default and 10 at most. `partial` is a separate signal: `true` means that the search reached the server's limit on matching pages or on matching snippets, so it may have missed some. `partial` stays `false` when only `max_results` shortens the list, so a list with `max_results` entries may still leave out matches. The limit is `server.knowledge.search-candidate-cap` in [Server configuration](../server/configuration.md).
+
 ## A worked agent session
 
 Suppose a user asks an agent, "How many customers churned last month?" With the demo loaded, the agent can work like this:

@@ -421,7 +421,8 @@ public class ServerProperties {
     // The share of a source's records a sync run finish may drop, above 10 of them, before it
     // refuses to drop them without force.
     KNOWLEDGE_FAIL_SAFE_SHARE("server.knowledge.fail-safe-share", "0.75", SHARE_VALIDATOR),
-    // The most matching records a knowledge search examines before it reports partial.
+    // The most matching pages, and separately snippets, a knowledge search examines before it
+    // reports partial.
     KNOWLEDGE_SEARCH_CANDIDATE_CAP(
         "server.knowledge.search-candidate-cap", "2000", POSITIVE_INTEGER_VALIDATOR),
     // The most records one knowledge export page holds; a page's asset link lines don't count.
