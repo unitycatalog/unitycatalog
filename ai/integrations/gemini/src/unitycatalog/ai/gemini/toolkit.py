@@ -40,6 +40,13 @@ def _inline_refs(schema: Dict[str, Any], defs: Dict[str, Any]) -> Dict[str, Any]
     neither of which Gemini's Schema accepts. `content_types._build_schema` inlines a `$ref` only
     directly on a property or its `items`, not one inside `anyOf`, as in a nullable array of structs.
     """
+    if len(schema.get("allOf", ())) == 1:
+        # Before 2.9, pydantic wraps a `$ref` that has sibling keywords, such as the description of
+        # a STRUCT parameter, in a one-item `allOf`, which Gemini's Schema rejects too.
+        schema = {
+            **schema["allOf"][0],
+            **{key: value for key, value in schema.items() if key != "allOf"},
+        }
     if "$ref" in schema:
         schema = {**defs[schema["$ref"].split("/")[-1]], **schema}
         del schema["$ref"]

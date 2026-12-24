@@ -23,7 +23,12 @@ from unitycatalog.ai.core.client import FunctionExecutionResult
 from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.core.utils.validation_utils import has_retriever_signature
-from unitycatalog.ai.gemini.toolkit import GeminiTool, UCFunctionToolkit, _restore_integers
+from unitycatalog.ai.gemini.toolkit import (
+    GeminiTool,
+    UCFunctionToolkit,
+    _build_schema,
+    _restore_integers,
+)
 from unitycatalog.ai.gemini.utils import generate_tool_call_messages
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
@@ -1275,3 +1280,33 @@ def test_same_named_function_infos_are_declared_by_distinct_names(generate):
         ("catalog__sales__test", "catalog__sales__test"),
         ("catalog__hr__test", "catalog__hr__test"),
     ]
+
+
+def test_struct_reference_wrapped_in_all_of_is_inlined():
+    # The schema pydantic before 2.9 builds for a STRUCT parameter, which has a description.
+    model_schema = {
+        "$defs": {
+            "Point": {
+                "properties": {"x": {"title": "X", "type": "integer"}},
+                "required": ["x"],
+                "title": "Point",
+                "type": "object",
+            }
+        },
+        "properties": {"point": {"allOf": [{"$ref": "#/$defs/Point"}], "description": "A point."}},
+        "required": ["point"],
+        "title": "test",
+        "type": "object",
+    }
+    with mock.patch("unitycatalog.ai.gemini.toolkit.create_model") as create_model:
+        create_model.return_value.model_json_schema.return_value = model_schema
+        parameters = _build_schema("test", {})
+
+    assert parameters["properties"]["point"] == {
+        "description": "A point.",
+        "properties": {"x": {"type": "integer"}},
+        "type": "object",
+    }
+    CallableFunctionDeclaration(
+        name="test", description="", parameters=parameters, function=lambda **kwargs: None
+    ).to_proto()
