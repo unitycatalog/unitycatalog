@@ -16,12 +16,16 @@ import org.slf4j.LoggerFactory;
 /**
  * Base exception handler that normalizes all exceptions to {@link BaseException} before delegating
  * to subclass-specific response formatting via {@link #createErrorResponse(BaseException)}. It logs
- * each 5xx once, with its cause; a subclass that answers with a different status overrides {@link
- * #httpStatus}.
+ * each 5xx once, with its cause, and masks the detail of every 5xx response except 501 so internal
+ * information never reaches the caller. A subclass that answers with a different status overrides
+ * {@link #httpStatus}.
  */
 public abstract class BaseExceptionHandler implements ExceptionHandlerFunction {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseExceptionHandler.class);
+
+  /** The detail sent to the caller for any 5xx response except 501. */
+  protected static final String INTERNAL_ERROR_MESSAGE = "Internal server error";
 
   @Setter
   @Getter(AccessLevel.PROTECTED)
@@ -31,7 +35,20 @@ public abstract class BaseExceptionHandler implements ExceptionHandlerFunction {
   public HttpResponse handleException(ServiceRequestContext ctx, HttpRequest req, Throwable cause) {
     BaseException exception = toBaseException(cause);
     logIfServerError(ctx, httpStatus(exception), cause);
-    return createErrorResponse(exception);
+    return createErrorResponse(maskServerError(exception));
+  }
+
+  /**
+   * Replaces the detail of a 5xx exception (except 501) with {@link #INTERNAL_ERROR_MESSAGE} so
+   * no internal message reaches the caller. The full cause stays in the server log, which {@link
+   * #logIfServerError} writes before this mask is applied.
+   */
+  protected BaseException maskServerError(BaseException exception) {
+    HttpStatus status = httpStatus(exception);
+    if (!status.isServerError() || status == HttpStatus.NOT_IMPLEMENTED) {
+      return exception;
+    }
+    return new BaseException(exception.getErrorCode(), INTERNAL_ERROR_MESSAGE, exception);
   }
 
   protected abstract HttpResponse createErrorResponse(BaseException exception);

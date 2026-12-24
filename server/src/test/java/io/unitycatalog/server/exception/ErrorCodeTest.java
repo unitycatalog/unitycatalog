@@ -17,6 +17,7 @@ import static io.unitycatalog.server.delta.model.DeltaErrorType.RESOURCE_EXHAUST
 import static io.unitycatalog.server.delta.model.DeltaErrorType.SERVICE_UNAVAILABLE_EXCEPTION;
 import static io.unitycatalog.server.delta.model.DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION;
 import static io.unitycatalog.server.delta.model.DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION;
+import static io.unitycatalog.server.exception.BaseExceptionHandler.INTERNAL_ERROR_MESSAGE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -25,6 +26,7 @@ import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.unboundid.scim2.common.exceptions.ServerErrorException;
 import io.unitycatalog.server.delta.model.DeltaErrorType;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -168,7 +170,7 @@ public class ErrorCodeTest {
         AggregatedHttpResponse response = errorResponse(handler, failure);
         assertThat(response.status().code()).isEqualTo(500);
         assertThat(response.contentUtf8())
-            .contains("Failed to access storage.")
+            .contains(INTERNAL_ERROR_MESSAGE)
             .doesNotContain("storage.example.com");
       }
     }
@@ -177,6 +179,76 @@ public class ErrorCodeTest {
     assertThat(errorResponse(GlobalExceptionHandler.INSTANCE, chosen).status().code())
         .isEqualTo(404);
     assertThat(StorageExceptions.isStorageFailure(new RuntimeException(chosen))).isFalse();
+  }
+
+  @Test
+  public void every5xxResponseIsMaskedExcept501() throws Exception {
+    for (ErrorCode errorCode :
+        List.of(ErrorCode.INTERNAL, ErrorCode.DATA_LOSS, ErrorCode.COMMIT_STATE_UNKNOWN,
+            ErrorCode.UNAVAILABLE)) {
+      BaseException exception = new BaseException(errorCode, "should not reach the caller");
+      for (BaseExceptionHandler handler :
+          List.of(
+              GlobalExceptionHandler.INSTANCE,
+              IcebergRestExceptionHandler.INSTANCE,
+              DeltaApiExceptionHandler.INSTANCE)) {
+        AggregatedHttpResponse response = errorResponse(handler, exception);
+        assertThat(response.contentUtf8())
+            .contains(INTERNAL_ERROR_MESSAGE)
+            .doesNotContain("should not reach the caller");
+      }
+    }
+  }
+
+  @Test
+  public void unimplementedPreservesItsDetail() throws Exception {
+    BaseException exception =
+        new BaseException(ErrorCode.UNIMPLEMENTED, "PATCH is not supported");
+    for (BaseExceptionHandler handler :
+        List.of(
+            GlobalExceptionHandler.INSTANCE,
+            IcebergRestExceptionHandler.INSTANCE,
+            DeltaApiExceptionHandler.INSTANCE)) {
+      AggregatedHttpResponse response = errorResponse(handler, exception);
+      assertThat(response.status().code()).isEqualTo(501);
+      assertThat(response.contentUtf8()).contains("PATCH is not supported");
+    }
+  }
+
+  @Test
+  public void non5xxErrorsKeepTheirDetail() throws Exception {
+    BaseException exception = new BaseException(ErrorCode.NOT_FOUND, "Catalog not found: prod");
+    for (BaseExceptionHandler handler :
+        List.of(
+            GlobalExceptionHandler.INSTANCE,
+            IcebergRestExceptionHandler.INSTANCE,
+            DeltaApiExceptionHandler.INSTANCE)) {
+      AggregatedHttpResponse response = errorResponse(handler, exception);
+      assertThat(response.status().code()).isEqualTo(404);
+      assertThat(response.contentUtf8()).contains("Catalog not found: prod");
+    }
+  }
+
+  @Test
+  public void scim5xxDetailIsMasked() {
+    Scim2RuntimeException scimError =
+        new Scim2RuntimeException(new ServerErrorException("db down"));
+    AggregatedHttpResponse response = errorResponse(GlobalExceptionHandler.INSTANCE, scimError);
+    assertThat(response.status().code()).isEqualTo(500);
+    assertThat(response.contentUtf8())
+        .contains(INTERNAL_ERROR_MESSAGE)
+        .doesNotContain("db down");
+  }
+
+  @Test
+  public void scimNon5xxErrorKeepsItsDetail() {
+    Scim2RuntimeException scimError =
+        new Scim2RuntimeException(
+            new com.unboundid.scim2.common.exceptions.BadRequestException(
+                "Invalid user name"));
+    AggregatedHttpResponse response = errorResponse(GlobalExceptionHandler.INSTANCE, scimError);
+    assertThat(response.status().code()).isEqualTo(400);
+    assertThat(response.contentUtf8()).contains("Invalid user name");
   }
 
   private static AggregatedHttpResponse errorResponse(
