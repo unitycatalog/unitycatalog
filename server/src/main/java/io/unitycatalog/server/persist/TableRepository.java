@@ -1058,15 +1058,13 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    TableInfo result =
+    return recordIfCreated(
         persistTable(
             createTable,
             Optional.empty(),
             Optional.of(metadataLocation),
             Optional.of(storage),
-            (session, dao, tableInfo) -> tableInfo);
-    tableMetrics.recordTableCreated();
-    return result;
+            (session, dao, tableInfo) -> tableInfo));
   }
 
   /**
@@ -1120,14 +1118,19 @@ public class TableRepository {
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
       CreateResultMapper<T> mapper) {
-    T result =
+    return recordIfCreated(
         persistTable(
-            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper);
-    tableMetrics.recordTableCreated();
-    return result;
+            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper));
   }
 
-  private <T> T persistTable(
+  private <T> T recordIfCreated(Persisted<T> persisted) {
+    if (!persisted.isReplay()) {
+      tableMetrics.recordTableCreated();
+    }
+    return persisted.result();
+  }
+
+  private <T> Persisted<T> persistTable(
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
@@ -1181,6 +1184,27 @@ public class TableRepository {
           TableInfoDAO existingTable =
               findBySchemaIdAndName(session, schemaId, createTable.getName());
           if (existingTable != null) {
+            if (registrationStorage.isEmpty()
+                && isCommittedStagedCreate(callerId, createTable, existingTable)) {
+              // Commits and updates lock the table's row, so it stays as checked here until the
+              // response is built.
+              TableInfoDAO locked =
+                  lockTable(
+                      session,
+                      schemaId,
+                      createTable.getName(),
+                      () ->
+                          new BaseException(
+                              ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName));
+              TableInfo current =
+                  toTableInfoWithProperties(session, locked, catalogName, schemaName);
+              if (isCommittedStagedCreate(callerId, createTable, locked)
+                  && isUnchangedSinceCreate(session, current)
+                  && isDescribedBy(current, locked, createTable, columnInfos, uniformFields)) {
+                return new Persisted<>(
+                    mapper.apply(session, locked, current), /* isReplay= */ true);
+              }
+            }
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
@@ -1322,7 +1346,8 @@ public class TableRepository {
             tableInfo.setViewDependencies(
                 new DependencyList().dependencies(DependencyDAO.toDependencyList(depDAOs)));
           }
-          return mapper.apply(session, tableInfoDAO, tableInfo);
+          return new Persisted<>(
+              mapper.apply(session, tableInfoDAO, tableInfo), /* isReplay= */ false);
         },
         "Error creating table: " + fullName,
         /* readOnly= */ false,
@@ -1332,6 +1357,89 @@ public class TableRepository {
   @FunctionalInterface
   private interface CreateResultMapper<T> {
     T apply(Session session, TableInfoDAO dao, TableInfo tableInfo);
+  }
+
+  /** A create's result, and whether it repeated an earlier create instead of writing a table. */
+  private record Persisted<T>(T result, boolean isReplay) {}
+
+  /**
+   * Whether a staged managed Delta create repeats the caller's own earlier create of {@code
+   * existing}, as when a client resends a create whose response it never got. A managed Delta table
+   * keeps the id and location it was staged with, so the request names that create when its
+   * location and {@link TableProperties#UC_TABLE_ID} are the existing table's, and the caller
+   * created the table and still owns it. Iceberg creates are left out: the Iceberg REST commit
+   * writes a new metadata file before reaching this point.
+   */
+  private static boolean isCommittedStagedCreate(
+      String callerId, CreateTable createTable, TableInfoDAO existing) {
+    if (createTable.getTableType() != TableType.MANAGED
+        || createTable.getDataSourceFormat() != DataSourceFormat.DELTA
+        || createTable.getStorageLocation() == null
+        || !TableType.MANAGED.toString().equals(existing.getType())
+        || !DataSourceFormat.DELTA.toString().equals(existing.getDataSourceFormat())) {
+      return false;
+    }
+    Map<String, String> properties =
+        Optional.ofNullable(createTable.getProperties()).orElse(Map.of());
+    return existing.getId().toString().equals(properties.get(TableProperties.UC_TABLE_ID))
+        && NormalizedURL.from(createTable.getStorageLocation())
+            .equals(NormalizedURL.from(existing.getUrl()))
+        && Objects.equals(existing.getCreatedBy(), callerId)
+        && Objects.equals(existing.getOwner(), callerId);
+  }
+
+  /**
+   * Whether {@code table} is still as its create left it: no commit has been made to it through the
+   * catalog, and none of its metadata has been updated.
+   */
+  private boolean isUnchangedSinceCreate(Session session, TableInfo table) {
+    return Objects.equals(table.getCreatedAt(), table.getUpdatedAt())
+        && repositories
+                .getDeltaCommitRepository()
+                .getUnbackfilledCommits(session, UUID.fromString(table.getTableId()))
+                .latestTableVersion()
+            == 0L;
+  }
+
+  /**
+   * Whether {@code table} holds exactly what {@code createTable} stores: the name, the columns as
+   * they are stored and read back, the comment, the view definition, the properties and the UniForm
+   * metadata. A resent create that differs gets the usual create conflict instead of the table.
+   */
+  private static boolean isDescribedBy(
+      TableInfo table,
+      TableInfoDAO dao,
+      CreateTable createTable,
+      List<ColumnInfo> columnInfos,
+      Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
+    List<ColumnInfo> storedColumns =
+        ColumnInfoDAO.toList(ColumnInfoDAO.fromList(columnInfos)).stream()
+            .sorted(Comparator.comparing(ColumnInfo::getPosition))
+            .toList();
+    TableInfoDAO uniform = new TableInfoDAO();
+    DeltaUniformUtils.applyToDao(uniform, uniformFields);
+    return createTable.getName().equals(table.getName())
+        && storedColumns.equals(table.getColumns())
+        && Objects.equals(createTable.getComment(), table.getComment())
+        && Objects.equals(createTable.getViewDefinition(), table.getViewDefinition())
+        && Optional.ofNullable(createTable.getProperties())
+            .orElse(Map.of())
+            .equals(table.getProperties())
+        && Objects.equals(uniform.getIcebergMetadataLocation(), dao.getIcebergMetadataLocation())
+        && Objects.equals(
+            uniform.getUniformIcebergConvertedDeltaVersion(),
+            dao.getUniformIcebergConvertedDeltaVersion())
+        && Objects.equals(
+            uniform.getUniformIcebergConvertedDeltaTimestamp(),
+            dao.getUniformIcebergConvertedDeltaTimestamp());
+  }
+
+  private static TableInfo toTableInfoWithProperties(
+      Session session, TableInfoDAO dao, String catalogName, String schemaName) {
+    TableInfo tableInfo = dao.toTableInfo(true, catalogName, schemaName);
+    RepositoryUtils.attachProperties(
+        tableInfo, TableInfo::setProperties, tableInfo.getTableId(), Constants.TABLE, session);
+    return tableInfo;
   }
 
   private void validateMetricView(Session session, CreateTable createTable) {

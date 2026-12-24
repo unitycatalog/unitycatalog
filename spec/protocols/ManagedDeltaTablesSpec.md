@@ -445,7 +445,12 @@ fields | array of DeltaStructField | The table's columns (or nested fields, for 
 
 ##### Create recovery
 
-A staging table can be finalized at most once, so a `createTable` retried after an unknown outcome (timeout, network failure) can be rejected even though the original attempt succeeded. The client disambiguates as follows:
+A staging table can be finalized at most once, and only by the principal that created it. A `createTable` retried after an unknown outcome (timeout, network failure) therefore names a staging table that the original attempt may already have finalized. The server recognizes such a retry and returns 200 with the existing table, as [Load a Table](#load-a-table) would, changing nothing, when both of the following hold:
+
+- The table is exactly what the request describes: a table of the requested name exists, its location and `io.unitycatalog.tableId` are the request's `location` and `properties["io.unitycatalog.tableId"]`, its columns, comment, properties and UniForm metadata are the request's, and the caller created it and still owns it.
+- Nothing has happened to the table since it was created: no commit beyond version 0, and no update of its metadata.
+
+Every other request for a name that is taken gets `AlreadyExistsException`. Any commit or update of the table ends the recognition, even one that is later undone, such as an owner change that is changed back. A retry whose table was dropped in the meantime fails, and the table is not created again. A server that predates this behavior rejects every retry. In each of these cases the client disambiguates the rejection as follows:
 
 1. Call [`loadTable`](#load-a-table) with the target name.
 2. If the table exists and its `metadata.table-uuid` equals the staging `table-id`, the original `createTable` succeeded: only the staging table's creator can finalize it, so no other principal could have produced this table. Treat the create as complete.
@@ -522,11 +527,11 @@ Possible Errors on this API are listed below:
 Error Type | HTTP Status | Description
 -|-|-
 BadRequestException | 400 | Malformed request, missing required fields, or invalid field values.
-InvalidParameterValueException | 400 | Server side check failed for the Unity Catalog Managed Delta Table, which could include but is not limited to (1) missing required table features or properties, (2) `io.unitycatalog.tableId` missing or not matching the staging table's ID, (3) invalid or inconsistent UniForm metadata, (4) the staging table was already finalized (see [Create recovery](#create-recovery) before treating this as a failure).
+InvalidParameterValueException | 400 | Server side check failed for the Unity Catalog Managed Delta Table, which could include but is not limited to (1) missing required table features or properties, (2) `io.unitycatalog.tableId` missing or not matching the staging table's ID, (3) invalid or inconsistent UniForm metadata, (4) the staging table was already finalized, for example under another name (see [Create recovery](#create-recovery) before treating this as a failure).
 PermissionDeniedException | 403 | User lacks necessary permissions (`USE CATALOG` on the catalog; `USE SCHEMA` and `CREATE TABLE` on the schema, or schema ownership).<br>The client should check with their Unity Catalog Admin to grant them the necessary rights to create a table.
 NoSuchSchemaException | 404 | The specified catalog or schema doesn't exist.<br>The client should check the spelling of the catalog and schema, or create them first.
 NoSuchTableException | 404 | No staging table exists at the provided `location`.<br>The client should call [`createStagingTable`](#create-a-staging-table) first and pass back the location it returned.
-AlreadyExistsException | 409 | A table with the same name already exists.<br>The client should provide a different table name.
+AlreadyExistsException | 409 | A table with the same name already exists, and the request is not a retry of the create that made it (see [Create recovery](#create-recovery)).<br>The client should provide a different table name.
 
 ### Load a Table
 

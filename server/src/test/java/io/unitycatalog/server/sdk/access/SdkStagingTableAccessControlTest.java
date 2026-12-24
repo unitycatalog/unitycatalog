@@ -2,13 +2,19 @@ package io.unitycatalog.server.sdk.access;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.api.DeltaCommitsApi;
 import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.DeltaCommit;
+import io.unitycatalog.client.model.DeltaCommitInfo;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
@@ -43,8 +49,14 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
       ServerConfig config, String catalog, String schema, String name) throws Exception;
 
   /** Surface-specific {@code createTable} RPC that finalizes a managed table from a staging. */
+  protected FinalizedTable finalizeManagedTable(
+      ServerConfig config, StagingHandle staging, String name) throws Exception {
+    return finalizeManagedTable(config, staging, name, /* comment= */ null);
+  }
+
+  /** As {@link #finalizeManagedTable(ServerConfig, StagingHandle, String)}, with a comment. */
   protected abstract FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception;
+      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception;
 
   /**
    * Surface-specific temporary-credentials RPC for the table identified by {@code tableId} (which
@@ -74,12 +86,17 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   protected abstract void assertInvalidArgumentInSurfaceFormat(
       Executable executable, String containsMessage);
 
+  /** Asserts {@code executable} fails with {@code errorCode} in this surface's error dialect. */
+  protected abstract void assertErrorInSurfaceFormat(
+      Executable executable, ErrorCode errorCode, String containsMessage);
+
   /**
    * Test that attempting to create a managed table from another user's staging table fails with
    * PERMISSION_DENIED error.
    *
    * <p>This test validates that the ownership check in staging table commit properly prevents users
-   * from creating tables from staging locations they don't own.
+   * from creating tables from staging locations they don't own. It then checks that only User A's
+   * resent create, while User A still owns the table, gets the created table back.
    */
   @Test
   public void testManagedTableCreationByDifferentUserShouldFail() throws Exception {
@@ -196,6 +213,11 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
             createStaging(
                 userCConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "staging_denied"));
 
+    // Staged before the table exists, and so for the same name.
+    StagingHandle unrelated =
+        createStaging(
+            userAConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+
     // Steps 3+4: User B's createTable on User A's staging is rejected at commitStagingTable;
     // User A's same request succeeds and produces a regular table that reuses the staging UUID
     // and storage location.
@@ -215,6 +237,79 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // Either subclass's surface must exhibit the fail-closed 403; we don't pin which one wins for
     // an owner-with-regular-UUID call here.
     assertDeniedInSurfaceFormat(() -> fetchTempCreds(userBConfig, finalized.tableId()));
+
+    // Step 6: User A resends the create, as when the first response was lost, and gets the table
+    // the first attempt created. Any other create of that name still conflicts.
+    assertThat(finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME))
+        .isEqualTo(finalized);
+    String exists = "Table already exists";
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userBConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, unrelated, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, "other_name"),
+        ErrorCode.FAILED_PRECONDITION,
+        "Staging table already committed");
+    // A resend that no longer describes the table conflicts too.
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME, "a comment"),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    // Once the table has another owner, User A can no longer read it, and the resend conflicts.
+    TablesApi adminTablesApi = new TablesApi(adminApiClient);
+    adminTablesApi.updateTable(TestUtils.TABLE_FULL_NAME, new UpdateTable().owner(userBEmail));
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    // An update ends it for good: with User A the owner again the table reads as it was
+    // created, but it has been updated since.
+    adminTablesApi.updateTable(TestUtils.TABLE_FULL_NAME, new UpdateTable().owner(userAEmail));
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    // So does a commit, here to a second table: its resend is answered only before the commit.
+    String committedName = "committed_table";
+    StagingHandle committedStaging =
+        createStaging(userAConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, committedName);
+    FinalizedTable committed = finalizeManagedTable(userAConfig, committedStaging, committedName);
+    assertThat(finalizeManagedTable(userAConfig, committedStaging, committedName))
+        .isEqualTo(committed);
+    new DeltaCommitsApi(TestUtils.createApiClient(userAConfig))
+        .commit(
+            new DeltaCommit()
+                .tableId(committed.tableId())
+                .tableUri(committed.storageLocation())
+                .commitInfo(
+                    new DeltaCommitInfo()
+                        .version(1L)
+                        .fileName("file1")
+                        .fileSize(100L)
+                        .timestamp(1700000001L)
+                        .fileModificationTimestamp(1700000001L)));
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, committedStaging, committedName),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+
+    // Step 7: a dropped table is not created again. Its location waits for storage cleanup,
+    // which the create is checked against.
+    adminTablesApi.deleteTable(TestUtils.TABLE_FULL_NAME);
+    assertDeniedInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        "overlaps pending storage cleanup");
+    TestUtils.assertApiException(
+        () ->
+            adminTablesApi.getTable(
+                TestUtils.TABLE_FULL_NAME, null, null, /* includeBrowse= */ false),
+        ErrorCode.TABLE_NOT_FOUND,
+        TestUtils.TABLE_FULL_NAME);
   }
 
   /**
