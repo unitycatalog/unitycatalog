@@ -154,9 +154,11 @@ public final class SchemaMigrator implements AutoCloseable {
   private final String[] locations;
   private final List<JavaMigration> javaSteps;
   private final HikariDataSource ownedPool; // null: the caller's pool
-  // Read once: the steps and their effect files come from the build, a step's script name does not
-  // change before the step runs, and an upgrade checks the schema against the effect schemas before
-  // each step.
+  // A migrator is used from one thread, so these two are not synchronized. The steps come from the
+  // build and a step's script name does not change before the step runs, so they are read once. An
+  // upgrade checks the schema against an effect schema before each step: expectedSchemas caches
+  // those by version, and each version's first call adds up the effect files up to it (the first
+  // calls for versions 1 and 2 both read V1.txt).
   private Map<String, String> stepScriptNames;
   private final Map<String, SchemaSnapshot> expectedSchemas = new HashMap<>();
 
