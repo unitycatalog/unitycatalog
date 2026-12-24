@@ -5,17 +5,40 @@ features may move in/out of milestones pending available resources, priorities, 
 
 ## Release priorities
 
-### 0.9: Interoperability and identity
+### 0.9
 
-0.9 focuses on interoperability across engines and storage environments, with consistent identity and access management.
+- **Iceberg REST catalog improvements**
+  - Support Iceberg views.
+  - Use `registerTable` to adopt an existing Iceberg table as a managed table.
+- **Open Sharing** — Add Open Sharing server integration.
+- **Catalog access and discovery**
+  - Manage groups.
+  - Tag catalog objects.
+  - Revamped Catalog UI (experimental).
 
-### 1.0: Governance and Administration
+### 1.0
 
-For 1.0, we plan to add tenant isolation and per-tenant configuration. We also plan to add row filters and column masks so data owners can set fine-grained access controls.
+- **Access control**
+  - Add tenant isolation and per-tenant configuration.
+  - Support service principals for applications.
+  - Add row filters and column masks so data owners can set fine-grained access controls.
+- **Storage and migration**
+  - Support Azure storage credentials and external locations.
+  - Add Hive Metastore bulk migration tooling.
+  - Add register and unregister APIs for table types beyond Iceberg.
+- **Deployment validation** — Validate server operation and upgrades.
+- **Lineage** — Integrate with OpenLineage for lineage tracking.
 
 ### 1.0+
 
-Beyond 1.0, we will focus on business semantics, ontology, advanced governance, and broader support for data and AI assets.
+- **Business semantics and ontology**
+  - Organize catalog objects into domains and model ontologies with typed knowledge pages.
+  - Add knowledge snippets and sync them with their sources.
+  - Expose an Ontology MCP endpoint and export ontologies to Turtle.
+  - Add knowledge connectors and RDF import in the Python client.
+  - Manage ontologies through the Ontology Manager UI.
+- **Governance** — Expand auditing and add role-based and attribute-based access control.
+- **Performance** — Cache FileIO instances on the server.
 
 > **Note:** The projected roadmap is tentative and may change. For details of what shipped in each release, see the [Unity Catalog release notes](https://github.com/unitycatalog/unitycatalog/releases).
 
@@ -559,7 +582,7 @@ scope.
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
-    <td align="center">✅</td>
+    <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
   </tr>
