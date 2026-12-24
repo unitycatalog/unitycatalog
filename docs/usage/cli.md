@@ -552,6 +552,11 @@ bin/uc table create \
    the REST API too. To fix an existing table that uses a bare key as a reader option, delete it with
    `bin/uc table delete` and create it again with the same storage location and the `option.`-prefixed key. Deleting
    an external table does not delete its data files.
+   For a new external `DELTA` table, the CLI also writes the properties to the table's Delta log, where engines read
+   them. A `delta.*` key must be one Delta Kernel supports, and a `delta.feature.<name>` key set to `supported` enables
+   that table feature. `io.unitycatalog.tableId` and `delta.feature.catalogManaged` mark a catalog-managed table and
+   cannot be set on an external table. A key that is refused makes the command fail without creating the table. A
+   Delta table already at the storage location is only registered, and its Delta log is left unchanged.
 
 Here's an example to create an external DELTA table with columns `id` and `name` in the schema `my_schema` of catalog `my_catalog` with storage location `/path/to/storage`:
 
