@@ -24,6 +24,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     UnsupportedTypeError,
     _execute_uc_function_with_retriever_tracing,
     generate_function_input_params_schema,
+    is_literal_default,
     param_info_to_pydantic_type,
     process_function_names,
     process_function_parameter_defaults,
@@ -1096,6 +1097,47 @@ def test_process_function_parameter_defaults_without_decimal_traps(parameter_def
         )
 
     assert str(result["amount"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("parameter_default", "expected"),
+    [
+        # Stored by unitycatalog-ai 0.8.0 and earlier for "\n", "\r\n", "it's\n", "\x00" and
+        # "C:\\new\n": backslashes and quotes escaped, control characters left raw.
+        ("'\n'", "\n"),
+        ("'a\r\nb'", "a\r\nb"),
+        ("'it\\'s\n'", "it's\n"),
+        ("'\x00'", "\x00"),
+        ("'C:\\\\new\n'", "C:\\new\n"),
+    ],
+)
+def test_process_function_parameter_defaults_reads_raw_control_characters(
+    parameter_default, expected
+):
+    func_info = decimal_default_function_info(parameter_default, "STRING", "string")
+
+    result = process_function_parameter_defaults(func_info)
+
+    assert result["amount"] == expected
+    assert is_literal_default(parameter_default, result["amount"])
+
+
+@pytest.mark.parametrize(
+    ("type_name", "parameter_default"),
+    [
+        ("STRING", "concat('a',\n'b')"),
+        ("STRING", "'a'\n|| 'b'"),
+        ("DATE", "'2024-01-15\n'"),
+    ],
+)
+def test_process_function_parameter_defaults_keeps_other_defaults_with_newlines(
+    type_name, parameter_default
+):
+    func_info = decimal_default_function_info(parameter_default, type_name, type_name.lower())
+
+    result = process_function_parameter_defaults(func_info)
+
+    assert result["amount"] == parameter_default
 
 
 def test_process_function_parameter_defaults_raises_for_unhashable_map_key():
