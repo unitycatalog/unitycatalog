@@ -6,7 +6,7 @@ import logging
 import re
 import sys
 import types
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Annotated, Dict, List, Optional, Tuple, Union
 
 import pytest
 from databricks.sdk.service.catalog import (
@@ -14,7 +14,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError, WrapValidator
 
 from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.paged_list import PagedList
@@ -236,7 +236,13 @@ def test_convert_to_json_value_rejects_circular_references():
             },
             Dict[str, Optional[Union[List[Optional[int]], Tuple[Optional[int], ...]]]],
         ),
-        ("decimal(10,2)", Union[float, decimal.Decimal]),
+        (
+            "decimal(10,2)",
+            Annotated[
+                Union[float, decimal.Decimal],
+                WrapValidator(function_processing_utils._keep_integer),
+            ],
+        ),
         ("double", float),
         ("float", float),
         ("long", int),
@@ -852,6 +858,39 @@ def test_param_info_to_pydantic_type_binary_null_default_accepts_null_and_base64
 
     assert TypeAdapter(field_type).validate_python(None) is None
     assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
+@pytest.mark.parametrize(
+    "type_json",
+    [
+        "decimal(38,0)",
+        "decimal",
+        {"type": "array", "elementType": "decimal(38,0)", "containsNull": True},
+        {
+            "type": "map",
+            "keyType": "string",
+            "valueType": "decimal(38,0)",
+            "valueContainsNull": True,
+        },
+        {
+            "type": "struct",
+            "fields": [{"name": "a", "type": "decimal(38,0)", "nullable": True, "metadata": {}}],
+        },
+    ],
+)
+def test_generate_function_input_params_schema_keeps_large_decimal_integers(type_json):
+    function_info = generate_function_info(
+        [typed_param("DECIMAL", "decimal(38,0)", type_json, False, None)]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+    value = 123456789012345678901234567
+    if isinstance(type_json, dict):
+        value = {"array": [value], "map": {"k": value}, "struct": {"a": value}}[type_json["type"]]
+
+    # The arguments of a tool call as the framework parses them from the model's JSON.
+    validated = model.model_validate(json.loads(json.dumps({"x": value})))
+
+    assert to_tool_call_parameters({"x": validated.x}) == {"x": value}
 
 
 def test_param_info_to_pydantic_type_invalid_json():
