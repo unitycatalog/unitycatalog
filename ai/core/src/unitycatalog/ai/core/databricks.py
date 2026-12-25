@@ -806,9 +806,17 @@ class DatabricksFunctionClient(BaseFunctionClient):
                 value = _spark_scalar_result_to_text(result.collect()[0][0])
                 return FunctionExecutionResult(format="SCALAR", value=value)
             else:
+                import pandas as pd
+
                 row_limit = UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT.get()
                 truncated = result.count() > row_limit
-                pdf = result.limit(row_limit).toPandas()
+                limited = result.limit(row_limit)
+                # Each cell gets the text a scalar result of its type gets. toPandas() is not used:
+                # it turns an ARRAY into a numpy array, whose text drops the middle of a long
+                # array and rounds doubles to 8 digits, and a BIGINT column with a NULL into
+                # doubles, which lose digits beyond 2**53.
+                rows = [[_spark_scalar_result_to_text(v) for v in row] for row in limited.collect()]
+                pdf = pd.DataFrame(rows, columns=limited.columns)
                 csv_buffer = StringIO()
                 pdf.to_csv(csv_buffer, index=False)
                 return FunctionExecutionResult(

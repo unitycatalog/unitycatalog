@@ -22,6 +22,19 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfos,
 )
 from pyspark.sql import Row
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    BooleanType,
+    DateType,
+    DecimalType,
+    DoubleType,
+    IntegerType,
+    LongType,
+    MapType,
+    StringType,
+    StructType,
+)
 
 from unitycatalog.ai.core.databricks import (
     DatabricksFunctionClient,
@@ -1445,6 +1458,135 @@ def test_execute_function_with_serverless_rejects_duplicate_struct_field_names(
 
     assert result.value is None
     assert "STRUCT result has duplicate field names: ['x', 'x']" in result.error
+
+
+class ConnectTableResult:
+    """
+    Stands in for the DataFrame that Databricks Connect returns for a table function call. It
+    holds the rows as an Arrow table, as the server sends them, and turns them into rows and
+    pandas data with pyspark's own Spark Connect conversions.
+    """
+
+    def __init__(self, schema, data):
+        import pyarrow as pa
+        from pyspark.sql.pandas.types import to_arrow_schema
+
+        arrow_schema = to_arrow_schema(schema)
+        self.schema = schema
+        self.columns = schema.names
+        self.table = pa.table(
+            [pa.array(data[f.name], type=arrow_schema.field(f.name).type) for f in schema],
+            schema=arrow_schema,
+        )
+
+    def count(self):
+        return self.table.num_rows
+
+    def limit(self, n):
+        return self
+
+    def collect(self):
+        try:
+            from pyspark.sql.connect.conversion import ArrowTableToRowsConversion
+        except ImportError:
+            from pyspark.sql.conversion import ArrowTableToRowsConversion
+
+        return ArrowTableToRowsConversion.convert(self.table, self.schema)
+
+    def toPandas(self):
+        # The steps of SparkConnectClient.to_pandas for a session in UTC.
+        import pandas as pd
+        from pyspark.sql.pandas.types import _create_converter_to_pandas
+
+        pdf = self.table.to_pandas(coerce_temporal_nanoseconds=True)
+        pdf.columns = self.columns
+        return pd.concat(
+            [
+                _create_converter_to_pandas(
+                    field.dataType,
+                    field.nullable,
+                    timezone="UTC",
+                    struct_in_pandas="dict",
+                    error_on_duplicated_field_names=True,
+                )(pser)
+                for (_, pser), field in zip(pdf.items(), self.schema.fields, strict=False)
+            ],
+            axis="columns",
+        )
+
+
+def _execute_table_function_with_serverless(mock_workspace_client, mock_spark_session, result):
+    mock_spark_session.sql.return_value = result
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    function_info = generate_function_info_with_params({"x": ("string", "string")})
+    function_info.data_type = ColumnTypeName.TABLE_TYPE
+    client.get_function = MagicMock(return_value=function_info)
+    return client.execute_function("catalog.schema.test", {"x": "a"})
+
+
+def _csv_rows(text):
+    import csv
+    import io
+
+    return list(csv.reader(io.StringIO(text)))
+
+
+@pytest.mark.parametrize(
+    ("data_type", "values", "expected"),
+    [
+        # A numpy array's text drops the middle of a long array: "[   0    1    2 ... 1199]".
+        (ArrayType(LongType()), [list(range(1200))], [json.dumps(list(range(1200)))]),
+        # A numpy array's text rounds doubles to 8 digits: "[1.12345679]".
+        (ArrayType(DoubleType()), [[1.123456789012, 2.5]], ["[1.123456789012, 2.5]"]),
+        (ArrayType(StringType()), [["a", "b,c"]], ['["a", "b,c"]']),
+        # A BIGINT column with a NULL became doubles: "9007199254740992.0".
+        (LongType(), [9007199254740993, None], ["9007199254740993", ""]),
+        (IntegerType(), [7, None], ["7", ""]),
+        (
+            StructType().add("name", StringType()).add("vals", ArrayType(IntegerType())),
+            [{"name": "Ann", "vals": [1, 2]}],
+            ['{"name": "Ann", "vals": [1, 2]}'],
+        ),
+        (MapType(StringType(), IntegerType()), [[("k", 1)]], ['{"k": 1}']),
+        (BooleanType(), [True, False], ["true", "false"]),
+        (BinaryType(), [b"\xff\x00"], ["/wA="]),
+        (DateType(), [datetime.date(2024, 1, 2)], ["2024-01-02"]),
+        (DecimalType(38, 18), [Decimal("1.100000000000000000")], ["1.100000000000000000"]),
+        (StringType(), ["", 'say "hi"'], ["", 'say "hi"']),
+    ],
+    ids=lambda v: v.simpleString() if hasattr(v, "simpleString") else None,
+)
+def test_execute_table_function_with_serverless_returns_exact_values(
+    mock_workspace_client, mock_spark_session, data_type, values, expected
+):
+    schema = StructType().add("c", data_type)
+    result = _execute_table_function_with_serverless(
+        mock_workspace_client, mock_spark_session, ConnectTableResult(schema, {"c": values})
+    )
+
+    assert (result.format, result.error, result.truncated) == ("CSV", None, False)
+    assert _csv_rows(result.value) == [["c"]] + [[v] for v in expected]
+
+
+def test_execute_table_function_with_serverless_keeps_columns_and_rows(
+    mock_workspace_client, mock_spark_session
+):
+    schema = StructType().add("name", StringType()).add("ids", ArrayType(LongType()))
+    data = {"name": ["a", "b", None], "ids": [[1, 2], [], None]}
+    result = _execute_table_function_with_serverless(
+        mock_workspace_client, mock_spark_session, ConnectTableResult(schema, data)
+    )
+
+    assert result.error is None
+    assert _csv_rows(result.value) == [["name", "ids"], ["a", "[1, 2]"], ["b", "[]"], ["", ""]]
+
+    empty = ConnectTableResult(schema, {"name": [], "ids": []})
+    result = _execute_table_function_with_serverless(
+        mock_workspace_client, mock_spark_session, empty
+    )
+    assert (result.error, _csv_rows(result.value)) == (None, [["name", "ids"]])
 
 
 @pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)

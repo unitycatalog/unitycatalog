@@ -756,6 +756,8 @@ For a scalar function, `FunctionExecutionResult.value` holds the result as text,
 - A `VARIANT` value keeps Spark's JSON text, also inside another value, so decimals such as `1.10` keep their digits. NaN and infinite floats inside an `ARRAY`, `MAP` or `STRUCT` are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so the text is strict JSON, and a `STRUCT` map key becomes its JSON text, since a JSON object key must be a string.
 - A value of a type that has no JSON form, such as a `TIME` value, is returned as its text, and inside another value as a JSON string of that text.
 
+For a table function, `FunctionExecutionResult.value` is CSV text with a header row, and each cell holds the text a scalar result of its type gets, as described above. A `NULL` cell is empty.
+
 #### Local Mode
 
 ```python
