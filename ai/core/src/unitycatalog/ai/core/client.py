@@ -1,6 +1,5 @@
 import asyncio
 import atexit
-import concurrent.futures
 import datetime
 import decimal
 import logging
@@ -10,7 +9,6 @@ from enum import Enum
 from functools import partial, wraps
 from typing import Any, Callable, Dict, List, Optional, Union
 
-import nest_asyncio
 from typing_extensions import override
 
 from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
@@ -22,6 +20,11 @@ from unitycatalog.ai.core.executor.local import (
     run_in_sandbox_async,
 )
 from unitycatalog.ai.core.paged_list import PagedList
+from unitycatalog.ai.core.utils.async_utils import (
+    call_off_running_loop,
+    run_coroutine_sync,
+    run_on_new_thread,
+)
 from unitycatalog.ai.core.utils.callable_utils import (
     dynamically_construct_python_function,
     get_callable_definition,
@@ -61,8 +64,6 @@ from unitycatalog.client import (
 )
 from unitycatalog.client.exceptions import NotFoundException, ServiceException
 from unitycatalog.client.rest import RESTClientObject
-
-nest_asyncio.apply()
 
 ALLOWED_DATA_TYPES = {
     "BOOLEAN",
@@ -140,44 +141,16 @@ async def _loop_responds(loop: asyncio.AbstractEventLoop) -> bool:
         return False
 
 
-def _run_on_new_thread(function: Callable[[], Any]) -> concurrent.futures.Future:
-    """
-    Runs `function` on a thread of its own rather than on an executor, whose workers may all be
-    busy.
-    """
-    future = concurrent.futures.Future()
-    # A running future can't be cancelled, so cancelling a caller that waits for it doesn't make
-    # the result below fail to set.
-    future.set_running_or_notify_cancel()
-
-    def run():
-        try:
-            future.set_result(function())
-        except BaseException as e:
-            future.set_exception(e)
-
-    threading.Thread(target=run, name="unitycatalog-client-close", daemon=True).start()
-    return future
+def _log_replaced_close_failure(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        _logger.error(f"Error while closing the ApiClient's original session: {task.exception()}")
 
 
 def syncify_method(sync_method):
     @wraps(sync_method)
     def wrapper(self, *args, **kwargs):
-        async_method_name = f"{sync_method.__name__}_async"
-        async_method = getattr(self, async_method_name)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # NB: For standard pythons script execution environments, a new asyncio event loop
-            # can be created to handle the async call via a synchronous wrapper.
-            # This cannot run in environments that already have a running asyncio event loop
-            # such as Jupyter/Ipython/Idle kernels since multiple event loops cannot run in the
-            # same thread.
-            return asyncio.run(async_method(*args, **kwargs))
-        else:
-            # NB: Jupyter kernels use a persistent asyncio loop to handle the active REPL
-            # context for which we can access the running loop to handle our future.
-            return loop.run_until_complete(async_method(*args, **kwargs))
+        async_method = getattr(self, f"{sync_method.__name__}_async")
+        return run_coroutine_sync(async_method(*args, **kwargs))
 
     return wrapper
 
@@ -225,7 +198,9 @@ class _SingleLoopRESTClient:
         Runs `shutdown` on a thread of its own, not on the caller's default executor, whose workers
         may all be blocked in requests that only `shutdown` can cancel.
         """
-        await asyncio.wrap_future(_run_on_new_thread(self.shutdown))
+        await asyncio.wrap_future(
+            run_on_new_thread(self.shutdown, name="unitycatalog-client-close")
+        )
 
     def shutdown(self):
         """
@@ -249,7 +224,11 @@ class _SingleLoopRESTClient:
             self._teardown_done.wait()
             return
         close_replaced = True
-        if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
+        if (
+            self._replaced_loop is not None
+            and _running_loop() is self._replaced_loop
+            and not self._replaced_is_unused()
+        ):
             self._close_replaced_on_running_loop()
             close_replaced = False
         try:
@@ -260,16 +239,22 @@ class _SingleLoopRESTClient:
             loop.close()
             self._teardown_done.set()
 
+    def _replaced_is_unused(self) -> bool:
+        replaced = self._replaced_rest_client
+        # A custom REST client may own other loop-bound resources.
+        return type(replaced) is RESTClientObject and replaced.pool_manager is None
+
     def _close_replaced_on_running_loop(self):
         """
         Closes the original session on the loop it belongs to, when shutdown is called from that
-        loop. The loop is blocked in this call, so the close runs re-entrantly, as syncify_method
-        does for the sync wrappers. A failure is logged, and so is a loop that can't run it.
+        loop. The loop is blocked in this call, so it can't run the close before this returns: the
+        close is scheduled as a task on it, which runs as soon as the caller gives the loop control
+        back, and a failure there is logged.
         """
-        try:
-            self._replaced_loop.run_until_complete(self._replaced_rest_client.close())
-        except Exception as e:
-            _logger.error(f"Error while closing the ApiClient's original session: {e}")
+        task = self._replaced_loop.create_task(self._replaced_rest_client.close())
+        # The loop holds only a weak reference to its tasks.
+        self._replaced_close_task = task
+        task.add_done_callback(_log_replaced_close_failure)
 
     def _started_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None:
@@ -321,12 +306,7 @@ class _SingleLoopRESTClient:
         """
         replaced = self._replaced_rest_client
         owner = self._replaced_loop
-        # A custom REST client may own other loop-bound resources.
-        if (
-            (type(replaced) is RESTClientObject and replaced.pool_manager is None)
-            or owner is None
-            or not owner.is_running()
-        ):
+        if self._replaced_is_unused() or owner is None or not owner.is_running():
             await replaced.close()
             return
         if not await _loop_responds(owner):
@@ -1131,7 +1111,8 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         func = self._get_callable(function_info)
         if self.execution_mode == ExecutionMode.LOCAL:
             try:
-                result = func(**parameters)
+                # Off a running loop, so that the function can run an event loop of its own.
+                result = call_off_running_loop(partial(func, **parameters))
             except Exception as e:
                 return FunctionExecutionResult(error=str(e))
         elif self.execution_mode == ExecutionMode.SANDBOX:
