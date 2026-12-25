@@ -13,6 +13,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
@@ -22,6 +23,10 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.StringWriter;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -32,12 +37,14 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.sql.DataSource;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Logger;
@@ -575,6 +582,117 @@ public class JCasbinAuthorizerTest {
             () -> authenticator.revokeAuthorization(principal, resource, Privileges.OWNER))
         .isInstanceOf(Error.class)
         .hasCauseInstanceOf(SQLException.class);
+  }
+
+  /**
+   * A failover or a firewall can drop a connection without a word: the database never answers on
+   * it, and a statement blocks until the operating system gives up. Grants and reloads must notice
+   * and use a new connection, or every permission check waits behind them.
+   */
+  @Test
+  void replacesAConnectionThatTheDatabaseNoLongerAnswersOn() throws Exception {
+    DroppableConnections database = new DroppableConnections(hibernateConfigurator.getDataSource());
+    HikariConfig poolConfig = new HikariConfig();
+    poolConfig.setDataSource(database.dataSource());
+    poolConfig.setAutoCommit(false);
+    poolConfig.setMaximumPoolSize(2);
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (HikariDataSource pool = new HikariDataSource(poolConfig)) {
+      HibernateConfigurator config =
+          mock(HibernateConfigurator.class, delegatesTo(hibernateConfigurator));
+      doReturn(pool).when(config).getDataSource();
+      UUID principal = UUID.randomUUID();
+      UUID resource = UUID.randomUUID();
+      try (JCasbinAuthorizer authorizer = new JCasbinAuthorizer(config, serverProperties)) {
+        List<Runnable> uses =
+            List.of(
+                () -> authorizer.grantAuthorization(principal, resource, Privileges.SELECT),
+                () -> authorizer.grantAuthorization(principal, resource, Privileges.MODIFY),
+                () -> authorizer.revokeAuthorization(principal, resource, Privileges.SELECT),
+                authorizer::reloadAuthorizations);
+        for (Runnable use : uses) {
+          database.dropOpenConnections();
+          executor.submit(use).get(30, TimeUnit.SECONDS);
+        }
+        assertThat(authorizer.listAuthorizations(principal, resource))
+            .containsExactly(Privileges.MODIFY);
+        database.dropOpenConnections();
+        executor
+            .submit(() -> authorizer.clearAuthorizationsForResource(resource))
+            .get(30, TimeUnit.SECONDS);
+        assertThat(authorizer.listAuthorizations(principal, resource)).isEmpty();
+      } finally {
+        database.closeAll();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /** Connections of another data source that can stop answering, all those open at a time. */
+  private static final class DroppableConnections {
+    private final DataSource target;
+    private final List<DroppableConnection> opened = new CopyOnWriteArrayList<>();
+
+    DroppableConnections(DataSource target) {
+      this.target = target;
+    }
+
+    DataSource dataSource() throws SQLException {
+      DataSource dataSource = mock(DataSource.class, delegatesTo(target));
+      doAnswer(
+              invocation -> {
+                DroppableConnection connection = new DroppableConnection(target.getConnection());
+                opened.add(connection);
+                return Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {Connection.class}, connection);
+              })
+          .when(dataSource)
+          .getConnection();
+      return dataSource;
+    }
+
+    void dropOpenConnections() {
+      opened.forEach(connection -> connection.dropped = true);
+    }
+
+    void closeAll() {
+      opened.forEach(connection -> connection.closed.countDown());
+    }
+  }
+
+  /** Once dropped, statements wait until the connection is closed, and then fail. */
+  private static final class DroppableConnection implements InvocationHandler {
+    private final Connection target;
+    private final CountDownLatch closed = new CountDownLatch(1);
+    private volatile boolean dropped;
+
+    DroppableConnection(Connection target) {
+      this.target = target;
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+      if (method.getName().equals("close")) {
+        closed.countDown();
+      } else if (dropped) {
+        switch (method.getName()) {
+          case "isValid" -> {
+            return false;
+          }
+          case "createStatement", "prepareStatement", "commit", "rollback" -> {
+            closed.await();
+            throw new SQLException("connection lost", "08006");
+          }
+          default -> {}
+        }
+      }
+      try {
+        return method.invoke(target, args);
+      } catch (InvocationTargetException e) {
+        throw e.getCause();
+      }
+    }
   }
 
   /**
