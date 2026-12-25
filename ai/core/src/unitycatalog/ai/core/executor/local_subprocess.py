@@ -3,10 +3,12 @@ import datetime
 import decimal
 import io
 import json
+import locale
 import logging
 import os
 import pickle
 import pickletools
+import signal
 import subprocess
 import sys
 import tempfile
@@ -621,6 +623,58 @@ def _write_temp_script(text: str, temp_paths: list[str]) -> str:
     return f.name
 
 
+def _run_runner(
+    args: list[str], env: dict[str, str], timeout: float
+) -> tuple[int | None, str, str]:
+    """
+    Runs the runner script and returns its exit code, or None when it timed out, and the text it
+    wrote to stdout and stderr.
+
+    The output goes to temporary files, not pipes. A process that the function starts, such as a
+    command run with `subprocess` or a program left running in the background, inherits the
+    output of the runner, and reading a pipe would wait until that process exits too: past the
+    timeout, or until the timeout for a function that had already returned. On a timeout the
+    runner is killed, on POSIX systems with the processes it started, since it runs in its own
+    session.
+    """
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            args,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            env=env,
+            start_new_session=os.name == "posix",
+        )
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_runner(proc)
+            return None, "", ""
+        except BaseException:
+            _kill_runner(proc)
+            raise
+        return returncode, _output_text(stdout_file), _output_text(stderr_file)
+
+
+def _kill_runner(proc: subprocess.Popen) -> None:
+    """Kills the runner, and on POSIX systems the other processes of its session, and reaps it."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    else:
+        proc.kill()
+    proc.wait()
+
+
+def _output_text(output_file: BinaryIO) -> str:
+    """Reads an output file of the runner as text, the way `subprocess` decodes text output."""
+    output_file.seek(0)
+    text = output_file.read().decode(locale.getpreferredencoding(False), errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> tuple[bool, Any]:
     """
     Executes a Python source in a sandboxed subprocess.
@@ -677,17 +731,12 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             ),
             temp_paths,
         )
-        proc = subprocess.run(
-            [sys.executable, script_path, params_path, result_path],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            env=env,
+        returncode, stdout, stderr = _run_runner(
+            [sys.executable, script_path, params_path, result_path], env, timeout
         )
+        if returncode is None:
+            return False, TIMEOUT_ERROR_MESSAGE
         result_data, read_error = _read_result(result_path, memory_limit)
-    except subprocess.TimeoutExpired:
-        return False, TIMEOUT_ERROR_MESSAGE
     finally:
         for path in temp_paths:
             try:
@@ -696,15 +745,15 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
                 _logger.warning("Failed to remove temporary file %s: %s", path, e)
 
     # NB: This is helpful for debugging
-    if proc.stdout:
-        _logger.debug("Subprocess stdout: %s", proc.stdout)
-    if proc.stderr:
-        _logger.error("Subprocess stderr: %s", proc.stderr)
+    if stdout:
+        _logger.debug("Subprocess stdout: %s", stdout)
+    if stderr:
+        _logger.error("Subprocess stderr: %s", stderr)
 
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")
         return False, result_data.get("error")
     return False, no_result_error_message(
-        proc.returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(proc.stderr)
+        returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(stderr)
     )
