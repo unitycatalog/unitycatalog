@@ -58,13 +58,15 @@ def generate_tool_call_messages(
             result = client.execute_function(
                 func_name, arguments, enable_retriever_tracing=mlflow_tracing_enabled("openai")
             )
-            # A success keeps its {"content": ...} shape, and a failure sends the execution
-            # result JSON so the model sees the error.
-            content = (
-                result.to_json()
-                if result.error is not None
-                else json.dumps({"content": result.to_json_value()})
-            )
+            # A success keeps its {"content": ...} shape, with "truncated": true when rows were
+            # left out, and a failure sends the execution result JSON so the model sees the error.
+            if result.error is not None:
+                content = result.to_json()
+            else:
+                payload = {"content": result.to_json_value()}
+                if result.truncated:
+                    payload["truncated"] = True
+                content = json.dumps(payload)
             function_call_result_message = {
                 "role": "tool",
                 "content": content,
