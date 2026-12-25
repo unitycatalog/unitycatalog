@@ -1,6 +1,7 @@
 package io.unitycatalog.server.service.sharing;
 
 import static io.opensharing.catalog.DataSourceFormat.DELTA;
+import static io.opensharing.catalog.DataSourceFormat.ICEBERG;
 import static io.unitycatalog.server.auth.AuthorizeExpressions.VEND_TABLE_CREDENTIAL;
 import static io.unitycatalog.server.auth.AuthorizeExpressions.VEND_VOLUME_CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -35,7 +36,9 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -43,6 +46,7 @@ import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
+import io.unitycatalog.server.persist.TableRepository.IcebergTableState;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.service.credential.CredentialContext;
@@ -51,6 +55,7 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
+import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
@@ -63,6 +68,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * In-process OpenSharing connector owned and hosted by Unity Catalog. It reads UC's repositories,
@@ -73,6 +82,8 @@ import java.util.UUID;
 public final class UnityCatalogCatalogConnector implements CatalogConnector {
 
   public static final String NAME = "unity";
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(UnityCatalogCatalogConnector.class);
 
   /** Reading a table's data: what UC asks before vending it read-only table credentials. */
   private static final Map<String, Object> READ = Map.of("operation", "READ");
@@ -95,6 +106,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   private final StorageCredentialVendor credentialVendor;
   private final S3BucketRegions regions;
   private final KeyMapper keyMapper;
+  private final MetadataService icebergMetadata;
   private final UnityAccessEvaluator evaluator;
 
   public UnityCatalogCatalogConnector(
@@ -108,6 +120,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     this.credentialVendor = repositories.getStorageCredentialVendor();
     this.regions = repositories.getS3BucketRegions();
     this.keyMapper = repositories.getKeyMapper();
+    this.icebergMetadata = new MetadataService(repositories.getFileOperations());
     try {
       this.evaluator =
           new UnityAccessEvaluator(authorizer, serverProperties.isStrictPrivilegeChecksEnabled());
@@ -143,8 +156,10 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   }
 
   /**
-   * Resolves a table or volume the caller may read the data of. Shares hold Delta tables and
-   * volumes, so {@code options}, which are about Iceberg tables, change nothing.
+   * Resolves a table or volume the caller may read the data of. An Iceberg table comes with its
+   * current metadata, which lists only the snapshots a branch or tag refers to when {@code options}
+   * allow that, and with read credentials for its storage location when {@code options} ask for
+   * them.
    */
   @Override
   public ResolvedAsset resolveAsset(Asset asset, ResolveOptions options, AuthContext auth) {
@@ -162,7 +177,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       return ResolvedAsset.builder(AssetType.TABLE, fullName(table))
           .catalogAssetId(table.getTableId())
           .location(new AssetLocation(table.getStorageLocation(), List.of()))
-          .additionalProperties(new TableProperties(DELTA, attributes(table)))
+          .additionalProperties(tableProperties(asset, table, options))
           .build();
     } catch (RuntimeException e) {
       throw mapFailure(asset, auth, e);
@@ -194,36 +209,83 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       } else {
         storageLocation = readableTable(asset, request.catalogAssetId(), auth).getStorageLocation();
       }
-      NormalizedURL assetLocation = NormalizedURL.from(storageLocation);
-      String requested = request.storageLocation();
-      if (requested != null && !assetLocation.equals(NormalizedURL.from(requested))) {
-        throw new CatalogException(
-            "storage location is not the current location of '" + asset.fullName() + "'");
-      }
-      TemporaryCredentials minted =
-          credentialVendor.vendCredential(
-              assetLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
-      // A client must not use credentials whose location settings it does not support, and
-      // OpenSharing supports none yet, such as S3-compatible storage's. Checked before the keys,
-      // since such a vend may carry none.
-      if (minted.getExternalLocationSettings() != null) {
-        throw new CatalogException(
-            "OpenSharing does not support the storage of '" + asset.fullName() + "' yet");
-      }
-      if (hasNoCredential(minted)) {
-        if ("file".equals(assetLocation.toUri().getScheme())) {
-          return List.of();
-        }
-        throw new CatalogException(
-            "Unity Catalog vended no credentials for '" + asset.fullName() + "'");
-      }
-      String location = requested != null ? requested : storageLocation;
-      AwsCredentials aws = minted.getAwsTempCredentials();
-      String region = aws == null ? null : awsRegion(assetLocation);
-      return List.of(credentials(location, minted, region));
+      return readOnlyCredentials(asset, storageLocation, request.storageLocation());
     } catch (RuntimeException e) {
       throw mapFailure(asset, auth, e);
     }
+  }
+
+  /**
+   * Read-only credentials for {@code storageLocation}, the asset's own location, which {@code
+   * requested}, when set, must be. Empty for a local {@code file:} location, which needs none.
+   */
+  private List<StorageCredentials> readOnlyCredentials(
+      Asset asset, String storageLocation, String requested) {
+    NormalizedURL assetLocation = NormalizedURL.from(storageLocation);
+    if (requested != null && !assetLocation.equals(NormalizedURL.from(requested))) {
+      throw new CatalogException(
+          "storage location is not the current location of '" + asset.fullName() + "'");
+    }
+    TemporaryCredentials minted =
+        credentialVendor.vendCredential(
+            assetLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    ExternalLocationSettings settings = minted.getExternalLocationSettings();
+    S3CompatibleSettings s3Compatible = settings == null ? null : settings.getS3Compatible();
+    // A client must not use credentials whose location settings it does not know, such as settings
+    // added after this connector. Checked before the keys, since such a vend may carry none.
+    if (settings != null && s3Compatible == null) {
+      throw new CatalogException(
+          "OpenSharing does not support the storage of '" + asset.fullName() + "' yet");
+    }
+    if (hasNoCredential(minted)) {
+      if ("file".equals(assetLocation.toUri().getScheme())) {
+        return List.of();
+      }
+      throw new CatalogException(
+          "Unity Catalog vended no credentials for '" + asset.fullName() + "'");
+    }
+    String location = requested != null ? requested : storageLocation;
+    if (s3Compatible != null) {
+      return List.of(s3CompatibleCredentials(asset, location, minted, s3Compatible));
+    }
+    AwsCredentials aws = minted.getAwsTempCredentials();
+    String region = aws == null ? null : awsRegion(assetLocation);
+    return List.of(credentials(location, minted, region));
+  }
+
+  /**
+   * Credentials for S3-compatible storage, with its location's endpoint and path style and the
+   * region UC signs for, which UC asks the storage for. Only credentials with a session token, as
+   * the STS sessions of a credential with a role have, are shared: without a role, UC vends the
+   * credential's key pair itself, which never expires whatever lifetime it is vended with, so it
+   * must not reach recipients.
+   */
+  private static StorageCredentials s3CompatibleCredentials(
+      Asset asset, String location, TemporaryCredentials minted, S3CompatibleSettings settings) {
+    AwsCredentials aws = minted.getAwsTempCredentials();
+    if (aws == null || aws.getSessionToken() == null || aws.getSessionToken().isBlank()) {
+      throw new CatalogException(
+          "Unity Catalog vends a key pair, not a temporary session, for the storage of '"
+              + asset.fullName()
+              + "'");
+    }
+    if (settings.getEndpoint() == null || settings.getEndpoint().isBlank()) {
+      throw new CatalogException(
+          "the S3-compatible storage of '" + asset.fullName() + "' has no endpoint");
+    }
+    // UC reports a region with each vend; the default only covers a vend without one.
+    String region =
+        settings.getRegion() == null || settings.getRegion().isBlank()
+            ? S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION
+            : settings.getRegion();
+    StorageCredentials session = credentials(location, minted, region);
+    Map<String, String> values = new LinkedHashMap<>(session.credentials());
+    values.put(StorageCredentials.ENDPOINT, settings.getEndpoint());
+    values.put(
+        StorageCredentials.PATH_STYLE_ACCESS,
+        String.valueOf(Boolean.TRUE.equals(settings.getPathStyleAccess())));
+    return new StorageCredentials(
+        session.prefix(), session.provider(), values, session.expiration());
   }
 
   /**
@@ -236,6 +298,69 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     requireReadable(asset, TABLE, table.getTableId(), VEND_TABLE_CREDENTIAL, READ, auth);
     requireShareable(asset, table);
     return table;
+  }
+
+  /**
+   * A Delta table's format, or an Iceberg table's format and current metadata, with read
+   * credentials when {@code options} ask for them.
+   */
+  private TableProperties tableProperties(Asset asset, TableInfo table, ResolveOptions options) {
+    if (table.getDataSourceFormat() != DataSourceFormat.ICEBERG) {
+      return new TableProperties(DELTA, attributes(table));
+    }
+    IcebergTableState state =
+        tables.getIcebergTableState(table.getCatalogName(), table.getSchemaName(), table.getName());
+    // Read after the table, so the name may belong to another table by now.
+    if (!table.getTableId().equals(state.tableId().toString())) {
+      throw new AssetNotFoundException(asset);
+    }
+    String metadata = icebergMetadataJson(asset, state, options.referencedSnapshotsOnly());
+    // Without the metadata, loading the table fails, so nothing is vended for it.
+    return new TableProperties(
+        ICEBERG,
+        state.metadataLocation(),
+        metadata,
+        options.readCredentials() && metadata != null
+            ? readOnlyCredentials(asset, table.getStorageLocation(), null)
+            : List.of(),
+        attributes(table));
+  }
+
+  /**
+   * The JSON of an Iceberg table's current metadata, or null when it can't be read, which is
+   * logged. Only reading the table needs it, so the other requests that resolve the table, such as
+   * getting the share it is in, don't fail with it.
+   */
+  private String icebergMetadataJson(
+      Asset asset, IcebergTableState state, boolean referencedSnapshotsOnly) {
+    if (state.metadataLocation() == null) {
+      LOGGER.warn("Shared Iceberg table '{}' has no metadata location", asset.fullName());
+      return null;
+    }
+    try {
+      TableMetadata metadata =
+          icebergMetadata.readTableMetadata(
+              NormalizedURL.from(state.metadataLocation()),
+              NormalizedURL.from(state.storageLocation()));
+      // As UC's own Iceberg REST catalog serves snapshots=refs, so the snapshots left out are
+      // neither written into the JSON nor parsed out of it again.
+      if (referencedSnapshotsOnly) {
+        metadata =
+            TableMetadata.buildFrom(metadata)
+                .withMetadataLocation(metadata.metadataFileLocation())
+                .suppressHistoricalSnapshots()
+                .build();
+      }
+      return TableMetadataParser.toJson(metadata);
+    } catch (RuntimeException e) {
+      // Each request that resolves the table logs this, so the stack trace is left to DEBUG.
+      LOGGER.warn(
+          "Could not read the Iceberg metadata of shared table '{}': {}",
+          asset.fullName(),
+          e.toString());
+      LOGGER.debug("Could not read the Iceberg metadata of shared table '{}'", asset.fullName(), e);
+      return null;
+    }
   }
 
   /**
@@ -358,22 +483,28 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     }
   }
 
+  /** Why the connector can't serve {@code table}, or null when it can. */
   private static String unshareable(TableInfo table) {
     if (table.getStorageLocation() == null || table.getStorageLocation().isBlank()) {
       return "has no storage location";
     }
-    if (table.getDataSourceFormat() != DataSourceFormat.DELTA) {
-      return "has unsupported format " + table.getDataSourceFormat();
+    DataSourceFormat format = table.getDataSourceFormat();
+    if (format != DataSourceFormat.DELTA && format != DataSourceFormat.ICEBERG) {
+      return "has unsupported format " + format;
     }
-    // OpenSharing reads a catalog-managed table's commits from the catalog, which it does not
-    // get from this connector yet.
-    Map<String, String> properties =
-        table.getProperties() == null ? Map.of() : table.getProperties();
-    if (DeltaPropertyMapper.extractFeaturesFromProperties(properties)
-        .contains(TableFeature.CATALOG_MANAGED.specName())) {
+    // OpenSharing reads a catalog-managed Delta table's commits from the catalog, which it does
+    // not get from this connector yet.
+    if (format == DataSourceFormat.DELTA && isCatalogManaged(table)) {
       return "is a catalog-managed Delta table, which the connector does not support yet";
     }
     return null;
+  }
+
+  private static boolean isCatalogManaged(TableInfo table) {
+    Map<String, String> properties =
+        table.getProperties() == null ? Map.of() : table.getProperties();
+    return DeltaPropertyMapper.extractFeaturesFromProperties(properties)
+        .contains(TableFeature.CATALOG_MANAGED.specName());
   }
 
   private static StorageCredentials credentials(
