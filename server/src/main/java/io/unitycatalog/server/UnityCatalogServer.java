@@ -482,6 +482,7 @@ public class UnityCatalogServer implements AutoCloseable {
         JCasbinAuthorizer authorizer =
             new JCasbinAuthorizer(hibernateConfigurator, serverProperties);
         try {
+          authorizer.addMissingHierarchyLinks();
           UnityCatalogAuthorizer backend;
           if (serverProperties.isOpaAuthorizationEnabled()) {
             LOGGER.info("Using OPA for authorization decisions.");
