@@ -44,7 +44,6 @@ import io.unitycatalog.client.delta.model.DeltaUpdateSnapshotVersionUpdate;
 import io.unitycatalog.client.delta.model.DeltaUpdateTableRequest;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
-import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.delta.DeltaBaseTableCRUDTestEnv;
@@ -108,7 +107,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
 
   @Override
   protected TableOperations createTableOperations(ServerConfig serverConfig) {
-    // Needed by the non-Delta guard test to plant a parquet EXTERNAL row.
+    // Needed by the non-Delta guard test to plant a Parquet table and views.
     return new SdkTableOperations(TestUtils.createApiClient(serverConfig));
   }
 
@@ -637,24 +636,27 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(props).doesNotContainKey(TableProperties.FEATURE_PREFIX + "catalogManaged");
     }
 
-    // -------- non-Delta table is rejected before any mutation commits --------
-    {
-      TableInfo external =
-          createTestingTable(
-              "tbl_external_parquet",
-              TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.resolve("external").toString()),
-              DataSourceFormat.PARQUET,
-              tableOperations);
-      TestUtils.assertDeltaApiException(
-          () ->
-              updateTable(
-                  external.getName(),
-                  requestWith(
-                      UUID.fromString(external.getTableId()),
-                      new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
-          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+    // -------- non-Delta table or view is rejected before any mutation commits --------
+    for (TableInfo rejected :
+        createNonDeltaEntries(testDirectoryRoot.resolve("external").toString(), tableOperations)) {
+      UUID tableId = UUID.fromString(rejected.getTableId());
+      DeltaSetPropertiesUpdate setKv = new DeltaSetPropertiesUpdate().updates(Map.of("k", "v"));
+      // The table type and format are checked before the UUID and etag requirements.
+      for (DeltaUpdateTableRequest request :
+          List.of(
+              requestWith(tableId, setKv),
+              requestWith(tableId, Optional.of("stale-etag"), setKv),
+              requestWith(UUID.randomUUID(), setKv),
+              requestWith(
+                  tableId, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json"))))) {
+        TestUtils.assertDeltaApiException(
+            () -> updateTable(rejected.getName(), request),
+            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+            "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
+      }
+      TableInfo stored =
+          tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
+      assertThat(stored.getProperties()).doesNotContainKey("k");
     }
 
     // -------- add-commit on managed Delta (+ version conflict) --------

@@ -487,15 +487,18 @@ public class TableRepository {
   }
 
   /**
-   * Reject non-Delta entries (metric views, parquet, etc.) at the Delta REST surface so downstream
-   * Delta-shaped reads don't throw misleading errors, and so update-path mutations can't commit
-   * against a row whose response would then fail on the way out. Sibling guard to {@code
+   * Reject anything but a MANAGED or EXTERNAL Delta table, so the Delta REST surface cannot load,
+   * update, drop or rename a view or a Parquet table. The type is checked as well as the format
+   * because a view can be stored with format DELTA. Sibling guard to {@code
    * DeltaCommitRepository.validateTable}.
    */
   private static void requireDeltaTable(
       TableInfoDAO dao, String catalog, String schema, String table) {
-    if (dao.getDataSourceFormat() == null
-        || !DataSourceFormat.DELTA.toString().equals(dao.getDataSourceFormat())) {
+    boolean isDeltaFormat = DataSourceFormat.DELTA.toString().equals(dao.getDataSourceFormat());
+    boolean isManagedOrExternal =
+        TableType.MANAGED.toString().equals(dao.getType())
+            || TableType.EXTERNAL.toString().equals(dao.getType());
+    if (!isDeltaFormat || !isManagedOrExternal) {
       throw new BaseException(
           ErrorCode.UNSUPPORTED_TABLE_FORMAT,
           "Table is not a Delta table: " + catalog + "." + schema + "." + table);
@@ -1828,8 +1831,8 @@ public class TableRepository {
   }
 
   /**
-   * Variant of {@link #deleteTable(String, String, String)} for the UC Delta API: rejects a
-   * non-Delta table in the same transaction that deletes it.
+   * Variant of {@link #deleteTable(String, String, String)} for the UC Delta API: rejects anything
+   * but a MANAGED or EXTERNAL Delta table in the same transaction that deletes it.
    */
   public TableInfoDAO deleteTableForDelta(String catalog, String schema, String table) {
     return deleteTable(
@@ -2008,8 +2011,9 @@ public class TableRepository {
   }
 
   /**
-   * Variant of {@link #renameTable(String, String, String, String)} for the UC Delta API: rejects a
-   * non-Delta table in the same transaction that renames it, before the no-op and conflict checks.
+   * Variant of {@link #renameTable(String, String, String, String)} for the UC Delta API: rejects
+   * anything but a MANAGED or EXTERNAL Delta table in the same transaction that renames it, before
+   * the no-op and conflict checks.
    */
   public void renameTableForDelta(String catalog, String schema, String table, String newName) {
     renameTable(

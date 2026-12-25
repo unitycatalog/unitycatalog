@@ -8,7 +8,6 @@ import io.unitycatalog.client.ApiResponse;
 import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.client.delta.model.DeltaRenameTableRequest;
-import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
@@ -42,7 +41,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
 
   @Override
   protected TableOperations createTableOperations(ServerConfig serverConfig) {
-    // Needed to plant a Parquet EXTERNAL table, which the Delta API cannot create.
+    // Needed to plant a Parquet table and views, which the Delta API cannot create.
     return new SdkTableOperations(TestUtils.createApiClient(serverConfig));
   }
 
@@ -84,33 +83,25 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
           "Table not found");
     }
 
-    // A non-Delta table is rejected before the same-name no-op and the name-taken conflict,
+    // A non-Delta table or view is rejected before the same-name no-op and the name-taken conflict,
     // and left in place.
-    TableInfo parquet =
-        createTestingTable(
-            "parquetSource",
-            TableType.EXTERNAL,
-            Optional.of(testDirectoryRoot.resolve("external").toString()),
-            DataSourceFormat.PARQUET,
-            tableOperations);
-    for (String newName : new String[] {unusedTarget, parquet.getName(), existingTarget}) {
-      TestUtils.assertDeltaApiException(
-          () ->
-              deltaTablesApi.renameTable(
-                  TestUtils.CATALOG_NAME,
-                  TestUtils.SCHEMA_NAME,
-                  parquet.getName(),
-                  new DeltaRenameTableRequest().newName(newName)),
-          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+    for (TableInfo rejected :
+        createNonDeltaEntries(testDirectoryRoot.resolve("external").toString(), tableOperations)) {
+      for (String newName : new String[] {unusedTarget, rejected.getName(), existingTarget}) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                deltaTablesApi.renameTable(
+                    TestUtils.CATALOG_NAME,
+                    TestUtils.SCHEMA_NAME,
+                    rejected.getName(),
+                    new DeltaRenameTableRequest().newName(newName)),
+            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+            "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
+      }
+      TableInfo stored =
+          tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
+      assertThat(stored.getTableId()).isEqualTo(rejected.getTableId());
     }
-    assertThat(
-            tableOperations
-                .getTable(
-                    String.join(
-                        ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName()))
-                .getTableId())
-        .isEqualTo(parquet.getTableId());
 
     createDeltaManaged(source, Map.of());
     DeltaLoadTableResponse originalTable =
@@ -160,6 +151,22 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         () -> deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, source),
         DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
         "Table not found");
+
+    // An EXTERNAL Delta table can be renamed too.
+    TableInfo external =
+        createTestingTable(
+            "externalSource",
+            TableType.EXTERNAL,
+            Optional.of(testDirectoryRoot.resolve("externalSource").toString()),
+            tableOperations);
+    deltaTablesApi.renameTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        external.getName(),
+        new DeltaRenameTableRequest().newName("externalTarget"));
+    assertThat(
+            tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + ".externalTarget").getTableId())
+        .isEqualTo(external.getTableId());
   }
 
   private static void assertTableStateUnchanged(
