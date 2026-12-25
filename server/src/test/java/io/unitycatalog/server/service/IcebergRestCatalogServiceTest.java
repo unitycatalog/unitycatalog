@@ -69,10 +69,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+import org.apache.iceberg.GenericStatisticsFile;
+import org.apache.iceberg.ImmutableGenericPartitionStatisticsFile;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionStatisticsFile;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRefType;
+import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
@@ -1296,6 +1301,50 @@ public class IcebergRestCatalogServiceTest {
         .isSameAs(stagedElsewhere);
     verify(metadataService, never()).writeTableMetadata(any(), any(), any());
     verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  /**
+   * Snapshot 1 has statistics and partition statistics, and no ref points at it any more. "refs"
+   * leaves out the snapshot, but still names both files, which the table's metadata references.
+   */
+  @Test
+  public void loadTableOfOnlyReferencedSnapshotsKeepsTheStatisticsOfOlderSnapshots() {
+    String metadataLocation = metadataFile(1);
+    StatisticsFile statistics =
+        new GenericStatisticsFile(
+            1, TABLE_LOCATION + "/metadata/1.stats", 100, 10, /* blobMetadata= */ List.of());
+    PartitionStatisticsFile partitionStatistics =
+        ImmutableGenericPartitionStatisticsFile.builder()
+            .snapshotId(1)
+            .path(TABLE_LOCATION + "/metadata/partition-stats-1.parquet")
+            .fileSizeInBytes(100)
+            .build();
+    TableMetadata stored =
+        TableMetadata.buildFrom(newTable(Map.of()))
+            .setBranchSnapshot(TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 1, null, 1), "main")
+            .setStatistics(statistics)
+            .setPartitionStatistics(partitionStatistics)
+            .setBranchSnapshot(TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 2, 1L, 2), "main")
+            .discardChanges()
+            .withMetadataLocation(metadataLocation)
+            .build();
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                UUID.randomUUID(), DataSourceFormat.ICEBERG, metadataLocation, TABLE_LOCATION));
+    when(metadataService.readTableMetadata(any(), any())).thenReturn(stored);
+
+    TableMetadata loaded =
+        service
+            .loadTable("cat", "ns", "tbl", Optional.of("refs"), Optional.empty())
+            .content()
+            .tableMetadata();
+
+    assertThat(loaded.snapshots()).extracting(Snapshot::snapshotId).containsExactly(2L);
+    assertThat(loaded.statisticsFiles()).containsExactly(statistics);
+    assertThat(loaded.partitionStatisticsFiles()).containsExactly(partitionStatistics);
+    assertThat(loaded.metadataFileLocation()).isEqualTo(metadataLocation);
+    assertThat(loaded.lastUpdatedMillis()).isEqualTo(stored.lastUpdatedMillis());
   }
 
   @Test
