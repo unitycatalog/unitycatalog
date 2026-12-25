@@ -621,3 +621,32 @@ def test_generate_tool_call_messages_with_tracing(
         assert trace.data.response == RETRIEVER_OUTPUT_SCALAR
 
         mlflow.anthropic.autolog(disable=True)
+
+
+def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
+    mock_message_multiple_tools, mock_client, dummy_history
+):
+    error = "Parameter unit is required but not provided."
+    mock_client.execute_function.side_effect = [
+        FunctionExecutionResult(format="SCALAR", value="65 degrees"),
+        ValueError(error),
+    ]
+
+    *_, tool_response_message = generate_tool_call_messages(
+        response=mock_message_multiple_tools, conversation_history=dummy_history, client=mock_client
+    )
+
+    assert mock_client.execute_function.call_count == 2
+    assert tool_response_message["content"] == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01A09q90qw90lq917835lq9",
+            "content": "65 degrees",
+        },
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02B24q89qw70lq986423lq6",
+            "content": json.dumps({"error": error}),
+            "is_error": True,
+        },
+    ]

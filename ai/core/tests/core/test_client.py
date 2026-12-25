@@ -126,6 +126,12 @@ def test_validate_input_params(client):
         client.validate_input_params(None, {"param1": 1, "param2": "value"})
 
 
+def test_execute_function_rejects_function_that_does_not_exist(client):
+    with patch.object(client, "get_function", return_value=None):
+        with pytest.raises(ValueError, match="^Function cat.sch.missing does not exist.$"):
+            client.execute_function("cat.sch.missing", {"param1": 1})
+
+
 def test_set_function_info(client):
     set_uc_function_client(None)
 
