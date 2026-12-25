@@ -371,7 +371,7 @@ public class TableRepository {
    * <p>Requirement checks straddle the apply: {@code assert-table-uuid} up front, then the request
    * is applied, then {@code assert-etag} (against the pre-apply etag). A resend of an
    * already-accepted commit throws {@link DeltaCommitRepository.CommitAlreadyAcceptedException}
-   * from within the apply, which rolls the transaction back to a no-op; it is caught here and the
+   * before the apply runs, which rolls the transaction back to a no-op; it is caught here and the
    * current table state is returned as success. Because the throw unwinds before the {@code
    * assert-etag} check, a replay carrying a now-stale etag still succeeds.
    *
@@ -425,8 +425,7 @@ public class TableRepository {
               ErrorCode.COMMIT_STATE_UNKNOWN);
           // assert-table-uuid is stable identity, so check it up front. assert-etag is deferred to
           // after the apply, captured here against pre-apply state: a commit advances the etag, and
-          // an idempotent replay must bypass the etag entirely (it throws mid-apply and rolls back
-          // before the deferred check runs).
+          // an idempotent replay must bypass the etag entirely (it throws before the apply).
           DeltaUpdateTableMapper.checkTableUuidRequirement(dao, collected);
           String preApplyEtag = DeltaUpdateTableMapper.computeEtag(dao);
           MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
@@ -446,8 +445,6 @@ public class TableRepository {
                           repositories
                               .getDeltaCommitRepository()
                               .readNewestCommitsOrThrowIfTaken(session, dao, ci));
-          // The commit path throws CommitAlreadyAcceptedException on an idempotent replay (caught
-          // in updateTableForDelta); everything applied above is rolled back with it.
           DeltaUpdateTableMapper.applyUpdates(session, dao, properties, collected, serverProperties)
               .ifPresent(
                   d ->
