@@ -1671,6 +1671,13 @@ public class UCViewProxySuite {
     assertThat(mixed[0].metadataInJSON()).isEqualTo("{\"mixed\":[1,\"a\"]}");
     assertThat(mixed[1].dataType()).isEqualTo(DataTypes.StringType);
     assertThat(mixed[1].metadataInJSON()).contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+
+    // On a converted column the same metadata fails `columns()`, but not the load.
+    charColumn.typeJson(
+        "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+            + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
+    View unreadable = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    assertThatThrownBy(unreadable::columns).isInstanceOf(ClassCastException.class);
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";

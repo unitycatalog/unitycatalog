@@ -447,6 +447,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
     // A caller may pass a loaded view back through the `ViewCatalog` API. By default its
     // `columns()` have STRING for CHAR/VARCHAR, so storing them would lose the declared types.
+    // This does not cover a new `View` built from those columns.
     val columns = view match {
       case loaded: CharVarcharView => loaded.declaredColumns
       case _ => view.columns()

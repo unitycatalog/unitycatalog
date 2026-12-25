@@ -319,6 +319,13 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .extracting(ColumnInfo::getTypeText)
         .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
 
+    String nestedView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_over_view";
+    sql("CREATE VIEW %s AS SELECT c, v FROM %s", nestedView, sqlView);
+    assertThat(getServerTable(nestedView).getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(5)");
+    verifyCharView(nestedView, "hi   ", List.of("hi", "hi   "));
+
     String restView = createRestCharView("v_rest_char", "SELECT c, v FROM " + src);
     verifyCharView(restView, "hi   ", List.of("hi", "hi   "));
     // Deliberate: the query returns an unpadded string, not the declared CHAR(5), so neither
