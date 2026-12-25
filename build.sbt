@@ -339,14 +339,17 @@ lazy val pythonClient = (project in file("clients/python"))
               apiPackage = "delta.api",
               modelPackage = "delta.models",
               additionalProperties = commonProps,
-              globalProperties = Map("apis" -> "", "models" -> "", "supportingFiles" -> "__init__.py")
+              globalProperties = Map("apis" -> "", "models" -> "", "supportingFiles" -> "__init__.py"),
+              // For model_enum.mustache: this run writes no api_client.py or rest.py.
+              templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
             ),
             OpenApiSpec(
               inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "all.yaml").getAbsolutePath,
               packageName = s"$artifactNamePrefix.client",
               additionalProperties = commonProps,
               // Overrides python/asyncio/rest.mustache with the v7.11.0 version (see its header for when to
-              // remove it) and python/api_client.mustache so the shared ApiClient also resolves Delta models.
+              // remove it), python/api_client.mustache so the shared ApiClient also resolves Delta models,
+              // and python/model_enum.mustache so enums keep values a newer server adds.
               templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
             )
           )
