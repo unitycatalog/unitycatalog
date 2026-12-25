@@ -40,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -627,6 +628,10 @@ public final class SchemaMigrator implements AutoCloseable {
    * for the first: on H2, one in this process. Returns the number of steps it ran or recorded.
    */
   public int upgradeSchema() {
+    return inRootLocaleOnH2(this::upgradeSchemaUnderLock);
+  }
+
+  private int upgradeSchemaUnderLock() {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
       refuseIfUnsupported(state());
       requireValidHistory(true);
@@ -697,6 +702,33 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /** {@link #checkSchema(PrintStream)} printing in {@code style}. */
   int checkSchema(PrintStream out, ConsoleTable style) {
+    return inRootLocaleOnH2(() -> checkSchemaInCurrentLocale(out, style));
+  }
+
+  /**
+   * Runs {@code action} with {@link Locale#ROOT} as the JVM's default locale when the database is
+   * H2, whose LOWER() and UPPER() follow that default. In Turkish or Azerbaijani, LOWER() turns the
+   * I of UC_FUNCTIONS into a dotless i, so the CHECK lookup of V25 finds nothing and setting up or
+   * upgrading the database stops. The steps' SQL must do the same whatever the server's locale.
+   */
+  private <T> T inRootLocaleOnH2(Supplier<T> action) {
+    Locale previous = Locale.getDefault();
+    if (kind != DatabaseKind.H2 || previous.equals(Locale.ROOT)) {
+      return action.get();
+    }
+    Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+    Locale format = Locale.getDefault(Locale.Category.FORMAT);
+    Locale.setDefault(Locale.ROOT);
+    try {
+      return action.get();
+    } finally {
+      Locale.setDefault(previous);
+      Locale.setDefault(Locale.Category.DISPLAY, display);
+      Locale.setDefault(Locale.Category.FORMAT, format);
+    }
+  }
+
+  private int checkSchemaInCurrentLocale(PrintStream out, ConsoleTable style) {
     try {
       refuseIfUnsupported(state());
       requireValidHistory(true);
