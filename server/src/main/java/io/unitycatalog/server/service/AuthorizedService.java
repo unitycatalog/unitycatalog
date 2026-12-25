@@ -162,27 +162,7 @@ public abstract class AuthorizedService {
     if (deleted.isEmpty()) {
       return;
     }
-
-    for (DeletedResource resource : deleted) {
-      switch (resource.type()) {
-        case TABLE, VOLUME, FUNCTION, REGISTERED_MODEL ->
-            removeHierarchicalAuthorizations(resource.id(), resource.parentId());
-        default -> {}
-      }
-    }
-
-    for (DeletedResource resource : deleted) {
-      if (resource.type() == SecurableType.SCHEMA) {
-        authorizer.removeHierarchyChildren(UUID.fromString(resource.id()));
-        removeHierarchicalAuthorizations(resource.id(), resource.parentId());
-      }
-    }
-
-    for (DeletedResource resource : deleted) {
-      if (resource.type() == SecurableType.CATALOG) {
-        removeAuthorizations(resource.id());
-      }
-    }
+    authorizer.clearDeletedResources(deleted);
   }
 
   /**

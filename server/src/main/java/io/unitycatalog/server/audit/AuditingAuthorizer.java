@@ -3,6 +3,7 @@ package io.unitycatalog.server.audit;
 import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +66,22 @@ final class AuditingAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   @Override
   public boolean removeHierarchyChildren(UUID resource) {
     return delegate.removeHierarchyChildren(resource);
+  }
+
+  @Override
+  public void clearDeletedResources(List<DeletedResource> deleted) {
+    delegate.clearDeletedResources(deleted);
+    for (DeletedResource resource : deleted) {
+      switch (resource.type()) {
+        case TABLE, VOLUME, FUNCTION, REGISTERED_MODEL, SCHEMA, CATALOG ->
+            auditor.recordPermission(
+                AuditRecord.Action.CLEAR_RESOURCE_GRANTS,
+                null,
+                UUID.fromString(resource.id()),
+                null);
+        default -> {}
+      }
+    }
   }
 
   @Override

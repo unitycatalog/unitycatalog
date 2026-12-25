@@ -14,6 +14,7 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.JsonUtils;
 import java.time.Duration;
@@ -219,6 +220,11 @@ public class OpaAuthorizer implements UnityCatalogAuthorizer, AutoCloseable {
   @Override
   public boolean removeHierarchyChildren(UUID resource) {
     return nativeAuthorizer.removeHierarchyChildren(resource);
+  }
+
+  @Override
+  public void clearDeletedResources(List<DeletedResource> deleted) {
+    nativeAuthorizer.clearDeletedResources(deleted);
   }
 
   @Override
