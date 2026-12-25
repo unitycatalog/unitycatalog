@@ -121,6 +121,18 @@ _INSTALL_LOCK = threading.Lock()
 _OTHER_PROCESS = (
     "The ApiClient was set up in another process. Create a new ApiClient in the child process."
 )
+# REST client adapters that are not closed yet, closed when the interpreter exits. A closed one is
+# removed, so a long-running process that creates and closes clients doesn't keep every one alive.
+_OPEN_REST_CLIENTS: set["_SingleLoopRESTClient"] = set()
+
+
+@atexit.register
+def _close_open_rest_clients():
+    for rest_client in _OPEN_REST_CLIENTS.copy():
+        try:
+            rest_client.shutdown()
+        except Exception as e:
+            _logger.error(f"Error while closing ApiClient: {e}")
 
 
 def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
@@ -209,6 +221,7 @@ class _SingleLoopRESTClient:
         self._teardown_done = threading.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        _OPEN_REST_CLIENTS.add(self)
 
     async def request(self, *args, **kwargs):
         if os.getpid() != self._pid:
@@ -245,6 +258,7 @@ class _SingleLoopRESTClient:
             if first:
                 loop = self._started_loop()
                 self._closed = True
+                _OPEN_REST_CLIENTS.discard(self)
         if not first:
             self._teardown_done.wait()
             return
@@ -355,11 +369,6 @@ class UnitycatalogClient:
         self.functions_client = FunctionsApi(api_client=api_client)
         self.catalogs_client = CatalogsApi(api_client=api_client)
         self.schemas_client = SchemasApi(api_client=api_client)
-
-        # Clean up the ApiClient instance for aiohttp to ensure that we're not leaking resources
-        # and preventing Python's GC operation as well as to ensure that multiple instances of
-        # this client are not present within a thread (eliminate a potential memory leak).
-        atexit.register(self.close)
 
     async def close_async(self):
         """
@@ -613,11 +622,6 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             _logger.warning(SANDBOX_UNSUPPORTED_MESSAGE)
         self.func_cache = {}
         super().__init__()
-
-        # Clean up the ApiClient instance for aiohttp to ensure that we're not leaking resources
-        # and preventing Python's GC operation as well as to ensure that multiple instances of
-        # this client are not present within a thread (eliminate a potential memory leak).
-        atexit.register(self.close)
 
     async def close_async(self):
         """Asynchronously close the underlying ApiClient. See `UnitycatalogClient.close_async`."""
