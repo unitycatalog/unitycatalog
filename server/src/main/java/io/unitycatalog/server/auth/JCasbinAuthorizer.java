@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -80,6 +81,19 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
       "CREATE INDEX " + OWNER_LOOKUP_INDEX + " ON casbin_rule (ptype, v1, v2)";
   private static final int HIERARCHY_PARENT_INDEX = 0;
   private static final int HIERARCHY_CHILD_INDEX = 1;
+  private static final List<String> GROUPING_POLICIES = List.of("g", HIERARCHY_POLICY);
+
+  /**
+   * jCasbin's role manager keeps a role object for every name that has been in a grouping link, and
+   * removing the link leaves both roles in it. Each dropped table, volume, function, model or
+   * schema would leave its roles behind until the next reload, which a single instance without
+   * policy refresh never does. After this many removed links (or as many as the live links, if
+   * there are more), the role links are rebuilt from the live policy.
+   */
+  static final long MIN_REMOVED_LINKS_BEFORE_REBUILD = 10_000;
+
+  private final AtomicLong removedLinks = new AtomicLong();
+  private volatile long rebuildAfterRemovedLinks = MIN_REMOVED_LINKS_BEFORE_REBUILD;
 
   public JCasbinAuthorizer(
       HibernateConfigurator hibernateConfigurator, ServerProperties serverProperties)
@@ -267,11 +281,17 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   void reloadFromStore() {
     reloadLock.writeLock().lock();
     try {
-      currentEnforcer.set(newEnforcer());
+      replaceEnforcer(newEnforcer());
       reloadRequired = false;
     } finally {
       reloadLock.writeLock().unlock();
     }
+  }
+
+  /** Swaps in an enforcer whose role links were just built. Callers hold the reload write lock. */
+  private void replaceEnforcer(SyncedEnforcer enforcer) {
+    currentEnforcer.set(enforcer);
+    removedLinks.set(0);
   }
 
   @Override
@@ -336,7 +356,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
     reloadLock.writeLock().lock();
     try {
       try {
-        currentEnforcer.set(newEnforcer());
+        replaceEnforcer(newEnforcer());
         reloadRequired = false;
       } catch (RuntimeException | Error e) {
         // A committed transfer must not retain the previous owner's access after a failed reload.
@@ -345,7 +365,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         SyncedEnforcer denying = new SyncedEnforcer(model);
         denying.setAdapter(adapter);
         denying.enableAutoSave(true);
-        currentEnforcer.set(denying);
+        replaceEnforcer(denying);
         reloadRequired = true;
         LOGGER.error("Could not reload policy after ownership transfer; access is denied", e);
         throw new BaseException(ErrorCode.UNAVAILABLE, "Authorization policy must be reloaded.", e);
@@ -409,16 +429,94 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
 
   @Override
   public boolean removeHierarchyChild(UUID parent, UUID child) {
-    return withPolicy(
-        e -> e.removeNamedGroupingPolicy(HIERARCHY_POLICY, parent.toString(), child.toString()));
+    boolean removed =
+        withPolicy(
+            e ->
+                e.removeNamedGroupingPolicy(HIERARCHY_POLICY, parent.toString(), child.toString()));
+    if (removed) {
+      countRemovedLinks(1);
+    }
+    return removed;
   }
 
   @Override
   public boolean removeHierarchyChildren(UUID resource) {
-    return withPolicy(
-        e ->
-            e.removeFilteredNamedGroupingPolicy(
-                HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString()));
+    long removed =
+        withPolicy(
+            e -> {
+              int children =
+                  e.getFilteredNamedGroupingPolicy(
+                          HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString())
+                      .size();
+              return e.removeFilteredNamedGroupingPolicy(
+                      HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString())
+                  ? children
+                  : 0L;
+            });
+    if (removed > 0) {
+      countRemovedLinks(removed);
+    }
+    return removed > 0;
+  }
+
+  /**
+   * Counts removed grouping links and, once there are enough of them, rebuilds the role links so
+   * the roles the removals left in jCasbin's role manager are released. Waiting for at least as
+   * many removals as there are live links keeps the cost of the rebuild, which copies the live
+   * policy, proportional to the removals. A failed rebuild keeps the live enforcer.
+   */
+  private void countRemovedLinks(long count) {
+    if (removedLinks.addAndGet(count) < rebuildAfterRemovedLinks) {
+      return;
+    }
+    reloadLock.writeLock().lock();
+    try {
+      long removed = removedLinks.get();
+      if (reloadRequired || removed < rebuildAfterRemovedLinks) {
+        return;
+      }
+      SyncedEnforcer live = currentEnforcer.get();
+      long liveLinks = 0;
+      for (String ptype : GROUPING_POLICIES) {
+        liveLinks += live.getNamedGroupingPolicy(ptype).size();
+      }
+      if (removed >= liveLinks) {
+        try {
+          replaceEnforcer(rebuiltFrom(live));
+        } catch (RuntimeException e) {
+          LOGGER.warn("Could not rebuild the Casbin role links; keeping the current ones", e);
+          rebuildAfterRemovedLinks = removed + MIN_REMOVED_LINKS_BEFORE_REBUILD;
+          return;
+        }
+      }
+      rebuildAfterRemovedLinks = Math.max(MIN_REMOVED_LINKS_BEFORE_REBUILD, liveLinks);
+    } finally {
+      reloadLock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * Returns a new enforcer holding the live enforcer's policies and grouping links, built in memory
+   * so it reads nothing from the database. Callers hold the reload write lock, so no local change
+   * can land on the live enforcer while it is copied.
+   */
+  private SyncedEnforcer rebuiltFrom(SyncedEnforcer live) {
+    Model model = new Model();
+    model.loadModelFromText(modelText);
+    SyncedEnforcer rebuilt = new SyncedEnforcer(model);
+    List<List<String>> policies = live.getPolicy();
+    if (!policies.isEmpty()) {
+      rebuilt.addPolicies(policies);
+    }
+    for (String ptype : GROUPING_POLICIES) {
+      List<List<String>> links = live.getNamedGroupingPolicy(ptype);
+      if (!links.isEmpty()) {
+        rebuilt.addNamedGroupingPolicies(ptype, links);
+      }
+    }
+    rebuilt.setAdapter(adapter);
+    rebuilt.enableAutoSave(true);
+    return rebuilt;
   }
 
   @Override
@@ -522,5 +620,9 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
 
   CasbinPolicyRefresher getRefresher() {
     return refresher;
+  }
+
+  SyncedEnforcer getEnforcer() {
+    return currentEnforcer.get();
   }
 }
