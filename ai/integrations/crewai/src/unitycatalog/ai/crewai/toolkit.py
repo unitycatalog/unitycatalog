@@ -1,4 +1,5 @@
 import importlib
+import importlib.metadata
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
