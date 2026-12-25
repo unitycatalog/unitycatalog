@@ -394,6 +394,22 @@ class RepositoriesTest {
     }
   }
 
+  @Test
+  void onlyDeltaAndIcebergTablesCanBeStaged() {
+    StagingTableRepository stagingTables =
+        new Repositories(sessionFactory, serverProperties).getStagingTableRepository();
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThatThrownBy(
+              () -> stagingTables.createStagingTable(staging("s", "t"), DataSourceFormat.CSV))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessage("Only Delta and Iceberg tables can be staged, not CSV.");
+    }
+  }
+
   private static CreateStagingTable staging(String schema, String name) {
     return new CreateStagingTable().catalogName("cat").schemaName(schema).name(name);
   }

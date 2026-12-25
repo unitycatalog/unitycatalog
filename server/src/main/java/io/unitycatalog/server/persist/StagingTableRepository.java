@@ -93,6 +93,8 @@ public class StagingTableRepository {
    *     already exists in the schema
    * @throws BaseException with ErrorCode.CATALOG_NOT_FOUND or ErrorCode.SCHEMA_NOT_FOUND if the
    *     specified catalog or schema does not exist
+   * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the format is neither Delta nor
+   *     Iceberg
    */
   public StagingTableInfo createStagingTable(
       CreateStagingTable createStagingTable, DataSourceFormat format) {
@@ -101,9 +103,14 @@ public class StagingTableRepository {
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     UUID stagingTableId = UUID.randomUUID();
     StorageLimits.Extent extent =
-        format == DataSourceFormat.ICEBERG
-            ? StorageLimits.Extent.ICEBERG_TABLE
-            : StorageLimits.Extent.MANAGED_DELTA_TABLE;
+        switch (format) {
+          case DELTA -> StorageLimits.Extent.MANAGED_DELTA_TABLE;
+          case ICEBERG -> StorageLimits.Extent.ICEBERG_TABLE;
+          default ->
+              throw new BaseException(
+                  ErrorCode.INVALID_ARGUMENT,
+                  "Only Delta and Iceberg tables can be staged, not " + format + ".");
+        };
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
