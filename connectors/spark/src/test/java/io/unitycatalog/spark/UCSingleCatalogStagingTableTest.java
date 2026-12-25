@@ -223,13 +223,15 @@ public class UCSingleCatalogStagingTableTest {
   }
 
   @Test
-  public void testAlterTableRejectsRenameColumn() throws Exception {
+  public void testAlterTableDelegatesRenameColumn() throws Exception {
+    Table table = mock(Table.class);
     TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
+    when(mockDelegate.alterTable(IDENT, change)).thenReturn(table);
 
-    assertThatThrownBy(() -> catalog.alterTable(IDENT, new TableChange[] {change}))
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("RENAME COLUMN");
-    verify(mockDelegate, never()).alterTable(eq(IDENT), any(TableChange.class));
+    Table result = catalog.alterTable(IDENT, new TableChange[] {change});
+
+    verify(mockDelegate).alterTable(IDENT, change);
+    assertThat(result).isSameAs(table);
   }
 
   private static Stream<Arguments> atomicAlterTableChanges() {
@@ -259,6 +261,12 @@ public class UCSingleCatalogStagingTableTest {
               TableChange.updateColumnComment(new String[] {"name"}, "second"),
               TableChange.updateColumnPosition(
                   new String[] {"name"}, TableChange.ColumnPosition.first())
+            }),
+        Arguments.of(
+            "RenameColumn with other column changes",
+            new TableChange[] {
+              TableChange.renameColumn(id, "renamed_id"),
+              TableChange.updateColumnComment(new String[] {"name"}, "comment")
             }));
   }
 
@@ -289,6 +297,10 @@ public class UCSingleCatalogStagingTableTest {
             new TableChange[] {
               setProperty, TableChange.updateColumnType(new String[] {"id"}, DataTypes.LongType)
             }),
+        Arguments.of(
+            "SetProperty and RenameColumn",
+            "SetProperty, RenameColumn",
+            new TableChange[] {setProperty, TableChange.renameColumn(new String[] {"id"}, "c")}),
         Arguments.of(
             "SetProperty and RemoveProperty",
             "SetProperty, RemoveProperty",

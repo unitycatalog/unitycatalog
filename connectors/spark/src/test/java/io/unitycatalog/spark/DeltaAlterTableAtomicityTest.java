@@ -2,9 +2,12 @@ package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.spark.sql.SparkSession;
@@ -50,6 +53,36 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
         "SetProperty, AddColumn",
         appendOnly,
         TableChange.addColumn(new String[] {"i"}, DataTypes.IntegerType));
+  }
+
+  @Test
+  public void testRenameWithOtherColumnChangesCommitsTogether() throws Exception {
+    catalog.alterTable(
+        IDENT,
+        TableChange.renameColumn(new String[] {"s"}, "full_name"),
+        TableChange.updateColumnComment(new String[] {"i"}, "id comment"));
+
+    List<ColumnInfo> stored =
+        new SdkTableOperations(createApiClient(serverConfig)).getTable(FULL_NAME).getColumns();
+    assertThat(stored).extracting(ColumnInfo::getName).containsExactly("i", "full_name");
+    assertThat(stored).extracting(ColumnInfo::getComment).containsExactly("id comment", null);
+  }
+
+  @Test
+  public void testFailingRenameWithOtherColumnChangesLeavesSchemaUnchanged() {
+    StructType schemaBefore = session.table(FULL_NAME).schema();
+
+    // Delta cannot change INT to STRING, so the whole column command fails.
+    Throwable thrown =
+        catchThrowable(
+            () ->
+                catalog.alterTable(
+                    IDENT,
+                    TableChange.renameColumn(new String[] {"s"}, "full_name"),
+                    TableChange.updateColumnType(new String[] {"i"}, DataTypes.StringType)));
+
+    assertThat(thrown).isNotNull().isNotInstanceOf(UnsupportedOperationException.class);
+    assertThat(session.table(FULL_NAME).schema()).isEqualTo(schemaBefore);
   }
 
   @Test

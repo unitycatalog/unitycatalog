@@ -605,11 +605,6 @@ class UCSingleCatalog
   }
 
   override def alterTable(ident: Identifier, changes: TableChange*): Table = {
-    // Spark represents ALTER TABLE ... RENAME COLUMN as a structured TableChange here.
-    if (changes.exists(_.isInstanceOf[TableChange.RenameColumn])) {
-      throw new UnsupportedOperationException(
-        "ALTER TABLE RENAME COLUMN is not supported for Unity Catalog tables yet")
-    }
     AlterTableAtomicity.validateAtomicTableChanges(
       changes.toArray, loadTable(ident).columns().map(_.name()))
     delegate.alterTable(ident, changes: _*)
