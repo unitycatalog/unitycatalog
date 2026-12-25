@@ -16,6 +16,7 @@ import cloudpickle
 import pytest
 
 from unitycatalog.ai.core.base import FunctionExecutionResult
+from unitycatalog.ai.core.executor import local_subprocess
 from unitycatalog.ai.core.executor.common import (
     EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
@@ -1289,6 +1290,29 @@ _EQUAL_HASH_KEYS = {
     "Decimal": b"".join(_pickled_decimal(str(n)) for n in _EQUAL_HASH_INTS),
 }
 
+# An int of 1 MB with the hash 1, which takes minutes to compare with, or convert to, a Decimal.
+_LONG_INT = (1 << (8 * 1024 * 1024)) // sys.hash_info.modulus * sys.hash_info.modulus + 1
+_LONG_INT_DATA = _LONG_INT.to_bytes(_LONG_INT.bit_length() // 8 + 1, "little", signed=True)
+_PICKLED_LONG_INT = b"\x8b" + len(_LONG_INT_DATA).to_bytes(4, "little") + _LONG_INT_DATA
+
+
+def _read_result_in_child_process(result_path: Path) -> str:
+    """The repr of what `_read_result` returns, read with a timeout so that a hang is an error."""
+    reader = (
+        "import sys\n"
+        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
+        "print(repr(_read_result(sys.argv[1], 100)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reader, str(result_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return proc.stdout.strip()
+
 
 @pytest.mark.parametrize(
     ("pickled_value", "error"),
@@ -1325,35 +1349,76 @@ _EQUAL_HASH_KEYS = {
             "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
             "with dict keys of these types",
         ),
+        (
+            b"}(" + _pickled_decimal("1") + b"N" + _PICKLED_LONG_INT + b"Nu",
+            "the result holds an int key of more than 256 bits and a Decimal key of one dict with "
+            "the same hash",
+        ),
+        (
+            # The other order, added one at a time.
+            b"}" + _PICKLED_LONG_INT + b"Ns" + _pickled_decimal("1") + b"Ns",
+            "the result holds an int key of more than 256 bits and a Decimal key of one dict with "
+            "the same hash",
+        ),
     ],
-    ids=["dict of ints", "dict of Decimals", "set", "frozenset", "dict of tuples"],
+    ids=[
+        "dict of ints",
+        "dict of Decimals",
+        "set",
+        "frozenset",
+        "dict of tuples",
+        "Decimal and long int",
+        "long int and Decimal",
+    ],
 )
 def test_result_with_many_equal_hash_keys_is_an_error_without_being_loaded(
     tmp_path, pickled_value, error
 ):
     # The function can write the result file itself. Loading these values would take the calling
-    # process hours, outside the execution timeout, so the scan refuses them first. The read runs
-    # in a child process with a timeout, so a hang fails this test instead of the run.
+    # process minutes or hours, outside the execution timeout, so the scan refuses them first.
     result_path = tmp_path / "result"
     result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
-    reader = (
-        "import sys\n"
-        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
-        "print(repr(_read_result(sys.argv[1], 100)))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", reader, str(result_path)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-    )
-    assert proc.returncode == 0, proc.stderr[-2000:]
     expected = (
         {"success": False, "error": f"The function's result can't be sent as JSON: {error}"},
         None,
     )
-    assert proc.stdout.strip() == repr(expected)
+    assert _read_result_in_child_process(result_path) == repr(expected)
+
+
+def test_decimal_built_from_an_int_is_an_error_without_being_built(tmp_path):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(
+        b'{"success": true}\n\x80\x05\x8c\x07decimal\x8c\x07Decimal\x93'
+        + _PICKLED_LONG_INT
+        + b"\x85R."
+    )
+    error = (
+        "UnpicklingError: the result builds a Decimal from something other than one str, which "
+        "the runner never writes"
+    )
+    assert _read_result_in_child_process(result_path) == repr((None, error))
+
+
+def test_value_that_only_the_scan_fails_to_build_is_an_error(tmp_path, monkeypatch):
+    # The scan can run out of memory where the load would not. The load must not go on to the
+    # opcodes after that value, which the scan has not checked.
+    built = []
+
+    def date(data):
+        built.append(data)
+        if len(built) == 1:
+            raise MemoryError()
+        return datetime.date(data)
+
+    monkeypatch.setitem(local_subprocess._RESULT_CLASSES, ("datetime", "date"), date)
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump([datetime.date(2000, 1, 1), {n: None for n in _EQUAL_HASH_INTS[:17]}])
+    assert _read_result(str(result_path), 100) == (None, "UnpicklingError: MemoryError: ")
+    assert len(built) == 1
 
 
 @pytest.mark.parametrize(
@@ -1364,13 +1429,22 @@ def test_result_with_many_equal_hash_keys_is_an_error_without_being_loaded(
         {n: n for n in _EQUAL_HASH_INTS[:16]},
         {Decimal(n): n for n in _EQUAL_HASH_INTS[:16]},
         {1.5: 1, Decimal("2.5"): 2, datetime.timedelta(days=1): 3, 2**100: 4},
+        # An int key with the hash of a Decimal key, and a longer one with a hash of its own.
+        {Decimal(1): 1, 2**61: 2, 2**1000: 3},
         {
             datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc): 1,
             datetime.date(2000, 1, 1): 2,
             "k": [{n: None} for n in _EQUAL_HASH_INTS[:100]],
         },
     ],
-    ids=["small collisions", "16 ints", "16 Decimals", "numeric keys", "nested dicts"],
+    ids=[
+        "small collisions",
+        "16 ints",
+        "16 Decimals",
+        "numeric keys",
+        "int and Decimal",
+        "nested dicts",
+    ],
 )
 def test_result_with_a_few_equal_hash_keys_is_loaded(tmp_path, value):
     result_path = tmp_path / "result"

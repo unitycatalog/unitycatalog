@@ -183,6 +183,17 @@ _TOO_MANY_EQUAL_HASH_KEYS_MESSAGE = (
     f"the result holds more than {_MAX_KEYS_PER_HASH} keys of one dict with the same hash"
 )
 
+# The most bits of an int key that may share its hash with a Decimal key of the same dict. Python
+# converts the int to a Decimal to compare the two, which takes time that grows with the square of
+# its size: under a microsecond for 256 bits, but 12 seconds for 256 KB. Keys that long share a
+# hash only when the function chose them to.
+_MAX_INT_BITS_EQUAL_DECIMAL_HASH = 256
+
+_LONG_INT_AND_DECIMAL_KEYS_MESSAGE = (
+    f"the result holds an int key of more than {_MAX_INT_BITS_EQUAL_DECIMAL_HASH} bits and a "
+    "Decimal key of one dict with the same hash"
+)
+
 # The values that opcodes without an argument push, and the opcodes that push their argument.
 _SCALAR_VALUES = {"NONE": None, "NEWTRUE": True, "NEWFALSE": False}
 _NUMBER_OPCODES = {"BININT", "BININT1", "BININT2", "LONG1", "LONG4", "BINFLOAT"}
@@ -192,12 +203,16 @@ _BYTES_OPCODES = {"SHORT_BINBYTES", "BINBYTES", "BINBYTES8"}
 class _Container:
     """A list, tuple, dict or set on the scan's stack, which the scan does not build."""
 
-    __slots__ = ("type_name", "hash_counts")
+    __slots__ = ("type_name", "hash_counts", "decimal_hashes", "long_int_hashes")
 
     def __init__(self, type_name: str):
         self.type_name = type_name
         # For a dict: the number of keys with each hash that `_has_distinct_hash` doesn't cover.
         self.hash_counts: dict[int, int] | None = None
+        # For a dict: the hashes of its Decimal keys, and of its int keys of more than
+        # `_MAX_INT_BITS_EQUAL_DECIMAL_HASH` bits.
+        self.decimal_hashes: set[int] | None = None
+        self.long_int_hashes: set[int] | None = None
 
 
 def _has_distinct_hash(key: Any) -> bool:
@@ -275,18 +290,20 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     tuple as a dict key or set item, which recurses without a limit.
 
     Raises `_ResultLimitError` before the load hashes a value in a way that the scan can't
-    bound: a set or frozenset, a list, tuple or dict as a dict key, or more than
-    `_MAX_KEYS_PER_HASH` keys of one dict with the same hash. None of these can be sent as JSON,
-    and inserting many distinct keys with one hash takes time that grows with the square of
-    their number, outside the execution timeout.
+    bound: a set or frozenset, a list, tuple or dict as a dict key, more than
+    `_MAX_KEYS_PER_HASH` keys of one dict with the same hash, or a long int key with the hash of
+    a Decimal key. Sets and such keys can't be sent as JSON, inserting many distinct keys with one
+    hash takes time that grows with the square of their number, and comparing a long int with a
+    Decimal takes time that grows with the square of its size, outside the execution timeout.
 
     It follows the unpickler's stack, holding each value: a scalar or a tuple of them, which it
     builds the way the load does to hash a dict key, or a `_Container`. It keeps the nesting depth
     only of the values that are lists, tuples, dicts or sets other than the empty tuple, in arrays
     next to the stack; any other value has depth 0, or 1 for the empty tuple. So for a value or a
     mark on the stack the scan keeps a pointer, as the load does and as it counts, plus no more
-    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. A value the load
-    fails to build ends the scan, since the load stops with that error at the same opcode.
+    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. It raises
+    `pickle.UnpicklingError` for a value it fails to build, so the load never reads opcodes that
+    the scan did not check.
     """
     max_bytes = memory_limit * MB_CONVERSION
     max_opcodes = max_bytes // _MIN_ITEM_BYTES
@@ -401,11 +418,18 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                         "the result builds a value from a list, dict or set, which the runner "
                         "never writes"
                     )
+                if cls is decimal.Decimal and [type(arg) for arg in args] != [str]:
+                    # Building a Decimal from a long int takes time that grows with the square of
+                    # its size.
+                    raise pickle.UnpicklingError(
+                        "the result builds a Decimal from something other than one str, which "
+                        "the runner never writes"
+                    )
                 try:
                     value = cls(*args)
-                except Exception:
-                    # The load raises the same error here, before it reads any later opcode.
-                    return
+                except Exception as e:
+                    # The load may not fail here too, for example when the scan ran out of memory.
+                    raise pickle.UnpicklingError(f"{type(e).__name__}: {e}") from None
                 push(0, value)
             else:
                 for pushed in opcode.stack_after:
@@ -487,6 +511,22 @@ def _count_key(container: _Container, key: Any) -> None:
             f"The function's result can't be sent as JSON: {_TOO_MANY_EQUAL_HASH_KEYS_MESSAGE}"
         )
     container.hash_counts[key_hash] = count
+    if type(key) is decimal.Decimal:
+        if container.decimal_hashes is None:
+            container.decimal_hashes = set()
+        container.decimal_hashes.add(key_hash)
+        other_hashes = container.long_int_hashes
+    elif type(key) is int and key.bit_length() > _MAX_INT_BITS_EQUAL_DECIMAL_HASH:
+        if container.long_int_hashes is None:
+            container.long_int_hashes = set()
+        container.long_int_hashes.add(key_hash)
+        other_hashes = container.decimal_hashes
+    else:
+        return
+    if other_hashes is not None and key_hash in other_hashes:
+        raise _ResultLimitError(
+            f"The function's result can't be sent as JSON: {_LONG_INT_AND_DECIMAL_KEYS_MESSAGE}"
+        )
 
 
 def _raise_value_without_json_form(result: Any) -> None:
