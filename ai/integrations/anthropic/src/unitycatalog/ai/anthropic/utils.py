@@ -4,12 +4,26 @@ from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, ValidationError
 
 from anthropic.types import ContentBlock, Message, ToolUseBlock
-from unitycatalog.ai.core.base import BaseFunctionClient
+from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import construct_original_function_name
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
 
 _logger = logging.getLogger(__name__)
+
+
+def _execute_function(
+    client: BaseFunctionClient, function_name: str, arguments: Dict[str, Any], **kwargs: Any
+) -> FunctionExecutionResult:
+    """
+    Executes the function, and returns an error result instead of raising when the function does
+    not exist or rejects the arguments, so the model can correct the call and the results of the
+    other tool calls in the response are kept.
+    """
+    try:
+        return client.execute_function(function_name, arguments, **kwargs)
+    except ValueError as e:
+        return FunctionExecutionResult(error=str(e))
 
 
 class ConversationMessage(BaseModel):
@@ -59,10 +73,11 @@ class ToolCallData:
 
         Returns:
             str: The result of the function execution, or the JSON of the execution result,
-            including the error, if the function failed.
+            including the error, if the function failed, does not exist or rejected the arguments.
         """
         self._is_error = False
-        result = client.execute_function(
+        result = _execute_function(
+            client,
             self.function_name,
             self.arguments,
             enable_retriever_tracing=mlflow_tracing_enabled("anthropic"),

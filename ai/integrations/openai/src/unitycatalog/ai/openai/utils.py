@@ -2,10 +2,24 @@ import json
 from typing import Any, Dict, List, Optional
 
 from openai.types.chat.chat_completion import ChatCompletion
-from unitycatalog.ai.core.base import BaseFunctionClient
+from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import construct_original_function_name
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
+
+
+def _execute_function(
+    client: BaseFunctionClient, function_name: str, arguments: Dict[str, Any], **kwargs: Any
+) -> FunctionExecutionResult:
+    """
+    Executes the function, and returns an error result instead of raising when the function does
+    not exist or rejects the arguments, so the model can correct the call and the results of the
+    other tool calls in the response are kept.
+    """
+    try:
+        return client.execute_function(function_name, arguments, **kwargs)
+    except ValueError as e:
+        return FunctionExecutionResult(error=str(e))
 
 
 # TODO: support async
@@ -30,6 +44,8 @@ def generate_tool_call_messages(
     Returns:
         A list of messages containing the assistant message and the function call results.
         The result of a function that failed is the JSON of its execution result, with the error.
+        A call that names a function that does not exist, or whose arguments the function rejects,
+        gets the same error result.
 
     Raises:
         json.JSONDecodeError: If a tool call's arguments are not valid JSON. Raised before any
@@ -55,8 +71,11 @@ def generate_tool_call_messages(
             parsed_tool_calls.append((tool_call, arguments))
         for tool_call, arguments in parsed_tool_calls:
             func_name = construct_original_function_name(tool_call.function.name)
-            result = client.execute_function(
-                func_name, arguments, enable_retriever_tracing=mlflow_tracing_enabled("openai")
+            result = _execute_function(
+                client,
+                func_name,
+                arguments,
+                enable_retriever_tracing=mlflow_tracing_enabled("openai"),
             )
             # A success keeps its {"content": ...} shape, and a failure sends the execution
             # result JSON so the model sees the error.

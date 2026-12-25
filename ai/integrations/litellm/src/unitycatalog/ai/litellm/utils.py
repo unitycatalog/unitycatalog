@@ -4,6 +4,7 @@ from typing import Any, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Message
+from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.client import BaseFunctionClient
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import (
@@ -60,6 +61,20 @@ class ConversationMessage(BaseModel):
         return self.model_dump()
 
 
+def _execute_function(
+    client: BaseFunctionClient, function_name: str, arguments: dict[str, Any], **kwargs: Any
+) -> FunctionExecutionResult:
+    """
+    Executes the function, and returns an error result instead of raising when the function does
+    not exist or rejects the arguments, so the model can correct the call and the results of the
+    other tool calls in the response are kept.
+    """
+    try:
+        return client.execute_function(function_name, arguments, **kwargs)
+    except ValueError as e:
+        return FunctionExecutionResult(error=str(e))
+
+
 class ToolCallData:
     """
     Class representing a tool call, encapsulating the function name, arguments, and tool use ID.
@@ -92,9 +107,9 @@ class ToolCallData:
 
         Returns:
             str: The result of the function execution, or the JSON of the execution result,
-            including the error, if the function failed.
+            including the error, if the function failed, does not exist or rejected the arguments.
         """
-        result = client.execute_function(self.function_name, self.arguments)
+        result = _execute_function(client, self.function_name, self.arguments)
         return result.to_json() if result.error is not None else result.to_text()
 
     def to_tool_result_message(self, result: str) -> dict[str, Any]:

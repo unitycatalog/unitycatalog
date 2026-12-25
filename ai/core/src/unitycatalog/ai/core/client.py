@@ -1161,6 +1161,8 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             **kwargs: Additional keyword arguments.
         """
         function_info = await self.get_function_async(function_name, **kwargs)
+        if function_info is None:
+            raise ValueError(f"Function {function_name} does not exist.")
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 

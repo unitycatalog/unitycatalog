@@ -209,8 +209,14 @@ class BaseFunctionClient(ABC):
 
         Returns:
             FunctionExecutionResult: The result of executing the function.
+
+        Raises:
+            ValueError: If the function does not exist, or the parameters do not match its
+                input parameters.
         """
         function_info = self.get_function(function_name, **kwargs)
+        if function_info is None:
+            raise ValueError(f"Function {function_name} does not exist.")
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 

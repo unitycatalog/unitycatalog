@@ -279,3 +279,75 @@ def _response_with_invalid_second_call(arguments: str):
         )
     )
     return mock_chat_completion_response(choices=[choice])
+
+
+@pytest.mark.parametrize(
+    ("function_exists", "second_arguments", "error"),
+    [
+        (
+            True,
+            "{}",
+            "Parameter radius is required but not provided.",
+        ),
+        (
+            True,
+            '{"radius": 2, "unit": "cm"}',
+            "Extra parameters provided that are not defined in the function's input "
+            "parameters: {'unit'}.",
+        ),
+        (False, '{"radius": 2}', "Function ml.test.circle_area does not exist."),
+    ],
+)
+def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
+    client: DatabricksFunctionClient, function_exists, second_arguments, error
+):
+    function_info = FunctionInfo(
+        name="circle_area",
+        full_name="ml.test.circle_area",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="radius",
+                    type_name=ColumnTypeName.DOUBLE,
+                    type_text="double",
+                    position=0,
+                )
+            ]
+        ),
+    )
+    choice = mock_choice(Function(name="ml__test__circle_area", arguments='{"radius": 1}'))
+    choice.message.tool_calls.append(
+        ChatCompletionMessageToolCall(
+            id="call_rejected",
+            function=Function(name="ml__test__circle_area", arguments=second_arguments),
+            type="function",
+        )
+    )
+    response = mock_chat_completion_response(choices=[choice])
+    execution_result = FunctionExecutionResult(format="SCALAR", value="3.141592653589793")
+
+    with (
+        mock.patch.object(
+            client,
+            "get_function",
+            side_effect=[function_info, function_info if function_exists else None],
+        ),
+        mock.patch.object(
+            client, "_execute_uc_function", return_value=execution_result
+        ) as execute_mock,
+    ):
+        messages = generate_tool_call_messages(response=response, client=client)
+
+    execute_mock.assert_called_once()
+    assert messages[1:] == [
+        {
+            "role": "tool",
+            "content": json.dumps({"content": "3.141592653589793"}),
+            "tool_call_id": "call_mock",
+        },
+        {
+            "role": "tool",
+            "content": json.dumps({"error": error}),
+            "tool_call_id": "call_rejected",
+        },
+    ]
