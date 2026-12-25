@@ -56,8 +56,13 @@ from unitycatalog.client import (
     FunctionParameterInfo,
     FunctionParameterInfos,
     FunctionsApi,
+    GrantsApi,
+    PermissionsChange,
+    PrivilegeAssignment,
     SchemaInfo,
     SchemasApi,
+    SecurableType,
+    UpdatePermissions,
 )
 from unitycatalog.client.exceptions import NotFoundException, ServiceException
 from unitycatalog.client.rest import RESTClientObject
@@ -353,6 +358,7 @@ class UnitycatalogClient:
             self._rest_client = api_client.rest_client
         self.api_client = api_client
         self.functions_client = FunctionsApi(api_client=api_client)
+        self.grants_client = GrantsApi(api_client=api_client)
         self.catalogs_client = CatalogsApi(api_client=api_client)
         self.schemas_client = SchemasApi(api_client=api_client)
 
@@ -680,10 +686,14 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
                 f"Invalid data_type {data_type}, allowed values are {ALLOWED_DATA_TYPES}."
             )
 
+        grants: List[PrivilegeAssignment] = []
         try:
             if await self.get_function_async(str(function_name), timeout=timeout):
                 if replace:
                     _logger.info(f"Function {function_name} already exists, replacing it.")
+                    # Deleting the function deletes its grants, so they are read first and given
+                    # to the new function.
+                    grants = await self._get_function_grants(str(function_name), timeout)
                     await self.delete_function_async(str(function_name), timeout=timeout)
                 else:
                     raise ValueError(
@@ -717,7 +727,45 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         )
         if replace:
             self.func_cache.pop(function_metadata.full_name, None)
+        if grants:
+            await self._restore_function_grants(function_metadata.full_name, grants, timeout)
         return function_metadata
+
+    async def _get_function_grants(
+        self, function_name: str, timeout: Optional[float]
+    ) -> List[PrivilegeAssignment]:
+        permissions = await self.uc.grants_client.get(
+            SecurableType.FUNCTION, function_name, _request_timeout=timeout
+        )
+        return [
+            assignment
+            for assignment in permissions.privilege_assignments or []
+            if assignment.privileges
+        ]
+
+    async def _restore_function_grants(
+        self, function_name: str, grants: List[PrivilegeAssignment], timeout: Optional[float]
+    ) -> None:
+        changes = [
+            PermissionsChange(principal=grant.principal, add=grant.privileges, remove=[])
+            for grant in grants
+        ]
+        try:
+            await self.uc.grants_client.update(
+                SecurableType.FUNCTION,
+                function_name,
+                UpdatePermissions(changes=changes),
+                _request_timeout=timeout,
+            )
+        except Exception as e:
+            granted = "; ".join(
+                f"{grant.principal}: {', '.join(getattr(p, 'value', p) for p in grant.privileges)}"
+                for grant in grants
+            )
+            raise RuntimeError(
+                f"Function {function_name} was replaced, but the grants it had could not be "
+                f"given back to it: {granted}. Grant them again."
+            ) from e
 
     @override
     @syncify_method

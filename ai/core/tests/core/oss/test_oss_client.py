@@ -66,9 +66,16 @@ from unitycatalog.client import (
     FunctionParameterInfo,
     FunctionParameterInfos,
     FunctionsApi,
+    GrantsApi,
+    PermissionsChange,
+    PermissionsList,
+    Privilege,
+    PrivilegeAssignment,
     SchemasApi,
+    SecurableType,
+    UpdatePermissions,
 )
-from unitycatalog.client.exceptions import NotFoundException
+from unitycatalog.client.exceptions import ApiException, NotFoundException
 from unitycatalog.client.rest import RESTClientObject
 
 SCHEMA = "uc_test"
@@ -1754,6 +1761,8 @@ async def mocked_store_client():
     uc_api_client = ApiClient(configuration=Configuration())
     client = UnitycatalogFunctionClient(api_client=uc_api_client, execution_mode="local")
     client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+    client.uc.grants_client = mock.AsyncMock(spec=GrantsApi)
+    client.uc.grants_client.get.return_value = PermissionsList(privilege_assignments=[])
     yield client
     await client.close_async()
 
@@ -2137,6 +2146,104 @@ async def test_replacing_a_function_resets_only_its_cached_callable(mocked_store
     ]
 
     assert after == [1, 3]
+
+
+async def replace_counter(client: UnitycatalogFunctionClient, use_async: bool, name: str):
+    kwargs = {
+        "function_name": name,
+        "routine_definition": "return 1",
+        "data_type": "INT",
+        "full_data_type": "INT",
+        "comment": "Returns one.",
+        "parameters": [],
+        "replace": True,
+    }
+    if use_async:
+        return await client.create_function_async(**kwargs)
+    return client.create_function(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_replacing_a_function_keeps_its_grants(mocked_store_client, use_async):
+    name = f"{CATALOG}.{SCHEMA}.counter"
+    stored = stored_python_function(name, "return 0", "INT")
+    functions = mocked_store_client.uc.functions_client
+    grants = mocked_store_client.uc.grants_client
+    functions.get_function.return_value = stored
+    functions.create_function.return_value = stored
+    grants.get.return_value = PermissionsList(
+        privilege_assignments=[
+            PrivilegeAssignment(principal="carol@example.com", privileges=[Privilege.EXECUTE]),
+            PrivilegeAssignment(
+                principal="dave@example.com", privileges=[Privilege.EXECUTE, Privilege.MANAGE]
+            ),
+        ]
+    )
+    calls = mock.Mock()
+    calls.attach_mock(grants.get, "get_grants")
+    calls.attach_mock(functions.delete_function, "delete_function")
+    calls.attach_mock(functions.create_function, "create_function")
+    calls.attach_mock(grants.update, "update_grants")
+
+    await replace_counter(mocked_store_client, use_async, name)
+
+    assert [c[0] for c in calls.mock_calls] == [
+        "get_grants",
+        "delete_function",
+        "create_function",
+        "update_grants",
+    ]
+    grants.get.assert_awaited_once_with(SecurableType.FUNCTION, name, _request_timeout=None)
+    grants.update.assert_awaited_once_with(
+        SecurableType.FUNCTION,
+        name,
+        UpdatePermissions(
+            changes=[
+                PermissionsChange(
+                    principal="carol@example.com", add=[Privilege.EXECUTE], remove=[]
+                ),
+                PermissionsChange(
+                    principal="dave@example.com",
+                    add=[Privilege.EXECUTE, Privilege.MANAGE],
+                    remove=[],
+                ),
+            ]
+        ),
+        _request_timeout=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_replacing_a_function_without_grants_grants_nothing(mocked_store_client, use_async):
+    name = f"{CATALOG}.{SCHEMA}.counter"
+    stored = stored_python_function(name, "return 0", "INT")
+    mocked_store_client.uc.functions_client.get_function.return_value = stored
+    mocked_store_client.uc.functions_client.create_function.return_value = stored
+
+    await replace_counter(mocked_store_client, use_async, name)
+
+    mocked_store_client.uc.functions_client.create_function.assert_awaited_once()
+    mocked_store_client.uc.grants_client.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_function_names_the_grants_it_could_not_give_back(mocked_store_client):
+    name = f"{CATALOG}.{SCHEMA}.counter"
+    stored = stored_python_function(name, "return 0", "INT")
+    mocked_store_client.uc.functions_client.get_function.return_value = stored
+    mocked_store_client.uc.functions_client.create_function.return_value = stored
+    mocked_store_client.uc.grants_client.get.return_value = PermissionsList(
+        privilege_assignments=[
+            PrivilegeAssignment(principal="carol@example.com", privileges=[Privilege.EXECUTE])
+        ]
+    )
+    mocked_store_client.uc.grants_client.update.side_effect = ApiException(status=404)
+
+    with pytest.raises(RuntimeError, match=r"carol@example\.com: EXECUTE\. Grant them again\."):
+        await replace_counter(mocked_store_client, True, name)
+    mocked_store_client.uc.functions_client.create_function.assert_awaited_once()
 
 
 def run_on_new_loop_thread(make_coroutine, timeout: float = 30):
