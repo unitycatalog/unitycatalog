@@ -33,6 +33,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
@@ -162,6 +163,24 @@ class StorageCleanupWorkerE2ETest {
     assertThat(localWorker().runOnce()).isTrue();
     assertThat(Files.exists(tableDir)).isFalse();
     assertThat(findTask(tableId)).isNull();
+  }
+
+  @Test
+  void onePollCleansEveryDroppedTable() {
+    s3.createBucket(b -> b.bucket(bucket));
+    List<UUID> tableIds = List.of(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+    for (int i = 0; i < tableIds.size(); i++) {
+      String prefix = "root/tables/" + tableIds.get(i);
+      seedManagedTable("tbl" + i, tableIds.get(i), "s3://" + bucket + "/" + prefix);
+      putObjects(prefix, "_delta_log/00000000000000000000.json", "part-0.parquet");
+      repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "tbl" + i);
+    }
+
+    // Taking one task per poll falls behind once more tables are dropped than there are polls.
+    s3BackedWorker().pollQuietly(mock(ScheduledExecutorService.class));
+
+    assertThat(remainingKeys()).isEmpty();
+    assertThat(tableIds).allSatisfy(id -> assertThat(findTask(id)).isNull());
   }
 
   @Test

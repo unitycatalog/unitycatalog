@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -39,6 +40,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -253,6 +255,27 @@ class StorageCleanupWorkerTest {
     when(fileIO.listPrefix(PREFIX)).thenReturn(listing);
     assertThat(worker.runOnce()).isTrue();
     verify(listing).close();
+  }
+
+  @Test
+  void pollStopsAtTheFirstFailedAttempt() {
+    doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository).claim(LEASE_DURATION, INITIAL_DELAY);
+    verifyFailure("Storage cleanup failed: IllegalArgumentException");
+  }
+
+  @Test
+  void pollStopsClaimingOnceTheWorkerShutsDown() {
+    ScheduledExecutorService owner = mock(ScheduledExecutorService.class);
+    when(owner.isShutdown()).thenReturn(false, false, true);
+
+    worker.pollQuietly(owner);
+
+    verify(taskRepository, times(2)).claim(LEASE_DURATION, INITIAL_DELAY);
+    verify(taskRepository, times(2)).finish(RESOURCE_ID, LEASE_TOKEN);
   }
 
   @Test
