@@ -3049,6 +3049,7 @@ def test_dynamically_construct_python_function_indentation(input_body, expected_
             ["def test(span: str) -> str:"],
             "str",
         ),
+        ({"count": ("LONG", "long")}, "NULL", ["def test(count: int) -> None:"], "None"),
     ],
 )
 def test_reconstructed_source_starts_with_the_imports_its_annotations_need(

@@ -3694,6 +3694,33 @@ async def test_get_function_as_callable_matches_execution_for_typed_parameters(
     assert fetched.__annotations__ == {**annotations, "return": str}
 
 
+def append_line(path: str, line: str) -> None:
+    """
+    Appends a line to a file.
+
+    Args:
+        path: the file
+        line: the line
+    """
+    with open(path, "a") as file:
+        file.write(line + ";")
+
+
+def test_get_function_as_callable_loads_function_that_returns_none(offline_uc_client, tmp_path):
+    store_created_functions(offline_uc_client)
+    offline_uc_client.create_python_function(func=append_line, catalog=CATALOG, schema=SCHEMA)
+    function_name = f"{CATALOG}.{SCHEMA}.append_line"
+    path = tmp_path / "log.txt"
+
+    result = offline_uc_client.execute_function(function_name, {"path": str(path), "line": "a"})
+    fetched = offline_uc_client.get_function_as_callable(function_name, register_function=False)
+
+    assert result.error is None
+    assert fetched(str(path), "b") is None
+    assert path.read_text() == "a;b;"
+    assert fetched.__annotations__ == {"path": str, "line": str, "return": None}
+
+
 def describe_defaults(
     name: str,
     note: str = 'it\'s "quoted" \\ caf\u00e9',
