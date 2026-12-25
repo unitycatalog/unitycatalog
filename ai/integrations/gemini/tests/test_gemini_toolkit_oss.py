@@ -311,8 +311,9 @@ async def test_toolkit_with_invalid_function_input(uc_client):
             function_name="catalog.schema.test", client=uc_client
         )
 
-        with pytest.raises(ValueError, match="Parameter x is required but not provided."):
-            tool.fn(**invalid_inputs)
+        assert json.loads(tool.fn(**invalid_inputs)) == {
+            "error": "Parameter x is required but not provided."
+        }
 
 
 def test_generate_callable_tool_list(uc_client):

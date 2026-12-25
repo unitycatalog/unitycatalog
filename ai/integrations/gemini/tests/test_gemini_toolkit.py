@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 from databricks.sdk.service.catalog import (
+    ColumnTypeName,
     FunctionInfo,
     FunctionParameterInfo,
     FunctionParameterInfos,
@@ -412,8 +413,9 @@ def test_toolkit_with_invalid_function_input(client):
             function_name="catalog.schema.test", client=client
         )
 
-        with pytest.raises(ValueError, match="Parameter x is required but not provided."):
-            tool.fn(**invalid_inputs)
+        assert json.loads(tool.fn(**invalid_inputs)) == {
+            "error": "Parameter x is required but not provided."
+        }
 
 
 def test_generate_callable_tool_list(client):
@@ -1274,4 +1276,124 @@ def test_same_named_function_infos_are_declared_by_distinct_names(generate):
     assert [(tool.name, tool.schema["name"]) for tool in tools] == [
         ("catalog__sales__test", "catalog__sales__test"),
         ("catalog__hr__test", "catalog__hr__test"),
+    ]
+
+
+CIRCLE_AREA = FunctionInfo(
+    catalog_name="ml",
+    schema_name="test",
+    name="circle_area",
+    full_name="ml.test.circle_area",
+    input_params=FunctionParameterInfos(
+        parameters=[
+            FunctionParameterInfo(
+                name="radius",
+                type_name=ColumnTypeName.DOUBLE,
+                type_text="double",
+                type_json='{"name":"radius","type":"double","nullable":false,"metadata":{}}',
+                position=0,
+            )
+        ]
+    ),
+    comment="Returns the area of a circle.",
+)
+
+REJECTED_ARGUMENTS = pytest.mark.parametrize(
+    ("second_args", "error"),
+    [
+        ({}, "Parameter radius is required but not provided."),
+        (
+            {"radius": 2, "unit": "cm"},
+            "Extra parameters provided that are not defined in the function's input "
+            "parameters: {'unit'}.",
+        ),
+    ],
+    ids=["missing", "extra"],
+)
+
+
+def two_circle_area_calls(second_args):
+    return protos.GenerateContentResponse(
+        candidates=[
+            protos.Candidate(
+                content=protos.Content(
+                    role="model",
+                    parts=[
+                        protos.Part(
+                            function_call=protos.FunctionCall(
+                                name="ml__test__circle_area", args={"radius": 1}
+                            )
+                        ),
+                        protos.Part(
+                            function_call=protos.FunctionCall(
+                                name="ml__test__circle_area", args=second_args
+                            )
+                        ),
+                    ],
+                ),
+                finish_reason=protos.Candidate.FinishReason.STOP,
+            )
+        ]
+    )
+
+
+@REJECTED_ARGUMENTS
+def test_generate_tool_call_messages_sends_rejected_arguments_to_model(client, second_args, error):
+    execution_result = FunctionExecutionResult(format="SCALAR", value="3.141592653589793")
+    with (
+        mock.patch.object(client, "get_function", return_value=CIRCLE_AREA),
+        mock.patch.object(
+            client, "_execute_uc_function", return_value=execution_result
+        ) as execute_mock,
+    ):
+        toolkit = UCFunctionToolkit(function_names=["ml.test.circle_area"], client=client)
+        model = GenerativeModel(
+            model_name="gemini-2.0-flash", tools=toolkit.generate_callable_tool_list()
+        )
+        response = GenerateContentResponse.from_response(two_circle_area_calls(second_args))
+
+        history, parts = generate_tool_call_messages(
+            model=model, response=response, conversation_history=[]
+        )
+
+    execute_mock.assert_called_once()
+    assert [
+        (part.function_response.name, dict(part.function_response.response)) for part in parts
+    ] == [
+        ("ml__test__circle_area", {"result": execution_result.to_json()}),
+        ("ml__test__circle_area", {"result": json.dumps({"error": error})}),
+    ]
+    assert list(history[-1].parts) == parts
+
+
+@REJECTED_ARGUMENTS
+def test_automatic_function_calling_sends_rejected_arguments_to_model(client, second_args, error):
+    execution_result = FunctionExecutionResult(format="SCALAR", value="3.141592653589793")
+    gemini_client = mock.MagicMock()
+    gemini_client.generate_content.side_effect = [
+        two_circle_area_calls(second_args),
+        model_response(protos.Part(text="done")),
+    ]
+    with (
+        mock.patch.object(client, "get_function", return_value=CIRCLE_AREA),
+        mock.patch.object(
+            client, "_execute_uc_function", return_value=execution_result
+        ) as execute_mock,
+        mock.patch.object(
+            generativeai_client, "get_default_generative_client", return_value=gemini_client
+        ),
+    ):
+        toolkit = UCFunctionToolkit(function_names=["ml.test.circle_area"], client=client)
+        model = GenerativeModel(
+            model_name="gemini-2.0-flash", tools=toolkit.generate_callable_tool_list()
+        )
+        chat = model.start_chat(enable_automatic_function_calling=True)
+        response = chat.send_message("What are the areas?")
+
+    assert response.text == "done"
+    execute_mock.assert_called_once()
+    sent = gemini_client.generate_content.call_args_list[1].args[0].contents[-1]
+    assert [part.function_response.response["result"] for part in sent.parts] == [
+        execution_result.to_json(),
+        json.dumps({"error": error}),
     ]
