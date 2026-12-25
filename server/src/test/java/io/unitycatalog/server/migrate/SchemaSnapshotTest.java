@@ -97,6 +97,24 @@ public class SchemaSnapshotTest {
         .isEqualTo(SchemaSnapshot.of(after.dataSource()));
   }
 
+  /** The clauses are what PostgreSQL prints after and before pg_dump and pg_restore. */
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      quoteCharacter = '"',
+      value = {
+        "(((a)::text = ANY (ARRAY[('X'::character varying)::text, ('Y'::character"
+            + " varying)::text]))) | (((a)::text = ANY ((ARRAY['X'::character varying,"
+            + " 'Y'::character varying])::text[])))",
+        "(((a)::text = ANY (ARRAY[('it''s, $1'::character varying)::text])))"
+            + " | (((a)::text = ANY ((ARRAY['it''s, $1'::character varying])::text[])))",
+        "(((a >= 0) AND (a <= 21))) | (((a >= 0) AND (a <= 21)))",
+      })
+  void readsARestoredPostgresqlCheckAsItWasCreated(String restored, String created) {
+    assertThat(SchemaSnapshot.asCreated(restored)).isEqualTo(created);
+    assertThat(SchemaSnapshot.asCreated(created)).isEqualTo(created);
+  }
+
   @Test
   void appliesAnEffectFileWithNoChanges() {
     // The effect file of a step that changes nothing the snapshot shows holds one empty line.
