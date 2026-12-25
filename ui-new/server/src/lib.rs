@@ -14,6 +14,7 @@ pub mod config;
 mod mapping;
 mod proxy;
 mod services;
+mod spa;
 #[cfg(test)]
 mod test_logs;
 mod upstream;
@@ -71,9 +72,9 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Builds the bridge router. Vite serves the SPA in development and a separate
-/// web server does in production; both proxy RPCs, `/config`, and `/healthz` to
-/// this process.
+/// Builds the bridge router: the typed RPCs, `/config`, and `/healthz`, plus
+/// the SPA itself when `WEB_DIST` names its bundle, as in the container image.
+/// In development Vite serves the SPA and proxies the bridge's routes here.
 pub fn app(state: AppState) -> Router {
     let deadlines = DeadlinePolicy::new()
         .with_max(state.upstream_timeout)
@@ -87,6 +88,10 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route_service("/uc.v1.{*rpc}", rpc)
         .with_state(state.clone());
+
+    if let Some(dir) = &state.config.web_dist {
+        router = router.merge(spa::router(dir));
+    }
 
     if let Some(cors) = build_cors(&state.config.allowed_origins) {
         router = router.layer(cors);
