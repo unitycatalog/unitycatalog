@@ -119,6 +119,9 @@ Send the table name and the path of its current Iceberg metadata file:
 Use `POST /v1/catalogs/{catalog}/namespaces/{namespace}/register`. Local absolute paths and
 `file://` URLs are also accepted when they are inside configured storage.
 
+Registration reads the manifests of every retained snapshot, so a large table can take minutes. The server
+allows up to one hour; set the timeouts of the client and of any proxy in front of the server to match.
+
 The metadata file must contain a valid `table-uuid` in standard UUID form, including for format-v1 tables. A file without it
 returns HTTP 400 before the table is registered. Registration does not add a UUID or rewrite the file.
 

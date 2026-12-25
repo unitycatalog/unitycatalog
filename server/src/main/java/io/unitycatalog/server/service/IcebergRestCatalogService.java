@@ -23,6 +23,7 @@ import com.linecorp.armeria.server.annotation.HttpResult;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Post;
 import com.linecorp.armeria.server.annotation.ProducesJson;
+import com.linecorp.armeria.server.annotation.decorator.RequestTimeout;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
@@ -83,6 +84,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
@@ -798,8 +800,15 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         catalog, namespace, request.name(), tableType, tableMetadata, false);
   }
 
-  /** Adopts an existing Iceberg table in place, including managed-table deletion semantics. */
+  /**
+   * Adopts an existing Iceberg table in place, including managed-table deletion semantics.
+   *
+   * <p>It reads the manifests of every retained snapshot, which for a large table takes longer than
+   * the server's default request timeout. The limit is the lifetime of the storage credentials it
+   * reads with. The reads also stop when the client disconnects.
+   */
   @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/register")
+  @RequestTimeout(value = 1, unit = TimeUnit.HOURS)
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.CREATE_STAGING_TABLE)
   @AuthorizeResourceKey(METASTORE)
