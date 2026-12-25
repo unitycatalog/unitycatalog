@@ -7,8 +7,8 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.service.credential.azure.ADLSStorageConfig;
 import io.unitycatalog.server.service.credential.gcp.GcsStorageConfig;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -509,8 +509,8 @@ public class ServerProperties {
     // Open the file directly instead of checking File.exists() first: exists() also returns false
     // when the file cannot be looked up at all, for example without permission on a parent folder,
     // and only a file that is really missing may fall back to the defaults.
-    try (InputStream input = Files.newInputStream(path)) {
-      properties.load(input);
+    try {
+      properties.load(new ByteArrayInputStream(propertiesText(Files.readAllBytes(path), path)));
       // Remove empty values. In server.properties these lines are for demonstration purpose.
       properties
           .entrySet()
@@ -524,6 +524,32 @@ public class ServerProperties {
       throw new IllegalStateException(
           "Cannot read the server properties file " + path.toAbsolutePath() + ": " + ex, ex);
     }
+  }
+
+  private static final byte[] UTF8_BYTE_ORDER_MARK = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+
+  /**
+   * The content of a properties file without a UTF-8 byte order mark. {@link Properties} reads the
+   * mark as part of the first key, so that setting, such as {@code server.authorization=enable},
+   * would be ignored. Some Windows editors and PowerShell write the mark.
+   *
+   * @throws IllegalStateException if the file contains a NUL byte, as UTF-16 text such as what
+   *     PowerShell 5 writes for {@code >} does: every key would be misread and every setting
+   *     ignored
+   */
+  private static byte[] propertiesText(byte[] content, Path path) {
+    for (byte b : content) {
+      if (b == 0) {
+        throw new IllegalStateException(
+            "The server properties file "
+                + path.toAbsolutePath()
+                + " contains NUL bytes, as UTF-16 text does; save it as UTF-8");
+      }
+    }
+    if (Arrays.equals(content, 0, Math.min(content.length, 3), UTF8_BYTE_ORDER_MARK, 0, 3)) {
+      return Arrays.copyOfRange(content, 3, content.length);
+    }
+    return content;
   }
 
   private void warnAboutSecretsInFile(String propertiesFile) {
