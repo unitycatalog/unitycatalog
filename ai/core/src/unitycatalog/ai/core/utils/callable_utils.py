@@ -764,29 +764,29 @@ def format_default_value(default: Any) -> str:
     elif isinstance(default, Decimal):
         # str(Decimal) can use exponent form (1.2345E+19), which Spark parses as
         # DOUBLE and rounds before the cast to DECIMAL. Fixed-point keeps every digit.
-        _check_decimal_fits_sql_type(default)
-        return format(default, "f")
+        return format(_to_sql_decimal(default), "f")
     else:
         return str(default)
 
 
-def _check_decimal_fits_sql_type(value: Decimal) -> None:
+def _to_sql_decimal(value: Decimal) -> Decimal:
     """
-    Raises a ValueError unless the value is exact as DECIMAL(38, 18), the SQL type of
-    every Decimal parameter.
+    Returns the value with at most 18 fraction digits. Raises a ValueError unless it is exact
+    as DECIMAL(38, 18), the SQL type of every Decimal parameter (see type_utils.py).
     """
     # Precision 38 leaves 20 integer digits; the default context allows only 28 digits in total.
     context = Context(prec=38, traps=[Inexact, InvalidOperation])
     try:
-        value.quantize(Decimal("1E-18"), context=context)
-        fits = value.is_finite()  # quantize returns NaN unchanged
+        quantized = value.quantize(Decimal("1E-18"), context=context)
     except (Inexact, InvalidOperation):
-        fits = False
-    if not fits:
+        quantized = None
+    if quantized is None or not value.is_finite():  # quantize returns NaN unchanged
         raise ValueError(
             f"Decimal default '{value}' cannot be represented exactly as DECIMAL(38, 18), which "
             "allows at most 20 integer digits and 18 fraction digits."
         )
+    # Extra trailing zeros are exact, but could make a SQL literal of more than 38 digits.
+    return quantized if value.as_tuple().exponent < -18 else value
 
 
 def is_collection_type(type_hint: Any) -> bool:
