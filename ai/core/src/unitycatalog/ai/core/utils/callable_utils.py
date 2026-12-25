@@ -52,28 +52,26 @@ SECRETS_MIN_ENVIRONMENT_VERSION = 6
 
 class FunctionBodyExtractor(ast.NodeVisitor):
     """
-    AST NodeVisitor class to extract the body of a function.
+    AST NodeVisitor class to extract the body of the first function defined in the source code.
 
     This class traverses the abstract syntax tree (AST) of a Python function
     to extract its body as a dedented string and determine the indentation unit used.
 
     Attributes:
-        func_name (str): The name of the function to extract.
         source_code (str): The source code of the function.
         function_body (str): The extracted function body.
         indent_unit (int): The number of spaces used for indentation.
         found (bool): Flag indicating whether the function has been found.
     """
 
-    def __init__(self, func_name: str, source_code: str):
-        self.func_name = func_name
+    def __init__(self, source_code: str):
         self.source_code = source_code
         self.function_body = ""
         self.indent_unit = 4
         self.found = False
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        if not self.found and node.name == self.func_name:
+        if not self.found:
             self.found = True
             self.extract_body(node)
 
@@ -213,9 +211,10 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     """
     source_lines, _ = inspect.getsourcelines(func)
     dedented_source = dedent_code("".join(source_lines))
-    func_name = func.__name__
 
-    extractor = FunctionBodyExtractor(func_name, dedented_source)
+    # The source starts with the function's own definition. Its name there is not `func.__name__`
+    # when the function was renamed, for example to choose its name in Unity Catalog.
+    extractor = FunctionBodyExtractor(dedented_source)
     parsed_source = ast.parse(dedented_source)
     extractor.visit(parsed_source)
 

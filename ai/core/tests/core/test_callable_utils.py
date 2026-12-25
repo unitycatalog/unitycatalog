@@ -585,6 +585,23 @@ def test_nested_function_docstring_keeps_its_value(
     assert namespace["nested_docstring"]() == nested_docstring()
 
 
+@pytest.mark.parametrize("writer", ["oss", "databricks"])
+def test_renamed_function_keeps_its_body(writer):
+    def lookup(key: str) -> str:
+        """Looks up a key."""
+
+        def lookup_fallback():
+            return "none"
+
+        return key or lookup_fallback()
+
+    expected = generated_body(lookup, writer)
+    lookup.__name__ = "lookup_fallback"
+
+    assert "return key or lookup_fallback()" in expected
+    assert generated_body(lookup, writer) == expected
+
+
 INSPECT_STOPS_AT_COLUMN_0_BACKSLASH = pytest.mark.skipif(
     sys.version_info < (3, 12),
     reason="inspect.getsource stops at a backslash line at column 0 before Python 3.12",
