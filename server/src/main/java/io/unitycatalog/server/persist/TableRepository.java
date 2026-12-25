@@ -1831,8 +1831,8 @@ public class TableRepository {
   }
 
   /**
-   * Variant of {@link #deleteTable(String, String, String)} for the UC Delta API: rejects a
-   * non-Delta table in the same transaction that deletes it.
+   * Variant of {@link #deleteTable(String, String, String)} for the UC Delta API: rejects anything
+   * but a MANAGED or EXTERNAL Delta table in the same transaction that deletes it.
    */
   public TableInfoDAO deleteTableForDelta(String catalog, String schema, String table) {
     return deleteTable(
@@ -2011,8 +2011,9 @@ public class TableRepository {
   }
 
   /**
-   * Variant of {@link #renameTable(String, String, String, String)} for the UC Delta API: rejects a
-   * non-Delta table in the same transaction that renames it, before the no-op and conflict checks.
+   * Variant of {@link #renameTable(String, String, String, String)} for the UC Delta API: rejects
+   * anything but a MANAGED or EXTERNAL Delta table in the same transaction that renames it, before
+   * the no-op and conflict checks.
    */
   public void renameTableForDelta(String catalog, String schema, String table, String newName) {
     renameTable(

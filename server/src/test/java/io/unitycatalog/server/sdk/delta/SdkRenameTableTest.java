@@ -9,6 +9,7 @@ import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.client.delta.model.DeltaRenameTableRequest;
 import io.unitycatalog.client.model.TableInfo;
+import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.delta.DeltaBaseTableCRUDTestEnv;
@@ -19,6 +20,7 @@ import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -149,6 +151,22 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         () -> deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, source),
         DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
         "Table not found");
+
+    // An EXTERNAL Delta table can be renamed too.
+    TableInfo external =
+        createTestingTable(
+            "externalSource",
+            TableType.EXTERNAL,
+            Optional.of(testDirectoryRoot.resolve("externalSource").toString()),
+            tableOperations);
+    deltaTablesApi.renameTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        external.getName(),
+        new DeltaRenameTableRequest().newName("externalTarget"));
+    assertThat(
+            tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + ".externalTarget").getTableId())
+        .isEqualTo(external.getTableId());
   }
 
   private static void assertTableStateUnchanged(
