@@ -199,8 +199,8 @@ public class MalformedRequestBodyTest extends BaseServerTest {
   }
 
   private void checkDatabaseErrorDoesNotLeakSqlOrSubmittedValue() {
-    // Every comment column now holds long text (MySQL stores them as mediumtext), so overflow a
-    // function's external_language, which stays at 255 on every database.
+    // No comment column is limited to 255 characters any more, so overflow a function's
+    // external_language, which still is on every database.
     assertThat(post("/api/2.1/unity-catalog/catalogs", "{\"name\":\"leak_check\"}").status().code())
         .isEqualTo(200);
     assertThat(
