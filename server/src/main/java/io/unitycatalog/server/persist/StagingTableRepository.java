@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
@@ -83,21 +84,33 @@ public class StagingTableRepository {
    * location is automatically generated and must be committed before the table becomes permanent.
    *
    * @param createStagingTable the request containing catalog name, schema name, and table name
-   * @param extent the files the table's format stores under the staging location, which have to fit
-   *     there, such as {@link StorageLimits.Extent#MANAGED_DELTA_TABLE} for a Delta table
+   * @param format the format of the table being staged, either {@link DataSourceFormat#DELTA} or
+   *     {@link DataSourceFormat#ICEBERG}. The files it stores under the staging location have to
+   *     fit there.
    * @return StagingTableInfo containing the created staging table details including the staging
    *     location
    * @throws BaseException with ErrorCode.ALREADY_EXISTS if a regular table with the same name
    *     already exists in the schema
    * @throws BaseException with ErrorCode.CATALOG_NOT_FOUND or ErrorCode.SCHEMA_NOT_FOUND if the
    *     specified catalog or schema does not exist
+   * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the format is neither Delta nor
+   *     Iceberg
    */
   public StagingTableInfo createStagingTable(
-      CreateStagingTable createStagingTable, StorageLimits.Extent extent) {
+      CreateStagingTable createStagingTable, DataSourceFormat format) {
     serverProperties.checkManagedTableEnabled();
     ValidationUtils.validateSqlObjectName(createStagingTable.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     UUID stagingTableId = UUID.randomUUID();
+    StorageLimits.Extent extent =
+        switch (format) {
+          case DELTA -> StorageLimits.Extent.MANAGED_DELTA_TABLE;
+          case ICEBERG -> StorageLimits.Extent.ICEBERG_TABLE;
+          default ->
+              throw new BaseException(
+                  ErrorCode.INVALID_ARGUMENT,
+                  "Only Delta and Iceberg tables can be staged, not " + format + ".");
+        };
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -126,6 +139,7 @@ public class StagingTableRepository {
           stagingTableDAO.setSchemaId(schemaId);
           stagingTableDAO.setName(createStagingTable.getName());
           stagingTableDAO.setStagingLocation(stagingLocation.toString());
+          stagingTableDAO.setDataSourceFormat(format.toString());
           stagingTableDAO.setCreatedBy(callerId);
           session.persist(stagingTableDAO);
           repositories
@@ -151,6 +165,7 @@ public class StagingTableRepository {
    * @param storageLocation the normalized storage location URL of the staging table to commit
    * @param schemaId the ID of the schema the table is being created in
    * @param tableName the name of the table being created
+   * @param format the format of the table being created
    * @return StagingTableDAO the committed staging table data access object
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists at the
    *     specified location
@@ -159,21 +174,22 @@ public class StagingTableRepository {
    * @throws BaseException with ErrorCode.FAILED_PRECONDITION if the staging table has already been
    *     committed
    * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
-   *     different schema or table name
+   *     different schema, table name or format
    */
   public StagingTableDAO commitStagingTable(
       Session session,
       String callerId,
       NormalizedURL storageLocation,
       UUID schemaId,
-      String tableName) {
+      String tableName,
+      DataSourceFormat format) {
     serverProperties.checkManagedTableEnabled();
     StagingTableDAO stagingTableDAO = requireOwnedStagingTable(session, callerId, storageLocation);
     if (stagingTableDAO.isStageCommitted()) {
       throw new BaseException(
           ErrorCode.FAILED_PRECONDITION, "Staging table already committed: " + storageLocation);
     }
-    requireStagedFor(stagingTableDAO, schemaId, tableName);
+    requireStagedFor(stagingTableDAO, schemaId, tableName, format);
 
     // Commit the staging table
     Date now = new Date();
@@ -223,6 +239,7 @@ public class StagingTableRepository {
    * @param catalogName the catalog of the table being created
    * @param schemaName the schema of the table being created
    * @param tableName the name of the table being created
+   * @param format the format of the table being created
    * @param storageLocation the normalized storage location URL of the staging table
    * @return StagingTableDAO the owned staging table, as a detached read-only snapshot (its own
    *     transaction has closed; safe to read, not attached for writes)
@@ -231,10 +248,14 @@ public class StagingTableRepository {
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists there
    * @throws BaseException with ErrorCode.PERMISSION_DENIED if the caller is not the owner
    * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
-   *     different catalog, schema or table name
+   *     different catalog, schema, table name or format
    */
   public StagingTableDAO requireOwnedStagingTable(
-      String catalogName, String schemaName, String tableName, NormalizedURL storageLocation) {
+      String catalogName,
+      String schemaName,
+      String tableName,
+      DataSourceFormat format,
+      NormalizedURL storageLocation) {
     serverProperties.checkManagedTableEnabled();
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
@@ -247,7 +268,8 @@ public class StagingTableRepository {
               repositories
                   .getSchemaRepository()
                   .getSchemaIdOrThrow(session, catalogName, schemaName),
-              tableName);
+              tableName,
+              format);
           return stagingTableDAO;
         },
         "Error validating staging table: " + storageLocation,
@@ -256,9 +278,9 @@ public class StagingTableRepository {
 
   /**
    * Returns the staging table at the given location, throwing if it is absent or owned by another
-   * user. Shared by {@link #requireOwnedStagingTable(String, String, String, NormalizedURL)} (the
-   * read-only pre-check) and {@link #commitStagingTable} (the authoritative commit) so both apply
-   * the same existence and ownership rules.
+   * user. Shared by {@link #requireOwnedStagingTable(String, String, String, DataSourceFormat,
+   * NormalizedURL)} (the read-only pre-check) and {@link #commitStagingTable} (the authoritative
+   * commit) so both apply the same existence and ownership rules.
    *
    * @param session the Hibernate session for database operations
    * @param callerId the identifier of the user that must own the staging table
@@ -286,10 +308,11 @@ public class StagingTableRepository {
   /**
    * Rejects a staging table that was created for another table. The match is exact and
    * case-sensitive, unlike name lookups that follow the database collation. Comparing the schema id
-   * also covers the catalog, and a schema re-created under the same name, which gets a new id.
+   * also covers the catalog, and a schema re-created under the same name, which gets a new id. A
+   * staging table without a recorded format matches any format.
    */
   private static void requireStagedFor(
-      StagingTableDAO stagingTableDAO, UUID schemaId, String tableName) {
+      StagingTableDAO stagingTableDAO, UUID schemaId, String tableName, DataSourceFormat format) {
     if (!Objects.equals(stagingTableDAO.getSchemaId(), schemaId)
         || !Objects.equals(stagingTableDAO.getName(), tableName)) {
       throw new BaseException(
@@ -298,6 +321,15 @@ public class StagingTableRepository {
               + stagingTableDAO.getStagingLocation()
               + " was created for a different catalog, schema or table name. Create the managed"
               + " table with the catalog, schema and name used to stage it.");
+    }
+    String stagedFormat = stagingTableDAO.getDataSourceFormat();
+    if (stagedFormat != null && !stagedFormat.equals(format.toString())) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Staging table at %s was created for format %s, not %s. Stage the table again for"
+                  + " %s.",
+              stagingTableDAO.getStagingLocation(), stagedFormat, format, format));
     }
   }
 

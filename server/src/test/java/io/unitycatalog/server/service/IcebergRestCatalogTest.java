@@ -14,6 +14,7 @@ import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
 import io.unitycatalog.client.api.ExternalLocationsApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
 import io.unitycatalog.client.model.CatalogInfo;
 import io.unitycatalog.client.model.ColumnInfo;
@@ -22,16 +23,19 @@ import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.SchemaInfo;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -39,6 +43,7 @@ import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
+import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
@@ -1395,6 +1400,89 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 .tableMetadata()
                 .uuid())
         .isEqualTo(staged.uuid());
+  }
+
+  @Test
+  public void testStagingTableCommittedInAnotherFormatIsRejected() throws Exception {
+    createCatalogAndNamespace();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
+    String icebergTable = "iceberg_table";
+    String deltaTable = "delta_table";
+
+    String icebergLocation =
+        icebergClient
+            .createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(icebergTable)
+                    .withSchema(schema)
+                    .stageCreate()
+                    .build())
+            .tableMetadata()
+            .location();
+    UUID icebergStagingId = getStagingTableByLocation(icebergLocation).getId();
+    TestUtils.assertApiException(
+        () ->
+            tablesApi.createTable(
+                managedDeltaTable(icebergTable, icebergStagingId.toString(), icebergLocation)),
+        ErrorCode.INVALID_ARGUMENT,
+        "was created for format ICEBERG, not DELTA");
+
+    StagingTableInfo deltaStaging =
+        tablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .name(deltaTable));
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                deltaTable,
+                stagedCreateCommit(schema, deltaStaging.getStagingLocation())),
+        400,
+        BadRequestException.class,
+        "was created for format DELTA, not ICEBERG");
+
+    // The rejected commits left both staging tables uncommitted.
+    assertThat(
+            tablesApi
+                .createTable(
+                    managedDeltaTable(
+                        deltaTable, deltaStaging.getId(), deltaStaging.getStagingLocation()))
+                .getTableId())
+        .isEqualTo(deltaStaging.getId());
+    // A staging row from before the format was recorded has none, and can still be committed.
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session.get(StagingTableDAO.class, icebergStagingId).setDataSourceFormat(null));
+    assertThat(
+            icebergClient
+                .updateTable(
+                    TestUtils.CATALOG_NAME,
+                    TestUtils.SCHEMA_NAME,
+                    icebergTable,
+                    stagedCreateCommit(schema, icebergLocation))
+                .tableMetadata()
+                .location())
+        .isEqualTo(icebergLocation);
+  }
+
+  private static CreateTable managedDeltaTable(String name, String tableId, String location) {
+    return new CreateTable()
+        .catalogName(TestUtils.CATALOG_NAME)
+        .schemaName(TestUtils.SCHEMA_NAME)
+        .name(name)
+        .columns(List.of())
+        .tableType(TableType.MANAGED)
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(location)
+        .properties(Map.of(DeltaConsts.TableProperties.UC_TABLE_ID, tableId));
   }
 
   @Override

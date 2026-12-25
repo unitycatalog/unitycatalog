@@ -48,7 +48,6 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
-import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
@@ -1283,7 +1282,7 @@ public class IcebergRestCatalogServiceTest {
     BaseException stagedElsewhere =
         new BaseException(ErrorCode.INVALID_ARGUMENT, "staged elsewhere");
     when(stagingTableRepository.requireOwnedStagingTable(
-            "cat", "ns", "tbl", NormalizedURL.from(stagingLocation)))
+            "cat", "ns", "tbl", DataSourceFormat.ICEBERG, NormalizedURL.from(stagingLocation)))
         .thenThrow(stagedElsewhere);
     TableMetadata staged =
         TableMetadata.newTableMetadata(
@@ -1904,8 +1903,7 @@ public class IcebergRestCatalogServiceTest {
         CreateTableRequest.builder().withName("tbl").withSchema(SCHEMA).build();
 
     assertThatThrownBy(() -> service.createTable("cat", "ns", request)).isSameAs(rejection);
-    verify(stagingTableRepository)
-        .createStagingTable(any(), eq(StorageLimits.Extent.ICEBERG_TABLE));
+    verify(stagingTableRepository).createStagingTable(any(), eq(DataSourceFormat.ICEBERG));
   }
 
   /** Makes the repository register the external table {@code cat.ns.tbl} at TABLE_LOCATION. */

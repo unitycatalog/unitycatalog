@@ -35,6 +35,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.DeltaApiExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.CatalogRepository;
@@ -48,7 +49,6 @@ import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
-import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
@@ -201,7 +201,7 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
                 .catalogName(catalog)
                 .schemaName(schema)
                 .name(request.getName()),
-            StorageLimits.Extent.MANAGED_DELTA_TABLE);
+            DataSourceFormat.DELTA);
     initializeHierarchicalAuthorization(
         staging.getId(), schemaRepository.getSchemaIdOrThrow(catalog, schema).toString());
 

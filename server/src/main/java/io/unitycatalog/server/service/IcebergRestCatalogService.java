@@ -59,7 +59,6 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.service.credential.CredentialContext;
-import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergCommitLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCommitTableTypeExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCreateTableTypeExtractor;
@@ -761,7 +760,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                   .name(request.name())
                   .catalogName(catalog)
                   .schemaName(namespace),
-              StorageLimits.Extent.ICEBERG_TABLE);
+              DataSourceFormat.ICEBERG);
       initializeHierarchicalAuthorization(
           stagingTable.getId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
       tableType = TableType.MANAGED;
@@ -1261,7 +1260,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // the caller owns the staging table at this location or that it was staged for this table.
       // Verify both here before writing metadata.
       stagingTableRepository.requireOwnedStagingTable(
-          catalog, namespace, table, NormalizedURL.from(tableMetadata.location()));
+          catalog,
+          namespace,
+          table,
+          DataSourceFormat.ICEBERG,
+          NormalizedURL.from(tableMetadata.location()));
     } else {
       NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(
