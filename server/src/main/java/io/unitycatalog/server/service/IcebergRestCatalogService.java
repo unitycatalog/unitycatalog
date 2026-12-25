@@ -23,6 +23,7 @@ import com.linecorp.armeria.server.annotation.HttpResult;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Post;
 import com.linecorp.armeria.server.annotation.ProducesJson;
+import com.linecorp.armeria.server.annotation.decorator.RequestTimeout;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
@@ -83,6 +84,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
@@ -140,6 +142,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
   /** Stands in for the table location while a create request's metadata is validated. */
   private static final String VALIDATION_LOCATION = "file:/unitycatalog-create-validation";
+
+  /**
+   * The request timeout of the calls that read or write a table's whole metadata file. Storage
+   * retries alone can outlast the server's default of 10 seconds, and the work goes on after a
+   * timeout: a client would be told that a commit failed which is stored moments later. The limit
+   * is the lifetime of the storage credentials the call works with.
+   */
+  private static final long METADATA_REQUEST_TIMEOUT_HOURS = 1;
 
   private static final List<Endpoint> READ_ENDPOINTS =
       List.of(
@@ -427,6 +437,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   @Get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}")
+  @RequestTimeout(value = METADATA_REQUEST_TIMEOUT_HOURS, unit = TimeUnit.HOURS)
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
@@ -727,6 +738,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/tables")
+  @RequestTimeout(value = METADATA_REQUEST_TIMEOUT_HOURS, unit = TimeUnit.HOURS)
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.CREATE_TABLE)
   @AuthorizeResourceKey(METASTORE)
@@ -934,6 +946,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}")
+  @RequestTimeout(value = METADATA_REQUEST_TIMEOUT_HOURS, unit = TimeUnit.HOURS)
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_ICEBERG_TABLE)
   @AuthorizeResourceKey(METASTORE)
@@ -1146,6 +1159,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * files.
    */
   @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/unregister")
+  @RequestTimeout(value = METADATA_REQUEST_TIMEOUT_HOURS, unit = TimeUnit.HOURS)
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   @AuthorizeResourceKey(METASTORE)
