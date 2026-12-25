@@ -3,6 +3,8 @@ package io.unitycatalog.server.sdk.tables;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.TablesApi;
@@ -198,6 +200,35 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .withMessageContaining("s3://bucket/");
   }
 
+  /** Properties the database cannot store are a 400, and create no table. */
+  @Test
+  public void testCreateTableRejectsUnstorableProperties() throws Exception {
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    ObjectNode create =
+        mapper.valueToTree(
+            new CreateTable()
+                .name(TestUtils.TABLE_NAME)
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .storageLocation("s3://bucket/unstorable_properties"));
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      create.set("properties", mapper.readTree(unstorable.json()));
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "POST",
+              "/api/2.1/unity-catalog/tables",
+              Optional.of(mapper.writeValueAsString(create))),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThatExceptionOfType(ApiException.class)
+          .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    }
+  }
+
   @Test
   public void testListTablesWithNoNextPageTokenShouldReturnNull() throws Exception {
     TableInfo testingTable =
@@ -306,7 +337,19 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
-  public void testCreateTableRejectsColumnMissingRequiredField() throws Exception {
+  public void testCreateTableRejectsMissingRequiredField() throws Exception {
+    List<ColumnInfo> columns = List.of(validColumn("id", 0));
+    assertCreateTableRejected(
+        createTableRequest("missing_table_type", columns).tableType(null),
+        "table_type is required.");
+    assertCreateTableRejected(
+        createTableRequest("external_missing_location", columns).storageLocation(null),
+        "storage_location is required for table_type EXTERNAL.");
+    assertCreateTableRejected(
+        createTableRequest("managed_missing_location", columns)
+            .tableType(TableType.MANAGED)
+            .storageLocation(null),
+        "storage_location is required for table_type MANAGED.");
     assertCreateTableRejectsColumns(
         "missing_type_text",
         List.of(validColumn("id", 0).typeText(null)),
@@ -362,16 +405,18 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
 
   private void assertCreateTableRejectsColumns(
       String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
-    CreateTable createTableRequest = createTableRequest(tableName, columns);
+    assertCreateTableRejected(createTableRequest(tableName, columns), expectedMessage);
+  }
+
+  private void assertCreateTableRejected(CreateTable request, String expectedMessage)
+      throws Exception {
     TestUtils.assertApiException(
-        () -> localTablesApi.createTable(createTableRequest),
-        ErrorCode.INVALID_ARGUMENT,
-        expectedMessage);
+        () -> localTablesApi.createTable(request), ErrorCode.INVALID_ARGUMENT, expectedMessage);
     assertThat(
             tableOperations.listTables(
                 TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
         .extracting(TableInfo::getName)
-        .doesNotContain(tableName);
+        .doesNotContain(request.getName());
   }
 
   @Test
@@ -831,7 +876,7 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Name cannot contain a period");
+        "Invalid name 'bad.name': a name can contain only");
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
         ErrorCode.TABLE_NOT_FOUND,

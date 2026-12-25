@@ -63,6 +63,7 @@ import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergCommitLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCommitTableTypeExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCreateTableTypeExtractor;
+import io.unitycatalog.server.service.iceberg.IcebergNamespaceLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergRenameSourceSchemaExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergSchemaConverter;
 import io.unitycatalog.server.service.iceberg.IcebergStagedCreateExtractor;
@@ -76,7 +77,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -131,6 +131,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private static final Logger LOGGER = LoggerFactory.getLogger(IcebergRestCatalogService.class);
 
   private static final String PREFIX_BASE = "catalogs/";
+
+  /** The namespace property Iceberg clients send a namespace's comment in. */
+  private static final String NAMESPACE_COMMENT = "comment";
 
   /** Query-parameter spellings of a boolean, lowercased; the set Armeria itself converts. */
   private static final Set<String> BOOLEAN_SPELLINGS = Set.of("true", "false", "1", "0");
@@ -289,34 +292,64 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     SchemaInfo schemaInfo = schemaRepository.getSchema(schemaFullName);
     return GetNamespaceResponse.builder()
         .withNamespace(Namespace.of(namespace))
-        .setProperties(schemaInfo.getProperties())
+        .setProperties(namespaceProperties(schemaInfo))
         .build();
   }
 
+  /**
+   * Creates a schema. Like Spark's {@code CREATE NAMESPACE ... COMMENT ... LOCATION}, the {@code
+   * comment} and {@code location} properties are the schema's comment and storage root, not plain
+   * properties; a location is authorized as UC REST {@code createSchema} authorizes a {@code
+   * storage_root}.
+   */
   @Post("/v1/catalogs/{catalog}/namespaces")
   @ProducesJson
-  @AuthorizeExpression(AuthorizeExpressions.CREATE_SCHEMA)
+  @AuthorizeExpression(AuthorizeExpressions.CREATE_SCHEMA_WITH_STORAGE_ROOT)
   @AuthorizeResourceKey(METASTORE)
   public CreateNamespaceResponse createNamespace(
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      CreateNamespaceRequest request) {
+      @AuthorizeResourceKey(
+              value = EXTERNAL_LOCATION,
+              extractor = IcebergNamespaceLocationExtractor.class)
+          @AuthorizeKey(key = "storage_root", extractor = IcebergNamespaceLocationExtractor.class)
+          CreateNamespaceRequest request) {
     serverProperties.checkIcebergTableEnabled();
     request.validate();
     if (request.namespace().levels().length != 1) {
       throw new BadRequestException("Nested namespaces are not supported: %s", request.namespace());
     }
     String schemaName = request.namespace().level(0);
+    Map<String, String> properties = new HashMap<>(request.properties());
+    properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
     CreateSchema createSchema =
-        new CreateSchema().name(schemaName).catalogName(catalog).properties(request.properties());
+        new CreateSchema()
+            .name(schemaName)
+            .catalogName(catalog)
+            .comment(properties.remove(NAMESPACE_COMMENT))
+            .storageRoot(IcebergNamespaceLocationExtractor.location(request))
+            .properties(properties);
     SchemaInfo schemaInfo = schemaRepository.createSchema(createSchema);
     CatalogInfo catalogInfo = catalogRepository.getCatalog(catalog);
     initializeHierarchicalAuthorization(schemaInfo.getSchemaId(), catalogInfo.getId());
-    Map<String, String> properties =
-        schemaInfo.getProperties() == null ? Map.of() : schemaInfo.getProperties();
     return CreateNamespaceResponse.builder()
         .withNamespace(request.namespace())
-        .setProperties(properties)
+        .setProperties(namespaceProperties(schemaInfo))
         .build();
+  }
+
+  /** A schema's properties as an Iceberg namespace's: with its comment and storage root. */
+  private static Map<String, String> namespaceProperties(SchemaInfo schemaInfo) {
+    Map<String, String> properties =
+        schemaInfo.getProperties() == null
+            ? new HashMap<>()
+            : new HashMap<>(schemaInfo.getProperties());
+    // A location property written before locations became storage roots names no storage root.
+    properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
+    Optional.ofNullable(schemaInfo.getComment())
+        .ifPresent(comment -> properties.put(NAMESPACE_COMMENT, comment));
+    Optional.ofNullable(schemaInfo.getStorageRoot())
+        .ifPresent(root -> properties.put(IcebergNamespaceLocationExtractor.LOCATION, root));
+    return properties;
   }
 
   @Delete("/v1/catalogs/{catalog}/namespaces/{namespace}")
@@ -352,11 +385,21 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     serverProperties.checkIcebergTableEnabled();
     // Iceberg's own request rejects a key asked to be both set and removed.
     request.validate();
+    // The request is read field by field, so JSON nulls reach here: a null update value would
+    // clear the key, and a null removal key would fail as a 500.
+    if (request.updates().containsValue(null) || request.removals().contains(null)) {
+      throw new BadRequestException(
+          "Namespace property update values and removal keys must not be null");
+    }
+    // The location is the schema's storage root, which Unity Catalog cannot move; the repository
+    // refuses to change it once it has read the schema, so a missing namespace is a 404 first.
     SchemaRepository.PropertyChanges changes =
         schemaRepository.applyPropertyChanges(
             String.join(".", catalog, namespace),
             request.updates(),
-            new LinkedHashSet<>(request.removals()));
+            request.removals(),
+            NAMESPACE_COMMENT,
+            IcebergNamespaceLocationExtractor.LOCATION);
     return UpdateNamespacePropertiesResponse.builder()
         .addUpdated(changes.updated())
         .addRemoved(changes.removed())
@@ -518,6 +561,94 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
+   * Renews access to the location of an external staged create, whose table is not registered until
+   * the create commits. An external staged create has no staging row, so the call is not tied to
+   * the stage-create call: it is authorized as creating the table at the location ({@link
+   * AuthorizeExpressions#CREATE_EXTERNAL_TABLE}) and runs the location checks of {@link
+   * #createTable}, so any caller who could stage the same create can renew. The access is always
+   * READ_WRITE so the transaction can write.
+   *
+   * <p>It renews only until the create commits. After the commit the table name is taken, so this
+   * endpoint answers 409 {@code AlreadyExistsException}. With authorization on, the committed table
+   * also overlaps the location, so the call is denied with 403 before the handler runs. A client
+   * keeps the refresh endpoint it got from the stage-create response, since the Iceberg Java client
+   * does not take config from a commit response, so it must load the committed table again to renew
+   * through the table's own {@code loadCredentials} endpoint.
+   *
+   * <p>This route is a Unity Catalog extension outside the Iceberg REST spec and is not listed in
+   * the advertised {@code endpoints}. The server hands it to the client only as the refresh
+   * endpoint in the stage-create response config ({@code client.refresh-credentials-endpoint},
+   * {@code adls.refresh-credentials-endpoint} or {@code gcs.oauth2.refresh-credentials-endpoint});
+   * clients should not construct or call it on their own.
+   *
+   * @param catalog the catalog the table will be registered in
+   * @param namespace the schema the table will be registered in
+   * @param table the table name the staged create will commit
+   * @param location the external table location, as carried in the handed-out endpoint
+   * @return the access configuration for the staged location
+   */
+  @Get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/staged-credentials")
+  @ProducesJson
+  @AuthorizeExpression(AuthorizeExpressions.CREATE_EXTERNAL_TABLE)
+  @AuthorizeResourceKey(METASTORE)
+  public LoadCredentialsResponse loadExternalStagedTableCredentials(
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") String table,
+      @Param("location") @AuthorizeResourceKey(EXTERNAL_LOCATION) String location) {
+    serverProperties.checkIcebergTableEnabled();
+    // Without a "/" the authorization above reads the value as an external location name.
+    if (!location.contains("/")) {
+      throw new BadRequestException("Invalid storage location: %s", location);
+    }
+    NormalizedURL normalizedLocation = NormalizedURL.from(location);
+    checkExternalTableLocation(catalog, namespace, table, normalizedLocation);
+    String endpoint =
+        externalStagedCredentialsEndpoint(catalog, namespace, table, normalizedLocation);
+    Map<String, String> config =
+        tableConfigService.getTableConfig(normalizedLocation, READ_WRITE, endpoint);
+    if (config.isEmpty()) {
+      return ImmutableLoadCredentialsResponse.builder().build();
+    }
+    return ImmutableLoadCredentialsResponse.builder()
+        .addCredentials(
+            ImmutableCredential.builder()
+                .prefix(normalizedLocation.toString())
+                .config(config)
+                .build())
+        .build();
+  }
+
+  /**
+   * Checks an external table location before the server writes there or vends access to it. The
+   * response carries access to the location, so it gets the checks temporary path credentials get.
+   *
+   * @param catalog the catalog the table will be registered in
+   * @param namespace the schema the table will be registered in
+   * @param table the table name
+   * @param location the normalized external table location
+   */
+  private void checkExternalTableLocation(
+      String catalog, String namespace, String table, NormalizedURL location) {
+    LocalStorageLocationValidator.validateLocalLocation(
+        location, serverProperties, externalLocationUtils);
+    tableRepository.validateExternalTableLocation(
+        catalog, namespace, table, location, DataSourceFormat.ICEBERG);
+    externalLocationUtils.validatePathAccess(location);
+  }
+
+  private static String externalStagedCredentialsEndpoint(
+      String catalog, String namespace, String table, NormalizedURL location) {
+    return "v1/%s%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            PREFIX_BASE,
+            catalog,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(location.toString()));
+  }
+
+  /**
    * Path of a table's loadCredentials endpoint, relative to the catalog URI, which is how Iceberg's
    * clients resolve it. Handed to clients in a table's config so they can renew vended credentials
    * before the storage session behind them expires; without it a client holding a table loses
@@ -639,11 +770,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     } else {
       tableType = TableType.EXTERNAL;
       location = NormalizedURL.from(request.location());
-      // Validate before the server creates a directory or writes metadata there.
-      LocalStorageLocationValidator.validateLocalLocation(
-          location, serverProperties, externalLocationUtils);
-      tableRepository.validateExternalTableLocation(
-          catalog, namespace, request.name(), location, DataSourceFormat.ICEBERG);
+      checkExternalTableLocation(catalog, namespace, request.name(), location);
     }
     // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
@@ -654,11 +781,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // retain their staging row so duplicate validation, temporary credentials, and later
       // lifecycle management use the same path as other managed tables.
       metadataService.prepareTableLocation(tableMetadata, location);
-      // The table is not registered until the commit, so a managed create's credentials renew by
-      // its staging row instead of by name.
+      // The table is not registered until the commit, so a staged create's credentials renew
+      // through a staging-table endpoint (managed) or a staged-credentials endpoint (external)
+      // instead of by name.
       String endpoint =
           stagingTableId == null
-              ? credentialsEndpoint(catalog, namespace, request.name())
+              ? externalStagedCredentialsEndpoint(catalog, namespace, request.name(), location)
               : stagingTableCredentialsEndpoint(stagingTableId);
       return LoadTableResponse.builder()
           .withTableMetadata(tableMetadata)

@@ -1058,12 +1058,6 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    for (String key : createTable.getProperties().keySet()) {
-      ValidationUtils.checkArgument(
-          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
-          "Iceberg property keys cannot be longer than %s characters.",
-          PropertyDAO.MAX_KEY_LENGTH);
-    }
     TableInfo result =
         persistTable(
             createTable,
@@ -1140,6 +1134,14 @@ public class TableRepository {
       Optional<RegistrationStorage> registrationStorage,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
+    TableType tableType =
+        ValidationUtils.checkNotNull(createTable.getTableType(), "table_type is required.");
+    // The external and managed branches below both read the location.
+    boolean needsLocation = tableType == TableType.EXTERNAL || tableType == TableType.MANAGED;
+    ValidationUtils.checkArgument(
+        !needsLocation || createTable.getStorageLocation() != null,
+        "storage_location is required for table_type %s.",
+        tableType);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     DataSourceFormat format = createTable.getDataSourceFormat();
     // `columns` arrives as null (not an empty list) when a client omits the field entirely, so
@@ -1182,7 +1184,6 @@ public class TableRepository {
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
-          TableType tableType = Objects.requireNonNull(createTable.getTableType());
           // `tableUUID` is the table's primary key. The shape is uniform across the three
           // creatable branches (external, managed, metric view); the only divergence is the
           // source of the UUID (the staging id for staged creates, otherwise a new UUID).

@@ -958,6 +958,39 @@ public class UCProxySuite {
     }
   }
 
+  /**
+   * Only Delta computes generated and identity columns, so creating a table of another format with
+   * one fails, instead of making a table that never computes it.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "a INT, b INT GENERATED ALWAYS AS (a + 1)",
+        "a INT, b BIGINT GENERATED ALWAYS AS IDENTITY"
+      })
+  public void testCreateNonDeltaTableRejectsGeneratedColumns(String columns, @TempDir Path dir)
+      throws Exception {
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(mockTablesApi, tables);
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      assertThatThrownBy(
+              () ->
+                  spark.sql(
+                      String.format(
+                          "CREATE TABLE test_catalog.test_schema.t (%s) USING PARQUET"
+                              + " LOCATION '%s'",
+                          columns, dir.toUri())))
+          .isInstanceOf(ApiException.class)
+          .hasMessageContaining("only supported for Delta tables")
+          .hasMessageEndingWith(": b");
+      assertThat(tables).isEmpty();
+    } finally {
+      spark.stop();
+    }
+  }
+
   // -- unqualified names --
 
   /**

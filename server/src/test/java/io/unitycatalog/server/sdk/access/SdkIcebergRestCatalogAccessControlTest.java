@@ -16,6 +16,7 @@ import com.linecorp.armeria.common.RequestHeaders;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.ExternalLocationsApi;
 import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.CreateCatalog;
@@ -61,12 +62,15 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.AwsClientProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
+import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
+import org.apache.iceberg.rest.RESTUtil;
+import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
@@ -127,7 +131,9 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
             ? READ_WRITE_CREDENTIAL_CONFIG
             : CREDENTIAL_CONFIG;
     Optional<String> endpoint = invocation.getArgument(2);
-    if (endpoint.isEmpty() || !endpoint.get().startsWith("v1/staging-tables/")) {
+    if (endpoint.isEmpty()
+        || !(endpoint.get().startsWith("v1/staging-tables/")
+            || endpoint.get().contains("/staged-credentials?"))) {
       return config;
     }
     Map<String, String> withEndpoint = new HashMap<>(config);
@@ -831,6 +837,76 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     // Renewal ends with the commit, even for the owner: the table's own endpoint takes over.
     assertIcebergApiException(() -> p1.refreshCredentials(refreshOfP1), 404);
 
+    // External staged create credential renewal (CREATE_EXTERNAL_TABLE). An external staged create
+    // has no staging row, so the refresh endpoint is keyed by catalog, schema, table, and location.
+    LoadTableResponse stagedExternalRegisteredResponse =
+        stageCreateResponse(r1, SCHEMA, "uc_ext_reg_refresh", registeredPathA);
+    String refreshOfExternalRegistered =
+        stagedExternalRegisteredResponse
+            .config()
+            .get(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
+    assertThat(r1.refreshCredentials(refreshOfExternalRegistered).credentials())
+        .singleElement()
+        .satisfies(
+            credential ->
+                assertThat(credential.config())
+                    .containsAllEntriesOf(READ_WRITE_CREDENTIAL_CONFIG)
+                    .containsEntry(
+                        AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT,
+                        refreshOfExternalRegistered));
+    // Catalog and schema owner without CREATE_EXTERNAL_TABLE on the registered location.
+    assertDenied(() -> p1.refreshCredentials(refreshOfExternalRegistered));
+    revokePermissions(
+        REGULAR_1, SecurableType.EXTERNAL_LOCATION, "ac_el", Privilege.CREATE_EXTERNAL_TABLE);
+    assertDenied(() -> r1.refreshCredentials(refreshOfExternalRegistered));
+    grantPermissions(
+        REGULAR_1, SecurableType.EXTERNAL_LOCATION, "ac_el", Privileges.CREATE_EXTERNAL_TABLE);
+    revokePermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privilege.CREATE_TABLE);
+    assertDenied(() -> r1.refreshCredentials(refreshOfExternalRegistered));
+    grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.CREATE_TABLE);
+    revokePermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privilege.USE_SCHEMA);
+    assertDenied(() -> r1.refreshCredentials(refreshOfExternalRegistered));
+    grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.USE_SCHEMA);
+    revokePermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privilege.USE_CATALOG);
+    assertDenied(() -> r1.refreshCredentials(refreshOfExternalRegistered));
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privileges.USE_CATALOG);
+    r1.refreshCredentials(refreshOfExternalRegistered);
+    r1.updateTable(
+        CAT,
+        SCHEMA,
+        "uc_ext_reg_refresh",
+        commitCreate(stagedExternalRegisteredResponse.tableMetadata()));
+    // After the commit the location overlaps the registered table, so renewal is denied and the
+    // table's own credentials endpoint takes over.
+    assertDenied(() -> r1.refreshCredentials(refreshOfExternalRegistered));
+    r1.loadCredentials(CAT, SCHEMA, "uc_ext_reg_refresh");
+    // A location overlapping an existing table is denied even under a different table name.
+    assertDenied(
+        () ->
+            r1.refreshCredentials(
+                externalStagedCredentialsEndpoint(
+                    SCHEMA, "uc_ext_overlap_refresh", registeredPathB)));
+    // A managed __unitystorage path is not an external table location.
+    assertIcebergApiException(
+        () ->
+            r1.refreshCredentials(
+                externalStagedCredentialsEndpoint(
+                    SCHEMA,
+                    "uc_ext_managed_refresh",
+                    NormalizedURL.from(
+                            testDirectoryRoot.resolve("__unitystorage/unused_refresh").toUri())
+                        .toString())),
+        400);
+    // Unregistered path: schema USE_SCHEMA + CREATE_TABLE is enough, because no external location
+    // resolves. regular-2 has USE_CATALOG only, so the schema tier denies renewal.
+    String unregisteredRefreshLocation = tmpLocation("uc_ext_unreg_refresh");
+    String refreshOfExternalUnregistered =
+        stageCreateResponse(r1, SCHEMA, "uc_ext_unreg_refresh", unregisteredRefreshLocation)
+            .config()
+            .get(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
+    r1.refreshCredentials(refreshOfExternalUnregistered);
+    assertDenied(() -> r2.refreshCredentials(refreshOfExternalUnregistered));
+
     // A regular commit (no assert-create) is authorized as UPDATE_TABLE (TABLE is resolved since
     // #staged_create is false): catalog/schema tier plus a table tier of OWNER, or SELECT + MODIFY.
     p1.updateTable(CAT, SCHEMA, "tbl_sel", setProperty()); // table OWNER
@@ -947,6 +1023,75 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                         .principal(principal)
                         .add(List.of())
                         .remove(List.of(privilege)))));
+  }
+
+  /**
+   * A namespace's {@code location} is its schema's storage root, so it needs what UC REST {@code
+   * createSchema} needs for a {@code storage_root}: {@code CREATE_MANAGED_STORAGE} (or OWNER) on
+   * the external location holding it.
+   */
+  @Test
+  @SneakyThrows
+  public void createNamespaceLocationNeedsManagedStorageOnItsExternalLocation() {
+    createCommonTestUsers();
+    setupCommonCatalogAndSchema(CAT, SCHEMA); // principal-1 owns CAT
+    IcebergRestClient p1 = icebergClientFor(PRINCIPAL_1);
+    String location = testDirectoryRoot.resolve("namespace_storage").toUri().toString();
+    // Not under any external location -> deny, even for the catalog owner.
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_located", location)));
+    createExternalLocationWithCredential("namespace_cred", "namespace_storage", location);
+    // Under an external location, but without CREATE_MANAGED_STORAGE on it -> deny.
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_located", location)));
+    grantPermissions(
+        PRINCIPAL_1,
+        SecurableType.EXTERNAL_LOCATION,
+        "namespace_storage",
+        Privileges.CREATE_MANAGED_STORAGE);
+
+    String storageRoot = NormalizedURL.from(location).toString();
+    Map<String, String> expected =
+        Map.of("location", storageRoot, "comment", "namespace comment", "purpose", "demo");
+    assertThat(p1.createNamespace(CAT, namespaceAt("ns_located", location)).properties())
+        .isEqualTo(expected);
+    assertThat(p1.loadNamespace(CAT, "ns_located").properties()).isEqualTo(expected);
+    // The location and comment are the schema's own fields, not plain properties.
+    var schema = new SchemasApi(adminApiClient).getSchema(CAT + ".ns_located", false);
+    assertThat(schema.getStorageRoot()).isEqualTo(storageRoot);
+    assertThat(schema.getStorageLocation()).startsWith(storageRoot + "/__unitystorage/schemas/");
+    assertThat(schema.getComment()).isEqualTo("namespace comment");
+    assertThat(schema.getProperties()).isEqualTo(Map.of("purpose", "demo"));
+
+    // As with UC REST createSchema, a location inside an existing table is refused, although the
+    // external location holding it grants CREATE_MANAGED_STORAGE.
+    // principal-1 owns CAT and SCHEMA; the metastore admin can't create tables in them.
+    grantPermissions(
+        PRINCIPAL_1,
+        SecurableType.EXTERNAL_LOCATION,
+        "namespace_storage",
+        Privileges.CREATE_EXTERNAL_TABLE);
+    String tableLocation = location + "/ext_table";
+    createExternalTable(
+        new TablesApi(TestUtils.createApiClient(createTestUserServerConfig(PRINCIPAL_1))),
+        CAT,
+        SCHEMA,
+        "ext_table",
+        tableLocation);
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_in_table", tableLocation)));
+    // A sibling of the table under the same external location is allowed, so the denial above
+    // comes from the table.
+    String siblingLocation = location + "/beside_table";
+    assertThat(
+            p1.createNamespace(CAT, namespaceAt("ns_beside_table", siblingLocation)).properties())
+        .containsEntry("location", NormalizedURL.from(siblingLocation).toString());
+  }
+
+  private static CreateNamespaceRequest namespaceAt(String name, String location) {
+    return CreateNamespaceRequest.builder()
+        .withNamespace(Namespace.of(name))
+        .setProperties(
+            new HashMap<>(
+                Map.of("location", location, "comment", "namespace comment", "purpose", "demo")))
+        .build();
   }
 
   /**
@@ -1108,5 +1253,16 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
         .resolve(name + "_" + UUID.randomUUID())
         .toUri()
         .toString();
+  }
+
+  /** The refresh endpoint an external staged create hands out, relative to the catalog URI. */
+  private static String externalStagedCredentialsEndpoint(
+      String namespace, String table, String location) {
+    return "v1/catalogs/%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            CAT,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(NormalizedURL.from(location).toString()));
   }
 }

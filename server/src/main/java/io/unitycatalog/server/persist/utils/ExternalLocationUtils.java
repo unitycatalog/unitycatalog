@@ -7,6 +7,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -136,10 +137,9 @@ public class ExternalLocationUtils {
   static final DaoClassInfo UNCOMMITTED_STAGING_TABLE_DAO_INFO =
       new DaoClassInfo(StagingTableDAO.class, "stagingLocation", "stageCommitted=false");
 
-  // A staging row keeps its location after commit and after its table is dropped. A live table's
-  // own paths are owned by that table, so every row is matched.
-  private static final DaoClassInfo STAGING_TABLE_DAO_INFO =
-      new DaoClassInfo(StagingTableDAO.class, "stagingLocation");
+  // Live managed tables, including registered tables (registrationStorageRoot IS NOT NULL).
+  private static final DaoClassInfo MANAGED_TABLE_DAO_INFO =
+      new DaoClassInfo(TableInfoDAO.class, "url", "type='%s'".formatted(TableType.MANAGED.name()));
 
   // Cleanup tasks reserve paths but are not securables and cannot own path credentials.
   private static final DaoClassInfo STORAGE_CLEANUP_TASK_DAO_INFO =
@@ -182,7 +182,7 @@ public class ExternalLocationUtils {
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.CATALOG),
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.SCHEMA),
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.REGISTERED_MODEL),
-          STAGING_TABLE_DAO_INFO);
+          UNCOMMITTED_STAGING_TABLE_DAO_INFO);
 
   private static final String FORCE_HINT = "Set force to true to skip this check.";
 
@@ -220,9 +220,16 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Rejects cleanup reservations, managed storage not owned by a data securable, registered-storage
-   * aliases, and conflicting Azure identities before credentials are vended, in either
+   * Rejects cleanup reservations, managed table storage, managed storage not owned by a data
+   * securable, and conflicting Azure identities before credentials are vended, in either
    * authorization mode.
+   *
+   * <p>A path at, under, or above a managed table's storage location is always refused, in the
+   * spelling as written and in the decoded or storage-alias spelling. External tables, volumes, and
+   * registered models keep their path-credential ownership checks.
+   *
+   * <p>The checks run at snapshot isolation so the managed-table lookup and the owner lookup cannot
+   * see different committed states of a table that is being created.
    *
    * @param url the normalized request path
    */
@@ -231,33 +238,49 @@ public class ExternalLocationUtils {
         sessionFactory,
         session -> {
           validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+          validateNotManagedTable(session, url);
           validateNotUnownedManagedStorage(session, url);
-          UriScheme scheme = UriScheme.fromURI(url.toUri());
-          if ((scheme == UriScheme.S3 || scheme == UriScheme.GS)
-              && hasStorageAlias(session, url, List.of(REGISTERED_TABLE_DAO_INFO), true)) {
-            throw new BaseException(
-                ErrorCode.PERMISSION_DENIED,
-                "Path spelling resolves to a different storage resource.");
-          }
           validateAzurePathIdentity(session, url);
           return null;
         },
         "Failed to check storage cleanup reservations",
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**
-   * Managed storage is reached only through the table, volume, or registered model that owns the
-   * path, never through the external location that holds it. The request as written and its decoded
-   * form, which credential scopes and local file access use, must have the same owner:
+   * Refuses any path at, under, or above a managed table, including registered tables, in the
+   * spelling as written or as a decoded or storage alias. Whoever asks, the table owner included,
+   * cannot receive a temporary path credential for that storage.
+   */
+  private static void validateNotManagedTable(Session session, NormalizedURL url) {
+    if (hasOverlap(session, url, MANAGED_TABLE_DAO_INFO, /* includeSubdir= */ true)
+        || hasStorageAlias(
+            session, url, List.of(MANAGED_TABLE_DAO_INFO), /* includeSubdir= */ true)) {
+      throw pathNotAccessibleThroughExternalLocation(url);
+    }
+  }
+
+  private static BaseException pathNotAccessibleThroughExternalLocation(NormalizedURL url) {
+    return new BaseException(
+        ErrorCode.PERMISSION_DENIED,
+        "Input path '" + url + "' is not accessible through an external location.");
+  }
+
+  /**
+   * External tables, volumes, and registered models are reached only through the data securable
+   * that owns the path, never through the external location that holds managed storage. Managed
+   * table storage is always refused by {@link #validateNotManagedTable}. The request as written and
+   * its decoded form, which credential scopes and local file access use, must have the same owner:
    *
    * <ul>
    *   <li>A path under a data securable is accepted only if its decoded form stays inside that
    *       securable's decoded location.
    *   <li>Any other path is denied when either form has a {@code __unitystorage} segment, is above
-   *       a catalog or schema managed location, is at, under, or above a staging location, or
-   *       decodes to a path above a registered model. Older staging locations were stored outside
-   *       {@code __unitystorage}.
+   *       a catalog or schema managed location, is at, under, or above an uncommitted staging
+   *       location, or decodes to a path above a registered model. Older uncommitted staging
+   *       locations were stored outside {@code __unitystorage}. Dropped managed tables stay covered
+   *       by their cleanup reservation.
    * </ul>
    *
    * <p>The message names only the requested path, so it does not reveal what lies beneath it.
@@ -278,9 +301,7 @@ public class ExternalLocationUtils {
     if (owner.isPresent()
         ? !stillCovers(storageIdentity(getStorageLocation(owner.get())), identity)
         : overlapsManagedStorage(session, url)) {
-      throw new BaseException(
-          ErrorCode.PERMISSION_DENIED,
-          "Input path '" + url + "' is not accessible through an external location.");
+      throw pathNotAccessibleThroughExternalLocation(url);
     }
   }
 
@@ -304,7 +325,7 @@ public class ExternalLocationUtils {
   private static boolean overlapsManagedStorage(Session session, NormalizedURL url) {
     return hasManagedStorageSegment(url)
         || isAboveManagedStorageContainer(session, url)
-        || hasOverlap(session, url, STAGING_TABLE_DAO_INFO, /* includeSubdir= */ true)
+        || hasOverlap(session, url, UNCOMMITTED_STAGING_TABLE_DAO_INFO, /* includeSubdir= */ true)
         || hasStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true);
   }
 
