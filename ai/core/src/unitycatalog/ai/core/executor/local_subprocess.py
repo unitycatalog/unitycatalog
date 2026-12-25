@@ -402,6 +402,11 @@ def _generate_runner_script(
     script = f"""
 import sys, cloudpickle, json, pickle, traceback, asyncio, os, types
 
+# Standard output is a pipe that is only logged. Unless Python runs in UTF-8 mode, a pipe uses the
+# locale encoding, such as cp1252 on Windows, so printing text it can't encode would fail the call.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="backslashreplace")
+
 try:
     import resource
 except ImportError:
