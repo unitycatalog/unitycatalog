@@ -9,12 +9,12 @@ import io.delta.kernel.Transaction;
 import io.delta.kernel.TransactionBuilder;
 import io.delta.kernel.TransactionCommitResult;
 import io.delta.kernel.data.ColumnVector;
-import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.exceptions.TableNotFoundException;
+import io.delta.kernel.expressions.Literal;
 import io.delta.kernel.types.ByteType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DoubleType;
@@ -29,14 +29,15 @@ import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
 import io.unitycatalog.cli.UnityCatalogCli;
-import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.stream.Collectors;
@@ -54,23 +55,48 @@ public class DeltaKernelWriteUtils {
   static String sessionToken = "";
   private static final Random random = new Random();
 
+  /**
+   * Appends sample data to a Delta table. A catalog-managed table's commit goes through Unity
+   * Catalog; any other table's commit goes to its storage path.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @param temporaryCredentials the credentials for the table's storage, or null for local paths
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return a message naming the table written to
+   */
   public static String writeSampleDataToDeltaTable(
-      String tablePath, List<ColumnInfo> columns, TemporaryCredentials temporaryCredentials) {
+      TableInfo table,
+      TemporaryCredentials temporaryCredentials,
+      String serverUrl,
+      String authToken) {
+    String tablePath = table.getStorageLocation();
     try {
-      StructType schema = DeltaKernelUtils.getSchema(columns);
-      URI tablePathUri = URI.create(tablePath);
-      Engine engine = DeltaKernelUtils.getEngine(tablePathUri, temporaryCredentials);
-      writeSampleDataToExistingDeltaTable(
-          engine, DeltaKernelUtils.substituteSchemeForS3(tablePath), schema);
+      Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
+      String kernelPath = DeltaKernelUtils.toKernelPath(tablePath);
+      if (DeltaKernelUtils.isCatalogManaged(table)) {
+        // Unity Catalog keeps a limited number of unpublished commits and refuses more, so publish
+        // them to _delta_log first.
+        Transaction txn =
+            DeltaKernelUtils.loadLatestSnapshot(engine, table, serverUrl, authToken)
+                .publish(engine)
+                .buildUpdateTableTransaction(UnityCatalogCli.class.toString(), Operation.WRITE)
+                .build(engine);
+        appendSampleData(engine, txn, kernelPath);
+      } else {
+        writeSampleDataToExistingDeltaTable(
+            engine, kernelPath, DeltaKernelUtils.getSchema(table.getColumns()));
+      }
       return "Table written to successfully at: " + tablePath;
     } catch (Exception e) {
-      throw new IllegalArgumentException("Failed to create delta table", e);
+      throw new IllegalArgumentException("Failed to write to delta table", e);
     }
   }
 
   /**
    * Appends sample data to the Delta table at the given path. If the path has no Delta log yet, the
-   * table is created with the given schema in the same commit.
+   * table is created with the given schema in the same commit; otherwise the rows follow the
+   * table's own schema.
    */
   public static void writeSampleDataToExistingDeltaTable(
       Engine engine, String tablePath, StructType tableSchema) throws IOException {
@@ -84,62 +110,122 @@ public class DeltaKernelWriteUtils {
             UnityCatalogCli.class.toString(), /* engineInfo */
             isNewTable ? Operation.CREATE_TABLE : Operation.WRITE);
     // Set the schema of the new table on the transaction builder
-    // txnBuilder = txnBuilder.withSchema(engine, tableSchema);
-
-    // Set the schema of the new table on the transaction builder
     if (isNewTable) {
       txnBuilder = txnBuilder.withSchema(engine, tableSchema);
     }
-    // Build the transaction
-    Transaction txn = txnBuilder.build(engine);
-    // Get the transaction state
+    appendSampleData(engine, txnBuilder.build(engine), tablePath);
+  }
+
+  /**
+   * Writes 15 rows of sample data with {@code txn} and commits it. The rows follow the schema of
+   * the transaction, since the columns registered in Unity Catalog can differ from the Delta
+   * schema. Each batch of rows goes to one partition of a partitioned table.
+   */
+  private static void appendSampleData(Engine engine, Transaction txn, String tablePath)
+      throws IOException {
+    StructType tableSchema = txn.getSchema(engine);
+    List<String> partitionColumns = txn.getPartitionColumns(engine);
     Row txnState = txn.getTransactionState(engine);
-    // Generate the sample data for the table that confirms to the table schema
-    FilteredColumnarBatch batch1 = generateUnpartitionedDataBatch(tableSchema, 5, 0);
-    FilteredColumnarBatch batch2 = generateUnpartitionedDataBatch(tableSchema, 5, 5);
-    FilteredColumnarBatch batch3 = generateUnpartitionedDataBatch(tableSchema, 5, 10);
-    CloseableIterator<FilteredColumnarBatch> data =
-        toCloseableIterator(Arrays.asList(batch1, batch2, batch3).iterator());
-    // First transform the logical data to physical data that needs to be written to the Parquet
-    // files
-    CloseableIterator<FilteredColumnarBatch> physicalData =
-        Transaction.transformLogicalData(
+    List<FilteredColumnarBatch> batches = new ArrayList<>();
+    List<Map<String, Literal>> batchPartitionValues = new ArrayList<>();
+    for (int offset = 0; offset < 15; offset += 5) {
+      ColumnVector[] vectors = createVectorsFromSchema(tableSchema, 5, offset);
+      Map<String, Literal> partitionValues = new HashMap<>();
+      for (String partitionColumn : partitionColumns) {
+        int index = partitionColumnIndex(tableSchema, partitionColumn);
+        Literal value = firstValueAsLiteral(vectors[index]);
+        partitionValues.put(partitionColumn, value);
+        vectors[index] =
+            ColumnVectorUtils.createVector(
+                Collections.nCopies(5, value.getValue()),
+                value.getDataType(),
+                row -> value.getValue());
+      }
+      batches.add(
+          new FilteredColumnarBatch(
+              new DefaultColumnarBatch(5, tableSchema, vectors), Optional.empty()));
+      batchPartitionValues.add(partitionValues);
+    }
+    List<Row> dataActions = new ArrayList<>();
+    if (partitionColumns.isEmpty()) {
+      writeBatches(engine, txnState, batches, Collections.emptyMap(), dataActions);
+    } else {
+      for (int i = 0; i < batches.size(); i++) {
+        writeBatches(
+            engine, txnState, List.of(batches.get(i)), batchPartitionValues.get(i), dataActions);
+      }
+    }
+    TransactionCommitResult commitResult =
+        txn.commit(
             engine,
-            txnState,
-            data,
-            // partition values - as this table is unpartitioned, it should be empty
-            Collections.emptyMap());
-    // Get the write context
-    DataWriteContext writeContext =
-        Transaction.getWriteContext(
-            engine,
-            txnState,
-            // partition values - as this table is unpartitioned, it should be empty
-            Collections.emptyMap());
-    // Now write the physical data to Parquet files
-    CloseableIterator<DataFileStatus> dataFiles =
-        engine
-            .getParquetHandler()
-            .writeParquetFiles(
-                writeContext.getTargetDirectory(),
-                physicalData,
-                writeContext.getStatisticsColumns());
-    // Now convert the data file status to data actions that needs to be written to the Delta
-    // table log
-    CloseableIterator<Row> dataActions =
-        Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext);
-    // Create a iterable out of the data actions. If the contents are too big to fit in memory,
-    // the connector may choose to write the data actions to a temporary file and return an
-    // iterator that reads from the file.
-    CloseableIterable<Row> dataActionsIterable = CloseableIterable.inMemoryIterable(dataActions);
-    // Commit the transaction.
-    TransactionCommitResult commitResult = txn.commit(engine, dataActionsIterable);
+            CloseableIterable.inMemoryIterable(toCloseableIterator(dataActions.iterator())));
     // Check the transaction commit result
     if (commitResult.getVersion() >= 0) {
       System.out.println("Table written to successfully at: " + tablePath);
     } else {
       throw new RuntimeException("Table writing failed");
     }
+  }
+
+  /** Writes the batches to one partition and adds their append actions to {@code dataActions}. */
+  private static void writeBatches(
+      Engine engine,
+      Row txnState,
+      List<FilteredColumnarBatch> batches,
+      Map<String, Literal> partitionValues,
+      List<Row> dataActions)
+      throws IOException {
+    // Transform the logical data to the physical data that is written to the Parquet files
+    CloseableIterator<FilteredColumnarBatch> physicalData =
+        Transaction.transformLogicalData(
+            engine, txnState, toCloseableIterator(batches.iterator()), partitionValues);
+    DataWriteContext writeContext = Transaction.getWriteContext(engine, txnState, partitionValues);
+    CloseableIterator<DataFileStatus> dataFiles =
+        engine
+            .getParquetHandler()
+            .writeParquetFiles(
+                // The target directory is a URI; the default handler reads it as a Hadoop path.
+                DeltaKernelUtils.decodeLocalFileUri(writeContext.getTargetDirectory()),
+                physicalData,
+                writeContext.getStatisticsColumns());
+    try (CloseableIterator<Row> actions =
+        Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)) {
+      actions.forEachRemaining(dataActions::add);
+    }
+  }
+
+  /**
+   * Delta Kernel looks up partition columns in the schema by their exact name when it writes, so a
+   * column that differs only in case cannot be written either way.
+   */
+  private static int partitionColumnIndex(StructType schema, String column) {
+    int index = schema.indexOf(column);
+    if (index < 0) {
+      throw new IllegalArgumentException(
+          "Partition column " + column + " does not match the name of any column in the schema");
+    }
+    return index;
+  }
+
+  private static Literal firstValueAsLiteral(ColumnVector vector) {
+    DataType dataType = vector.getDataType();
+    if (dataType == IntegerType.INTEGER) {
+      return Literal.ofInt(vector.getInt(0));
+    } else if (dataType == StringType.STRING) {
+      return Literal.ofString(vector.getString(0));
+    } else if (dataType == DoubleType.DOUBLE) {
+      return Literal.ofDouble(vector.getDouble(0));
+    } else if (dataType == ByteType.BYTE) {
+      return Literal.ofByte(vector.getByte(0));
+    } else if (dataType == LongType.LONG) {
+      return Literal.ofLong(vector.getLong(0));
+    } else if (dataType == FloatType.FLOAT) {
+      return Literal.ofFloat(vector.getFloat(0));
+    } else if (dataType == ShortType.SHORT) {
+      return Literal.ofShort(vector.getShort(0));
+    }
+    throw new UnsupportedOperationException(
+        "table write does not support partition columns of type " + dataType);
   }
 
   private static boolean isNewTable(Engine engine, Table table) {
@@ -149,19 +235,6 @@ public class DeltaKernelWriteUtils {
     } catch (TableNotFoundException e) {
       return true;
     }
-  }
-
-  /**
-   * @return
-   */
-  static FilteredColumnarBatch generateUnpartitionedDataBatch(
-      StructType tableSchema, int count, int offset) {
-    ColumnVector[] vectors = createVectorsFromSchema(tableSchema, count, offset);
-    ColumnarBatch batch = new DefaultColumnarBatch(count, tableSchema, vectors);
-    return new FilteredColumnarBatch(
-        batch, // data
-        // Optional selection vector. If want to write only a subset of rows from the batch.
-        Optional.empty());
   }
 
   // Method to create ColumnVectors based on the schema

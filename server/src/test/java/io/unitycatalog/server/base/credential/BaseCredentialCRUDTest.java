@@ -15,15 +15,18 @@ import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CredentialInfo;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.ExternalLocationInfo;
-import io.unitycatalog.client.model.S3AssumeRole;
-import io.unitycatalog.client.model.S3CompatibleRequest;
-import io.unitycatalog.client.model.S3CompatibleResponse;
+import io.unitycatalog.client.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.client.model.GcpServiceAccountKeyResponse;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyResponse;
 import io.unitycatalog.client.model.UpdateCredentialRequest;
+import io.unitycatalog.client.model.UpdateExternalLocation;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.externallocation.ExternalLocationOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -36,7 +39,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   private static final String NEW_CREDENTIAL_NAME = CREDENTIAL_NAME + "_new";
   private static final String DUMMY_ROLE_ARN = "arn:aws:iam::123456789012:role/role-name";
   private static final String NEW_ROLE_ARN = "arn:aws:iam::987654321098:role/new-role-name";
-  private static final String NOT_AN_HTTP_URL =
+  public static final String NOT_AN_HTTP_URL =
       " must be an http or https URL with a host (a host name holds only letters, digits, '-'"
           + " and '.') and, if any, a port from 1 to 65535.";
   private static final String EXTERNAL_LOCATION_NAME = "uc_testexternallocation";
@@ -54,7 +57,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     super.setUpProperties();
     serverProperties.setProperty(
         ServerProperties.Property.AWS_MASTER_ROLE_ARN.getKey(), TEST_AWS_MASTER_ROLE_ARN);
-    enableS3CompatibleStorage();
+    setCredentialEncryptionKey();
   }
 
   @BeforeEach
@@ -76,6 +79,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
             .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN));
 
     CredentialInfo credentialInfo = credentialOperations.createCredential(createCredentialRequest);
+    assertCannotBecomeGcpCredential();
     assertThat(credentialInfo.getName()).isEqualTo(CREDENTIAL_NAME);
     assertThat(credentialInfo.getComment()).isEqualTo(COMMENT);
     assertThat(credentialInfo.getPurpose()).isEqualTo(CredentialPurpose.STORAGE);
@@ -112,6 +116,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updatedCredentialInfo.getAwsIamRole().getUnityCatalogIamArn())
         .isEqualTo(TEST_AWS_MASTER_ROLE_ARN);
 
+    // Repeating the role keeps the external ID that the role's trust policy names.
+    UpdateCredentialRequest sameRole =
+        new UpdateCredentialRequest().awsIamRole(new AwsIamRoleRequest().roleArn(NEW_ROLE_ARN));
+    assertThat(credentialOperations.updateCredential(NEW_CREDENTIAL_NAME, sameRole).getAwsIamRole())
+        .isEqualTo(updatedCredentialInfo.getAwsIamRole());
+
     // Delete storage credential
     credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
     assertThatThrownBy(() -> credentialOperations.getCredential(NEW_CREDENTIAL_NAME))
@@ -124,160 +134,133 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         List.of(
             new InvalidCreate(
                 request(keyPair()).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
-                "Specify only one of aws_iam_role and s3_compatible."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
+                    + " gcp_service_account_key."),
             new InvalidCreate(
-                request(null), "Specify exactly one of aws_iam_role and s3_compatible."),
+                request(null),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
+                    + " gcp_service_account_key."),
             new InvalidCreate(
-                request(
-                    keyPair()
-                        .assumeRole(
-                            new S3AssumeRole().roleArn(DUMMY_ROLE_ARN).stsRegion("us east 1"))),
-                "Invalid s3_compatible.assume_role.sts_region: use letters, digits, '.', '_' and"
-                    + " '-'."),
+                request(keyPair().roleArn("uc-tables")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume,"
+                    + " such as arn:aws:iam:::role/uc-tables or"
+                    + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables."),
             new InvalidCreate(
-                request(keyPair().accessKeyId(null)), "s3_compatible.access_key_id is required."),
+                request(keyPair().roleArn("")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
+            new InvalidCreate(
+                request(keyPair().roleArn("prn:not-a-prn")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
+            new InvalidCreate(
+                request(keyPair().roleArn("prn::iam:array-id/local:role/vend")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
+            new InvalidCreate(
+                request(keyPair().accessKeyId(null)),
+                "s3_compatible_access_key.access_key_id is required."),
             new InvalidCreate(
                 request(keyPair().secretAccessKey(null)),
-                "s3_compatible.secret_access_key is required."),
+                "s3_compatible_access_key.secret_access_key is required."),
+            // STS is on only with role_arn; an endpoint alone would turn on nothing.
+            new InvalidCreate(
+                request(keyPair().stsEndpoint("https://sts.example.com")),
+                "s3_compatible_access_key.sts_endpoint is allowed only with role_arn."),
+            // The endpoint forms of the location's endpoint (BaseExternalLocationCRUDTest) apply.
+            new InvalidCreate(
+                request(keyPair().stsEndpoint("storage.example.com").roleArn(DUMMY_ROLE_ARN)),
+                "Invalid s3_compatible_access_key.sts_endpoint:" + NOT_AN_HTTP_URL),
+            new InvalidCreate(
+                request(
+                    keyPair().stsEndpoint("https://sts.example.com/sts/").roleArn(DUMMY_ROLE_ARN)),
+                "Invalid s3_compatible_access_key.sts_endpoint: must be"
+                    + " http[s]://host[:port], without a path."),
             new InvalidCreate(
                 request(
                     keyPair()
-                        .assumeRole(new S3AssumeRole().stsEndpoint("https://sts.example.com"))),
-                "s3_compatible.assume_role.role_arn is required."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint(null)), "s3_compatible.s3_endpoint is required."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("storage.example.com:9000")),
-                "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL),
-            new InvalidCreate(
-                request(
-                    keyPair()
-                        .assumeRole(
-                            new S3AssumeRole()
-                                .stsEndpoint("storage.example.com")
-                                .roleArn(DUMMY_ROLE_ARN))),
-                "Invalid s3_compatible.assume_role.sts_endpoint:" + NOT_AN_HTTP_URL),
-            // java.net.URI finds no host in a name with an underscore, and neither would a client.
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("http://minio_1:9000")),
-                "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("http://storage.example.com:0")),
-                "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("http://storage.example.com:65536")),
-                "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL),
-            // The S3 and STS APIs are at the root of the host, named exactly.
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://storage.example.com:9000/s3")),
-                "Invalid s3_compatible.s3_endpoint: must be http[s]://host[:port], without a"
-                    + " path."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://storage.example.com:9000/")),
-                "Invalid s3_compatible.s3_endpoint: must be http[s]://host[:port], without a"
-                    + " path."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://storage.example.com:")),
-                "Invalid s3_compatible.s3_endpoint: must be http[s]://host[:port], without a"
-                    + " path."),
-            new InvalidCreate(
-                request(
-                    keyPair()
-                        .assumeRole(
-                            new S3AssumeRole()
-                                .stsEndpoint("https://sts.example.com/sts/")
-                                .roleArn(DUMMY_ROLE_ARN))),
-                "Invalid s3_compatible.assume_role.sts_endpoint: must be http[s]://host[:port],"
-                    + " without a path."),
-            // A rejected value is left out of the message, since it may carry something secret.
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://user:value@storage.example.com/%ZZ")),
-                "Invalid s3_compatible.s3_endpoint: not a URL."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("user:value@storage.example.com")),
-                "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL),
-            // Endpoints are readable by everyone who can read the credential.
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://user:value@storage.example.com")),
-                "Invalid s3_compatible.s3_endpoint: must not contain user info, a query or a"
-                    + " fragment."),
-            new InvalidCreate(
-                request(
-                    keyPair()
-                        .assumeRole(
-                            new S3AssumeRole()
-                                .stsEndpoint("https://sts.example.com/?token=value")
-                                .roleArn(DUMMY_ROLE_ARN))),
-                "Invalid s3_compatible.assume_role.sts_endpoint: must not contain user info, a"
-                    + " query or a fragment."),
-            new InvalidCreate(
-                request(keyPair().s3Endpoint("https://storage.example.com/#value")),
-                "Invalid s3_compatible.s3_endpoint: must not contain user info, a query or a"
-                    + " fragment."));
+                        .stsEndpoint("https://sts.example.com/?token=value")
+                        .roleArn(DUMMY_ROLE_ARN)),
+                "Invalid s3_compatible_access_key.sts_endpoint: must not contain user"
+                    + " info, a query or a fragment."));
     for (InvalidCreate c : invalidCreates) {
       assertApiException(
           () -> credentialOperations.createCredential(c.request()),
           ErrorCode.INVALID_ARGUMENT,
           c.error());
     }
-    for (String endpoint :
-        List.of("https://user:value@storage.example.com/%ZZ", "user:value@storage.example.com")) {
-      assertThatThrownBy(
-              () -> credentialOperations.createCredential(request(keyPair().s3Endpoint(endpoint))))
-          .isInstanceOf(ApiException.class)
-          .extracting(e -> ((ApiException) e).getResponseBody())
-          .asString()
-          .doesNotContain("user:value");
-    }
 
-    // Without assume_role, the key pair is the credential's only identity.
+    // Without role_arn, the key pair is the credential's only identity.
     CredentialInfo created = credentialOperations.createCredential(request(keyPair()));
-    assertThat(created.getS3Compatible())
-        .isEqualTo(new S3CompatibleResponse().accessKeyId("key-id-1").s3Endpoint(S3_ENDPOINT));
+    assertThat(created.getS3CompatibleAccessKey())
+        .isEqualTo(new S3CompatibleAccessKeyResponse().accessKeyId("key-id-1"));
     assertThat(created.getAwsIamRole()).isNull();
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertCannotBecomeGcpCredential();
+    CredentialInfo other =
+        credentialOperations.createCredential(request(keyPair()).name(NEW_CREDENTIAL_NAME));
     // A rejected update keeps the stored credential. Both types are refused before the new name is
-    // looked up, so the name clash does not decide the error.
+    // looked up, so the clash with the other credential's name does not decide the error.
     assertApiException(
         () ->
             credentialOperations.updateCredential(
                 CREDENTIAL_NAME,
                 new UpdateCredentialRequest()
-                    .newName(CREDENTIAL_NAME)
-                    .s3Compatible(keyPair())
+                    .newName(NEW_CREDENTIAL_NAME)
+                    .s3CompatibleAccessKey(keyPair())
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
-        "Specify only one of aws_iam_role and s3_compatible.");
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account_key.");
     assertApiException(
         () ->
             credentialOperations.updateCredential(
                 CREDENTIAL_NAME,
-                new UpdateCredentialRequest().s3Compatible(keyPair().s3Endpoint("not-a-url"))),
+                new UpdateCredentialRequest()
+                    .s3CompatibleAccessKey(keyPair().secretAccessKey(null))),
         ErrorCode.INVALID_ARGUMENT,
-        "Invalid s3_compatible.s3_endpoint:" + NOT_AN_HTTP_URL);
+        "s3_compatible_access_key.secret_access_key is required.");
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertThat(credentialOperations.getCredential(NEW_CREDENTIAL_NAME)).isEqualTo(other);
+    credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
 
-    // An update replaces the whole s3_compatible, or switches the credential to another type.
-    // sts_endpoint is returned as set: without one, AssumeRole goes to s3_endpoint at vend time.
-    for (String stsEndpoint : Arrays.asList("http://sts:9000", null)) {
-      S3AssumeRole requested = new S3AssumeRole().stsEndpoint(stsEndpoint).roleArn(S3_ROLE_ARN);
-      CredentialInfo withAssumeRole =
+    // An update replaces the whole s3_compatible_access_key, or switches a credential that no
+    // external location uses to another type. sts_endpoint is returned as set, with its scheme
+    // and host in lowercase: without one, AssumeRole goes to the endpoint of the path's external
+    // location at vend time.
+    for (String stsEndpoint : Arrays.asList("HTTP://STS.Example:9000", null)) {
+      CredentialInfo withSts =
           credentialOperations.updateCredential(
               CREDENTIAL_NAME,
-              new UpdateCredentialRequest().s3Compatible(keyPair().assumeRole(requested)));
-      assertThat(withAssumeRole.getS3Compatible())
-          .isEqualTo(
-              new S3CompatibleResponse()
-                  .accessKeyId("key-id-1")
-                  .s3Endpoint(S3_ENDPOINT)
-                  .assumeRole(requested));
+              new UpdateCredentialRequest()
+                  .s3CompatibleAccessKey(keyPair().stsEndpoint(stsEndpoint).roleArn(S3_ROLE_ARN)));
+      S3CompatibleAccessKeyResponse expected =
+          new S3CompatibleAccessKeyResponse()
+              .accessKeyId("key-id-1")
+              .stsEndpoint(stsEndpoint == null ? null : "http://sts.example:9000")
+              .roleArn(S3_ROLE_ARN);
+      assertThat(withSts.getS3CompatibleAccessKey()).isEqualTo(expected);
+      assertThat(credentialOperations.getCredential(CREDENTIAL_NAME).getS3CompatibleAccessKey())
+          .isEqualTo(expected);
     }
+    // A FlashBlade Pure Resource Name (prn:) role is accepted and round-tripped unchanged.
+    CredentialInfo withPrnRole =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest()
+                .s3CompatibleAccessKey(
+                    keyPair().stsEndpoint("https://sts.example:9000").roleArn(S3_ROLE_PRN)));
+    S3CompatibleAccessKeyResponse expectedPrn =
+        new S3CompatibleAccessKeyResponse()
+            .accessKeyId("key-id-1")
+            .stsEndpoint("https://sts.example:9000")
+            .roleArn(S3_ROLE_PRN);
+    assertThat(withPrnRole.getS3CompatibleAccessKey()).isEqualTo(expectedPrn);
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME).getS3CompatibleAccessKey())
+        .isEqualTo(expectedPrn);
     CredentialInfo onAws =
         credentialOperations.updateCredential(
             CREDENTIAL_NAME,
             new UpdateCredentialRequest()
                 .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)));
-    assertThat(onAws.getS3Compatible()).isNull();
+    assertThat(onAws.getS3CompatibleAccessKey()).isNull();
     assertThat(onAws.getAwsIamRole().getRoleArn()).isEqualTo(DUMMY_ROLE_ARN);
     credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
   }
@@ -286,42 +269,245 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   public void testLongS3CompatibleCredential() throws ApiException {
     // Longer than MySQL's tinytext (255 bytes) once stored, with non-ASCII text, on every database.
     String roleArn = "arn:aws:iam::123456789012:role/réle-" + "r".repeat(1000);
-    S3AssumeRole assumeRole = new S3AssumeRole().stsEndpoint(S3_ENDPOINT).roleArn(roleArn);
     CredentialInfo created =
-        credentialOperations.createCredential(request(keyPair().assumeRole(assumeRole)));
-    assertThat(created.getS3Compatible().getAssumeRole()).isEqualTo(assumeRole);
+        credentialOperations.createCredential(
+            request(keyPair().stsEndpoint("Http://S3:9000").roleArn(roleArn)));
+    assertThat(created.getS3CompatibleAccessKey().getRoleArn()).isEqualTo(roleArn);
+    // Stored with its scheme and host in lowercase.
+    assertThat(created.getS3CompatibleAccessKey().getStsEndpoint()).isEqualTo(S3_ENDPOINT);
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
     assertThat(credentialOperations.listCredentials(Optional.empty(), CredentialPurpose.STORAGE))
         .contains(created);
 
-    String updatedArn = roleArn + "-2";
+    String updatedName = roleArn + "-2";
     CredentialInfo updated =
         credentialOperations.updateCredential(
             CREDENTIAL_NAME,
             new UpdateCredentialRequest()
-                .s3Compatible(keyPair().assumeRole(assumeRole.roleArn(updatedArn))));
-    assertThat(updated.getS3Compatible().getAssumeRole().getRoleArn()).isEqualTo(updatedArn);
+                .s3CompatibleAccessKey(keyPair().stsEndpoint(S3_ENDPOINT).roleArn(updatedName)));
+    assertThat(updated.getS3CompatibleAccessKey().getRoleArn()).isEqualTo(updatedName);
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(updated);
     credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
+  }
+
+  @Test
+  public void testGcpServiceAccountKeyCredential() throws ApiException {
+    String privateKey = TestUtils.generatePkcs8PrivateKeyPem();
+    String missing = "gcp_service_account_key.%s is required.";
+    List<InvalidCreate> invalidCreates =
+        List.of(
+            new InvalidCreate(
+                gcpRequest(privateKey).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
+                    + " gcp_service_account_key."),
+            new InvalidCreate(gcpRequest(privateKey, " "), String.format(missing, "email")),
+            new InvalidCreate(
+                gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(privateKey).privateKeyId(null)),
+                String.format(missing, "private_key_id")),
+            new InvalidCreate(
+                gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(null)),
+                String.format(missing, "private_key")),
+            new InvalidCreate(
+                gcpRequest("not-a-key"),
+                "gcp_service_account_key.private_key is not a PEM-encoded PKCS#8 private key."),
+            new InvalidCreate(
+                gcpRequest(privateKey, "e".repeat(1025)),
+                "gcp_service_account_key.email is longer than 1024 characters."),
+            new InvalidCreate(
+                gcpRequest(privateKey)
+                    .gcpServiceAccountKey(gcpKey(privateKey).privateKeyId("k".repeat(1025))),
+                "gcp_service_account_key.private_key_id is longer than 1024 characters."),
+            new InvalidCreate(
+                gcpRequest("p".repeat(4097)),
+                "gcp_service_account_key.private_key is longer than 4096 characters."),
+            // At the limit the length passes, so the next check, the key's format, is the one that
+            // fails.
+            new InvalidCreate(
+                gcpRequest("p".repeat(4096)),
+                "gcp_service_account_key.private_key is not a PEM-encoded PKCS#8 private key."));
+    for (InvalidCreate c : invalidCreates) {
+      assertApiException(
+          () -> credentialOperations.createCredential(c.request()),
+          ErrorCode.INVALID_ARGUMENT,
+          c.error());
+    }
+    // An email, key id, and valid private key of exactly the limit are accepted.
+    String maxLengthPrivateKey = privateKey + "\n".repeat(4096 - privateKey.length());
+    credentialOperations.createCredential(
+        gcpRequest(maxLengthPrivateKey)
+            .gcpServiceAccountKey(
+                gcpKey(maxLengthPrivateKey)
+                    .email("e".repeat(1024))
+                    .privateKeyId("k".repeat(1024))));
+    credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
+    // A rejected key is left out of the message.
+    assertThatThrownBy(() -> credentialOperations.createCredential(gcpRequest("not-a-key")))
+        .isInstanceOf(ApiException.class)
+        .extracting(e -> ((ApiException) e).getResponseBody())
+        .asString()
+        .doesNotContain("not-a-key");
+
+    // The private key is write-only: every read returns the email and key id only.
+    CredentialInfo created = credentialOperations.createCredential(gcpRequest(privateKey));
+    GcpServiceAccountKeyResponse expected =
+        new GcpServiceAccountKeyResponse().email(GCP_EMAIL).privateKeyId(GCP_PRIVATE_KEY_ID);
+    assertThat(created.getGcpServiceAccountKey()).isEqualTo(expected);
+    assertThat(created.getAwsIamRole()).isNull();
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertThat(credentialOperations.listCredentials(Optional.empty(), CredentialPurpose.STORAGE))
+        .contains(created);
+
+    assertThatThrownBy(
+            () ->
+                credentialOperations.updateCredential(
+                    CREDENTIAL_NAME,
+                    new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey("not-a-key"))))
+        .isInstanceOfSatisfying(
+            ApiException.class,
+            e -> {
+              assertThat(e.getCode()).isEqualTo(400);
+              assertThat(e.getResponseBody())
+                  .contains(
+                      "INVALID_ARGUMENT",
+                      "gcp_service_account_key.private_key is not a PEM-encoded PKCS#8 private"
+                          + " key.")
+                  .doesNotContain("not-a-key");
+            });
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME, new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey(null))),
+        ErrorCode.INVALID_ARGUMENT,
+        "gcp_service_account_key.private_key is required.");
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .gcpServiceAccountKey(gcpKey(privateKey))
+                    .s3CompatibleAccessKey(keyPair())),
+        ErrorCode.INVALID_ARGUMENT,
+        "Specify at most one of");
+    // A GCP credential cannot become another type, even without external locations.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
+        ErrorCode.INVALID_ARGUMENT,
+        "is a gcp_service_account_key credential, so aws_iam_role and s3_compatible_access_key"
+            + " cannot be set on it.");
+    assertThat(
+            credentialOperations
+                .updateCredential(CREDENTIAL_NAME, new UpdateCredentialRequest().comment(COMMENT))
+                .getGcpServiceAccountKey())
+        .isEqualTo(expected);
+
+    // Its external locations must be gs:// paths.
+    String gsUrl = "gs://unitycatalog-test";
+    String notGs =
+        "Storage credential 'uc_testcredential' is a gcp_service_account_key credential, so its"
+            + " external locations must be gs:// paths: ";
+    assertApiException(
+        () ->
+            externalLocationOperations.createExternalLocation(
+                new CreateExternalLocation()
+                    .name(EXTERNAL_LOCATION_NAME)
+                    .url(URL)
+                    .credentialName(CREDENTIAL_NAME)),
+        ErrorCode.INVALID_ARGUMENT,
+        notGs + URL);
+    externalLocationOperations.createExternalLocation(
+        new CreateExternalLocation()
+            .name(EXTERNAL_LOCATION_NAME)
+            .url(gsUrl)
+            .credentialName(CREDENTIAL_NAME));
+    assertApiException(
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                EXTERNAL_LOCATION_NAME, new UpdateExternalLocation().url(URL)),
+        ErrorCode.INVALID_ARGUMENT,
+        notGs + URL);
+    assertThat(externalLocationOperations.getExternalLocation(EXTERNAL_LOCATION_NAME).getUrl())
+        .isEqualTo(gsUrl);
+    CredentialInfo updated =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest()
+                .gcpServiceAccountKey(
+                    gcpKey(TestUtils.generatePkcs8PrivateKeyPem()).privateKeyId("replacement")));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getGcpServiceAccountKey()).isEqualTo(expected.privateKeyId("replacement"));
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(updated);
+    assertThat(
+            externalLocationOperations
+                .getExternalLocation(EXTERNAL_LOCATION_NAME)
+                .getCredentialName())
+        .isEqualTo(CREDENTIAL_NAME);
+    // An S3-compatible credential would strand the gs:// location, as it would an AWS one.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME, new UpdateCredentialRequest().s3CompatibleAccessKey(keyPair())),
+        ErrorCode.INVALID_ARGUMENT,
+        "is a gcp_service_account_key credential");
+    externalLocationOperations.deleteExternalLocation(EXTERNAL_LOCATION_NAME, Optional.empty());
+    credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
+  }
+
+  private static final String GCP_EMAIL = "uc-test@my-project.iam.gserviceaccount.com";
+  private static final String GCP_PRIVATE_KEY_ID = "0123456789abcdef";
+
+  private void assertCannotBecomeGcpCredential() {
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()))),
+        ErrorCode.INVALID_ARGUMENT,
+        "Storage credential '"
+            + CREDENTIAL_NAME
+            + "' is not a gcp_service_account_key credential, so"
+            + " gcp_service_account_key cannot be set on it.");
+  }
+
+  private static GcpServiceAccountKeyRequest gcpKey(String privateKey) {
+    return new GcpServiceAccountKeyRequest()
+        .email(GCP_EMAIL)
+        .privateKeyId(GCP_PRIVATE_KEY_ID)
+        .privateKey(privateKey);
+  }
+
+  private static CreateCredentialRequest gcpRequest(String privateKey) {
+    return new CreateCredentialRequest()
+        .name(CREDENTIAL_NAME)
+        .purpose(CredentialPurpose.STORAGE)
+        .gcpServiceAccountKey(gcpKey(privateKey));
+  }
+
+  private static CreateCredentialRequest gcpRequest(String privateKey, String email) {
+    return gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(privateKey).email(email));
   }
 
   private record InvalidCreate(CreateCredentialRequest request, String error) {}
 
   private static final String S3_ENDPOINT = "http://s3:9000";
   private static final String S3_ROLE_ARN = "arn:aws:iam::1:role/r";
+  private static final String S3_ROLE_PRN = "prn::iam:array-id/local:obj-account-id/42:role/vend";
 
-  private static S3CompatibleRequest keyPair() {
-    return new S3CompatibleRequest()
+  private static S3CompatibleAccessKeyRequest keyPair() {
+    return new S3CompatibleAccessKeyRequest()
         .accessKeyId("key-id-1")
-        .secretAccessKey("key-value-1")
-        .s3Endpoint(S3_ENDPOINT);
+        .secretAccessKey("key-value-1");
   }
 
-  private static CreateCredentialRequest request(S3CompatibleRequest s3Compatible) {
+  private static CreateCredentialRequest request(S3CompatibleAccessKeyRequest accessKey) {
     return new CreateCredentialRequest()
         .name(CREDENTIAL_NAME)
         .purpose(CredentialPurpose.STORAGE)
-        .s3Compatible(s3Compatible);
+        .s3CompatibleAccessKey(accessKey);
   }
 
   @Test
@@ -366,5 +552,34 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
     // Delete without force should succeed
     credentialOperations.deleteCredential(credentialWithoutExternalLocationName, Optional.empty());
+  }
+
+  /** Renaming a credential to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameCredentialToItsCurrentName() throws ApiException {
+    CredentialInfo created =
+        credentialOperations.createCredential(
+            new CreateCredentialRequest()
+                .name(CREDENTIAL_NAME)
+                .comment(COMMENT)
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)));
+
+    CredentialInfo updated =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest().newName(CREDENTIAL_NAME).comment(COMMENT2));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getName()).isEqualTo(CREDENTIAL_NAME);
+    assertThat(updated.getComment()).isEqualTo(COMMENT2);
+
+    // The new name is validated even when it equals the name in the request path.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                "bad name", new UpdateCredentialRequest().newName("bad name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }

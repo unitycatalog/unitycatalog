@@ -14,14 +14,12 @@ export interface paths {
     /**
      * List catalogs
      * @description Lists the available catalogs. There is no guarantee of a specific ordering of the elements in the list.
-     *
      */
     get: operations['listCatalogs'];
     put?: never;
     /**
      * Create a catalog
      * @description Creates a new catalog instance.
-     *
      */
     post: operations['createCatalog'];
     delete?: never;
@@ -43,7 +41,6 @@ export interface paths {
     /**
      * Get a catalog
      * @description Gets the specified catalog.
-     *
      */
     get: operations['getCatalog'];
     put?: never;
@@ -51,7 +48,6 @@ export interface paths {
     /**
      * Delete a catalog
      * @description Deletes the catalog that matches the supplied name.
-     *
      */
     delete: operations['deleteCatalog'];
     options?: never;
@@ -59,7 +55,6 @@ export interface paths {
     /**
      * Update a catalog
      * @description Updates the catalog that matches the supplied name.
-     *
      */
     patch: operations['updateCatalog'];
     trace?: never;
@@ -75,14 +70,12 @@ export interface paths {
      * List schemas
      * @description Gets an array of schemas for a catalog.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listSchemas'];
     put?: never;
     /**
      * Create a schema
      * @description Creates a new schema in the specified catalog.
-     *
      */
     post: operations['createSchema'];
     delete?: never;
@@ -104,7 +97,6 @@ export interface paths {
     /**
      * Get a schema
      * @description Gets the specified schema for a catalog.
-     *
      */
     get: operations['getSchema'];
     put?: never;
@@ -112,7 +104,6 @@ export interface paths {
     /**
      * Delete a schema
      * @description Deletes the specified schema from the parent catalog.
-     *
      */
     delete: operations['deleteSchema'];
     options?: never;
@@ -120,7 +111,6 @@ export interface paths {
     /**
      * Update a schema
      * @description Updates the specified schema.
-     *
      */
     patch: operations['updateSchema'];
     trace?: never;
@@ -150,7 +140,6 @@ export interface paths {
      *     must match the name used to initialize the staging table originally.
      *
      *     WARNING: This API is experimental and may change in future versions.
-     *
      */
     post: operations['createStagingTable'];
     delete?: never;
@@ -170,17 +159,14 @@ export interface paths {
      * List tables
      * @description Gets the list of all available tables under the parent catalog and schema.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listTables'];
     put?: never;
     /**
      * Create a table. Only external table creation is supported.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      * @description Creates a new external table instance.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      */
     post: operations['createTable'];
     delete?: never;
@@ -202,7 +188,6 @@ export interface paths {
     /**
      * Get a table
      * @description Gets a table for a specific catalog and schema.
-     *
      */
     get: operations['getTable'];
     put?: never;
@@ -210,16 +195,41 @@ export interface paths {
     /**
      * Delete a table
      * @description Deletes a table from the specified parent catalog and schema.
-     *
      */
     delete: operations['deleteTable'];
     options?: never;
     head?: never;
     /**
-     * Update a table owner
-     * @description Transfers ownership of a table or view to an existing user.
+     * Update a table
+     * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+     *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+     *     Delta tables change them through the UC Delta API. View definition and dependencies apply
+     *     only to views.
+     *     An empty properties map or columns list counts as omitted.
+     *     Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+     *     Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
      */
     patch: operations['updateTable'];
+    trace?: never;
+  };
+  '/tables/{full_name}/exists': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Check whether a table exists
+     * @description Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+     */
+    get: operations['tableExists'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   '/volumes': {
@@ -233,14 +243,12 @@ export interface paths {
      * List Volumes
      * @description Gets an array of available volumes under the parent catalog and schema.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listVolumes'];
     put?: never;
     /**
      * Create a Volume
      * @description Creates a new volume.
-     *
      */
     post: operations['createVolume'];
     delete?: never;
@@ -262,7 +270,6 @@ export interface paths {
     /**
      * Get a Volume
      * @description Gets a volume for a specific catalog and schema.
-     *
      */
     get: operations['getVolume'];
     put?: never;
@@ -270,7 +277,6 @@ export interface paths {
     /**
      * Delete a Volume
      * @description Deletes a volume from the specified parent catalog and schema.
-     *
      */
     delete: operations['deleteVolume'];
     options?: never;
@@ -280,7 +286,6 @@ export interface paths {
      * @description Updates the specified volume under the specified parent catalog and schema.
      *
      *     You can update the volume's name, comment, or owner.
-     *
      */
     patch: operations['updateVolume'];
     trace?: never;
@@ -347,17 +352,14 @@ export interface paths {
      * List functions
      * @description List functions within the specified parent catalog and schema.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listFunctions'];
     put?: never;
     /**
      * Create a function.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      * @description Creates a new function instance.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      */
     post: operations['createFunction'];
     delete?: never;
@@ -408,17 +410,14 @@ export interface paths {
      * List models
      * @description Gets a paginated list of all available models either under the specified parent catalog and schema, or all models stored in UC.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listRegisteredModels'];
     put?: never;
     /**
      * Create a model.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      * @description Creates a new model instance.
      *     WARNING: This API is experimental and will change in future versions.
-     *
      */
     post: operations['createRegisteredModel'];
     delete?: never;
@@ -440,7 +439,6 @@ export interface paths {
     /**
      * Get a specified registered model
      * @description Gets a fully specified registered model.
-     *
      */
     get: operations['getRegisteredModel'];
     put?: never;
@@ -448,7 +446,6 @@ export interface paths {
     /**
      * Delete a specified registered model.
      * @description Deletes a fully specified registered model. All versions of the model must have already been deleted.
-     *
      */
     delete: operations['deleteRegisteredModel'];
     options?: never;
@@ -456,7 +453,6 @@ export interface paths {
     /**
      * Update a registered model
      * @description Updates the specified registered model.
-     *
      */
     patch: operations['updateRegisteredModel'];
     trace?: never;
@@ -472,9 +468,7 @@ export interface paths {
     put?: never;
     /**
      * Create a model version.
-     *
      * @description Creates a new model version instance.
-     *
      */
     post: operations['createModelVersion'];
     delete?: never;
@@ -486,11 +480,12 @@ export interface paths {
   '/models/{full_name}/versions': {
     parameters: {
       query?: {
-        /** @description Maximum number of model versions to return.
+        /**
+         * @description Maximum number of model versions to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
         /** @description Opaque token to send for the next page of results (pagination). */
         page_token?: string;
@@ -506,7 +501,6 @@ export interface paths {
      * List model versions of the specified registered model.
      * @description Gets the paginated list of all available model versions under the specified registered model.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listModelVersions'];
     put?: never;
@@ -532,7 +526,6 @@ export interface paths {
     /**
      * Get a model version
      * @description Gets a specific model version for a specific model.
-     *
      */
     get: operations['getModelVersion'];
     put?: never;
@@ -540,7 +533,6 @@ export interface paths {
     /**
      * Delete a model version
      * @description Deletes the specified model version.
-     *
      */
     delete: operations['deleteModelVersion'];
     options?: never;
@@ -548,7 +540,6 @@ export interface paths {
     /**
      * Update a model version
      * @description Updates the specified model version.
-     *
      */
     patch: operations['updateModelVersion'];
     trace?: never;
@@ -574,7 +565,6 @@ export interface paths {
     /**
      * Finalize a model version
      * @description Finalizes the status of the specified model version.
-     *
      */
     patch: operations['finalizeModelVersion'];
     trace?: never;
@@ -601,7 +591,7 @@ export interface paths {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -611,7 +601,6 @@ export interface paths {
     /**
      * Get permissions
      * @description Gets the permissions for a securable.
-     *
      */
     get: operations['get'];
     put?: never;
@@ -622,7 +611,6 @@ export interface paths {
     /**
      * Update a permission
      * @description Updates the permissions for a securable.
-     *
      */
     patch: operations['update'];
     trace?: never;
@@ -637,7 +625,6 @@ export interface paths {
     /**
      * Get metastore summary
      * @description Gets information about the metastore hosted by this Unity Catalog service (currently the service hosts only one metastore)
-     *
      */
     get: operations['summary'];
     put?: never;
@@ -661,13 +648,52 @@ export interface paths {
      *     The array is limited to only those credentials the caller has permission to access.
      *     If the caller is a metastore admin, retrieval of credentials is unrestricted.
      *     There is no guarantee of a specific ordering of the elements in the array.
-     *
      */
     get: operations['listCredentials'];
     put?: never;
     /**
      * Create a credential
-     * @description Creates a new credential. The type of credential to be created is determined by the **purpose** field.
+     * @description Creates a new credential. The credential type is determined by which credential field is set.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
+     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *
+     *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
+     *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
+     *     its external locations must be `gs://` paths. A request for access under such a location is
+     *     vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
+     *     the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+     *     reached, and `INTERNAL` if Google rejects the server's clock.
+     *
+     *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
+     *     The server stores its secret access key encrypted with the server property
+     *     `server.credential-encryption-key`; without that key, a create or update request that sets
+     *     `s3_compatible_access_key` fails with `FAILED_PRECONDITION`. The credential holds no S3
+     *     endpoint: the S3 endpoint of the storage is the `endpoint` of each external location that
+     *     uses the credential, so one credential can serve locations on several storage hosts, and
+     *     vended credentials carry that location `endpoint`. The credential's optional `sts_endpoint`
+     *     is where the server itself calls STS; it is never vended. `sts_endpoint` is `http[s]://host[:port]`, without a path (not even a trailing `/`), user
+     *     info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. It is stored with
+     *     the scheme and host in lowercase. With
+     *     `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+     *     short-lived credentials scoped to the requested path and privilege. Without it, the server
+     *     property `server.s3-compatible-storage.static-key-vending` decides what clients receive:
+     *
+     *     * `endpoint-only` (default): the location's `external_location_settings`, but no keys;
+     *       engines bring their own.
+     *     * `static-key`: the key pair itself. It is not scoped to the requested path or privilege,
+     *       and changing Unity Catalog permissions does not revoke a key pair already vended.
+     *
+     *     Vends with keys (`role_arn` sessions and `static-key` key pairs) suit only servers whose
+     *     clients all read the vended `external_location_settings`: a client that does not would send
+     *     the keys to AWS S3.
+     *     Without `role_arn`, in both modes the vended `expiration_time` is a refetch time an hour
+     *     ahead, not when the keys expire, and the Iceberg REST table config of a `static-key` vend
+     *     carries no expiration. A running client need not fetch again then; the UC Hadoop connector
+     *     picks up a changed endpoint on its first table load after `expiration_time`. The external
+     *     locations of an `s3_compatible_access_key` credential must be `s3://` paths. Paths stay
+     *     `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint` of the
+     *     external location covering it, so one bucket name can be on several storage systems under
+     *     different, non-overlapping locations.
      */
     post: operations['createCredential'];
     delete?: never;
@@ -690,14 +716,15 @@ export interface paths {
      * Get a credential
      * @description Gets a credential from the metastore.
      *     The caller must be a metastore admin, the owner of the credential, or have some permission on the credential.
-     *
      */
     get: operations['getCredential'];
     put?: never;
     post?: never;
     /**
      * Delete a credential
-     * @description Deletes a credential from the metastore. The caller must be a metastore admin or the owner of the credential.
+     * @description Deletes a credential from the metastore.
+     *     The caller must be a metastore admin, the credential owner,
+     *     or have MANAGE on the credential.
      */
     delete: operations['deleteCredential'];
     options?: never;
@@ -705,6 +732,25 @@ export interface paths {
     /**
      * Update a credential
      * @description Updates a credential.
+     *     The caller must be a metastore admin, the credential owner,
+     *     or have MANAGE on the credential.
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
+     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
+     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
+     *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
+     *
+     *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
+     *     allowed only while no external location uses the credential. A disallowed type change
+     *     fails with `INVALID_ARGUMENT`.
+     *
+     *     Whoever may update a credential is trusted with how the data under it is
+     *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
+     *     moves where the credentials for every path under its external locations are issued,
+     *     including for tables and volumes other principals own. The server itself connects to that
+     *     endpoint. Replacing the GCP key changes the identity used for every path under the
+     *     credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -719,14 +765,18 @@ export interface paths {
     /**
      * List external locations
      * @description Gets an array of external locations (ExternalLocationInfo objects) from the metastore. The caller must be a metastore admin, the owner of the external location, or a user with some privilege on the external location.
-     *
+     *     Locations visible only through BROWSE are included only with include_browse=true
+     *     and return discovery metadata with browse_only=true.
      */
     get: operations['listExternalLocations'];
     put?: never;
     /**
      * Create an external location
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
-     *
+     *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
+     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -748,22 +798,47 @@ export interface paths {
     /**
      * Get an external location
      * @description Gets an external location from the metastore. The caller must be a metastore admin, the owner of the external location, or a user with some privilege on the external location.
-     *
+     *     A BROWSE grant alone requires include_browse=true and returns discovery metadata
+     *     with browse_only=true.
      */
     get: operations['getExternalLocation'];
     put?: never;
     post?: never;
     /**
      * Delete an external location
-     * @description Deletes the specified external location from the metastore. The caller must be a metastore admin or the owner of the external location.
+     * @description Deletes the specified external location from the metastore.
+     *     The caller must be a metastore admin, the external location owner,
+     *     or have MANAGE on the external location.
+     *     Unless force is true, the deletion fails while the location is in use: a table, volume
+     *     or registered model is stored under it, a catalog or schema keeps its managed storage
+     *     under it, or a storage cleanup is pending there.
      */
     delete: operations['deleteExternalLocation'];
     options?: never;
     head?: never;
     /**
      * Update an external location
-     * @description Updates an external location in the metastore. The caller must be the owner of the external location or a metastore admin.
-     *
+     * @description Updates an external location in the metastore.
+     *     The caller must be a metastore admin, the external location owner,
+     *     or have MANAGE on the external location.
+     *     Unless force is true, changing the url fails if the location is in use (as described for
+     *     deleting it), unless the new url is the same as, or a parent of, the old one. Changing
+     *     `endpoint` or `path_style_access` fails the same way while the location is in use, unless
+     *     force is true; an `endpoint` that differs from the stored one only in the case of its
+     *     scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
+     *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
+     *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
+     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
+     *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
+     *     such a credential. To move a location to other storage, delete it and create a new one. An
+     *     update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
+     *     Whoever may update a location is trusted with
+     *     where the data under it lives: changing `endpoint` moves data access for every path under
+     *     the location, including tables and volumes other principals own, to the new host, which the
+     *     server itself connects to.
      */
     patch: operations['updateExternalLocation'];
     trace?: never;
@@ -778,16 +853,15 @@ export interface paths {
     /**
      * List unbackfilled Delta table commits.
      *     WARNING: This API is experimental and may change in future versions.
-     *
      * @description List all the unbackfilled Delta commits that are currently being tracked by the UC coordinator.
      *     If no commits are being tracked in the specific version range (from start_version to an optional end_version),
      *     it will return an empty list.
      *     WARNING: This API is experimental and may change in future versions.
-     *
      */
     get: operations['getCommits'];
     put?: never;
-    /** Commit changes to a specified Delta table.
+    /**
+     * Commit changes to a specified Delta table.
      *     The server has a limit defined in config on how many unbackfilled commits it can hold.
      *     Clients are expected to do active backfill of the commit after committing to UC. So in
      *     most cases the number of unbackfilled commits should be close to zero or one. But if
@@ -796,7 +870,7 @@ export interface paths {
      *     Replaying an already-accepted commit (same version and file-name) is an idempotent no-op
      *     that returns 200, so a client that lost the response can safely resend.
      *     WARNING: This API is experimental and may change in future versions.
-     *      */
+     */
     post: operations['commit'];
     delete?: never;
     options?: never;
@@ -808,7 +882,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
-    /** @description A map of key-value properties attached to the securable. */
+    /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
     SecurablePropertiesMap: {
       [key: string]: string;
     };
@@ -827,14 +901,19 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
       volumes?: components['schemas']['VolumeInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request to retrieve the next page of results.
-       *      */
+       */
       next_page_token?: string;
     };
     UpdateVolumeRequestContent: {
@@ -846,6 +925,8 @@ export interface components {
       new_name?: string;
     };
     VolumeInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description The name of the catalog where the schema and the volume are */
       catalog_name?: string;
       /** @description The name of the schema where the volume is */
@@ -929,6 +1010,8 @@ export interface components {
      */
     DataSourceFormat: DataSourceFormat;
     TableInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description Name of table, relative to parent schema. */
       name?: string;
       /** @description Name of parent catalog. */
@@ -977,7 +1060,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1006,15 +1093,22 @@ export interface components {
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
     };
+    TableExistsResponse: {
+      /** @description Whether the table exists. */
+      table_exists: boolean;
+    };
     ListTablesResponse: {
       /** @description An array of table information objects. */
       tables?: components['schemas']['TableInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     SchemaInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description Name of schema, relative to parent catalog. */
       name?: string;
       /** @description Name of parent catalog. */
@@ -1042,15 +1136,17 @@ export interface components {
       updated_by?: string;
       /** @description Unique identifier for the schema. */
       schema_id?: string;
-      /** @description Storage root URL for managed storage location of schema. This can be set when creating a
+      /**
+       * @description Storage root URL for managed storage location of schema. This can be set when creating a
        *     schema. Example: s3://bucket/ucroot
-       *      */
+       */
       storage_root?: string;
-      /** @description Storage Location URL (full path) for managed storage location of schema. This is an
+      /**
+       * @description Storage Location URL (full path) for managed storage location of schema. This is an
        *     automatically generated unique path under storage_root. If it is absent, managed
        *     securables under this schema will try to use storage_location of the parent catalog
        *     instead. Example: s3://bucket/ucroot/__unitystorage/schemas/{schema_id}
-       *      */
+       */
       storage_location?: string;
     };
     CreateSchema: {
@@ -1061,10 +1157,16 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of schema. If not set, managed securables
+      /**
+       * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
-       *      */
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateSchema: {
@@ -1079,12 +1181,15 @@ export interface components {
     ListSchemasResponse: {
       /** @description An array of schema information objects. */
       schemas?: components['schemas']['SchemaInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     CatalogInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description Name of catalog. */
       name?: string;
       /** @description User-provided free-form text description. */
@@ -1108,14 +1213,16 @@ export interface components {
       updated_by?: string;
       /** @description Unique identifier for the catalog. */
       id?: string;
-      /** @description Storage root URL for managed storage location of catalog. This can be set when creating
+      /**
+       * @description Storage root URL for managed storage location of catalog. This can be set when creating
        *     a catalog. Example: s3://bucket/ucroot
-       *      */
+       */
       storage_root?: string;
-      /** @description Storage Location URL (full path) for managed storage location of catalog. This is an
+      /**
+       * @description Storage Location URL (full path) for managed storage location of catalog. This is an
        *     automatically generated unique path under storage_root.
        *     Example: s3://bucket/ucroot/__unitystorage/catalogs/{catalog_id}
-       *      */
+       */
       storage_location?: string;
     };
     CreateCatalog: {
@@ -1124,8 +1231,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
-       *      */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1140,9 +1253,10 @@ export interface components {
     ListCatalogsResponse: {
       /** @description An array of catalog information objects. */
       catalogs?: components['schemas']['CatalogInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     /**
@@ -1199,8 +1313,18 @@ export interface components {
       owner: string;
     };
     UpdateTable: {
+      /** @description New name for the table or view. */
+      new_name?: string;
+      /** @description User-provided free-form text description. */
+      comment?: string;
+      properties?: components['schemas']['SecurablePropertiesMap'];
+      /** @description The array of __ColumnInfo__ definitions of the table's columns. */
+      columns?: components['schemas']['ColumnInfo'][];
+      /** @description Definition text for the view. */
+      view_definition?: string;
+      view_dependencies?: components['schemas']['DependencyList'];
       /** @description Username of the new owner. Only a metastore admin can transfer a view to another user. */
-      owner: string;
+      owner?: string;
     };
     /** @description A function that is dependent on a SQL object. */
     FunctionDependency: {
@@ -1238,7 +1362,6 @@ export interface components {
        * @description Function language. When **EXTERNAL** is used, the language of the routine function should be specified in the __external_language__ field,
        *     and the __return_params__ of the function cannot be used (as **TABLE** return type is not supported),
        *     and the __sql_data_access__ field must be **NO_SQL**.
-       *
        * @enum {string}
        */
       routine_body: CreateFunctionRoutine_body;
@@ -1274,6 +1397,8 @@ export interface components {
       external_language?: string;
     };
     FunctionInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description Name of function, relative to parent schema. */
       name?: string;
       /** @description Name of parent catalog. */
@@ -1289,7 +1414,6 @@ export interface components {
        * @description Function language. When **EXTERNAL** is used, the language of the routine function should be specified in the __external_language__ field,
        *     and the __return_params__ of the function cannot be used (as **TABLE** return type is not supported),
        *     and the __sql_data_access__ field must be **NO_SQL**.
-       *
        * @enum {string}
        */
       routine_body?: FunctionInfoRoutine_body;
@@ -1347,49 +1471,57 @@ export interface components {
     ListFunctionsResponse: {
       /** @description An array of function information objects. */
       functions?: components['schemas']['FunctionInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
-    /** @example {
+    /**
+     * @example {
      *       "catalog_name": "catalog_name",
      *       "schema_name": "schema_name",
      *       "model_name": "model_name",
      *       "version": "version",
      *       "operation": null
-     *     } */
+     *     }
+     */
     GenerateTemporaryModelVersionCredential: {
-      /** @description Catalog name for which temporary credentials are generated.
+      /**
+       * @description Catalog name for which temporary credentials are generated.
        *     Can be obtained from models/{full_name} (get model info) API.
-       *      */
+       */
       catalog_name: string;
-      /** @description Schema name for which temporary credentials are generated.
+      /**
+       * @description Schema name for which temporary credentials are generated.
        *     Can be obtained from models/{full_name} (get model info) API.
-       *      */
+       */
       schema_name: string;
-      /** @description Model name for which temporary credentials are generated.
+      /**
+       * @description Model name for which temporary credentials are generated.
        *     Can be obtained from models/{full_name} (get model info) API.
-       *      */
+       */
       model_name: string;
       /**
        * Format: int64
        * @description Model version for which temporary credentials are generated.
-       *
        */
       version: number;
       operation: components['schemas']['ModelVersionOperation'];
     };
     /** @enum {string} */
     ModelVersionOperation: ModelVersionOperation;
-    /** @example {
+    /**
+     * @example {
      *       "table_id": "table_id",
      *       "operation": null
-     *     } */
+     *     }
+     */
     GenerateTemporaryTableCredential: {
-      /** @description Table id for which temporary credentials are generated.
+      /**
+       * @description Table id for which temporary credentials are generated.
        *     Can be obtained from tables/{full_name} (get table info) API.
-       *      */
+       */
       table_id: string;
       operation: components['schemas']['TableOperation'];
     };
@@ -1412,15 +1544,18 @@ export interface components {
       oauth_token?: string;
     };
     GenerateTemporaryVolumeCredential: {
-      /** @description Volume id for which temporary credentials are generated.
+      /**
+       * @description Volume id for which temporary credentials are generated.
        *     Can be obtained from volumes/{full_name} (get volume info) API.
-       *      */
+       */
       volume_id: string;
       operation: components['schemas']['VolumeOperation'];
     };
     /** @enum {string} */
     VolumeOperation: VolumeOperation;
     RegisteredModelInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description The name of the registered model */
       name?: string;
       /** @description The name of the catalog where the schema and the registered model reside */
@@ -1516,9 +1651,10 @@ export interface components {
     ListRegisteredModelsResponse: {
       /** @description An array of model information objects. */
       registered_models?: components['schemas']['RegisteredModelInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     CreateModelVersion: {
@@ -1528,7 +1664,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1542,9 +1681,10 @@ export interface components {
     ListModelVersionsResponse: {
       /** @description An array of model version information objects. */
       model_versions?: components['schemas']['ModelVersionInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     FinalizeModelVersion: {
@@ -1557,19 +1697,28 @@ export interface components {
       version: number;
     };
     GenerateTemporaryPathCredential: {
-      /** @description The URL of the storage path for which temporary credentials need to be generated. */
+      /**
+       * @description URL of the storage path for which temporary credentials are generated. Paths above, at,
+       *     or below pending storage cleanup or a retired registered directory are denied, including
+       *     when authorization is disabled.
+       */
       url: string;
       operation: components['schemas']['PathOperation'];
     };
     TemporaryCredentials: {
       aws_temp_credentials?: components['schemas']['AwsCredentials'];
+      external_location_settings?: components['schemas']['ExternalLocationSettings'];
       azure_user_delegation_sas?: components['schemas']['AzureUserDelegationSAS'];
       gcp_oauth_token?: components['schemas']['GcpOauthToken'];
       /**
        * Format: int64
        * @description Server time when the credential will expire, in epoch milliseconds.
        *     The API client is advised to cache the credential given this expiration time.
-       *
+       *     For S3-compatible storage without `role_arn`, it is a refetch time an
+       *     hour ahead, not when the keys expire: a vended key pair stays valid until the storage
+       *     rotates or revokes it, and a vend without keys has none to expire. A running client
+       *     need not fetch again then; the UC Hadoop connector picks up a changed endpoint on its
+       *     first table load after this time.
        */
       expiration_time?: number;
       /** @description The normalized URL of the storage path the temporary credential was generated for. */
@@ -1583,7 +1732,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
@@ -1622,6 +1771,8 @@ export interface components {
       /** @description The credential name. The name must be unique within the metastore. */
       name?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1652,7 +1803,9 @@ export interface components {
       /** @description Comment associated with the credential. */
       comment?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
-      purpose?: components['schemas']['CredentialPurpose'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
       /** @description Comment associated with the credential. */
@@ -1660,6 +1813,8 @@ export interface components {
       /** @description Username of the new owner. The user must already exist. */
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1672,27 +1827,174 @@ export interface components {
       role_arn: components['schemas']['AwsIamRoleArn'];
       /** @description The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role. */
       unity_catalog_iam_arn?: string;
-      /** @description The external ID used in role assumption to prevent confused deputy problem. */
+      /** @description The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it. */
       external_id?: string;
+    };
+    /**
+     * @description Access key pair of S3-compatible storage, whose secret access key the server stores
+     *     encrypted with `server.credential-encryption-key` (see `createCredential`). The storage's
+     *     S3 endpoint is the `endpoint` of each external location that uses the credential. With
+     *     `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+     *     the resulting short-lived credentials scoped to the requested path and privilege. Without
+     *     `role_arn`, the key pair is the only identity, and the server property
+     *     `server.s3-compatible-storage.static-key-vending` decides what clients receive:
+     *      * `endpoint-only` (default): the location's `external_location_settings`, but no keys. The
+     *        server uses the key pair for its own storage access; engines bring their own keys. Its
+     *        `expiration_time`, an hour ahead, tells engines when they may fetch again, to pick up a
+     *        changed endpoint; one that does not, such as the UC Hadoop connector, picks it up on
+     *        its first table load after that time.
+     *      * `static-key`: the key pair itself. Its `expiration_time`, an hour ahead, only
+     *        tells engines when to fetch credentials again, so that they pick up an updated key pair:
+     *        the key pair stays valid until the storage rotates or revokes it, and changing Unity
+     *        Catalog permissions does not revoke a key pair already vended. The storage applies the
+     *        key pair's own permissions rather than the requested path and privilege. The Iceberg REST
+     *        table config carries no expiration, so Iceberg clients keep the key pair until they
+     *        load the table again.
+     *     Paths stay `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint`
+     *     of the external location covering it. External locations cannot overlap, so each path has
+     *     one storage, and one bucket name can be on several storage systems under different
+     *     locations. An update replaces the whole object (see `updateCredential`).
+     */
+    S3CompatibleAccessKeyRequest: {
+      /** @description The access key ID. */
+      access_key_id: string;
+      /** @description The secret access key. Write-only; never returned. */
+      secret_access_key: string;
+      sts_endpoint?: components['schemas']['S3CompatibleStsEndpoint'];
+      role_arn?: components['schemas']['S3CompatibleRoleArn'];
+    };
+    /**
+     * @description An `s3_compatible_access_key` storage credential as returned, without its
+     *     write-only `secret_access_key`; see `S3CompatibleAccessKeyRequest`.
+     */
+    S3CompatibleAccessKeyResponse: {
+      /** @description The access key ID. */
+      access_key_id: string;
+      sts_endpoint?: components['schemas']['S3CompatibleStsEndpoint'];
+      role_arn?: components['schemas']['S3CompatibleRoleArn'];
+    };
+    /**
+     * @description STS endpoint of the storage to call AssumeRole on, for example
+     *     `https://minio.example.com:9000`: `http[s]://host[:port]`, without a path (not even a
+     *     trailing `/`), user info, a query or a fragment; other values fail with `INVALID_ARGUMENT`.
+     *     Stored with the scheme and host in lowercase. Allowed only with `role_arn`; otherwise the
+     *     request fails with `INVALID_ARGUMENT`. Absent when not set:
+     *     AssumeRole then goes to the `endpoint` of the external location covering the requested path.
+     */
+    S3CompatibleStsEndpoint: string;
+    /**
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+     *     Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+     *     `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+     *     such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+     *     AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+     *     `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+     *     resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+     *     `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+     *     Catalog vends the resulting short-lived credentials scoped to the requested path and
+     *     privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+     *     AssumeRole is signed with the region the server detects for the requested path's bucket.
+     */
+    S3CompatibleRoleArn: string;
+    /**
+     * @description S3 API endpoint of the S3-compatible storage an external location is on, in the form
+     *     `http[s]://host[:port]`, for example `https://minio.example.com:9000`. It has at most 2048
+     *     characters, and no path (not even a trailing `/`), user info, query or fragment; other values
+     *     fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and host in lowercase.
+     *     A location has an endpoint exactly when it is on S3-compatible storage: creating a location
+     *     with an `s3_compatible_access_key` credential requires one, and any other location is refused
+     *     one. A location keeps its endpoint when its credential is force-deleted, and an update that
+     *     leaves it out keeps the stored one (see `updateExternalLocation`, also for when changing it
+     *     needs `force`). Credential vending returns it in `external_location_settings`, with the
+     *     region and addressing style engines need to reach the storage.
+     */
+    S3CompatibleEndpoint: string;
+    /**
+     * @description Whether requests to the `endpoint` of an external location name the bucket in
+     *     the path (`<endpoint>/<bucket>/<key>`) rather than in the host name
+     *     (`<bucket>.<endpoint host>/<key>`, virtual-hosted). Self-hosted storage usually serves only
+     *     path-style requests, while some hosted services accept only virtual-hosted ones. Allowed
+     *     only with an `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+     *     location is virtual-hosted. A location with an `endpoint` always returns it, except in a
+     *     `browse_only` response, which leaves out both. Virtual-hosted requests put the bucket in the
+     *     host name, so the bucket name must then be a host name label: 3 to 63 lowercase letters, digits
+     *     and hyphens, starting and ending with a letter or digit. A dot is not allowed, since it
+     *     breaks wildcard TLS certificates. Creating or updating a virtual-hosted location whose
+     *     bucket does not qualify fails with `INVALID_ARGUMENT`.
+     */
+    S3PathStyleAccess: boolean;
+    /**
+     * @description Settings of the external location covering a vended path that a client needs,
+     *     beside the credential, to reach the storage: the credential carries only keys, so the
+     *     endpoint, region and addressing style match the keys it signs with. Set exactly when the
+     *     path is on S3-compatible storage. A client that does not support this field must not use
+     *     the credentials, and must not send their requests to AWS S3.
+     */
+    ExternalLocationSettings: {
+      s3_compatible?: components['schemas']['S3CompatibleSettings'];
+    };
+    /** @description How to reach the S3-compatible storage of the external location. */
+    S3CompatibleSettings: {
+      /**
+       * @description The S3 API endpoint to send requests for the path to: the `endpoint` of
+       *     the external location covering it.
+       */
+      endpoint?: string;
+      /**
+       * @description The region to sign S3 requests with. Unity Catalog asks the storage for
+       *     the bucket's region, and uses `us-east-1` if it does not say.
+       */
+      region?: string;
+      /**
+       * @description Whether requests name the bucket in the path rather than in the host name,
+       *     as the external location says; always set. A client that finds it missing uses
+       *     virtual-hosted requests.
+       */
+      path_style_access?: boolean;
+    };
+    /** @description The email of the Google Cloud service account. */
+    GcpServiceAccountEmail: string;
+    /** @description The ID of the service account key. */
+    GcpPrivateKeyId: string;
+    /**
+     * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
+     *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
+     *     locations must be `gs://` paths. The server stores `private_key` encrypted with
+     *     `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+     *     checks the fields and that the private key parses, not that Google accepts the key.
+     */
+    GcpServiceAccountKeyRequest: {
+      email: components['schemas']['GcpServiceAccountEmail'];
+      private_key_id: components['schemas']['GcpPrivateKeyId'];
+      /** @description The PEM-encoded PKCS#8 private key of the service account key. Write-only; never returned. */
+      private_key: string;
+    };
+    /** @description The service account key of a `gcp_service_account_key` credential, without its write-only `private_key`. */
+    GcpServiceAccountKeyResponse: {
+      email: components['schemas']['GcpServiceAccountEmail'];
+      private_key_id: components['schemas']['GcpPrivateKeyId'];
     };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
       credentials?: components['schemas']['CredentialInfo'][];
-      /** @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
+      /**
+       * @description Opaque token to retrieve the next page of results. Absent if there are no more pages.
        *     __page_token__ should be set to this value for the next request (for the next page of results).
-       *      */
+       */
       next_page_token?: string;
     };
     /** @enum {string} */
     CredentialPurpose: CredentialPurpose;
     ExternalLocationInfo: {
+      /** @description True when the response contains only discovery metadata authorized by BROWSE. */
+      browse_only?: boolean;
       /** @description Name of the external location. */
       name?: string;
       /** @description Unique identifier for the external location. */
       id?: string;
       /** @description Path URL of the external location. */
       url?: string;
-      /** @description Name of the storage credential used with this location. */
+      /** @description Name of the storage credential used with this location. Omitted when the credential no longer exists, for example after it was force-deleted. Updating the external location with a new credential_name repairs it. */
       credential_name?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1700,6 +2002,8 @@ export interface components {
       owner?: string;
       /** @description Unique ID of the location's storage credential. */
       credential_id?: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      path_style_access?: components['schemas']['S3PathStyleAccess'];
       /**
        * Format: int64
        * @description Time at which this external location was created, in epoch milliseconds.
@@ -1718,24 +2022,45 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      path_style_access?: components['schemas']['S3PathStyleAccess'];
       /** @description User-provided free-form text description. */
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
-      /** @description Name of the storage credential used with this location. */
+      /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      /**
+       * @description Whether requests to the location's `endpoint` name the bucket in the path rather than in
+       *     the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
+       *     a stored `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+       *     stored value is kept. Setting it to false needs a bucket name that is a host name label,
+       *     as for a create.
+       */
+      path_style_access?: boolean;
       /** @description User-provided free-form text description. */
       comment?: string;
       /** @description Username of the new owner. The user must already exist. */
       owner?: string;
       /** @description New name for the external location. */
       new_name?: string;
+      /** @description Force a change of the url, endpoint or path_style_access even if the external location is in use. */
+      force?: boolean;
     };
     ListExternalLocationsResponse: {
       /** @description An array of external locations. */
@@ -1747,28 +2072,31 @@ export interface components {
     DeltaCommit: {
       /** @description The ID of the table to commit to. This ID uniquely identifies a table. */
       table_id: string;
-      /** @description The URI of the storage location of the table. If the table_id exists but the table_uri is
+      /**
+       * @description The URI of the storage location of the table. If the table_id exists but the table_uri is
        *     different from the one previously registered (e.g., if the client moved the table), the request will fail.
        *     Example: s3://bucket-name/tables/some-table-id
-       *      */
+       */
       table_uri: string;
       commit_info?: components['schemas']['DeltaCommitInfo'];
       /**
        * Format: int64
        * @description The highest version of the commits that have been backfilled for this table; meaning UC no longer
        *     needs to keep track of commits of versions <= this version.
-       *
        */
       latest_backfilled_version?: number;
       metadata?: components['schemas']['DeltaMetadata'];
-      /** @description Optional UniForm metadata to be committed alongside this Delta commit. Whether this field is
+      /**
+       * @description Optional UniForm metadata to be committed alongside this Delta commit. Whether this field is
        *     strictly required by a UC API compatible implementation is left up to the implementation.
        *     It is set by UniForm conversion processes after converting a Delta commit. When set,
        *     UC will atomically update the table's format-specific metadata (e.g. DeltaUniformIceberg),
        *     keeping the conversion state synchronized with the Delta version.
        *     Uniform enables Delta tables to be read by other table formats (e.g., Iceberg) without data conversion.
        *     Independent of the `metadata` field, both can be provided together or separately.
-       *      */
+       *     `commit_info` must be set for this to be set. A request that only sets `latest_backfilled_version`
+       *     adds no commit to convert.
+       */
       uniform?: components['schemas']['DeltaUniform'];
     };
     /** @description Represents a Delta metadata action (see https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-metadata for more information). */
@@ -1814,25 +2142,26 @@ export interface components {
     };
     /** @description The response for the Delta commit action */
     DeltaCommitResponse: Record<string, never>;
-    /** @description Uniform metadata that can be atomically committed alongside a Delta commit.
+    /**
+     * @description Uniform metadata that can be atomically committed alongside a Delta commit.
      *     Uniform enables Delta tables to be read by other table formats (e.g. Iceberg)
      *     without data conversion. When this message is provided in a Commit request,
      *     UC will atomically update the table's format-specific metadata during the commit.
-     *      */
+     */
     DeltaUniform: {
       /** @description Metadata for Delta UniForm Iceberg conversion. */
       iceberg: components['schemas']['DeltaUniformIceberg'];
     };
-    /** @description Iceberg conversion metadata tracking the Delta-to-Iceberg conversion state.
+    /**
+     * @description Iceberg conversion metadata tracking the Delta-to-Iceberg conversion state.
      *     It contains the metadata location pointer, converted Delta version, timestamp, and
      *     optional base converted Delta version of the corresponding conversion.
-     *      */
+     */
     DeltaUniformIceberg: {
       /**
        * Format: uri
        * @description The latest Iceberg metadata location.
        *     Example: s3://abc/def/metadata/v1.json
-       *
        */
       metadata_location: string;
       /**
@@ -1840,36 +2169,35 @@ export interface components {
        * @description The Delta version that was converted to Iceberg to produce the Iceberg metadata location.
        *     It should match the Delta version in the commit info.
        *     Example: 1044
-       *
        */
       converted_delta_version: number;
-      /** @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+      /**
+       * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
-       *      */
+       */
       converted_delta_timestamp: string;
       /**
        * Format: int64
        * @description Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
        *     produce the latest Iceberg metadata at the metadata_location.
        *     Example: 1042
-       *
        */
       base_converted_delta_version?: number;
     };
     DeltaGetCommits: {
       /** @description The ID of the table to get the commits for. This ID uniquely identifies a table. */
       table_id: string;
-      /** @description The URI of the storage location of the table. If the table_id exists but the table_uri is
+      /**
+       * @description The URI of the storage location of the table. If the table_id exists but the table_uri is
        *     different from the one previously registered (e.g., if the client moved the table), the request will fail.
        *     Example: s3://bucket-name/tables/some-table-id
-       *      */
+       */
       table_uri: string;
       /**
        * Format: int64
        * @description The start version from which to retrieve commits (inclusive). This along with the
        *     optional end_version specifies the range of commit versions that this request wants.
-       *
        */
       start_version: number;
       /**
@@ -1880,7 +2208,6 @@ export interface components {
        *     If num of commits that meet this criteria is larger than a limit set by server config,
        *     the response will be limited to the first X commits. Call can send request again with a
        *     larger start_version according to the response to get the remaining commits.
-       *
        */
       end_version?: number;
     };
@@ -1893,13 +2220,18 @@ export interface components {
        *     with no commits, this returns 0. Use this field to manage pagination —
        *     if the returned commits don't cover the range up to latest_table_version or end_version (whichever is smaller),
        *     it indicates that more unbackfilled commits may be available.
-       *
        */
       latest_table_version: number;
     };
   };
   responses: never;
-  parameters: never;
+  parameters: {
+    /**
+     * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+     *     Such objects have browse_only=true. Ordinary access returns full metadata.
+     */
+    IncludeBrowse: boolean;
+  };
   requestBodies: never;
   headers: never;
   pathItems: never;
@@ -1909,15 +2241,20 @@ export interface operations {
   listCatalogs: {
     parameters: {
       query?: {
-        /** @description Opaque pagination token to go to next page based on previous query.
-         *      */
+        /** @description Opaque pagination token to go to next page based on previous query. */
         page_token?: string;
-        /** @description Maximum number of catalogs to return.
+        /**
+         * @description Maximum number of catalogs to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -1962,7 +2299,13 @@ export interface operations {
   };
   getCatalog: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description The name of the catalog. */
@@ -2041,15 +2384,20 @@ export interface operations {
       query: {
         /** @description Parent catalog for schemas of interest. */
         catalog_name: string;
-        /** @description Maximum number of schemas to return.
+        /**
+         * @description Maximum number of schemas to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
-        /** @description Opaque pagination token to go to next page based on previous query.
-         *      */
+        /** @description Opaque pagination token to go to next page based on previous query. */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -2094,7 +2442,13 @@ export interface operations {
   };
   getSchema: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description Full name of the schema. */
@@ -2199,14 +2553,20 @@ export interface operations {
         catalog_name: string;
         /** @description Parent schema of tables. */
         schema_name: string;
-        /** @description Maximum number of tables to return.
+        /**
+         * @description Maximum number of tables to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
         /** @description Opaque token to send for the next page of results (pagination). */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -2252,12 +2612,15 @@ export interface operations {
   getTable: {
     parameters: {
       query?: {
-        /** @description Whether to read Streaming Tables as Managed tables.
-         *      */
+        /** @description Whether to read Streaming Tables as Managed tables. */
         read_streaming_table_as_managed?: boolean;
-        /** @description Whether to read Materialized Views as Managed tables.
-         *      */
+        /** @description Whether to read Materialized Views as Managed tables. */
         read_materialized_view_as_managed?: boolean;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path: {
@@ -2318,13 +2681,36 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The table owner was successfully updated. */
+      /** @description The table was successfully updated. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
           'application/json': components['schemas']['TableInfo'];
+        };
+      };
+    };
+  };
+  tableExists: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Full name of the table, in the form catalog.schema.table. */
+        full_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The table existence check completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['TableExistsResponse'];
         };
       };
     };
@@ -2336,7 +2722,8 @@ export interface operations {
         catalog_name: string;
         /** @description The identifier of the schema */
         schema_name: string;
-        /** @description Maximum number of volumes to return (page length).
+        /**
+         * @description Maximum number of volumes to return (page length).
          *
          *     If not set, the page length is set to a server configured value.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
@@ -2344,11 +2731,15 @@ export interface operations {
          *     - when set to a value less than 0, an invalid parameter error is returned;
          *
          *     Note: this parameter controls only the maximum number of volumes to return. The actual number of volumes returned in a page may be smaller than this value, including 0, even if there are more pages.
-         *
-         *      */
+         */
         max_results?: number;
         /** @description Opaque token returned by a previous request. It must be included in the request to retrieve the next page of results (pagination). */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -2393,7 +2784,13 @@ export interface operations {
   };
   getVolume: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description The three-level (fully qualified) name of the volume */
@@ -2543,14 +2940,20 @@ export interface operations {
         catalog_name: string;
         /** @description Parent schema of functions. */
         schema_name: string;
-        /** @description Maximum number of functions to return.
+        /**
+         * @description Maximum number of functions to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
         /** @description Opaque pagination token to go to next page based on previous query. */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -2595,7 +2998,13 @@ export interface operations {
   };
   getFunction: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description The fully-qualified name of the function (of the form __catalog_name__.__schema_name__.__function__name__). */
@@ -2673,14 +3082,20 @@ export interface operations {
         catalog_name?: string;
         /** @description Name of parent schema for models of interest. */
         schema_name?: string;
-        /** @description Maximum number of models to return.
+        /**
+         * @description Maximum number of models to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
         /** @description Opaque token to send for the next page of results (pagination). */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -2725,7 +3140,13 @@ export interface operations {
   };
   getRegisteredModel: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description Full name of the model. */
@@ -2826,11 +3247,12 @@ export interface operations {
   listModelVersions: {
     parameters: {
       query?: {
-        /** @description Maximum number of model versions to return.
+        /**
+         * @description Maximum number of model versions to return.
          *     - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
          *     - when set to 0, the page length is set to a server configured value;
          *     - when set to a value less than 0, an invalid parameter error is returned;
-         *      */
+         */
         max_results?: number;
         /** @description Opaque token to send for the next page of results (pagination). */
         page_token?: string;
@@ -2990,13 +3412,12 @@ export interface operations {
   get: {
     parameters: {
       query?: {
-        /** @description If provided, only the permissions for the specified principal (user or group) are returned.
-         *      */
+        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal. */
         principal?: string;
       };
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3021,7 +3442,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3068,7 +3489,8 @@ export interface operations {
   listCredentials: {
     parameters: {
       query?: {
-        /** @description Maximum number of credentials to return.
+        /**
+         * @description Maximum number of credentials to return.
          *       - If not set, the default max page size is used.
          *       - When set to a value greater than 0, the page length is the minimum of
          *         this value and a server-configured value.
@@ -3076,7 +3498,7 @@ export interface operations {
          *         (recommended).
          *       - When set to a value less than 0, an invalid parameter error is
          *         returned.
-         *      */
+         */
         max_results?: number;
         /** @description Opaque pagination token to go to next page based on previous query. */
         page_token?: string;
@@ -3150,7 +3572,7 @@ export interface operations {
   deleteCredential: {
     parameters: {
       query?: {
-        /** @description Force deletion even if there are dependent external locations. */
+        /** @description Force deletion even if there are dependent external locations. The dependent external locations are kept, and they have no credential until they are updated with a new credential_name. */
         force?: boolean;
       };
       header?: never;
@@ -3203,11 +3625,15 @@ export interface operations {
   listExternalLocations: {
     parameters: {
       query?: {
-        /** @description Maximum number of external locations to return. If not set, all external locations are returned.
-         *      */
+        /** @description Maximum number of external locations to return. If not set, all external locations are returned. */
         max_results?: number;
         /** @description Opaque pagination token to go to the next page. */
         page_token?: string;
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
       };
       header?: never;
       path?: never;
@@ -3252,7 +3678,13 @@ export interface operations {
   };
   getExternalLocation: {
     parameters: {
-      query?: never;
+      query?: {
+        /**
+         * @description Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+         *     Such objects have browse_only=true. Ordinary access returns full metadata.
+         */
+        include_browse?: components['parameters']['IncludeBrowse'];
+      };
       header?: never;
       path: {
         /** @description Name of the external location. */
@@ -3276,7 +3708,7 @@ export interface operations {
   deleteExternalLocation: {
     parameters: {
       query?: {
-        /** @description Force deletion even if there are dependent external tables or mounts. */
+        /** @description Force deletion even if the external location is in use. */
         force?: boolean;
       };
       header?: never;
@@ -3346,8 +3778,7 @@ export interface operations {
           'application/json': components['schemas']['DeltaGetCommitsResponse'];
         };
       };
-      /** @description Bad request or Invalid Argument. Example: table_uri in the request doesn't match the existing table_uri for the table.
-       *      */
+      /** @description Bad request or Invalid Argument. Example: table_uri in the request doesn't match the existing table_uri for the table. */
       400: {
         headers: {
           [name: string]: unknown;
@@ -3406,10 +3837,11 @@ export interface operations {
           'application/json': components['schemas']['DeltaCommitResponse'];
         };
       };
-      /** @description Bad request or Invalid Argument. Example: Commit version is not expected (e.g., latest_table_version +1)
+      /**
+       * @description Bad request or Invalid Argument. Example: Commit version is not expected (e.g., latest_table_version +1)
        *     or Latest backfilled version exceeds the last commit version or table_uri in the request doesn't match the
        *     existing table_uri for the table.
-       *      */
+       */
       400: {
         headers: {
           [name: string]: unknown;
@@ -3495,6 +3927,8 @@ export enum ColumnTypeName {
   NULL = 'NULL',
   USER_DEFINED_TYPE = 'USER_DEFINED_TYPE',
   TABLE_TYPE = 'TABLE_TYPE',
+  GEOMETRY = 'GEOMETRY',
+  GEOGRAPHY = 'GEOGRAPHY',
 }
 export enum TableType {
   MANAGED = 'MANAGED',
@@ -3596,6 +4030,8 @@ export enum SecurableType {
   registered_model = 'registered_model',
   external_location = 'external_location',
   credential = 'credential',
+  share = 'share',
+  recipient = 'recipient',
 }
 export enum Privilege {
   // CREATE CATALOG: Enables users to create new catalogs in a metastore.
@@ -3638,7 +4074,7 @@ export enum Privilege {
   CREATE_STORAGE_CREDENTIAL = 'CREATE STORAGE CREDENTIAL',
   // BROWSE: Allows discovery of metadata for a catalog and its descendants, or an external location, without usage grants. Does not permit data access.
   BROWSE = 'BROWSE',
-  // MANAGE: Allows metadata and grant inspection, grant changes, supported metadata changes and deletion, and ownership transfer. Does not grant data access, execution, or object creation.
+  // MANAGE: Allows full metadata and grant inspection, grant changes, supported metadata changes, and deletion. Managers can grant themselves other privileges, including data access. Data access, execution, and object creation still require their own privileges.
   MANAGE = 'MANAGE',
   // WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.
   WRITE_VOLUME = 'WRITE VOLUME',
@@ -3646,6 +4082,14 @@ export enum Privilege {
   CREATE_MODEL_VERSION = 'CREATE MODEL VERSION',
   // READ METADATA: Permits reading full metadata and grants without data access or permission changes.
   READ_METADATA = 'READ METADATA',
+  // CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.
+  CREATE_SHARE = 'CREATE SHARE',
+  // USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.
+  USE_SHARE = 'USE SHARE',
+  // CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.
+  CREATE_RECIPIENT = 'CREATE RECIPIENT',
+  // USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.
+  USE_RECIPIENT = 'USE RECIPIENT',
 }
 export enum CredentialPurpose {
   STORAGE = 'STORAGE',

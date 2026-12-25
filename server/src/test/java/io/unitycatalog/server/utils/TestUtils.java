@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Counter;
@@ -14,33 +16,60 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.delta.DeltaApiException;
 import io.unitycatalog.client.delta.model.DeltaErrorType;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.observability.UcMetric;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.function.Executable;
 
 public class TestUtils {
+  /**
+   * A new PEM-encoded PKCS#8 RSA private key, generated at runtime: a committed key, even a test
+   * one, trips secret scanners.
+   */
+  public static String generatePkcs8PrivateKeyPem() {
+    try {
+      KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+      generator.initialize(2048);
+      String body =
+          Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+              .encodeToString(generator.generateKeyPair().getPrivate().getEncoded());
+      String label = "PRIVATE" + " KEY";
+      return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   public static final String CATALOG_NAME = "uc_testcatalog";
   // A fixed 256-bit key, base64-encoded, for server.credential-encryption-key.
   public static final String CREDENTIAL_ENCRYPTION_KEY =
@@ -94,6 +123,38 @@ public class TestUtils {
       new HashMap<>(Map.of("prop2", "value22", "prop3", "value33"));
   public static final String COMMON_ENTITY_NAME = "zz_uc_common_entity_name";
 
+  /**
+   * A JSON object of properties no securable can store, and the start of the message rejecting it.
+   */
+  public record UnstorableProperties(String json, String message) {
+    /** The properties as a mutable map, keeping a null value. */
+    public Map<String, String> properties() {
+      try {
+        return new ObjectMapper()
+            .readValue(json, new TypeReference<LinkedHashMap<String, String>>() {});
+      } catch (JsonProcessingException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+  }
+
+  /** Properties that no catalog, schema or table can store. */
+  public static final List<UnstorableProperties> UNSTORABLE_PROPERTIES =
+      List.of(
+          new UnstorableProperties(
+              "{\"" + "k".repeat(256) + "\":\"v\"}",
+              "Property keys cannot be longer than 255 characters"),
+          // H2 stores 255 UTF-16 code units, which 128 emoji exceed.
+          new UnstorableProperties(
+              "{\"" + "😀".repeat(128) + "\":\"v\"}",
+              "Property keys cannot be longer than 255 characters"),
+          new UnstorableProperties("{\"k\":null}", "Property 'k' has no value"),
+          new UnstorableProperties(
+              "{\"k\":\"a\\u0000b\"}", "Property keys and values cannot contain the NUL character"),
+          new UnstorableProperties(
+              "{\"a\\u0000b\":\"v\"}",
+              "Property keys and values cannot contain the NUL character"));
+
   /** A UTC {@link Clock} whose current instant comes from {@code now}, e.g. a manual test clock. */
   public static Clock clockOf(Supplier<Instant> now) {
     InstantSource source = now::get;
@@ -108,6 +169,17 @@ public class TestUtils {
         .tokenProvider(TokenProvider.create(Map.of("type", "static", "token", token)))
         .retryPolicy(JitterDelayRetryPolicy.builder().maxAttempts(1).build())
         .build();
+  }
+
+  /**
+   * Asserts that a replaced table or view kept the identity of the original: ID, owner, and
+   * creation metadata.
+   */
+  public static void assertSameIdentity(TableInfo before, TableInfo after) {
+    assertThat(after)
+        .usingRecursiveComparison()
+        .comparingOnlyFields("tableId", "owner", "createdAt", "createdBy")
+        .isEqualTo(before);
   }
 
   /**
@@ -541,9 +613,18 @@ public class TestUtils {
             + service
             + "\"} "
             + count;
-    String scrape = sendRawGet(observabilityConfig, "/metrics").body();
-    List<String> httpRequestMetrics =
-        scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+    // Armeria records a request's metric after the response is sent, so the scrape can run first.
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    List<String> httpRequestMetrics;
+    do {
+      String scrape = sendRawGet(observabilityConfig, "/metrics").body();
+      httpRequestMetrics =
+          scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+      if (httpRequestMetrics.contains(expected)) {
+        return;
+      }
+      Thread.sleep(20);
+    } while (System.nanoTime() < deadline);
     assertThat(httpRequestMetrics).contains(expected);
   }
 
@@ -562,5 +643,26 @@ public class TestUtils {
   public static HttpResponse<String> sendRawGet(
       ServerConfig config, String path, Optional<String> jsonBody) throws Exception {
     return sendRaw(config, "GET", path, jsonBody);
+  }
+
+  /**
+   * An Iceberg append snapshot of schema 0, as a writer commits it to a table at {@code
+   * tableLocation}. Its manifest list is never read, so it need not exist.
+   *
+   * @param tableLocation the location of the table the snapshot belongs to
+   * @param id the snapshot id
+   * @param parentId the id of the parent snapshot, or null for a table's first snapshot
+   * @param sequenceNumber the sequence number the writer assigned
+   * @return the snapshot
+   */
+  public static Snapshot icebergAppendSnapshot(
+      String tableLocation, long id, Long parentId, long sequenceNumber) {
+    String parent = parentId == null ? "" : "\"parent-snapshot-id\": " + parentId + ", ";
+    return SnapshotParser.fromJson(
+        """
+        {"snapshot-id": %d, %s"sequence-number": %d, "timestamp-ms": %d, "schema-id": 0,
+         "summary": {"operation": "append"}, "manifest-list": "%s/metadata/snap-%d.avro"}\
+        """
+            .formatted(id, parent, sequenceNumber, id * 1000, tableLocation, id));
   }
 }

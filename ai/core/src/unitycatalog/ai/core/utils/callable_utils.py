@@ -1,17 +1,23 @@
 import ast
+import builtins
 import datetime
 import functools
 import inspect
+import itertools
 import json
+import math
 import re
+import sys
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from textwrap import fill
 from types import UnionType
 from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Set,
@@ -29,8 +35,10 @@ from unitycatalog.ai.core.utils.code_layout import (
     to_databricks_body,
 )
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
+    convert_timedelta_to_interval_str,
     python_type_to_sql_type,
 )
 
@@ -214,13 +222,360 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     return extractor.function_body, extractor.indent_unit
 
 
-def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
+_FUNCTION_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+# Expressions with a scope of their own. Only their walruses bind names in the scope around them.
+_EXPRESSION_SCOPES = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _bound_names(statement: ast.stmt) -> set[str]:
     """
-    Extracts the contents of callables that will be wrapped without modification or metadata extraction
-    for the purposes of in-lining their definitions into a wrapper function that will be registered to UC.
+    Returns the names that `statement` may bind in the scope it runs in, including in the blocks
+    of an `if`, `for`, `while`, `try`, `with` or `match` statement. A name bound only on some
+    paths counts: quoting it would change a helper that works when that path runs, and does not
+    help when it does not. An `except` clause's name does not count, since Python unbinds it
+    when the handler ends.
+    """
+    if isinstance(statement, (*_FUNCTION_DEFINITIONS, ast.ClassDef)):
+        return {statement.name} | _definition_walrus_names(statement)
+    if isinstance(statement, ast.Import):
+        return {alias.asname or alias.name.partition(".")[0] for alias in statement.names}
+    if isinstance(statement, ast.ImportFrom):
+        return {alias.asname or alias.name for alias in statement.names}
+    if isinstance(statement, ast.AnnAssign) and statement.value is None:
+        return _walrus_names(statement.annotation)
+    names = set()
+    nodes = list(ast.iter_child_nodes(statement))
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, ast.stmt):
+            names |= _bound_names(node)
+        elif isinstance(node, ast.excepthandler):
+            nodes += [*node.body, *([node.type] if node.type else [])]
+        elif isinstance(node, ast.pattern):
+            names |= _capture_names(node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, _EXPRESSION_SCOPES):
+            names |= _walrus_names(node)
+        else:
+            nodes += ast.iter_child_nodes(node)
+    return names
+
+
+def _local_names(statements: list[ast.stmt]) -> set[str]:
+    """
+    Returns the names that a function body with `statements` makes local: those it binds,
+    including `except` clause names, annotation targets without a value and `del` targets, and
+    those it declares `global` or `nonlocal`. A helper annotation that reads a declared name
+    before the declaration is a SyntaxError, so it has to be quoted too.
+    """
+    names = set()
+    declared = set()
+    nodes = list(statements)
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (*_FUNCTION_DEFINITIONS, ast.ClassDef, ast.Import, ast.ImportFrom)):
+            names |= _bound_names(node)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.update(node.names)
+        elif isinstance(node, ast.excepthandler):
+            names |= {node.name} if node.name else set()
+            nodes += [*node.body, *([node.type] if node.type else [])]
+        elif isinstance(node, ast.pattern):
+            names |= _capture_names(node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, _EXPRESSION_SCOPES):
+            names |= _walrus_names(node)
+        else:
+            nodes += ast.iter_child_nodes(node)
+    return names | declared
+
+
+def _stored_names(target: Optional[ast.expr]) -> set[str]:
+    if target is None:
+        return set()
+    return {
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+
+
+def _walrus_names(node: Optional[ast.AST]) -> set[str]:
+    """
+    Returns the names that the walruses in `node` bind in the scope it runs in. A walrus in a
+    comprehension binds there too, but of a lambda only the defaults run there.
+    """
+    if node is None:
+        return set()
+    if isinstance(node, ast.Lambda):
+        return set().union(*map(_walrus_names, _defaults(node.args)))
+    if isinstance(node, ast.NamedExpr):
+        return _stored_names(node.target) | _walrus_names(node.value)
+    return set().union(*map(_walrus_names, ast.iter_child_nodes(node)))
+
+
+def _parameters(args: ast.arguments) -> list[ast.arg]:
+    parameters = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+    return [parameter for parameter in parameters if parameter]
+
+
+def _defaults(args: ast.arguments) -> list[ast.expr]:
+    return [*args.defaults, *filter(None, args.kw_defaults)]
+
+
+def _definition_walrus_names(definition: ast.stmt) -> set[str]:
+    """
+    Returns the names that the walruses in a definition's decorators, defaults, annotations or
+    base classes bind. Python runs these before the definition's annotations.
+    """
+    if isinstance(definition, ast.ClassDef):
+        parts = [*definition.decorator_list, *definition.bases, *definition.keywords]
+    else:
+        annotations = [parameter.annotation for parameter in _parameters(definition.args)]
+        parts = [
+            *definition.decorator_list,
+            *_defaults(definition.args),
+            *annotations,
+            definition.returns,
+        ]
+    return set().union(*map(_walrus_names, parts))
+
+
+def _header_expressions(statement: ast.stmt) -> list[ast.expr]:
+    if isinstance(statement, (ast.If, ast.While)):
+        return [statement.test]
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        return [statement.iter]
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return [item.context_expr for item in statement.items]
+    if isinstance(statement, ast.Match):
+        return [statement.subject]
+    return []
+
+
+def _header_names(statement: ast.stmt) -> set[str]:
+    """
+    Returns the names that the header of an `if`, `while`, `for`, `with` or `match` statement
+    binds before its blocks run: its walruses, and the targets of a `for` or `with`.
+    """
+    names = set().union(*map(_walrus_names, _header_expressions(statement)))
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        return names | _stored_names(statement.target)
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return names | {
+            name for item in statement.items for name in _stored_names(item.optional_vars)
+        }
+    return names
+
+
+def _capture_names(pattern: ast.pattern) -> set[str]:
+    """
+    Returns the names that a case pattern binds before the case body runs: those of `MatchAs`
+    and `MatchStar` (`name`) and of `MatchMapping` (`rest`), each of which can be None.
+    """
+    fields = (
+        getattr(node, field, None) for node in ast.walk(pattern) for field in ("name", "rest")
+    )
+    return {value for value in fields if isinstance(value, str)}
+
+
+def _type_parameter_names(definition: ast.stmt) -> set[str]:
+    return {parameter.name for parameter in getattr(definition, "type_params", [])}
+
+
+def _free_names(node: ast.AST) -> set[str]:
+    """
+    Returns the names that `node` reads from the scope it runs in when it is evaluated. A lambda
+    reads only its defaults then, and a generator expression only its first iterable.
+    """
+    if isinstance(node, ast.Name):
+        return {node.id} if isinstance(node.ctx, ast.Load) else set()
+    if isinstance(node, ast.Lambda):
+        return _free_names_of(_defaults(node.args))
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        # The first iterable is evaluated in the scope around the comprehension.
+        first, *rest = node.generators
+        if isinstance(node, ast.GeneratorExp):
+            return _free_names(first.iter)
+        local = _stored_names(first.target)
+        inner = _free_names_of(first.ifs) - local
+        for generator in rest:
+            inner |= _free_names(generator.iter) - local
+            local |= _stored_names(generator.target)
+            inner |= _free_names_of(generator.ifs) - local
+        results = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        return _free_names(first.iter) | inner | (_free_names_of(results) - local)
+    return _free_names_of(ast.iter_child_nodes(node))
+
+
+def _free_names_of(nodes: Iterable[ast.AST]) -> set[str]:
+    return set().union(*map(_free_names, nodes))
+
+
+def _uses_missing_name(annotation: Optional[ast.expr], names: set[str]) -> bool:
+    if annotation is None:
+        return False
+    missing = _free_names(annotation) - names
+    if sys.version_info >= (3, 14):
+        # Annotations are evaluated when they are first read, so only a built-in that the body
+        # rebinds (and so would be read from the body) needs quoting.
+        missing &= set(dir(builtins))
+    return bool(missing)
+
+
+def _target_names(statement: ast.AnnAssign) -> set[str]:
+    """
+    Returns the names that an annotated assignment binds before its annotation runs: its target
+    when it has a value, and the walruses in its value. A bare annotation binds nothing.
+    """
+    bound = _stored_names(statement.target) if statement.value is not None else set()
+    return bound | _walrus_names(statement.value)
+
+
+def _statement_names(statement: ast.stmt, names: set[str], in_class: bool) -> set[str]:
+    """
+    Returns the names that `statement` binds. The walruses in a class-body annotation count only
+    when Python evaluates that annotation: a quoted annotation never runs, so its walruses bind
+    nothing. `names` are the names bound before the statement.
+    """
+    if not isinstance(statement, ast.AnnAssign):
+        return _bound_names(statement)
+    bound = _target_names(statement)
+    if in_class and _uses_missing_name(
+        statement.annotation, names | bound | _walrus_names(statement.annotation)
+    ):
+        return bound
+    return bound | _walrus_names(statement.annotation)
+
+
+def _annotations_to_quote(
+    statements: list[ast.stmt], names: set[str], function_names: set[str], in_class: bool
+) -> list[ast.expr]:
+    """
+    Returns the annotations that Python evaluates when `statements` run and that use a name that
+    is not bound at that point: the parameter and return annotations of functions, and in a class
+    body also the variable annotations. Annotations inside function bodies only run when the
+    function is called, so they are not returned.
+
+    Args:
+        statements: The statements of one block.
+        names: The names bound before the first statement in the scope the block runs in.
+        function_names: The names a class body in the block can use. A class body sees the names
+            of the function around it but not those of a class around it.
+        in_class: Whether the block runs in a class body.
+    """
+    found = []
+    for statement in statements:
+        if isinstance(statement, _FUNCTION_DEFINITIONS):
+            parameters = _parameters(statement.args)
+            annotations = [parameter.annotation for parameter in parameters] + [statement.returns]
+            visible = names | _type_parameter_names(statement) | _definition_walrus_names(statement)
+            found += [a for a in annotations if _uses_missing_name(a, visible)]
+        elif isinstance(statement, ast.ClassDef):
+            if in_class:
+                outer = function_names | _type_parameter_names(statement)
+            else:
+                outer = (
+                    names | _definition_walrus_names(statement) | _type_parameter_names(statement)
+                )
+            found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
+        elif isinstance(statement, ast.AnnAssign):
+            if in_class and _uses_missing_name(
+                statement.annotation,
+                names | _target_names(statement) | _walrus_names(statement.annotation),
+            ):
+                found.append(statement.annotation)
+        else:
+            # Each block with the names that may be bound before it runs besides `names`: those of
+            # the header, an `except` clause's name, or a case pattern's captures and guard. The blocks
+            # of a `try`, `for` or `while` statement run one after another, so each also sees the
+            # names the blocks before it may bind, and a `for` target counts in the `else` block.
+            header = _header_names(statement)
+            if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+                # A later statement of the body binds its names before the next iteration runs the body.
+                header |= set().union(*map(_bound_names, statement.body))
+            blocks = [(statement.body, header)] if hasattr(statement, "body") else []
+            blocks += [
+                (
+                    handler.body,
+                    ({handler.name} if handler.name else set()) | _walrus_names(handler.type),
+                )
+                for handler in getattr(statement, "handlers", [])
+            ]
+            blocks += [(getattr(statement, field, []), header) for field in ("orelse", "finalbody")]
+            # A guard's walrus stays bound when the guard fails, so later cases see it too.
+            guards = set()
+            for case in getattr(statement, "cases", []):
+                case_names = _capture_names(case.pattern) | _walrus_names(case.guard)
+                blocks.append((case.body, header | guards | case_names))
+                guards |= case_names
+            sequential = not isinstance(statement, (ast.If, ast.Match))
+            earlier = set()
+            for block, bound in blocks:
+                found += _annotations_to_quote(
+                    block, names | bound | earlier, function_names, in_class
+                )
+                if sequential:
+                    earlier |= {
+                        name
+                        for child in block
+                        for name in _statement_names(child, names | bound, in_class)
+                    }
+        names = names | _statement_names(statement, names, in_class)
+    return found
+
+
+def _quote_annotations(source: str, names: set[str]) -> tuple[str, set[str]]:
+    """
+    Turns the annotations that are evaluated when the helper defined in `source` is defined, and
+    that use a name missing from `names`, into string literals, as `from __future__ import
+    annotations` would, and keeps the rest of the source as written.
+
+    Args:
+        source: The dedented source of a wrapped callable.
+        names: The names bound where the helper is defined.
+
+    Returns:
+        The source with those annotations quoted and the names the source binds, or `source`
+        itself and no names if it does not parse on its own.
+    """
+    try:
+        statements = ast.parse(source).body
+    except SyntaxError:
+        return source, set()
+    annotations = _annotations_to_quote(statements, names, names, in_class=False)
+    # AST column offsets count UTF-8 bytes, so the source is edited as bytes.
+    code = source.encode()
+    line_starts = [0, *itertools.accumulate(map(len, code.splitlines(keepends=True)))]
+    for annotation in sorted(annotations, key=lambda a: (a.lineno, a.col_offset), reverse=True):
+        start = line_starts[annotation.lineno - 1] + annotation.col_offset
+        end = line_starts[annotation.end_lineno - 1] + annotation.end_col_offset
+        code = code[:start] + repr(ast.unparse(annotation)).encode() + code[end:]
+    return code.decode(), {name for statement in statements for name in _bound_names(statement)}
+
+
+def extract_wrapped_functions(
+    functions: list[Callable[..., Any]],
+    names: Iterable[str] = (),
+    local_names: Iterable[str] = (),
+) -> str:
+    """
+    Extracts the contents of callables that will be wrapped for the purposes of in-lining their
+    definitions into a wrapper function that will be registered to UC. An annotation that is
+    evaluated when a callable is defined and that uses a name that is not a built-in, not in
+    `names` and not defined by an earlier callable is turned into a string literal, and the rest
+    of the source is kept as written.
 
     Args:
         functions: List of callables to extract.
+        names: The names bound where the callables are defined.
+        local_names: The names that the function the callables are defined in assigns. A
+            built-in among them is local there, and unbound until it is assigned, unless it is
+            also in `names`.
     Returns:
         The extracted code as a string, prepared for in-lining into the primary function's body.
     """
@@ -230,11 +585,68 @@ def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
             "Unable to process functions. Ensure that all functions are valid callables."
         )
 
+    available = (set(vars(builtins)) - set(local_names)) | set(names)
     sources = []
     for func in functions:
         src, _ = inspect.getsourcelines(func)
-        sources.append(dedent_code("".join(src)))
+        source, bound = _quote_annotations(dedent_code("".join(src)), available)
+        sources.append(source)
+        available |= bound
     return "\n".join(sources)
+
+
+def _leading_imports(body: str) -> list[ast.stmt]:
+    """
+    Returns the import statements that start `body`, up to the last one that ends its line.
+    """
+    try:
+        statements = ast.parse(body).body
+    except SyntaxError:
+        return []
+    imports = list(
+        itertools.takewhile(
+            lambda statement: isinstance(statement, (ast.Import, ast.ImportFrom)), statements
+        )
+    )
+    lines = body.encode().split(b"\n")
+
+    def ends_line(statement: ast.stmt) -> bool:
+        # A semicolon with nothing after it, as in `import decimal;`, still ends the line.
+        rest = lines[statement.end_lineno - 1][statement.end_col_offset :].strip()
+        return rest.removeprefix(b";").strip()[:1] in (b"", b"#")
+
+    ends = [count for count, statement in enumerate(imports, start=1) if ends_line(statement)]
+    return imports[: ends[-1]] if ends else []
+
+
+def inline_wrapped_functions(
+    functions: list[Callable[..., Any]], primary_metadata: FunctionMetadata
+) -> str:
+    """
+    Returns the primary function's body with the definitions of `functions` in-lined after the
+    imports that start it, so that the helpers can use the names those imports bind and the
+    primary function's parameters.
+
+    Args:
+        functions: List of callables to in-line.
+        primary_metadata: The metadata of the primary function.
+    """
+    body = primary_metadata.function_body
+    imports = _leading_imports(body)
+    imported = {name for statement in imports for name in _bound_names(statement)}
+    try:
+        assigned = _local_names(ast.parse(body).body)
+    except SyntaxError:
+        assigned = set()
+    helpers = extract_wrapped_functions(
+        functions, {*primary_metadata.signature.parameters, *imported}, assigned
+    )
+    if not imports:
+        return helpers + "\n" + body
+    lines = body.split("\n")
+    end = imports[-1].end_lineno
+    rest = "\n".join(lines[end:]).lstrip("\n")
+    return "\n".join(lines[:end]) + "\n\n" + helpers + "\n" + rest
 
 
 def validate_type_hint(hint: Any) -> str:
@@ -265,38 +677,35 @@ def validate_type_hint(hint: Any) -> str:
 
 def generate_type_hint_error_message(param_name: str, param_hint: Any, exception: Exception) -> str:
     """
-    Generate an informative error message for unsupported parameter types, especially for Lists, Tuples, and Dicts.
+    Generate the error message for a parameter whose type hint cannot be converted to a SQL type.
 
     Args:
         param_name: The name of the parameter with the type hint issue.
         param_hint: The unsupported type hint.
-        exception: The original exception raised.
+        exception: The original exception raised, which names the cause.
 
     Returns:
-        str: A detailed error message guiding the user on how to resolve the issue.
+        str: The error message.
     """
-
-    if hasattr(param_hint, "__origin__"):
-        origin = param_hint.__origin__
-        if origin == list:
-            return (
-                f"Error in parameter '{param_name}': List type requires a specific element type. "
-                f"Please define the internal type for the list, e.g., List[int]. Original error: {exception}"
-            )
-        elif origin == tuple:
-            return (
-                f"Error in parameter '{param_name}': Tuple type requires specific element types. "
-                f"Please define the types for the tuple elements, e.g., Tuple[int, str]. Original error: {exception}"
-            )
-        elif origin == dict:
-            return (
-                f"Error in parameter '{param_name}': Dict type requires both key and value types. "
-                f"Please define the internal types for the dict, e.g., Dict[str, int]. Original error: {exception}"
-            )
     return (
         f"Error in parameter '{param_name}': type {param_hint} is not supported. "
         f"Original error: {exception}"
     )
+
+
+# Escapes for SQL string literals that Spark SQL and Python's ast.literal_eval
+# both decode back to the original character. Spark reads both \' and '' as an
+# escaped quote, but ast.literal_eval reads 'it''s' as two adjacent strings, so
+# a quote is written as \'. Control characters are escaped because a raw newline,
+# carriage return or NUL makes the stored default unparseable with ast.literal_eval.
+_SQL_STRING_ESCAPES = {
+    **{code: f"\\u{code:04x}" for code in range(0x20)},
+    ord("\t"): "\\t",
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    ord("\\"): "\\\\",
+    ord("'"): "\\'",
+}
 
 
 def format_default_value(default: Any) -> str:
@@ -322,28 +731,37 @@ def format_default_value(default: Any) -> str:
         "'2024-01-15'"
         >>> format_default_value(datetime.datetime(2024, 1, 15, 10, 30))
         "'2024-01-15T10:30:00'"
+        >>> format_default_value(datetime.timedelta(hours=1))
+        "INTERVAL '0 1:0:0.000000' DAY TO SECOND"
         >>> format_default_value(b"\\x01\\x02")
         "X'0102'"
+        >>> format_default_value(Decimal("1.2345E+19"))
+        '12345000000000000000'
     """
 
     if default is None:
         return "NULL"
     elif isinstance(default, str):
-        # Escape backslashes first, then single quotes, matching how Spark
-        # SQL parses string literals (\' is an escaped quote; '' is not).
-        escaped = default.replace("\\", "\\\\").replace("'", "\\'")
-        return f"'{escaped}'"
+        return f"'{default.translate(_SQL_STRING_ESCAPES)}'"
     elif isinstance(default, (datetime.date, datetime.time)):
         # Date/time defaults are string literals in SQL (datetime is a date
         # subclass, so one check covers both). Unquoted, a date renders as
         # arithmetic (2024-01-15 is 2024 - 1 - 15) and a datetime does not
         # parse as a timestamp at all, so quote the ISO representation.
         return f"'{default.isoformat()}'"
+    elif isinstance(default, datetime.timedelta):
+        # Timedelta defaults map to INTERVAL DAY TO SECOND; str(timedelta)
+        # renders unquoted text such as '1:00:00' which is not valid SQL.
+        return convert_timedelta_to_interval_str(default)
     elif isinstance(default, bytes):
         # Bytes defaults are binary literals in SQL, written in hex form.
         # The Python repr (b'...') is not valid SQL; Spark SQL binary
         # literals use the X'<hex>' form.
         return f"X'{default.hex()}'"
+    elif isinstance(default, Decimal):
+        # str(Decimal) can use exponent form (1.2345E+19), which Spark parses as
+        # DOUBLE and rounds before the cast to DECIMAL. Fixed-point keeps every digit.
+        return format(default, "f")
     else:
         return str(default)
 
@@ -406,6 +824,9 @@ def is_valid_default_value(default: Any, type_hint: Any) -> bool:
                 is_valid_default_value(default, arg) for arg in args if arg is not type(None)
             )
         elif isinstance(type_hint, type):
+            # Type checkers accept an int where a float is expected, such as `rate: float = 0`.
+            if type_hint is float and type(default) is int:
+                return True
             return isinstance(default, type_hint)
         else:
             return False
@@ -941,14 +1362,8 @@ def generate_wrapped_sql_function_body(
         SQL statement for creating the UDF.
     """
 
-    wrapped_function_content = extract_wrapped_functions(functions)
-
     primary_metadata = extract_function_metadata(primary_func)
-
-    # Update the primary function's body with the wrapped functions in-lined into the top of the body
-    primary_metadata.function_body = (
-        wrapped_function_content + "\n" + primary_metadata.function_body
-    )
+    primary_metadata.function_body = inline_wrapped_functions(functions, primary_metadata)
 
     sql_metadata = create_sql_metadata(primary_metadata)
 
@@ -1032,7 +1447,7 @@ def validate_return_type(func_name: str, type_hints: dict[str, Any]) -> str:
             return_type_hint in (list, tuple, dict)
         ):
             base_msg += (
-                " Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+                " Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
             )
         elif origin in (Union, UnionType) or return_type_hint is Union:
             base_msg += " Union types are not supported in return types."
@@ -1119,12 +1534,22 @@ def _split_generic_types(s: str) -> list[str]:
 def _python_type_annotation(python_type: type) -> str:
     """
     Returns the annotation of a Python type in a reconstructed function. Types of the `datetime`
-    module are qualified and `Decimal` is not, the same as in the `repr` of their values, so the
-    definition needs only `import datetime` and `from decimal import Decimal`.
+    module are qualified while `Decimal` and `Variant` are not, so the definition needs only
+    `import datetime`, `from decimal import Decimal` and `from unitycatalog.ai.core.types import Variant`.
     """
     if python_type.__module__ == "datetime":
         return f"datetime.{python_type.__name__}"
     return python_type.__name__
+
+
+# SQL type-text aliases whose canonical key is in SQL_TYPE_TO_PYTHON_TYPE_MAPPING.
+_SQL_TYPE_ALIASES = {
+    "INTEGER": "INT",
+    "SMALLINT": "SHORT",
+    "TINYINT": "BYTE",
+    "TIMESTAMP_LTZ": "TIMESTAMP",
+    "VARCHAR": "STRING",
+}
 
 
 def _parse_sql_data_type(type_str: str) -> str:
@@ -1135,14 +1560,15 @@ def _parse_sql_data_type(type_str: str) -> str:
     type_str = type_str.strip()
 
     if "<" not in type_str:
-        base_type = _base_type_name(type_str.upper())
+        upper_type = type_str.upper()
+        base_type = _base_type_name(upper_type)
+        base_type = _SQL_TYPE_ALIASES.get(base_type, base_type)
+        # Year-month intervals have no Python stdlib type; annotate them as `str` rather than
+        # `datetime.timedelta`, which only represents day-time intervals.
+        if base_type == "INTERVAL" and re.search(r"\b(YEAR|MONTH)\b", upper_type):
+            return "str"
         mapped = SQL_TYPE_TO_PYTHON_TYPE_MAPPING.get(base_type)
-        # Only a day-time interval is a `datetime.timedelta`, not a year-month interval.
-        if mapped is None or (
-            base_type == "INTERVAL" and re.search(r"\b(YEAR|MONTH)\b", type_str.upper())
-        ):
-            # TODO(#2335): year-month INTERVAL, SMALLINT, TINYINT, VARCHAR(n) and TIMESTAMP_LTZ
-            # fall back to SQL text that cannot be loaded, as does the unimported `Variant`.
+        if mapped is None:
             return type_str.lower()
         return _python_type_annotation(mapped[0] if isinstance(mapped, tuple) else mapped)
 
@@ -1224,7 +1650,8 @@ def _reconstruct_docstring(function_info: "FunctionInfo", max_width: int = 100) 
         return ""
 
     indented_doc = "\n".join(PRIMARY_INDENT + line for line in doc_lines)
-    return f'    """\n{indented_doc}\n    """\n'
+    escaped_doc = indented_doc.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'    """\n{escaped_doc}\n    """\n'
 
 
 def _parse_routine_definition(routine_definition: str) -> str:
@@ -1291,17 +1718,106 @@ def _parse_routine_definition(routine_definition: str) -> str:
     return "\n".join(normalized_lines)
 
 
-def _signature_imports(annotations: list[str]) -> str:
+def _signature_imports(annotations: list[str], defaults: list[str]) -> str:
     """
-    Returns the import statements that the annotations of a signature need.
+    Returns the import statements that the annotations and defaults of a signature need. Only
+    the annotations can need the package's `Variant`, so a default's text does not add it.
     """
     annotation_text = " ".join(annotations)
-    imports = ""
-    if "datetime." in annotation_text:
-        imports += "import datetime\n"
-    if "Decimal" in annotation_text:
-        imports += "from decimal import Decimal\n"
-    return imports
+    source_text = " ".join([*annotations, *defaults])
+    stdlib_imports = []
+    if "datetime." in source_text:
+        stdlib_imports.append("import datetime")
+    if "Decimal" in source_text:
+        stdlib_imports.append("from decimal import Decimal")
+    package_imports = []
+    if re.search(r"\bVariant\b", annotation_text):
+        package_imports.append("from unitycatalog.ai.core.types import Variant")
+    groups = ["\n".join(group) for group in (stdlib_imports, package_imports) if group]
+    return "\n\n".join(groups) + "\n" if groups else ""
+
+
+def _signature_defaults(
+    function_info: "FunctionInfo", params: list[Any], param_types: list[str]
+) -> list[Optional[str]]:
+    """
+    Returns the Python source of each parameter's default, or None where the signature gets no
+    default. A default that is a SQL expression, such as current_date(), has no Python value, so
+    that parameter and every parameter before it get no default, which keeps the signature valid.
+    """
+    # Imported here since function_processing_utils imports this module.
+    from unitycatalog.ai.core.utils.function_processing_utils import (
+        is_literal_default,
+        process_function_parameter_defaults,
+    )
+
+    try:
+        values = process_function_parameter_defaults(function_info)
+        defaults = [
+            _default_source(param, param_type, values[param.name])
+            if param.parameter_default is not None
+            and is_literal_default(param.parameter_default, values[param.name])
+            else None
+            for param, param_type in zip(params, param_types, strict=True)
+        ]
+    except (TypeError, RecursionError, MemoryError):
+        # An unreadable or unrenderable default, such as an unhashable MAP key, gives no default.
+        return [None] * len(params)
+    last_required = max((i for i, default in enumerate(defaults) if default is None), default=0)
+    return [None] * last_required + defaults[last_required:]
+
+
+# Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115 or a time of
+# 103000, and a fraction of any length up to 6 digits, while 3.10 reads only the extended forms
+# with a fraction of 3 or 6 digits, so only those give the same signature on every version.
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.(\d{3}|\d{6}))?)?(Z|[+-]\d{2}:\d{2})?)?"
+)
+
+# Annotations of values that a parsed literal never holds: it reads a DECIMAL element as a float
+# and a DATE or TIMESTAMP element as a string.
+_NON_LITERAL_TYPE_RE = re.compile(r"\bDecimal\b|\bdatetime\.")
+
+
+def _has_non_finite(value: Any) -> bool:
+    if isinstance(value, complex):
+        return not (math.isfinite(value.real) and math.isfinite(value.imag))
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_non_finite(v) for v in value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(k) or _has_non_finite(v) for k, v in value.items())
+    return False
+
+
+def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
+    """
+    Returns the Python source of a parsed default, converted the way execution converts it, or
+    None when the signature should have no default for it.
+    """
+    # repr of inf or nan is not valid source.
+    if _has_non_finite(value):
+        return None
+    is_container = isinstance(value, (list, tuple, set, dict))
+    if is_container and value and _NON_LITERAL_TYPE_RE.search(param_type):
+        # The parsed elements do not match the annotated element type.
+        return None
+    if isinstance(value, str) and (
+        (param_type == "datetime.date" and not _ISO_DATE_RE.fullmatch(value))
+        or (param_type == "datetime.datetime" and not _ISO_DATETIME_RE.fullmatch(value))
+    ):
+        return None
+    try:
+        converted = convert_json_argument(param.name, value, _parameter_type(param))
+    except (ValueError, TypeError):
+        return None
+    if is_container and converted != value:
+        # Execution would change elements, such as a DATE string in a STRUCT, that the literal
+        # cannot hold with the signature's imports.
+        return None
+    return repr(converted)
 
 
 def dynamically_construct_python_function(
@@ -1329,16 +1845,16 @@ def dynamically_construct_python_function(
             f"routine_body {function_type} is not supported. Only 'EXTERNAL' Python body extraction is supported."
         )
 
-    param_names = []
-    param_types = []
-    if function_info.input_params and function_info.input_params.parameters:
-        for param in function_info.input_params.parameters:
-            param_type = _parse_sql_data_type(param.type_text)
-            param_types.append(param_type)
-            param_names.append(f"{param.name}: {param_type}")
+    params = (function_info.input_params and function_info.input_params.parameters) or []
+    param_types = [_parse_sql_data_type(param.type_text) for param in params]
+    defaults = _signature_defaults(function_info, params, param_types)
+    param_names = [
+        f"{param.name}: {param_type}" + (f" = {default}" if default is not None else "")
+        for param, param_type, default in zip(params, param_types, defaults, strict=True)
+    ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
-    func_def = _signature_imports([*param_types, return_type])
+    func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
     func_def += f"def {function_head}:\n"

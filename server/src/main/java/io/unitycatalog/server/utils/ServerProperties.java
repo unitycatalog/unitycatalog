@@ -14,6 +14,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -51,7 +52,8 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-(key|previous-keys)"
+              + "|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   private final Properties properties = new Properties(generateDefaults());
@@ -354,12 +356,12 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
-    // Experimental: s3_compatible storage credentials for S3-compatible storage.
-    S3_COMPATIBLE_STORAGE_ENABLED(
-        "server.s3-compatible-storage.enabled", "false", BOOLEAN_VALIDATOR),
     // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
     CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
-    // What clients receive for an s3_compatible storage credential without assume_role; see
+    // Comma-separated earlier keys: values stored with them still read, and are re-encrypted with
+    // the current key at startup.
+    CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS("server.credential-encryption-previous-keys"),
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
     // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
     S3_COMPATIBLE_STATIC_KEY_VENDING(
         "server.s3-compatible-storage.static-key-vending",
@@ -368,7 +370,10 @@ public class ServerProperties {
             false,
             S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
             S3CompatibleStaticKeyVending.STATIC_KEY.value())),
-    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
+    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
+    OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR),
+    // The address recipients reach this server at; their activation links and profiles name it.
+    OPENSHARING_PUBLIC_URL("server.opensharing.public-url", URL_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
     // getS3Configurations.
@@ -501,18 +506,23 @@ public class ServerProperties {
   // Load properties from a configuration file
   private void readPropertiesFromFile(String propertiesFile) {
     Path path = Paths.get(propertiesFile);
-    if (path.toFile().exists()) {
-      try (InputStream input = Files.newInputStream(path)) {
-        properties.load(input);
-        // Remove empty values. In server.properties these lines are for demonstration purpose.
-        properties
-            .entrySet()
-            .removeIf(
-                entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
-        LOGGER.debug("Server properties loaded successfully: {}", path);
-      } catch (IOException ex) {
-        LOGGER.error("Exception during loading properties", ex);
-      }
+    // Open the file directly instead of checking File.exists() first: exists() also returns false
+    // when the file cannot be looked up at all, for example without permission on a parent folder,
+    // and only a file that is really missing may fall back to the defaults.
+    try (InputStream input = Files.newInputStream(path)) {
+      properties.load(input);
+      // Remove empty values. In server.properties these lines are for demonstration purpose.
+      properties
+          .entrySet()
+          .removeIf(
+              entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
+      LOGGER.debug("Server properties loaded successfully: {}", path);
+    } catch (NoSuchFileException ex) {
+      LOGGER.debug("Server properties file {} not found; using the defaults", path);
+    } catch (IOException ex) {
+      // The defaults would start the server with authorization disabled.
+      throw new IllegalStateException(
+          "Cannot read the server properties file " + path.toAbsolutePath() + ": " + ex, ex);
     }
   }
 
@@ -650,9 +660,14 @@ public class ServerProperties {
     return adlsConfigMap;
   }
 
-  /** What clients receive for an {@code s3_compatible} storage credential without assume_role. */
+  /**
+   * What clients receive for an {@code s3_compatible_access_key} storage credential without
+   * role_arn.
+   */
   public enum S3CompatibleStaticKeyVending {
-    /** The S3 endpoint and region, but no keys; engines bring their own. */
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
     ENDPOINT_ONLY("endpoint-only"),
     /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
     STATIC_KEY("static-key");
@@ -876,7 +891,7 @@ public class ServerProperties {
    * ErrorCode.INVALID_ARGUMENT if it's disabled.
    */
   public void checkManagedTableEnabled() {
-    if (!isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED))) {
+    if (!isManagedTableEnabled()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "MANAGED table is an is currently disabled. To enable it, set "
@@ -897,27 +912,13 @@ public class ServerProperties {
     }
   }
 
-  /**
-   * Check if experimental S3-compatible storage is enabled. This method throws BaseException with
-   * ErrorCode.INVALID_ARGUMENT if it's disabled.
-   */
-  public void checkS3CompatibleStorageEnabled() {
-    if (!isS3CompatibleStorageEnabled()) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          "S3-compatible storage (s3_compatible credentials) is experimental and currently"
-              + " disabled. To enable it, set '"
-              + Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey()
-              + "=true' in server.properties");
-    }
-  }
-
-  public boolean isS3CompatibleStorageEnabled() {
-    return isTrueOrEnable(get(Property.S3_COMPATIBLE_STORAGE_ENABLED));
-  }
-
   public boolean isIcebergTableEnabled() {
     return isTrueOrEnable(get(Property.ICEBERG_TABLE_ENABLED));
+  }
+
+  /** Whether managed table operations are enabled. */
+  public boolean isManagedTableEnabled() {
+    return isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED));
   }
 
   /**
@@ -1048,6 +1049,11 @@ public class ServerProperties {
     return Paths.get(uri.getPath());
   }
 
+  /** The earlier credential encryption keys, which stored values may still be encrypted with. */
+  public List<String> getCredentialEncryptionPreviousKeys() {
+    return getCommaSeparatedList(Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.key);
+  }
+
   /**
    * Get the list of expected JWT audience values.
    *
@@ -1088,5 +1094,9 @@ public class ServerProperties {
       return List.of();
     }
     return Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+
+  public boolean isOpenSharingEnabled() {
+    return isTrueOrEnable(get(Property.OPENSHARING_ENABLED));
   }
 }

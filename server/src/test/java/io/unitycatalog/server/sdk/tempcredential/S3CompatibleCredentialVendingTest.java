@@ -36,8 +36,8 @@ import io.unitycatalog.client.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.client.model.ModelVersionInfo;
 import io.unitycatalog.client.model.ModelVersionOperation;
 import io.unitycatalog.client.model.PathOperation;
-import io.unitycatalog.client.model.S3AssumeRole;
-import io.unitycatalog.client.model.S3CompatibleRequest;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
@@ -74,13 +74,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Checks what every client credential endpoint returns for a path behind an {@code s3_compatible}
- * credential on real S3-compatible storage. Without {@code assume_role}, {@code
- * server.s3-compatible-storage.static-key-vending} decides: {@code endpoint-only} returns the
- * endpoint and region with no keys, and {@code static-key} the key pair. With {@code assume_role},
- * every endpoint returns an STS session whatever the mode; the test runs those storages only in
- * {@code static-key} mode, where a vended key pair in place of a session would show. Runs only when
- * {@code UC_TEST_STORAGE} selects such storage, since the server writes Iceberg metadata to it.
+ * Checks what every client credential endpoint returns for a path behind an {@code
+ * s3_compatible_access_key} credential on real S3-compatible storage. Without {@code role_arn},
+ * {@code server.s3-compatible-storage.static-key-vending} decides: {@code endpoint-only} returns
+ * the location's settings (endpoint, region, path style) with no keys, and {@code static-key} the
+ * key pair. With {@code role_arn}, every endpoint returns an STS session whatever the mode; the
+ * test runs those storages only in {@code static-key} mode, where a vended key pair in place of a
+ * session would show. Runs only when {@code UC_TEST_STORAGE} selects such storage, since the server
+ * writes Iceberg metadata to it.
  */
 public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
   private static final String BUCKET = "vending-bucket";
@@ -106,7 +107,7 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
   @Override
   protected void setUpProperties() {
     super.setUpProperties();
-    enableS3CompatibleStorage();
+    setCredentialEncryptionKey();
     TestStorage selected = TestStorages.selected().orElseThrow();
     S3CompatibleStaticKeyVending mode =
         selected.roleArn().isPresent()
@@ -132,22 +133,21 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
               new CreateCredentialRequest()
                   .name("vending_credential")
                   .purpose(CredentialPurpose.STORAGE)
-                  .s3Compatible(
-                      new S3CompatibleRequest()
+                  .s3CompatibleAccessKey(
+                      new S3CompatibleAccessKeyRequest()
                           .accessKeyId(storage.accessKeyId())
                           .secretAccessKey(storage.secretAccessKey())
-                          .s3Endpoint(storage.s3Endpoint())
-                          .assumeRole(
-                              storage
-                                  .roleArn()
-                                  .map(arn -> new S3AssumeRole().roleArn(arn))
-                                  .orElse(null))));
+                          .roleArn(storage.roleArn().orElse(null))));
       new ExternalLocationsApi(apiClient)
           .createExternalLocation(
               new CreateExternalLocation()
                   .name("vending_location")
                   .url("s3://" + BUCKET)
-                  .credentialName("vending_credential"));
+                  .credentialName("vending_credential")
+                  .endpoint(storage.s3Endpoint())
+                  // The harness reaches its storage at 127.0.0.1, so no bucket host name
+                  // resolves.
+                  .pathStyleAccess(true));
       catalogOperations.createCatalog(
           new CreateCatalog().name(CATALOG_NAME).storageRoot(root + "/managed"));
       new SchemasApi(apiClient)
@@ -257,10 +257,16 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
   }
 
   private void assertAwsCredentials(TemporaryCredentials credentials) {
+    // A vend without keys carries only the location's settings.
     AwsCredentials aws = credentials.getAwsTempCredentials();
-    assertThat(aws).isNotNull();
-    assertThat(aws.getS3Endpoint()).isEqualTo(storage.s3Endpoint());
-    assertThat(aws.getS3Region()).isNotBlank();
+    assertThat(aws == null).isEqualTo(storage.roleArn().isEmpty() && !storage.vendsKeys());
+    if (aws == null) {
+      aws = new AwsCredentials();
+    }
+    S3CompatibleSettings s3Compatible = credentials.getExternalLocationSettings().getS3Compatible();
+    assertThat(s3Compatible.getEndpoint()).isEqualTo(storage.s3Endpoint());
+    assertThat(s3Compatible.getRegion()).isNotBlank();
+    assertThat(s3Compatible.getPathStyleAccess()).isTrue();
     assertKeys(aws.getAccessKeyId(), aws.getSecretAccessKey(), aws.getSessionToken());
     assertExpiration(credentials.getExpirationTime());
   }
@@ -273,6 +279,7 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
               DeltaStorageCredentialConfig config = credential.getConfig();
               assertThat(config.getS3Endpoint()).isEqualTo(storage.s3Endpoint());
               assertThat(config.getClientRegion()).isNotBlank();
+              assertThat(config.getS3PathStyleAccess()).isTrue();
               assertKeys(
                   config.getS3AccessKeyId(),
                   config.getS3SecretAccessKey(),
@@ -298,13 +305,15 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
     }
   }
 
-  /** Every vend to a client, with keys or only the endpoint, says when to fetch again. */
+  /**
+   * Every vend to a client, with keys or only the location's settings, says when to fetch again.
+   */
   private void assertExpiration(Long expirationTimeMs) {
     assertThat(expirationTimeMs).isNotNull().isGreaterThan(System.currentTimeMillis());
   }
 
   /**
-   * An STS session with {@code assume_role}; otherwise the storage user's key pair in {@code
+   * An STS session with {@code role_arn}; otherwise the storage user's key pair in {@code
    * static-key} mode, and no keys in {@code endpoint-only} mode.
    */
   private void assertKeys(String accessKeyId, String secretAccessKey, String sessionToken) {

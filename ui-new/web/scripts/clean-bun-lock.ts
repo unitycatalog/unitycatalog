@@ -12,6 +12,9 @@
  * resolutions are left untouched. Names, versions, dependency maps, and
  * integrity hashes are never modified.
  *
+ * It runs as the postinstall script, so `bun install`, `bun add`, and
+ * `bun update` leave bun.lock clean.
+ *
  * Usage:
  *   bun run scripts/clean-bun-lock.ts          # rewrite bun.lock in place
  *   bun run scripts/clean-bun-lock.ts --check   # exit 1 if proxy URLs exist (no write)
@@ -34,7 +37,7 @@ const matches = original.match(PROXY_RESOLUTION)?.length ?? 0;
 if (checkOnly) {
   if (matches > 0) {
     console.error(
-      `bun.lock contains ${matches} proxied resolution URL(s). Run: bun run strip-lock-proxy`,
+      `bun.lock contains ${matches} proxied resolution URL(s). Run: bun run clean-bun-lock`,
     );
     process.exit(1);
   }

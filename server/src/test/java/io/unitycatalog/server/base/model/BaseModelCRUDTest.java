@@ -17,7 +17,9 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateModelVersion;
@@ -33,10 +35,14 @@ import io.unitycatalog.client.model.UpdateRegisteredModel;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.schema.SchemaOperations;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.BeforeEach;
@@ -88,7 +94,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testModelCRUD() throws ApiException {
+  public void testModelCRUD() throws Exception {
 
     // Model doesn't exist
     assertThatThrownBy(() -> modelOperations.getRegisteredModel(MODEL_FULL_NAME))
@@ -289,6 +295,29 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
     // replace the source in the createMv
     createMv.setSource(MV_SOURCE);
 
+    ObjectNode createVersionJson =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("model_name", MODEL_NAME)
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", SCHEMA_NAME)
+            .put("source", MV_SOURCE);
+    for (String field : List.of("source", "model_name", "catalog_name", "schema_name")) {
+      ObjectNode missing = createVersionJson.deepCopy();
+      missing.remove(field);
+      ObjectNode empty = createVersionJson.deepCopy().put(field, "");
+      for (ObjectNode invalid : List.of(missing, empty)) {
+        TestUtils.assertHttpApiException(
+            TestUtils.sendRawJsonPost(
+                serverConfig,
+                "/api/2.1/unity-catalog/models/versions",
+                invalid.toString(),
+                "application/json"),
+            ErrorCode.INVALID_ARGUMENT,
+            field + " is required.");
+      }
+    }
+
     // Test get a model version
     System.out.println("Testing get model version...");
     ModelVersionInfo mvInfo2Again = modelOperations.getModelVersion(MODEL_FULL_NAME, 2L);
@@ -381,11 +410,37 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
 
   /**
    * Returns once the clock is past {@code millis}. The server sets updated_at from the same clock,
-   * so an update sent next gets a later timestamp instead of one in the same millisecond.
+   * so an update sent next gets a later timestamp instead of one in the same millisecond. Fails
+   * after 5 seconds, for a wall clock that stepped backwards.
    */
   private static void waitForClockToPass(long millis) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
     while (System.currentTimeMillis() <= millis) {
+      if (System.nanoTime() > deadline) {
+        fail("The clock did not pass %d within 5 seconds", millis);
+      }
       Thread.onSpinWait();
     }
+  }
+
+  /** Renaming a registered model to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameRegisteredModelToItsCurrentName() throws ApiException {
+    createCommonResources();
+    RegisteredModelInfo created =
+        modelOperations.createRegisteredModel(
+            new CreateRegisteredModel()
+                .name(MODEL_NAME)
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .comment(COMMENT));
+
+    RegisteredModelInfo updated =
+        modelOperations.updateRegisteredModel(
+            MODEL_FULL_NAME,
+            new UpdateRegisteredModel().newName(MODEL_NAME).comment(MODEL_NEW_COMMENT));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getFullName()).isEqualTo(MODEL_FULL_NAME);
+    assertThat(updated.getComment()).isEqualTo(MODEL_NEW_COMMENT);
   }
 }

@@ -36,6 +36,9 @@ from xml.etree import ElementTree
 JVM_FOOTPRINT_PER_HEAP = 1.8
 # Memory left for the OS and everything else on the machine.
 RESERVED_BYTES = 4 << 30
+# How long stop_process_group waits for the group to exit after SIGTERM, then after SIGKILL.
+TERM_TIMEOUT_SECONDS = 10
+KILL_TIMEOUT_SECONDS = 10
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DURATIONS_FILE = os.path.join(ROOT, "target", "test-durations.csv")
 LOG_DIR = os.path.join(ROOT, "target", "test-logs")
@@ -251,17 +254,49 @@ def run_sbt(args, log_path):
 
 
 def stop_process_group(proc):
-    """Stops proc and everything in its process group: SIGTERM, then SIGKILL after 10s."""
-    for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+    """Stops proc and everything in its process group, then reaps proc.
+
+    Sends SIGTERM, then SIGKILL to whatever is left after TERM_TIMEOUT_SECONDS.
+    """
+    try:
+        for sig, timeout in ((signal.SIGTERM, TERM_TIMEOUT_SECONDS),
+                             (signal.SIGKILL, KILL_TIMEOUT_SECONDS)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                proc.wait()
+                return
+            except PermissionError:
+                pass  # macOS raises this when the members left are still exiting.
+            if wait_for_process_group(proc, timeout):
+                return
+    except BaseException:
+        # A second Ctrl-C during the SIGTERM wait should kill the group before propagating.
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.poll()
+        raise
+    print(f"Warning: process group {proc.pid} still has members after SIGKILL")
+    proc.poll()
+
+
+def wait_for_process_group(proc, timeout):
+    """Waits for proc's process group to empty; returns False after timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        proc.poll()  # An exited leader stays a member until it is reaped.
+        try:
+            os.killpg(proc.pid, 0)
         except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            proc.wait()
+            return True
+        except PermissionError:
+            pass  # As above: not empty yet.
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def describe_failure(case, suite_name):
@@ -357,11 +392,20 @@ def first_errors(log_path, limit=10):
 
 
 def conf_stamps():
-    """Returns the mtime of each file in etc/conf, which tests should never write."""
-    conf = os.path.join(ROOT, "etc", "conf")
-    if not os.path.isdir(conf):
-        return {}
-    return {name: os.path.getmtime(os.path.join(conf, name)) for name in os.listdir(conf)}
+    """Returns the mtime of each file in an etc/conf, by path; tests should never write them.
+
+    Covers etc/conf at the root and in modules up to two levels deep (connectors/spark/etc/conf),
+    with everything under it, hidden files included. Unlike project/scripts/check_etc_conf.sh in
+    CI, it does not look for deeper etc/conf directories.
+    """
+    stamps = {}
+    for depth in range(3):
+        for conf in glob.glob(os.path.join(ROOT, *["*"] * depth, "etc", "conf")):
+            for directory, _, names in os.walk(conf):
+                for name in names:
+                    path = os.path.join(directory, name)
+                    stamps[os.path.relpath(path, ROOT)] = os.path.getmtime(path)
+    return stamps
 
 
 def elapsed(start):
@@ -384,7 +428,7 @@ def main():
     touched = sorted(name for name in set(conf_before) | set(conf_after)
                      if conf_before.get(name) != conf_after.get(name))
     if touched:
-        print(f"Warning: tests wrote etc/conf: {', '.join(touched)}. A test likely started a "
+        print(f"Warning: tests changed {', '.join(touched)}. A test likely started a "
               "server without its own configurationFolder.")
     return returncode
 

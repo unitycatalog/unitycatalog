@@ -152,6 +152,34 @@ class FileSystemCredIdTest {
         .doesNotContain("engine-value");
   }
 
+  @Test
+  void vendedStorageIsPartOfTheCachedCredentialId() {
+    // The id of a cached credential holds the storage the table load recorded for its bucket, so
+    // a load for another endpoint, region or addressing style does not share it.
+    assertThat(cachedCredentialId("http://a:9000", "r1", "true"))
+        .isEqualTo(cachedCredentialId("http://a:9000", "r1", "true"))
+        .isNotEqualTo(cachedCredentialId("http://b:9000", "r1", "true"))
+        .isNotEqualTo(cachedCredentialId("http://a:9000", "r2", "true"))
+        .isNotEqualTo(cachedCredentialId("http://a:9000", "r1", "false"));
+  }
+
+  /** The {@link FileSystemCredId#create(Configuration)} of a table load with this record. */
+  private static FileSystemCredId cachedCredentialId(
+      String endpoint, String region, String pathStyle) {
+    Configuration conf = new Configuration(false);
+    conf.set(
+        UCHadoopConfConstants.UC_CREDENTIALS_TYPE_KEY,
+        UCHadoopConfConstants.UC_CREDENTIALS_TYPE_TABLE_VALUE);
+    conf.set(UCHadoopConfConstants.UC_CRED_CONTEXT_ID_KEY, "context");
+    conf.set(UCHadoopConfConstants.UC_TABLE_ID_KEY, "tid");
+    conf.set(UCHadoopConfConstants.UC_TABLE_OPERATION_KEY, "READ");
+    conf.set(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY, "s3://bucket/a");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", endpoint);
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket", region);
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket", pathStyle);
+    return FileSystemCredId.create(conf);
+  }
+
   private static FileSystemCredId idAs(UserGroupInformation user, Configuration conf)
       throws Exception {
     return user.doAs(

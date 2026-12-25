@@ -129,7 +129,8 @@ public interface AwsCredentialGenerator {
 
     @Override
     public Credentials generate(CredentialContext ctx) {
-      // Only an aws_iam_role credential names the role; an s3_compatible one configures it.
+      // Only an aws_iam_role credential names the role; an s3_compatible_access_key one configures
+      // it.
       Optional<AwsIamRoleResponse> awsIamRole =
           ctx.getCredentialDAO()
               .filter(dao -> dao.getCredentialType() == CredentialDAO.CredentialType.AWS_IAM_ROLE)
@@ -164,6 +165,16 @@ public interface AwsCredentialGenerator {
       String awsPolicy =
           AwsPolicyGenerator.generatePolicy(
               ctx.getPrivileges(), ctx.getLocations(), roleArn, awsRegion, isS3Compatible);
+      if (!isS3Compatible) {
+        AwsPolicyGenerator.sessionPolicyViolation(awsPolicy)
+            .ifPresent(
+                violation -> {
+                  throw new BaseException(
+                      ErrorCode.INVALID_ARGUMENT,
+                      String.format(
+                          "Can't vend credentials for %s: %s.", ctx.getLocations(), violation));
+                });
+      }
       String roleSessionName = "uc-%s".formatted(UUID.randomUUID());
 
       AssumeRoleRequest.Builder roleRequestBuilder =

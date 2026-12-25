@@ -5,7 +5,6 @@ import io.unitycatalog.server.model.FunctionInfo;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
-import jakarta.persistence.Lob;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
@@ -17,6 +16,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.BatchSize;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.SQLRestriction;
 
@@ -74,7 +74,7 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "routine_body")
   private FunctionInfo.RoutineBodyEnum routineBody;
 
-  @Lob
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "routine_definition", length = 16777215)
   private String routineDefinition;
 
@@ -87,12 +87,17 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "specific_name")
   private String specificName;
 
+  // Batch both parameter collections at the listFunctions page cap. The 100 is a literal on
+  // purpose: PagedListingHelper.DEFAULT_PAGE_SIZE is not a compile-time constant. A higher cap
+  // would only mean more than one query per collection for a page.
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 0")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> inputParams;
 
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 1")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> returnParams;

@@ -12,9 +12,12 @@ import org.apache.spark.SparkRuntimeException;
 import org.apache.spark.sql.connector.catalog.Column;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -167,6 +170,58 @@ public final class UCColumnConversions {
       LOG.warn("Ignoring unreadable metadata in type_json of column {}", columnName, e);
       return Metadata.empty();
     }
+  }
+
+  /**
+   * Recursively drops {@code delta.columnMapping.*} keys from nested {@link StructField} metadata
+   * inside a {@link DataType} parsed from {@code type_json}, while preserving other metadata (such
+   * as collations).
+   */
+  static DataType stripDeltaColumnMappingMetadata(DataType dataType) {
+    if (dataType instanceof StructType) {
+      StructType structType = (StructType) dataType;
+      StructField[] fields = structType.fields();
+      StructField[] updated = new StructField[fields.length];
+      boolean changed = false;
+      for (int i = 0; i < fields.length; i++) {
+        StructField field = fields[i];
+        DataType cleanType = stripDeltaColumnMappingMetadata(field.dataType());
+        Metadata cleanMetadata = stripDeltaColumnMappingMetadata(field.metadata());
+        if (cleanType != field.dataType() || cleanMetadata != field.metadata()) {
+          changed = true;
+          updated[i] = new StructField(field.name(), cleanType, field.nullable(), cleanMetadata);
+        } else {
+          updated[i] = field;
+        }
+      }
+      return changed ? new StructType(updated) : structType;
+    }
+    if (dataType instanceof ArrayType) {
+      ArrayType arrayType = (ArrayType) dataType;
+      DataType cleanElement = stripDeltaColumnMappingMetadata(arrayType.elementType());
+      return cleanElement == arrayType.elementType()
+          ? arrayType
+          : new ArrayType(cleanElement, arrayType.containsNull());
+    }
+    if (dataType instanceof MapType) {
+      MapType mapType = (MapType) dataType;
+      DataType cleanKey = stripDeltaColumnMappingMetadata(mapType.keyType());
+      DataType cleanValue = stripDeltaColumnMappingMetadata(mapType.valueType());
+      return (cleanKey == mapType.keyType() && cleanValue == mapType.valueType())
+          ? mapType
+          : new MapType(cleanKey, cleanValue, mapType.valueContainsNull());
+    }
+    return dataType;
+  }
+
+  private static Metadata stripDeltaColumnMappingMetadata(Metadata metadata) {
+    if (metadata == null || metadata.equals(Metadata.empty())) {
+      return metadata;
+    }
+    ObjectNode node = (ObjectNode) readTree(metadata.json());
+    boolean removed =
+        node.properties().removeIf(entry -> entry.getKey().startsWith(DELTA_COLUMN_MAPPING_PREFIX));
+    return removed ? Metadata.fromJson(writeValueAsString(node)) : metadata;
   }
 
   /**

@@ -5,12 +5,17 @@ import io.unitycatalog.server.exception.ErrorCode;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 public class ValidationUtils {
   // Regex to allow only alphanumeric characters, underscores, hyphens, and @ signs
   private static final Pattern VALID_FORMAT = Pattern.compile("[a-zA-Z0-9_@-]+");
   private static final Integer MAX_NAME_LENGTH = 255;
+  // A user's email is whatever the IdP sends (the bootstrap admin's is the plain "admin"), so the
+  // only rule is that it can be compared: no whitespace or control characters.
+  private static final Pattern VALID_EMAIL =
+      Pattern.compile("[^\\s\\p{Cntrl}]+", Pattern.UNICODE_CHARACTER_CLASS);
 
   public static void validateSqlObjectName(String name) {
     if (name == null || name.isEmpty()) {
@@ -24,7 +29,31 @@ public class ValidationUtils {
     if (!VALID_FORMAT.matcher(name).matches()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
-          "Name cannot contain a period, space, forward-slash, or control characters");
+          String.format(
+              "Invalid name '%s': a name can contain only ASCII letters, digits, underscores (_),"
+                  + " hyphens (-) and at signs (@)",
+              name));
+    }
+  }
+
+  /** Checks a user's email as {@code --fix-duplicates} accepts a new one: the column is 255. */
+  public static void validateEmail(String email) {
+    if (email == null || email.isEmpty()) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Email cannot be empty");
+    }
+    validateEmailLength(email);
+    if (!VALID_EMAIL.matcher(email).matches()) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Email cannot contain whitespace or control characters");
+    }
+  }
+
+  /** Checks that a stored (lower-cased) email fits its column, which is 255 characters. */
+  public static void validateEmailLength(String email) {
+    if (email != null && email.length() > MAX_NAME_LENGTH) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Email cannot be longer than " + MAX_NAME_LENGTH + " characters");
     }
   }
 
@@ -65,13 +94,15 @@ public class ValidationUtils {
   /**
    * Checks that {@code value} is exactly {@code http[s]://host[:port]}, with a port from 1 to 65535
    * if any, and without a path, user info, a query or a fragment, such as a storage service
-   * endpoint.
+   * endpoint, and returns it with its scheme and host in lowercase, so that equal endpoints are
+   * stored alike.
    *
    * @param value the URL to check
    * @param fieldName the request field holding {@code value}, named in the error message
+   * @return {@code value} with its scheme and host in lowercase
    * @throws BaseException with INVALID_ARGUMENT if {@code value} is not an http(s) URL
    */
-  public static void validateHttpUrl(String value, String fieldName) {
+  public static String normalizeHttpUrl(String value, String fieldName) {
     checkArgument(value != null && !value.isEmpty(), "%s is required.", fieldName);
     URI uri;
     try {
@@ -101,6 +132,10 @@ public class ValidationUtils {
             && !uri.getRawAuthority().endsWith(":"),
         "Invalid %s: must be http[s]://host[:port], without a path.",
         fieldName);
+    // Without user info, the authority is the host and the port.
+    return uri.getScheme().toLowerCase(Locale.ROOT)
+        + "://"
+        + uri.getRawAuthority().toLowerCase(Locale.ROOT);
   }
 
   /**
@@ -122,6 +157,17 @@ public class ValidationUtils {
   }
 
   /**
+   * Checks that {@code value} is neither null nor empty. Otherwise, throws a BaseException with
+   * INVALID_ARGUMENT error code and the specified message.
+   *
+   * @return {@code value}, guaranteed non-null and non-empty
+   */
+  public static String checkNotEmpty(String value, String message) {
+    checkArgument(value != null && !value.isEmpty(), message);
+    return value;
+  }
+
+  /**
    * Splits a dotted full name into exactly {@code expectedParts} non-empty parts. Throws {@code
    * INVALID_ARGUMENT} with {@code errorMessage} otherwise, including when any part is empty (such
    * as {@code a..b} or a trailing dot).
@@ -132,5 +178,14 @@ public class ValidationUtils {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, errorMessage);
     }
     return parts;
+  }
+
+  /**
+   * Returns whether an update renames the object: {@code requested} is set and differs from {@code
+   * current}. A rename to the current name changes nothing, as for tables, so it is not checked for
+   * a conflict with an existing object.
+   */
+  public static boolean isRename(String current, String requested) {
+    return requested != null && !requested.equals(current);
   }
 }

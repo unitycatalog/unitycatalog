@@ -10,6 +10,8 @@ import static org.mockito.Mockito.when;
 
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.model.AwsCredentials;
+import io.unitycatalog.client.model.ExternalLocationSettings;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.hadoop.internal.UCHadoopConfConstants;
 import java.io.IOException;
@@ -18,6 +20,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.s3a.AWSCredentialProviderList;
@@ -145,6 +148,7 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
     conf.set(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY, "s3://other-bucket/static/file");
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "other-bucket", endpoint);
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "other-bucket", "");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "other-bucket", "false");
     GenericCredentialFetcher fetcher = mock(GenericCredentialFetcher.class);
     when(fetcher.createCredentials()).thenReturn(List.of(session, keyPair));
     AwsVendedTokenProvider provider = createTestProvider(conf, fetcher);
@@ -159,20 +163,46 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
   private static final class Renewal {
     final String recordedEndpoint;
     final String recordedRegion;
+    // Null for a record without the path-style flag.
+    final String recordedPathStyle;
     final AwsCredential renewed;
     final boolean isRefused;
 
     Renewal(
         String recordedEndpoint, String recordedRegion, AwsCredential renewed, boolean isRefused) {
+      // Path-style, as the table load records it for the credentials below.
+      this(
+          recordedEndpoint,
+          recordedRegion,
+          recordedEndpoint == null || recordedEndpoint.isEmpty() ? null : "true",
+          renewed,
+          isRefused);
+    }
+
+    Renewal(
+        String recordedEndpoint,
+        String recordedRegion,
+        String recordedPathStyle,
+        AwsCredential renewed,
+        boolean isRefused) {
       this.recordedEndpoint = recordedEndpoint;
       this.recordedRegion = recordedRegion;
+      this.recordedPathStyle = recordedPathStyle;
       this.renewed = renewed;
       this.isRefused = isRefused;
     }
 
     @Override
     public String toString() {
-      return recordedEndpoint + " " + recordedRegion + " -> " + renewed.s3Endpoint();
+      return recordedEndpoint
+          + " "
+          + recordedRegion
+          + " "
+          + recordedPathStyle
+          + " -> "
+          + renewed.s3Endpoint()
+          + " "
+          + renewed.isS3PathStyle();
     }
   }
 
@@ -182,7 +212,12 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
     String b = "http://storage-b.example.com:9000";
     String prefix = location("/t");
     AwsCredential onAws = new AwsCredential("id", "v", "t", Long.MAX_VALUE, prefix);
-    AwsCredential onA = new AwsCredential("id", "v", null, Long.MAX_VALUE, prefix, a, "r1");
+    AwsCredential onA =
+        new AwsCredential(
+            "id", "v", null, Long.MAX_VALUE, prefix, a, "r1", /* isS3PathStyle= */ true);
+    AwsCredential onAVirtualHosted =
+        new AwsCredential(
+            "id", "v", null, Long.MAX_VALUE, prefix, a, "r1", /* isS3PathStyle= */ false);
     for (Renewal renewal :
         List.of(
             new Renewal("", "", onAws, false),
@@ -194,6 +229,14 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
             // The same storage reporting another region, as after a fallback: the keys still go
             // to the same endpoint.
             new Renewal(a, "r2", onA, false),
+            // The addressing style decides how the file system names the bucket, so a renewal
+            // that changes it is refused too; a record without the flag is virtual-hosted.
+            new Renewal(a, "r1", "true", onA, false),
+            new Renewal(a, "r1", "false", onAVirtualHosted, false),
+            new Renewal(a, "r1", "true", onAVirtualHosted, true),
+            new Renewal(a, "r1", "false", onA, true),
+            new Renewal(a, "r1", null, onAVirtualHosted, false),
+            new Renewal(a, "r1", null, onA, true),
             // Set up without a record, which only AWS S3 is.
             new Renewal(null, null, onAws, false),
             new Renewal(null, null, onA, true),
@@ -210,6 +253,11 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
             renewal.recordedEndpoint);
         conf.set(
             UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket", renewal.recordedRegion);
+      }
+      if (renewal.recordedPathStyle != null) {
+        conf.set(
+            UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket",
+            renewal.recordedPathStyle);
       }
       GenericCredentialFetcher fetcher = mock(GenericCredentialFetcher.class);
       when(fetcher.createCredentials()).thenReturn(List.of(renewal.renewed));
@@ -259,24 +307,37 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
   @Test
   public void testTableLoadedForOtherStorageDoesNotShareCachedCredentials() throws Exception {
     // The provider cache is shared by the table's providers. After a credential's storage moved
-    // from A to B, a table loaded for B gets B's credential, not the one cached for A.
+    // from A to B, or to the other addressing style on B, a table loaded for the new storage gets
+    // its credential, not the one cached for the old.
     String a = "http://storage-a.example.com:9000";
     String b = "http://storage-b.example.com:9000";
     String table = "tid-" + UUID.randomUUID();
-    for (String endpoint : List.of(a, b)) {
+    // Each storage is an endpoint and whether requests to it are path-style.
+    for (Map.Entry<String, Boolean> storage :
+        List.of(Map.entry(a, true), Map.entry(b, true), Map.entry(b, false))) {
       Configuration conf = newTableBasedConf(table);
       conf.set(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY, location("/t/file"));
-      conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", endpoint);
+      conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", storage.getKey());
       conf.set(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket", "");
+      conf.set(
+          UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket",
+          String.valueOf(storage.getValue()));
       GenericCredentialFetcher fetcher = mock(GenericCredentialFetcher.class);
       when(fetcher.createCredentials())
           .thenReturn(
               List.of(
                   new AwsCredential(
-                      "id-" + endpoint, "v", null, Long.MAX_VALUE, location("/t"), endpoint)));
+                      "id-" + storage,
+                      "v",
+                      null,
+                      Long.MAX_VALUE,
+                      location("/t"),
+                      storage.getKey(),
+                      /* s3Region= */ null,
+                      storage.getValue())));
 
       assertThat(createTestProvider(conf, fetcher).resolveCredentials().accessKeyId())
-          .isEqualTo("id-" + endpoint);
+          .isEqualTo("id-" + storage);
     }
   }
 
@@ -288,6 +349,7 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
     conf.set(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY, location("/t/file"));
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", endpoint);
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket", "");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket", "false");
     GenericCredentialFetcher fetcher = mock(GenericCredentialFetcher.class);
     when(fetcher.createCredentials())
         .thenReturn(
@@ -302,7 +364,8 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
 
   @Test
   public void testInitialCredentialMatchesTheRecordedStorage() throws Exception {
-    // The table load's own credential, read back from the init keys, carries its region too.
+    // The table load's own credential, read back from the init keys, carries its region and
+    // addressing style too.
     String endpoint = "http://storage.example.com:9000";
     Configuration conf = newTableBasedConf("tid");
     conf.set(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY, location("/t"));
@@ -311,8 +374,10 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
     conf.set(UCHadoopConfConstants.S3A_INIT_SESSION_TOKEN, "");
     conf.set(UCHadoopConfConstants.S3A_INIT_S3_ENDPOINT, endpoint);
     conf.set(UCHadoopConfConstants.S3A_INIT_S3_REGION, "r1");
+    conf.set(UCHadoopConfConstants.S3A_INIT_S3_PATH_STYLE, "false");
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", endpoint);
     conf.set(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket", "r1");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket", "false");
     GenericCredentialFetcher fetcher = mock(GenericCredentialFetcher.class);
 
     assertThat(createTestProvider(conf, fetcher).resolveCredentials().accessKeyId())
@@ -369,10 +434,11 @@ public class AwsVendedTokenProviderTest extends BaseTokenProviderTest<AwsVendedT
     TemporaryCredentials updated =
         new TemporaryCredentials()
             .awsTempCredentials(
-                new AwsCredentials()
-                    .accessKeyId("key-id-2")
-                    .secretAccessKey("key-value-2")
-                    .s3Endpoint("http://storage.example.com:9000"))
+                new AwsCredentials().accessKeyId("key-id-2").secretAccessKey("key-value-2"))
+            .externalLocationSettings(
+                new ExternalLocationSettings()
+                    .s3Compatible(
+                        new S3CompatibleSettings().endpoint("http://storage.example.com:9000")))
             .url(location("/t"))
             .expirationTime(clock.now().toEpochMilli() + 3_600_000L);
     TemporaryCredentialsApi tempCredApi = mock(TemporaryCredentialsApi.class);

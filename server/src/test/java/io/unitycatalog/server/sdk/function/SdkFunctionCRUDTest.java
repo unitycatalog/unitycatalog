@@ -8,16 +8,21 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.FunctionsApi;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateFunction;
 import io.unitycatalog.client.model.CreateFunctionRequest;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.FunctionInfo;
 import io.unitycatalog.client.model.FunctionParameterInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
 import io.unitycatalog.client.model.ListFunctionsResponse;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.function.BaseFunctionCRUDTest;
@@ -29,6 +34,7 @@ import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.http.HttpResponse;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
@@ -125,26 +131,87 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   private FunctionInfo createFunction(String name, String properties) throws ApiException {
-    return functionOperations.createFunction(
-        new CreateFunctionRequest()
-            .functionInfo(
-                new CreateFunction()
-                    .name(name)
-                    .catalogName(CATALOG_NAME)
-                    .schemaName(SCHEMA_NAME)
-                    .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                    .isDeterministic(true)
-                    .externalLanguage("python")
-                    .dataType(ColumnTypeName.INT)
-                    .fullDataType("INT")
-                    .isNullCall(false)
-                    .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                    .routineDefinition("return 1")
-                    .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                    .specificName(name)
-                    .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                    .inputParams(new FunctionParameterInfos().parameters(List.of()))
-                    .properties(properties)));
+    return createFunction(function(name).properties(properties));
+  }
+
+  private FunctionInfo createFunction(CreateFunction function) throws ApiException {
+    return functionOperations.createFunction(new CreateFunctionRequest().functionInfo(function));
+  }
+
+  private static CreateFunction function(String name) {
+    return new CreateFunction()
+        .name(name)
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+        .isDeterministic(true)
+        .externalLanguage("python")
+        .dataType(ColumnTypeName.INT)
+        .fullDataType("INT")
+        .isNullCall(false)
+        .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+        .routineDefinition("return 1")
+        .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+        .specificName(name)
+        .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+        .inputParams(new FunctionParameterInfos().parameters(List.of()));
+  }
+
+  /** Nothing stores function dependencies, so a create that lists any is refused, not dropped. */
+  @Test
+  public void testRoutineDependenciesAreRejected() throws Exception {
+    createCommonResources();
+    Dependency dependency =
+        new Dependency().table(new TableDependency().tableFullName(TestUtils.TABLE_FULL_NAME));
+    assertApiException(
+        () ->
+            createFunction(
+                function("fn_deps")
+                    .routineDependencies(new DependencyList().dependencies(List.of(dependency)))),
+        ErrorCode.INVALID_ARGUMENT,
+        "Function routine_dependencies are not supported yet, but the request lists 1 "
+            + "dependency.");
+    assertApiException(
+        () -> functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_deps"),
+        ErrorCode.NOT_FOUND,
+        "Function not found");
+    assertApiException(
+        () ->
+            createFunction(
+                function("fn_deps")
+                    .routineDependencies(
+                        new DependencyList().dependencies(List.of(dependency, dependency)))),
+        ErrorCode.INVALID_ARGUMENT,
+        "Function routine_dependencies are not supported yet, but the request lists 2 "
+            + "dependencies.");
+
+    // An empty list asks for nothing to be stored.
+    assertThat(
+            createFunction(
+                    function("fn_no_deps")
+                        .routineDependencies(new DependencyList().dependencies(List.of())))
+                .getName())
+        .isEqualTo("fn_no_deps");
+    // So does an object without a list. The SDK always sends a list, so these go as raw JSON.
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    for (String name : List.of("fn_null_deps", "fn_empty_deps")) {
+      ObjectNode body =
+          mapper.valueToTree(new CreateFunctionRequest().functionInfo(function(name)));
+      ObjectNode dependencies =
+          ((ObjectNode) body.get("function_info")).putObject("routine_dependencies");
+      if (name.equals("fn_null_deps")) {
+        dependencies.putNull("dependencies");
+      }
+      HttpResponse<String> response =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/functions",
+              mapper.writeValueAsString(body),
+              "application/json");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+      assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + "." + name))
+          .isNotNull();
+    }
   }
 
   private long countPropertyRows(String entityId) {
@@ -227,6 +294,83 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   @Test
+  public void testGeoTypesInFunctions() throws ApiException {
+    createCommonResources();
+    Map<ColumnTypeName, String> geoTypeTexts =
+        Map.of(
+            ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)",
+            ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84, spherical)");
+    for (Map.Entry<ColumnTypeName, String> entry : geoTypeTexts.entrySet()) {
+      ColumnTypeName type = entry.getKey();
+      String typeText = entry.getValue();
+      String name = "fn_" + type.getValue().toLowerCase();
+      FunctionInfo created =
+          functionOperations.createFunction(
+              new CreateFunctionRequest()
+                  .functionInfo(
+                      new CreateFunction()
+                          .name(name)
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME)
+                          .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+                          .isDeterministic(true)
+                          .externalLanguage("python")
+                          .dataType(type)
+                          .fullDataType(typeText)
+                          .isNullCall(false)
+                          .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+                          .routineDefinition("return x")
+                          .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+                          .specificName(name)
+                          .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+                          .inputParams(
+                              new FunctionParameterInfos()
+                                  .parameters(
+                                      List.of(
+                                          new FunctionParameterInfo()
+                                              .name("x")
+                                              .typeText(typeText)
+                                              .typeName(type)
+                                              .position(0))))));
+      assertThat(created.getDataType()).isEqualTo(type);
+      assertThat(created.getFullDataType()).isEqualTo(typeText);
+      FunctionInfo loaded =
+          functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + "." + name);
+      assertThat(loaded.getDataType()).isEqualTo(type);
+      assertThat(loaded.getFullDataType()).isEqualTo(typeText);
+      assertThat(loaded.getInputParams().getParameters())
+          .singleElement()
+          .satisfies(
+              param -> {
+                assertThat(param.getTypeName()).isEqualTo(type);
+                assertThat(param.getTypeText()).isEqualTo(typeText);
+              });
+    }
+    List<FunctionInfo> listed =
+        functionOperations.listFunctions(CATALOG_NAME, SCHEMA_NAME, Optional.empty());
+    for (Map.Entry<ColumnTypeName, String> entry : geoTypeTexts.entrySet()) {
+      ColumnTypeName type = entry.getKey();
+      String typeText = entry.getValue();
+      String name = "fn_" + type.getValue().toLowerCase();
+      assertThat(listed)
+          .filteredOn(f -> name.equals(f.getName()))
+          .singleElement()
+          .satisfies(
+              f -> {
+                assertThat(f.getDataType()).isEqualTo(type);
+                assertThat(f.getFullDataType()).isEqualTo(typeText);
+                assertThat(f.getInputParams().getParameters())
+                    .singleElement()
+                    .satisfies(
+                        param -> {
+                          assertThat(param.getTypeName()).isEqualTo(type);
+                          assertThat(param.getTypeText()).isEqualTo(typeText);
+                        });
+              });
+    }
+  }
+
+  @Test
   public void testInvalidFunctionPropertiesRejected() throws ApiException {
     createCommonResources();
     for (String properties :
@@ -247,13 +391,13 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
       assertApiException(
           () -> createFunction("fn_invalid", "{\"" + key + "\":\"v\"}"),
           ErrorCode.INVALID_ARGUMENT,
-          "Function property keys cannot be longer than 255 characters");
+          "Property keys cannot be longer than 255 characters");
     }
     for (String properties : List.of("{\"a\\u0000b\":\"v\"}", "{\"k\":\"a\\u0000b\"}")) {
       assertApiException(
           () -> createFunction("fn_invalid", properties),
           ErrorCode.INVALID_ARGUMENT,
-          "Function property keys and values cannot contain the NUL character");
+          "Property keys and values cannot contain the NUL character");
     }
     assertApiException(
         () -> createFunction("fn_invalid", "{\"n\":1e9999999999}"),
@@ -275,34 +419,86 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   @Test
-  public void testListPagesKeepEachFunctionsProperties() throws ApiException {
+  public void testListPagesKeepEachFunctionsPropertiesAndParameters() throws ApiException {
     createCommonResources();
     Map<String, String> expected = new HashMap<>();
     expected.put("fn_a", "{\"a\":\"1\"}");
     expected.put("fn_b", null);
     expected.put("fn_c", "{\"c\":\"3\",\"x\":\"y\"}");
     expected.put("fn_d", null);
-    createFunction("fn_a", "{\"a\": \"1\"}");
+    List<String> withParameters = List.of("fn_a", "fn_c");
+    createFunction(functionWithParameters("fn_a").properties("{\"a\": \"1\"}"));
     createFunction("fn_b", null);
-    createFunction("fn_c", "{\"x\": \"y\", \"c\": 3}");
+    createFunction(functionWithParameters("fn_c").properties("{\"x\": \"y\", \"c\": 3}"));
     createFunction("fn_d", "{}");
 
     FunctionsApi functionsApi = new FunctionsApi(TestUtils.createApiClient(serverConfig));
-    Map<String, String> listed = new HashMap<>();
-    int pages = 0;
-    String pageToken = null;
-    do {
-      ListFunctionsResponse page =
-          functionsApi.listFunctions(
-              CATALOG_NAME, SCHEMA_NAME, 1, pageToken, /* includeBrowse= */ false);
-      pages++;
-      for (FunctionInfo f : page.getFunctions()) {
-        listed.put(f.getName(), f.getProperties());
+    var stats = hibernateConfigurator.getSessionFactory().getStatistics();
+    boolean enabled = stats.isStatisticsEnabled();
+    stats.setStatisticsEnabled(true);
+    try {
+      for (int pageSize : List.of(1, 3, 100)) {
+        Map<String, String> listed = new HashMap<>();
+        int pagesWithFunctions = 0;
+        long fetchesBefore = stats.getCollectionFetchCount();
+        String pageToken = null;
+        do {
+          ListFunctionsResponse page =
+              functionsApi.listFunctions(
+                  CATALOG_NAME, SCHEMA_NAME, pageSize, pageToken, /* includeBrowse= */ false);
+          pagesWithFunctions += page.getFunctions().isEmpty() ? 0 : 1;
+          for (FunctionInfo f : page.getFunctions()) {
+            String name = f.getName();
+            assertThat(listed).as("page size %s", pageSize).doesNotContainKey(name);
+            listed.put(name, f.getProperties());
+            if (!withParameters.contains(name)) {
+              assertThat(f.getInputParams()).as(name).isNull();
+              assertThat(f.getReturnParams()).as(name).isNull();
+              continue;
+            }
+            assertThat(f.getInputParams().getParameters())
+                .extracting(FunctionParameterInfo::getName)
+                .containsExactly("first_" + name, "second_" + name);
+            assertThat(f.getReturnParams().getParameters())
+                .extracting(FunctionParameterInfo::getName)
+                .containsExactly("out_first_" + name, "out_second_" + name);
+          }
+          pageToken = page.getNextPageToken();
+        } while (pageToken != null && !pageToken.isEmpty());
+        assertThat(listed).as("page size %s", pageSize).isEqualTo(expected);
+        assertThat(pagesWithFunctions)
+            .as("page size %s", pageSize)
+            .isEqualTo((expected.size() + pageSize - 1) / pageSize);
+        // A nonempty page loads the input parameters of all its functions in one fetch and their
+        // return parameters in another. Hibernate counts only the collection that starts each
+        // batch.
+        assertThat(stats.getCollectionFetchCount() - fetchesBefore)
+            .as("page size %s", pageSize)
+            .isEqualTo(2L * pagesWithFunctions);
       }
-      pageToken = page.getNextPageToken();
-    } while (pageToken != null && !pageToken.isEmpty());
-    assertThat(listed).isEqualTo(expected);
-    assertThat(pages).isGreaterThanOrEqualTo(expected.size());
+    } finally {
+      stats.setStatisticsEnabled(enabled);
+    }
+  }
+
+  private static CreateFunction functionWithParameters(String name) {
+    return function(name)
+        .inputParams(parameters(parameter("second_" + name, 1), parameter("first_" + name, 0)))
+        .returnParams(
+            parameters(parameter("out_second_" + name, 1), parameter("out_first_" + name, 0)));
+  }
+
+  private static FunctionParameterInfos parameters(FunctionParameterInfo... params) {
+    return new FunctionParameterInfos().parameters(List.of(params));
+  }
+
+  private static FunctionParameterInfo parameter(String name, int position) {
+    return new FunctionParameterInfo()
+        .name(name)
+        .typeName(ColumnTypeName.INT)
+        .typeText("int")
+        .typeJson("{\"type\":\"integer\"}")
+        .position(position);
   }
 
   @Test
@@ -323,24 +519,22 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
     assertThat(countFunctionPropertyRows()).isEqualTo(1);
   }
 
+  /**
+   * H2 measures a key in UTF-16 code units and PostgreSQL and MySQL in characters, so a key is
+   * bounded by the units, where an emoji counts as two, on every database.
+   */
   @Test
-  public void testPropertyKeyLengthCountsCharacters() throws ApiException {
+  public void testPropertyKeyLengthCountsUtf16Units() throws ApiException {
     createCommonResources();
-    String properties = "{\"" + EMOJI.repeat(255) + "\":\"v\"}";
-    switch (SupportedDatabase.selected()) {
-      case H2 ->
-          // H2 counts UTF-16 units, so 255 emoji are 510 units in a varchar(255).
-          assertApiException(
-              () -> createFunction("fn_max_key", properties),
-              ErrorCode.INVALID_ARGUMENT,
-              "The database cannot store a key or value of these function properties");
-      case POSTGRES_18, MYSQL_8 -> {
-        assertThat(createFunction("fn_max_key", properties).getProperties()).isEqualTo(properties);
-        assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_max_key"))
-            .extracting(FunctionInfo::getProperties)
-            .isEqualTo(properties);
-      }
-    }
+    String properties = "{\"" + EMOJI.repeat(127) + "k\":\"v\"}";
+    assertThat(createFunction("fn_max_key", properties).getProperties()).isEqualTo(properties);
+    assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_max_key"))
+        .extracting(FunctionInfo::getProperties)
+        .isEqualTo(properties);
+    assertApiException(
+        () -> createFunction("fn_long_key", "{\"" + EMOJI.repeat(128) + "\":\"v\"}"),
+        ErrorCode.INVALID_ARGUMENT,
+        "Property keys cannot be longer than 255 characters");
   }
 
   @Test

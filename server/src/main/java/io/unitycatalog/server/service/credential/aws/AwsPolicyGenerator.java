@@ -7,10 +7,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
-import java.net.URI;
+import io.unitycatalog.server.utils.PureResourceNames;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import lombok.SneakyThrows;
@@ -22,6 +23,14 @@ import software.amazon.awssdk.regions.Region;
 public class AwsPolicyGenerator {
 
   static final String AWS_PARTITION = "aws";
+
+  /**
+   * AWS STS limit on the plaintext of a session policy.
+   *
+   * @see <a href="https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html">
+   *     AssumeRole</a>
+   */
+  static final int MAX_SESSION_POLICY_LENGTH = 2048;
 
   // Exact action names: some S3-compatible STS implementations reject partial
   // wildcards such as s3:GetO*. On AWS, multipart initiate/upload/complete are
@@ -115,10 +124,12 @@ public class AwsPolicyGenerator {
    * commercial {@code aws}. The same partition is used for S3 resources and {@code kms:ViaService}
    * ({@code s3.*.amazonaws.com} vs {@code s3.*.amazonaws.com.cn}).
    *
-   * <p>For S3-compatible STS, S3 resources always use the commercial {@code aws} partition, which
-   * these stores expect whatever their role ARN format (for example {@code arn:minio:iam:::...}),
-   * and the KMS statement is left out because its {@code kms:ViaService} condition key is specific
-   * to AWS and such stores reject it.
+   * <p>For S3-compatible STS, S3 resources use the commercial {@code aws} partition for {@code
+   * arn:} roles (for example {@code arn:minio:iam:::...}), or a matching {@code prn:} S3 prefix
+   * carrying the role's array and account fields when the role is a Pure Resource Name ({@code
+   * prn::iam:<array>:<account>:<resource>} → {@code prn::s3:<array>:<account>:}). The KMS statement
+   * is left out because its {@code kms:ViaService} condition key is specific to AWS and such stores
+   * reject it.
    *
    * @param privileges the privileges to grant on {@code locations}
    * @param locations the locations to grant access to
@@ -136,6 +147,7 @@ public class AwsPolicyGenerator {
       boolean isS3Compatible) {
     PartitionMetadata partition =
         isS3Compatible ? commercialPartition() : iamPartition(roleArn, awsRegion);
+    String s3Prefix = s3ResourcePrefix(roleArn, partition, isS3Compatible);
     JsonNode policyRoot = loadYaml(POLICY_STATEMENT);
     ArrayNode policyStatement = (ArrayNode) policyRoot.findPath("Statement");
     JsonNode operationsStatement = loadYaml(OPERATION_STATEMENT);
@@ -173,7 +185,7 @@ public class AwsPolicyGenerator {
 
               ArrayNode bucketResource = (ArrayNode) listStatement.findPath("Resource");
               ArrayNode operationsResource = (ArrayNode) operationsStatement.findPath("Resource");
-              bucketResource.add(s3Arn(partition, bucketName));
+              bucketResource.add(s3Prefix + bucketName);
 
               ArrayNode conditionalPrefixes = (ArrayNode) listStatement.findPath("s3:prefix");
               paths.forEach(
@@ -183,15 +195,14 @@ public class AwsPolicyGenerator {
 
                     if (sanitizedPath.isEmpty()) {
                       conditionalPrefixes.add("*");
-                      operationsResource.add(s3Arn(partition, bucketName + "/*"));
+                      operationsResource.add(s3Prefix + bucketName + "/*");
                     } else {
                       conditionalPrefixes.add(sanitizedPath);
                       conditionalPrefixes.add(sanitizedPath + "/");
                       conditionalPrefixes.add(sanitizedPath + "/*");
 
-                      operationsResource.add(
-                          s3Arn(partition, bucketName + "/" + sanitizedPath + "/*"));
-                      operationsResource.add(s3Arn(partition, bucketName + "/" + sanitizedPath));
+                      operationsResource.add(s3Prefix + bucketName + "/" + sanitizedPath + "/*");
+                      operationsResource.add(s3Prefix + bucketName + "/" + sanitizedPath);
                     }
                   });
             });
@@ -203,6 +214,18 @@ public class AwsPolicyGenerator {
     }
 
     return JSON_MAPPER.writeValueAsString(policyRoot);
+  }
+
+  /**
+   * @return why AWS STS refuses this session policy, or empty if it fits
+   */
+  static Optional<String> sessionPolicyViolation(String policy) {
+    return policy.length() <= MAX_SESSION_POLICY_LENGTH
+        ? Optional.empty()
+        : Optional.of(
+            String.format(
+                "its AWS STS session policy is %d characters, and the limit is %d",
+                policy.length(), MAX_SESSION_POLICY_LENGTH));
   }
 
   /**
@@ -258,8 +281,19 @@ public class AwsPolicyGenerator {
     return PartitionMetadata.of(AWS_PARTITION);
   }
 
-  private static String s3Arn(PartitionMetadata partition, String resource) {
-    return String.format("arn:%s:s3:::%s", partition.id(), resource);
+  /**
+   * Returns the S3 resource prefix for a session policy: the matching {@code prn:} prefix for an
+   * S3-compatible PRN role, or {@code arn:<partition>:s3:::} otherwise.
+   */
+  static String s3ResourcePrefix(
+      String roleArn, PartitionMetadata partition, boolean isS3Compatible) {
+    if (isS3Compatible) {
+      Optional<String> prnPrefix = PureResourceNames.s3ResourcePrefix(roleArn);
+      if (prnPrefix.isPresent()) {
+        return prnPrefix.get();
+      }
+    }
+    return String.format("arn:%s:s3:::", partition.id());
   }
 
   /**
@@ -294,11 +328,11 @@ public class AwsPolicyGenerator {
 
   private static Map<String, List<String>> getBucketToPathsMap(List<NormalizedURL> locations) {
     return locations.stream()
-        .map(NormalizedURL::toUri)
         .collect(
             Collectors.toMap(
-                URI::getHost,
-                uri -> new LinkedList<>(List.of(uri.getPath())),
+                // Only bucket-name characters, so a "*" never widens the policy's ARNs.
+                NormalizedURL::getS3Bucket,
+                location -> new LinkedList<>(List.of(location.toUri().getPath())),
                 (map, newPaths) -> {
                   map.addAll(newPaths);
                   return map;

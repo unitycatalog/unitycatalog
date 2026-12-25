@@ -53,6 +53,9 @@ public final class AuthorizeExpressions {
               (!#strict_privilege_checks && #authorize(#principal, #table, MODIFY))))
       """;
 
+  /** Checking a table name also permits discovery through BROWSE on its catalog. */
+  public static final String CHECK_TABLE_EXISTS = "(" + GET_TABLE + ") || " + BROWSE_CATALOG;
+
   /**
    * Catalog-level read access: metastore admin, or {@code OWNER}/{@code MANAGE}/{@code USE_CATALOG}
    * on the catalog, or {@code READ_METADATA} on the metastore or catalog. Shared by the catalog
@@ -93,8 +96,7 @@ public final class AuthorizeExpressions {
 
   /**
    * Catalog tier for creating a schema: catalog {@code OWNER}, or {@code USE_CATALOG} + {@code
-   * CREATE_SCHEMA}. Used directly by Iceberg {@code createNamespace} (no storage root); {@link
-   * #CREATE_SCHEMA_WITH_STORAGE_ROOT} wraps it for the UC REST endpoint.
+   * CREATE_SCHEMA}. {@link #CREATE_SCHEMA_WITH_STORAGE_ROOT} wraps it for the create endpoints.
    */
   public static final String CREATE_SCHEMA =
       """
@@ -103,9 +105,10 @@ public final class AuthorizeExpressions {
       """;
 
   /**
-   * UC REST create-schema policy: the {@link #CREATE_SCHEMA} catalog tier plus, when a {@code
-   * storage_root} is supplied, {@code OWNER}/{@code CREATE_MANAGED_STORAGE} on the covering
-   * (non-overlapping) external location. Mirrors the createCatalog storage-root gate.
+   * Create-schema policy of UC REST {@code createSchema} and Iceberg REST {@code createNamespace}
+   * (whose {@code location} property is the storage root): the {@link #CREATE_SCHEMA} catalog tier
+   * plus, when a {@code storage_root} is supplied, {@code OWNER}/{@code CREATE_MANAGED_STORAGE} on
+   * the covering (non-overlapping) external location. Mirrors the createCatalog storage-root gate.
    */
   public static final String CREATE_SCHEMA_WITH_STORAGE_ROOT =
       "("
@@ -137,9 +140,9 @@ public final class AuthorizeExpressions {
 
   /**
    * Authorization policy for creating a staging table (UC REST {@code POST /staging-tables} and UC
-   * Delta API {@code createStagingTable}). Catalog {@code USE_CATALOG}/{@code OWNER} plus either
-   * schema {@code OWNER} or schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is
-   * not sufficient.
+   * Delta API {@code createStagingTable}), and the namespace checks for Iceberg {@code
+   * registerTable}. Catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or
+   * schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is not sufficient.
    */
   public static final String CREATE_STAGING_TABLE =
       """
@@ -147,6 +150,39 @@ public final class AuthorizeExpressions {
         && #authorize(#principal, #schema, OWNER)) ||
       (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG)
         && #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE))
+      """;
+
+  /**
+   * Adoption requires location ownership or CREATE_MANAGED_STORAGE, READ_FILES, and WRITE_FILES.
+   */
+  public static final String REGISTER_ICEBERG_STORAGE =
+      """
+      #authorize(#principal, #external_location, OWNER) ||
+      #authorizeAll(#principal, #external_location, CREATE_MANAGED_STORAGE, READ_FILES, WRITE_FILES)
+      """;
+
+  /**
+   * Catalog and schema checks shared by {@link #CREATE_TABLE} and {@link #CREATE_EXTERNAL_TABLE}:
+   * catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or schema {@code
+   * USE_SCHEMA}+{@code CREATE_TABLE}.
+   */
+  private static final String CREATE_TABLE_NAMESPACE =
+      """
+      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+      (#authorize(#principal, #schema, OWNER) ||
+        #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE))
+      """;
+
+  /**
+   * External-table storage checks shared by {@link #CREATE_TABLE} and {@link
+   * #CREATE_EXTERNAL_TABLE}: the path must not overlap a data securable, and a covering external
+   * location (when one resolves) requires {@code OWNER} or {@code CREATE_EXTERNAL_TABLE}.
+   */
+  private static final String EXTERNAL_TABLE_STORAGE =
+      """
+      #no_overlap_with_data_securable &&
+      (#external_location == null ||
+        #authorizeAny(#principal, #external_location, OWNER, CREATE_EXTERNAL_TABLE))
       """;
 
   /**
@@ -162,15 +198,19 @@ public final class AuthorizeExpressions {
    * staged-commit paths.
    */
   public static final String CREATE_TABLE =
-      """
-      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
-      (#authorize(#principal, #schema, OWNER) ||
-        #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE)) &&
-      (#table_type != 'EXTERNAL' ||
-        (#no_overlap_with_data_securable &&
-          (#external_location == null ||
-           #authorizeAny(#principal, #external_location, OWNER, CREATE_EXTERNAL_TABLE))))
-      """;
+      CREATE_TABLE_NAMESPACE
+          + " && (#table_type != 'EXTERNAL' || ("
+          + EXTERNAL_TABLE_STORAGE
+          + "))";
+
+  /**
+   * Authorization policy for the external-table branch of {@link #CREATE_TABLE}: the same catalog
+   * and schema checks, plus the external storage checks. Used by Iceberg {@code
+   * loadExternalStagedTableCredentials}, which renews credentials for a staged external create
+   * whose table is not registered yet, so the call is authorized as creating that table.
+   */
+  public static final String CREATE_EXTERNAL_TABLE =
+      CREATE_TABLE_NAMESPACE + " && (" + EXTERNAL_TABLE_STORAGE + ")";
 
   /**
    * Authorization policy for updating / committing to a table (UC REST {@code

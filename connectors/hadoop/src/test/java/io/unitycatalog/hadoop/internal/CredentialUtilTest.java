@@ -8,7 +8,9 @@ import io.unitycatalog.client.delta.model.DeltaStorageCredential;
 import io.unitycatalog.client.delta.model.DeltaStorageCredentialConfig;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.AzureUserDelegationSAS;
+import io.unitycatalog.client.model.ExternalLocationSettings;
 import io.unitycatalog.client.model.GcpOauthToken;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.hadoop.internal.auth.AwsCredential;
 import io.unitycatalog.hadoop.internal.auth.AzureCredential;
@@ -76,9 +78,8 @@ class CredentialUtilTest {
                     new AwsCredentials()
                         .accessKeyId("access-key")
                         .secretAccessKey("secret-key")
-                        .sessionToken("session-token")
-                        .s3Endpoint("http://storage.example.com:9000")
-                        .s3Region("eu-test-1"))
+                        .sessionToken("session-token"))
+                .externalLocationSettings(compat("eu-test-1", false))
                 .expirationTime(EXPIRATION)
                 .url("s3://bucket/table"),
             new AwsCredential(
@@ -93,10 +94,8 @@ class CredentialUtilTest {
             "S3-compatible key pair",
             new TemporaryCredentials()
                 .awsTempCredentials(
-                    new AwsCredentials()
-                        .accessKeyId("access-key")
-                        .secretAccessKey("secret-key")
-                        .s3Endpoint("http://storage.example.com:9000"))
+                    new AwsCredentials().accessKeyId("access-key").secretAccessKey("secret-key"))
+                .externalLocationSettings(compat(null, false))
                 .url("s3://bucket/table"),
             new AwsCredential(
                 "access-key",
@@ -108,8 +107,7 @@ class CredentialUtilTest {
         Arguments.of(
             "S3-compatible endpoint only",
             new TemporaryCredentials()
-                .awsTempCredentials(
-                    new AwsCredentials().s3Endpoint("http://storage.example.com:9000"))
+                .externalLocationSettings(compat(null, false))
                 .url("s3://bucket/table"),
             new AwsCredential(
                 null,
@@ -261,6 +259,44 @@ class CredentialUtilTest {
   }
 
   @Test
+  void awsS3CredentialsAreEqualOnEveryPath() {
+    // AWS S3 has no addressing style to choose, so the UC API, the Delta API, the table load's
+    // init record and the short constructor all give equal credentials.
+    AwsCredential expected = new AwsCredential("ak", "sk", "st", 123L, "s3://bucket/t");
+    assertThat(
+            CredentialUtil.toGenericCredential(
+                new TemporaryCredentials()
+                    .awsTempCredentials(
+                        new AwsCredentials()
+                            .accessKeyId("ak")
+                            .secretAccessKey("sk")
+                            .sessionToken("st"))
+                    .expirationTime(123L)
+                    .url("s3://bucket/t")))
+        .isEqualTo(expected)
+        .hasSameHashCodeAs(expected);
+    assertThat(
+            CredentialUtil.toGenericCredential(
+                new DeltaStorageCredential()
+                    .prefix("s3://bucket/t")
+                    .operation(DeltaCredentialOperation.READ)
+                    .expirationTimeMs(123L)
+                    .config(
+                        new DeltaStorageCredentialConfig()
+                            .s3AccessKeyId("ak")
+                            .s3SecretAccessKey("sk")
+                            .s3SessionToken("st"))))
+        .isEqualTo(expected)
+        .hasSameHashCodeAs(expected);
+    for (boolean isPathStyle : List.of(true, false)) {
+      AwsCredential withFlag =
+          new AwsCredential("ak", "sk", "st", 123L, "s3://bucket/t", null, null, isPathStyle);
+      assertThat(withFlag).isEqualTo(expected).hasSameHashCodeAs(expected);
+      assertThat(withFlag.isS3PathStyle()).isFalse();
+    }
+  }
+
+  @Test
   void toGenericCredentialCarriesS3EndpointAndRegionForS3CompatibleStorage() {
     String endpoint = "http://storage.example.com:9000";
     // A key vend, and an endpoint-only vend for a credential that does not vend keys.
@@ -283,7 +319,39 @@ class CredentialUtilTest {
       assertThat(gc.s3Endpoint()).isEqualTo(endpoint);
       assertThat(gc.s3Region()).isEqualTo(config.getClientRegion());
       assertThat(gc.hasKeys()).isEqualTo(config.getS3AccessKeyId() != null);
+      // Virtual-hosted when the key is missing.
+      assertThat(gc.isS3PathStyle()).isFalse();
     }
+    // The path style, from the Delta and the UC API.
+    for (boolean isPathStyle : List.of(true, false)) {
+      AwsCredential fromDelta =
+          (AwsCredential)
+              CredentialUtil.toGenericCredential(
+                  new DeltaStorageCredential()
+                      .prefix("s3://bucket/t")
+                      .operation(DeltaCredentialOperation.READ)
+                      .config(
+                          new DeltaStorageCredentialConfig()
+                              .s3Endpoint(endpoint)
+                              .s3PathStyleAccess(isPathStyle)));
+      assertThat(fromDelta.isS3PathStyle()).isEqualTo(isPathStyle);
+      AwsCredential fromUc =
+          (AwsCredential)
+              CredentialUtil.toGenericCredential(
+                  new TemporaryCredentials()
+                      .url("s3://bucket/t")
+                      .externalLocationSettings(compat(null, isPathStyle)));
+      assertThat(fromUc.isS3PathStyle()).isEqualTo(isPathStyle);
+    }
+    // Virtual-hosted when the setting is missing.
+    assertThat(
+            ((AwsCredential)
+                    CredentialUtil.toGenericCredential(
+                        new TemporaryCredentials()
+                            .url("s3://bucket/t")
+                            .externalLocationSettings(compat(null, null))))
+                .isS3PathStyle())
+        .isFalse();
     // Empty strings are absent, as when the credential is read back from the configuration: an
     // empty endpoint names no S3-compatible storage, and an empty session token none either.
     AwsCredential empty =
@@ -313,6 +381,16 @@ class CredentialUtilTest {
                                 .s3SecretAccessKey("sk")
                                 .s3Endpoint(""))))
         .hasMessageContaining("AWS session token is missing");
+  }
+
+  /** The settings of a location at http://storage.example.com:9000, as a vend carries them. */
+  private static ExternalLocationSettings compat(String region, Boolean pathStyleAccess) {
+    return new ExternalLocationSettings()
+        .s3Compatible(
+            new S3CompatibleSettings()
+                .endpoint("http://storage.example.com:9000")
+                .region(region)
+                .pathStyleAccess(pathStyleAccess));
   }
 
   @Test

@@ -20,6 +20,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.observability.DbReadinessChecker;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
@@ -54,6 +55,7 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
+import io.unitycatalog.server.service.sharing.OpenSharingLifecycle;
 import io.unitycatalog.server.utils.OptionParser;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.VersionUtils;
@@ -118,8 +120,14 @@ public class UnityCatalogServer implements AutoCloseable {
   private MetricsRegistries.PrometheusMetrics metrics;
 
   static {
+    useWoodstoxForStax();
     System.setProperty("log4j.configurationFile", "etc/conf/server.log4j2.properties");
     Configurator.initialize(null, "etc/conf/server.log4j2.properties");
+  }
+
+  /** The context that signs and verifies this server's tokens; for tests. */
+  SecurityContext securityContext() {
+    return securityContext;
   }
 
   private UnityCatalogServer(UnityCatalogServer.Builder unityCatalogServerBuilder) {
@@ -142,10 +150,18 @@ public class UnityCatalogServer implements AutoCloseable {
               unityCatalogServerBuilder.hibernatePropertiesFile);
       // Before Hibernate connects: H2 creates a missing database file when it connects.
       SchemaMigrator.requireH2DatabaseExists(ownProperties);
-      this.hibernateConfigurator = new HibernateConfigurator(ownProperties);
+      this.hibernateConfigurator =
+          new HibernateConfigurator(
+              ownProperties, unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled());
       ownTestDatabaseUrl = HibernateConfigurator.ownTestDatabaseUrl(ownProperties);
     } else {
       this.hibernateConfigurator = unityCatalogServerBuilder.hibernateConfigurator;
+      if (hibernateConfigurator.isOpenSharingEnabled()
+          != unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled()) {
+        throw new IllegalArgumentException(
+            "The Hibernate configurator maps OpenSharing's entities only when"
+                + " server.opensharing.enabled is set: build it with the server's setting.");
+      }
     }
     BlockingTaskExecutor createdBlockingTaskExecutor = null;
     try {
@@ -159,14 +175,17 @@ public class UnityCatalogServer implements AutoCloseable {
           inMemoryDatabase
               && ownTestDatabaseUrl != null
               && sameDatabase(ownTestDatabaseUrl, inMemoryMigrator.connectionUrl());
-      if (inMemoryDatabase) {
-        inMemoryMigrator.upgradeSchema();
-      } else {
-        // The schema check has its own small pool, so the server's pool can be any size.
-        try (SchemaMigrator migrator =
-            SchemaMigrator.fromHibernateProperties(
-                hibernateConfigurator.getHibernateProperties())) {
-          migrator.requireCurrentSchema();
+      for (SchemaTrack track :
+          SchemaTrack.enabled(unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled())) {
+        if (inMemoryDatabase) {
+          new SchemaMigrator(hibernateConfigurator.getDataSource(), track).upgradeSchema();
+        } else {
+          // The schema check has its own small pool, so the server's pool can be any size.
+          try (SchemaMigrator migrator =
+              SchemaMigrator.fromHibernateProperties(
+                  hibernateConfigurator.getHibernateProperties(), track)) {
+            migrator.requireCurrentSchema();
+          }
         }
       }
       createdBlockingTaskExecutor =
@@ -342,15 +361,15 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
-    if (unityCatalogServerBuilder.serverProperties.isS3CompatibleStorageEnabled()) {
-      warnAboutUnreadableSecrets(repositories);
-      if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
-          == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
-        LOGGER.warn(
-            "{}=static-key: clients get the key pair of s3_compatible credentials without"
-                + " assume_role, which is not scoped to the requested path or privilege",
-            ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
-      }
+    repositories.getExternalLocationUtils().validateStoredAzureLocations();
+    reencryptOutdatedSecrets(repositories);
+    warnAboutUnreadableSecrets(repositories);
+    if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
+        == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
+      LOGGER.warn(
+          "{}=static-key: clients get the key pair of s3_compatible_access_key credentials"
+              + " without role_arn, which is not scoped to the requested path or privilege",
+          ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
     }
     // Init authorizer
     authorizer =
@@ -364,8 +383,10 @@ public class UnityCatalogServer implements AutoCloseable {
     // Init security decorators
     addSecurityDecorators(
         armeriaServerBuilder, unityCatalogServerBuilder.serverProperties, authorizer, repositories);
-    // Armeria runs decorators in reverse registration order. Register metrics last so it wraps
-    // authentication and authorization and records rejected requests as well.
+    // Armeria runs decorators in reverse registration order. Register request logging after
+    // security so it wraps authentication (logging 401/403 as well), and metrics last so it wraps
+    // both and records rejected requests.
+    armeriaServerBuilder.withRequestLogging();
     if (metrics != null) {
       armeriaServerBuilder.meterRegistry(metrics.registry());
     }
@@ -424,6 +445,17 @@ public class UnityCatalogServer implements AutoCloseable {
             domainMetrics);
   }
 
+  /** Re-encrypts with the current key the stored secrets that use a previous key. */
+  private static void reencryptOutdatedSecrets(Repositories repositories) {
+    int reencrypted = repositories.getCredentialRepository().reencryptOutdatedSecrets();
+    if (reencrypted > 0) {
+      LOGGER.info(
+          "Re-encrypted the stored secrets of {} storage credentials with the current {}",
+          reencrypted,
+          ServerProperties.Property.CREDENTIAL_ENCRYPTION_KEY.getKey());
+    }
+  }
+
   /** Warns about each credential whose stored secret the server cannot read, with the reason. */
   private static void warnAboutUnreadableSecrets(Repositories repositories) {
     repositories
@@ -431,7 +463,8 @@ public class UnityCatalogServer implements AutoCloseable {
         .findUnreadableSecrets()
         .forEach(
             (name, failure) ->
-                // Not only a missing or changed key: the stored value can also be malformed.
+                // Not only a missing key, or one dropped from the previous keys: the stored value
+                // can also be malformed.
                 LOGGER.warn(
                     "Cannot read the stored secret of storage credential '{}': {}",
                     name,
@@ -521,7 +554,8 @@ public class UnityCatalogServer implements AutoCloseable {
             new TemporaryModelVersionCredentialsService(storageCredentialVendor, repositories))
         .annotate(
             "temporary-path-credentials",
-            new TemporaryPathCredentialsService(storageCredentialVendor))
+            new TemporaryPathCredentialsService(
+                storageCredentialVendor, repositories.getExternalLocationUtils()))
         .annotate("credentials", new CredentialService(authorizer, repositories, serverProperties))
         .annotate(
             "delta/preview/commits",
@@ -533,6 +567,7 @@ public class UnityCatalogServer implements AutoCloseable {
         armeriaServerBuilder, authorizer, repositories, fileOperations, serverProperties);
     addDeltaApiServices(
         armeriaServerBuilder, authorizer, repositories, serverProperties, storageCredentialVendor);
+    addOpenSharingApiServices(armeriaServerBuilder, authorizer, repositories, serverProperties);
   }
 
   private void addIcebergApiServices(
@@ -565,6 +600,23 @@ public class UnityCatalogServer implements AutoCloseable {
     armeriaServerBuilder.annotate("", deltaApiService);
   }
 
+  private void addOpenSharingApiServices(
+      ArmeriaServerBuilder armeriaServerBuilder,
+      UnityCatalogAuthorizer authorizer,
+      Repositories repositories,
+      ServerProperties serverProperties) {
+    if (!serverProperties.isOpenSharingEnabled()) {
+      return;
+    }
+    LOGGER.info("Adding embedded OpenSharing services...");
+    OpenSharingLifecycle openSharing =
+        OpenSharingLifecycle.start(serverProperties, repositories, authorizer);
+    armeriaServerBuilder.annotate("opensharing/provider", openSharing.providerService());
+    armeriaServerBuilder
+        .selfAuthenticated(openSharing::mountRecipientApi)
+        .credentialPath(openSharing.recipientApiPath(), openSharing.activationPath());
+  }
+
   private void addSecurityDecorators(
       ArmeriaServerBuilder armeriaServerBuilder,
       ServerProperties serverProperties,
@@ -579,12 +631,31 @@ public class UnityCatalogServer implements AutoCloseable {
     }
   }
 
+  /**
+   * hadoop-client-runtime registers a relocated Woodstox that Jackson XML can't use. System
+   * properties beat META-INF/services whatever the classpath order; an operator's -D still wins.
+   */
+  static void useWoodstoxForStax() {
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLInputFactory", "com.ctc.wstx.stax.WstxInputFactory");
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLOutputFactory", "com.ctc.wstx.stax.WstxOutputFactory");
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLEventFactory", "com.ctc.wstx.stax.WstxEventFactory");
+  }
+
   public static void main(String[] args) {
     OptionParser options = new OptionParser();
     options.parse(args);
-    if (options.isCheckSchema() || options.isUpgradeSchema()) {
+    if (options.isCheckSchema() || options.isUpgradeSchema() || options.isFixDuplicates()) {
+      SchemaMigrator.Command command =
+          options.isUpgradeSchema()
+              ? SchemaMigrator.Command.UPGRADE
+              : options.isFixDuplicates()
+                  ? SchemaMigrator.Command.FIX_DUPLICATES
+                  : SchemaMigrator.Command.CHECK;
       int exitCode =
-          SchemaMigrator.runCommand(options.isUpgradeSchema(), Path.of("etc", "conf"), System.out);
+          SchemaMigrator.runCommand(command, Path.of("etc", "conf"), System.in, System.out);
       LogManager.shutdown();
       System.exit(exitCode);
     }
@@ -611,16 +682,21 @@ public class UnityCatalogServer implements AutoCloseable {
       }
       throw e;
     }
-    // On SIGTERM, close() runs on Armeria's shutdown thread: it stops the storage cleanup, lets
-    // in-flight requests finish for up to server.shutdown-timeout, then closes everything else.
-    // Log4j stops last, even when close() fails (Armeria logs that failure); bin/start-uc-server
-    // turns off Log4j's own shutdown hook so it doesn't stop logging during the drain. The hook is
-    // registered after start() so that close() can't run during a start; a SIGTERM while starting
+    // Registered after start() so that close() can't run during a start; a SIGTERM while starting
     // exits without it.
-    unityCatalogServer
-        .server
-        .closeOnJvmShutdown(unityCatalogServer::close)
-        .whenComplete((unused, failure) -> LogManager.shutdown());
+    unityCatalogServer.closeOnJvmShutdown();
+  }
+
+  /**
+   * Registers the JVM shutdown hook. On SIGTERM, {@link #close()} runs on Armeria's shutdown
+   * thread: it stops the storage cleanup, lets in-flight requests finish for up to {@code
+   * server.shutdown-timeout}, then closes everything else. Log4j stops last, even when {@code
+   * close()} fails (Armeria logs that failure); {@code bin/start-uc-server} turns off Log4j's own
+   * shutdown hook so it doesn't stop logging during the drain. Call after {@link #start()}
+   * succeeds; a SIGTERM during startup exits without running {@link #close()}.
+   */
+  void closeOnJvmShutdown() {
+    server.closeOnJvmShutdown(this::close).whenComplete((unused, failure) -> LogManager.shutdown());
   }
 
   public void start() {
@@ -753,14 +829,20 @@ public class UnityCatalogServer implements AutoCloseable {
 
     /**
      * Sets the folder for the {@code token.txt} the server writes when constructed and, unless
-     * {@code server.token-signing-private-key-file} is set, the signing keys, which the server
-     * creates if missing. Defaults to {@code etc/conf}; tests pass their own folder so concurrent
-     * servers do not share these files.
+     * {@code server.token-signing-private-key-file} is set, the signing keys. The server generates
+     * {@code private_key.der} if it is missing; for a CRT private key it derives the public key and
+     * creates the matching {@code public_key.der}, replacing a stale compatibility file only when
+     * it generates a new private key. An existing non-CRT private key requires its matching public
+     * key file. A dangling {@code private_key.der} symlink fails startup; no key is generated.
+     * Generating a folder key requires hard-link support; a failed hard link fails startup with the
+     * underlying error. Defaults to {@code etc/conf}.
+     *
+     * <p>Tests pass their own folder so concurrent servers do not share these files.
      *
      * <p>Only these files move: {@code server.properties}, {@code hibernate.properties} and the
      * log4j configuration are still read from {@code etc/conf}.
      *
-     * @param configurationFolder the folder for {@code token.txt} and any server-kept signing keys
+     * @param configurationFolder the folder for the server-kept signing keys
      * @return this builder
      */
     public UnityCatalogServer.Builder configurationFolder(Path configurationFolder) {

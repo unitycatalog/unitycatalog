@@ -36,10 +36,19 @@ integration-tests/etc/conf/certs.json
 integration-tests/etc/conf/*.txt
 integration-tests/etc/conf/*.der
 
+# Files the docs/docker_compose.md steps copy into the checkout
+/private_key.der
+/db-backup/
+/data-backup/
+/db-upgrade-backup/
+/logs-backup/
+
 # test
 .pytest_cache/
 mlruns/
 mlartifacts/
+# JaCoCo coverage data
+*.exec
 
 # Local server / demo artifacts
 **/derby.log

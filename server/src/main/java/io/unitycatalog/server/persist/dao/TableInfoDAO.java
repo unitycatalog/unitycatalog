@@ -11,7 +11,6 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.Index;
-import jakarta.persistence.Lob;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
@@ -73,6 +72,10 @@ public class TableInfoDAO extends IdentifiableDAO {
   @Column(name = "url", length = MAX_STORAGE_LOCATION_LENGTH)
   private String url;
 
+  /** Trusted storage boundary retained for cleanup of an adopted directory. */
+  @Column(name = "registration_storage_root", length = MAX_STORAGE_LOCATION_LENGTH)
+  private String registrationStorageRoot;
+
   @Column(name = "column_count")
   private Integer columnCount;
 
@@ -91,7 +94,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   @OrderBy("ordinalPosition ASC")
   private List<ColumnInfoDAO> columns;
 
-  @Lob
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "view_definition", length = 16777215)
   private String viewDefinition;
 

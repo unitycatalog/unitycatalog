@@ -14,7 +14,9 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.CleanupTaskRepository;
 import io.unitycatalog.server.persist.model.Privileges;
@@ -38,6 +40,7 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,6 +68,31 @@ class AuditorTest {
   void setUp() {
     CapturingAuditSink.reset();
     auditor = new Auditor(new CapturingAuditSink(), clock);
+  }
+
+  @Test
+  void registrationCredentialSnapshotIsAudited() {
+    NormalizedURL path = NormalizedURL.from("gs://bucket/table");
+    TemporaryCredentials credential = new TemporaryCredentials().expirationTime(1792500120000L);
+    StorageCredentialVendor delegate = mock(StorageCredentialVendor.class);
+    when(delegate.vendCredential(
+            path, CredentialContext.READ_WRITE, CredentialUse.CLIENT, Optional.empty()))
+        .thenReturn(credential);
+
+    assertThat(
+            auditor
+                .wrap(delegate)
+                .vendCredential(
+                    path, CredentialContext.READ_WRITE, CredentialUse.CLIENT, Optional.empty()))
+        .isSameAs(credential);
+    assertThat(CapturingAuditSink.RECORDS)
+        .singleElement()
+        .satisfies(
+            record -> {
+              assertThat(record.getPurpose()).isEqualTo(AuditRecord.Purpose.CLIENT);
+              assertThat(record.getAccess()).isEqualTo(AuditRecord.Access.READ_WRITE);
+              assertThat(record.getLocation()).isEqualTo(path.toString());
+            });
   }
 
   @Test
@@ -101,6 +129,16 @@ class AuditorTest {
       audited.vendCredential(clientPath, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
     }
     assertThat(CapturingAuditSink.RECORDS.get(2).getUser()).isEqualTo("bob@example.com");
+    // Emails are stored lower-case, so a mixed-case subject is recorded lower-cased.
+    DecodedJWT mixedCase =
+        JWT.decode(JWT.create().withSubject("Alice@Example.com").sign(Algorithm.HMAC256("secret")));
+    ServiceRequestContext mixedCaseRequest =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    mixedCaseRequest.setAttr(AuthDecorator.DECODED_JWT_ATTR, mixedCase);
+    try (SafeCloseable ignored = mixedCaseRequest.push()) {
+      audited.vendCredential(clientPath, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    }
+    assertThat(CapturingAuditSink.RECORDS.get(3).getUser()).isEqualTo("alice@example.com");
     // ABFS keeps its container@account authority.
     assertThat(auditor.sanitizeLocation("abfss://my-ctr@acct.dfs.core.windows.net/p?sv=x"))
         .isEqualTo("abfss://my-ctr@acct.dfs.core.windows.net/p");
@@ -395,6 +433,25 @@ class AuditorTest {
             "\"resource_id\":\"" + ID + "\"",
             "\"principal_id\":\"" + principal + "\"",
             "\"privilege\":\"USE CATALOG\"");
+  }
+
+  @Test
+  void tablePrivilegeChecksForwardTheResolvedHierarchy() {
+    UnityCatalogAuthorizer delegate = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    TableHierarchy table =
+        new TableHierarchy(UUID.randomUUID(), "sales", UUID.randomUUID(), "daily", ID, "orders");
+    when(delegate.authorizeResolvedTable(
+            principal, SecurableType.TABLE, ID, table, false, Privileges.SELECT))
+        .thenReturn(Optional.of(false));
+
+    assertThat(
+            auditor
+                .wrap(delegate)
+                .authorizeResolvedTable(
+                    principal, SecurableType.TABLE, ID, table, false, Privileges.SELECT))
+        .contains(false);
+    assertThat(CapturingAuditSink.RECORDS).isEmpty();
   }
 
   @Test

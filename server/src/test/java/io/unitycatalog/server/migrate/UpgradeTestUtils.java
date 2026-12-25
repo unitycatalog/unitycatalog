@@ -20,11 +20,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import javax.sql.DataSource;
-import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.callback.Callback;
 import org.flywaydb.core.api.callback.Context;
 import org.flywaydb.core.api.callback.Event;
+import org.flywaydb.core.api.migration.JavaMigration;
 
 /** Databases and statements the schema migration tests share. */
 final class UpgradeTestUtils {
@@ -58,23 +59,79 @@ final class UpgradeTestUtils {
 
   /** The schema the steps build on a new empty database. */
   static SchemaSnapshot freshInstallSnapshot() {
+    return freshInstallSnapshot(SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** The schema of {@code track}'s tables that its steps build on a new empty database. */
+  static SchemaSnapshot freshInstallSnapshot(SchemaTrack track) {
     try (TestDatabase fresh = TestDatabases.newEmptyDatabase()) {
-      new SchemaMigrator(fresh.dataSource()).upgradeSchema();
-      return SchemaSnapshot.of(fresh.dataSource());
+      new SchemaMigrator(fresh.dataSource(), track).upgradeSchema();
+      return SchemaSnapshot.of(fresh.dataSource(), track);
     }
   }
 
   /** Runs this build's steps up to {@code version} on {@code db}, as a new install does. */
   static void migrateTo(TestDatabase db, String version) {
-    Flyway.configure()
-        .dataSource(db.dataSource())
-        .locations("classpath:db/migration/" + DatabaseKind.of(db.dataSource()).folder())
-        .table("uc_schema_history")
+    migrateTo(db, SchemaTrack.UNITY_CATALOG, version);
+  }
+
+  /** Runs this build's steps of {@code track} up to {@code version} on {@code db}. */
+  static void migrateTo(TestDatabase db, SchemaTrack track, String version) {
+    new SchemaMigrator(db.dataSource(), track)
+        .flyway()
         .baselineOnMigrate(true)
         .baselineVersion("0")
         .target(version)
         .load()
         .migrate();
+  }
+
+  /** {@link #withUniqueTestSteps(DataSource, SchemaTrack)} for Unity Catalog's track. */
+  static SchemaMigrator withUniqueTestSteps(DataSource dataSource) {
+    return withUniqueTestSteps(dataSource, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /**
+   * A migrator with this build's steps of {@code track} and its test-only unique-key steps, from
+   * {@link #uniqueTestStepsFolder}: V1001 to V1009 for Unity Catalog's track, of which V1003,
+   * V1005, V1007 and V1009 are written in Java, and V1001 and V1002 for OpenSharing's.
+   */
+  static SchemaMigrator withUniqueTestSteps(DataSource dataSource, SchemaTrack track) {
+    List<JavaMigration> javaSteps =
+        track == SchemaTrack.UNITY_CATALOG
+            ? List.of(
+                new UniqueStepsTest.V1003__unique_test_parent_tag(),
+                new UniqueStepsTest.V1005__unique_test_lowercase_label(),
+                new UniqueStepsTest.V1007__unique_case_lowercase(),
+                new UniqueStepsTest.V1009__unique_case_label_keys())
+            : List.of();
+    return new SchemaMigrator(
+        dataSource,
+        track,
+        List.of(
+            "classpath:"
+                + uniqueTestStepsFolder(track)
+                + "/"
+                + DatabaseKind.of(dataSource).folder()),
+        javaSteps);
+  }
+
+  /** The resource folder of {@code track}'s test-only unique-key steps, a folder per database. */
+  static String uniqueTestStepsFolder(SchemaTrack track) {
+    return "db/test-steps/unique" + (track == SchemaTrack.UNITY_CATALOG ? "" : "-opensharing");
+  }
+
+  /**
+   * The resource folder of {@code track}'s fixtures of rows that break its test-only keys, {@code
+   * <database>/V<step>.sql}.
+   */
+  static String uniqueFixturesFolder(SchemaTrack track) {
+    return "db/unique-fixtures" + (track == SchemaTrack.UNITY_CATALOG ? "" : "-opensharing");
+  }
+
+  /** Runs {@code migrator}'s steps up to {@code version} on {@code db}, as a new install does. */
+  static void migrateTo(TestDatabase db, SchemaMigrator migrator, String version) {
+    migrator.flyway().baselineOnMigrate(true).baselineVersion("0").target(version).load().migrate();
   }
 
   /**
@@ -83,6 +140,17 @@ final class UpgradeTestUtils {
    * Flyway's parser split the step.
    */
   static Map<String, List<String>> sentStatements(TestDatabase db) {
+    return sentStatements(db, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** {@link #sentStatements(TestDatabase)} for {@code track}'s steps. */
+  static Map<String, List<String>> sentStatements(TestDatabase db, SchemaTrack track) {
+    return sentStatements(db, watched -> new SchemaMigrator(watched, track));
+  }
+
+  /** Like {@link #sentStatements(TestDatabase)}, for the steps of the migrator {@code create}. */
+  static Map<String, List<String>> sentStatements(
+      TestDatabase db, Function<DataSource, SchemaMigrator> create) {
     Map<String, List<String>> sent = new LinkedHashMap<>();
     AtomicReference<List<String>> step = new AtomicReference<>();
     Callback recorder =
@@ -124,7 +192,7 @@ final class UpgradeTestUtils {
               return sql;
             });
     // The server's own configuration, so the recorder sees the steps the server would run.
-    new SchemaMigrator(watched).flyway().callbacks(recorder).load().migrate();
+    create.apply(watched).flyway().callbacks(recorder).load().migrate();
     return sent;
   }
 
@@ -133,6 +201,13 @@ final class UpgradeTestUtils {
    * or, with {@code historyRecord}, it runs and the schema history record Flyway writes next fails.
    */
   static DataSource failingAt(TestDatabase db, String statement, boolean historyRecord) {
+    return failingAt(db, SchemaTrack.UNITY_CATALOG, statement, historyRecord);
+  }
+
+  /** {@link #failingAt(TestDatabase, String, boolean)} for a step of {@code track}. */
+  static DataSource failingAt(
+      TestDatabase db, SchemaTrack track, String statement, boolean historyRecord) {
+    String historyInsert = "(?s)\\s*insert into .*" + track.historyTable() + ".*";
     AtomicBoolean sent = new AtomicBoolean();
     AtomicBoolean failed = new AtomicBoolean();
     return watched(
@@ -143,9 +218,7 @@ final class UpgradeTestUtils {
           }
           boolean fails =
               historyRecord
-                  ? sent.get()
-                      && sql.toLowerCase(Locale.ROOT)
-                          .matches("(?s)\\s*insert into .*uc_schema_history.*")
+                  ? sent.get() && sql.toLowerCase(Locale.ROOT).matches(historyInsert)
                   : sql.equals(statement);
           sent.compareAndSet(false, sql.equals(statement));
           if (fails) {

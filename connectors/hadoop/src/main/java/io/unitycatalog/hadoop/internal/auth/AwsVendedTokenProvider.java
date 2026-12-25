@@ -58,7 +58,8 @@ public class AwsVendedTokenProvider extends GenericCredentialProvider
           expiredTimeMillis,
           conf.get(UCHadoopConfConstants.UC_CREDENTIAL_PREFIX_KEY),
           s3Endpoint,
-          emptyToNull(conf.get(UCHadoopConfConstants.S3A_INIT_S3_REGION)));
+          emptyToNull(conf.get(UCHadoopConfConstants.S3A_INIT_S3_REGION)),
+          conf.getBoolean(UCHadoopConfConstants.S3A_INIT_S3_PATH_STYLE, false));
     } else {
       return null;
     }
@@ -90,9 +91,10 @@ public class AwsVendedTokenProvider extends GenericCredentialProvider
 
   /**
    * Refuses a renewed credential for other storage than the table load vended for its bucket: the
-   * file system keeps the endpoint and region it was set up with, so the keys would go there, for
-   * example from AWS S3 to S3-compatible storage or back. A bucket without a record was not routed
-   * by the table load and keeps the engine's own routing, so it takes only AWS S3 renewals.
+   * file system keeps the endpoint, region and path style it was set up with, so the keys would go
+   * there, for example from AWS S3 to S3-compatible storage or back. A bucket without a record was
+   * not routed by the table load and keeps the engine's own routing, so it takes only AWS S3
+   * renewals.
    */
   private void checkSameStorage(AwsCredential aws) {
     Optional<String> renewedBucket = S3Paths.bucketIfAny(aws.prefix());
@@ -131,18 +133,23 @@ public class AwsVendedTokenProvider extends GenericCredentialProvider
       return;
     }
     String region = conf.get(UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + bucket.get(), "");
+    // Virtual-hosted, as for a vend without the setting, when the record has none.
+    String pathStyle =
+        conf.get(
+            UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + bucket.get(),
+            endpoint.isEmpty() ? "" : "false");
     String renewedEndpoint = Objects.toString(aws.s3Endpoint(), "");
     String renewedRegion = Objects.toString(aws.s3Region(), "");
-    // The endpoint decides where the keys go. The region only signs requests, and the storage may
-    // report it after the server first used a fallback, so a renewal that changes only the region
-    // is taken.
+    // The endpoint decides where the keys go, and the addressing style how the file system names
+    // the bucket. The region only signs requests, and the storage may report it after the server
+    // first used a fallback, so a renewal that changes only the region is taken.
     Preconditions.checkState(
-        endpoint.equals(renewedEndpoint),
+        endpoint.equals(renewedEndpoint) && pathStyle.equals(aws.s3PathStyleRecord()),
         "The storage of %s changed in Unity Catalog since the table was loaded, from %s to %s;"
             + " load the table again.",
         aws.prefix(),
-        describeStorage(endpoint, region),
-        describeStorage(renewedEndpoint, renewedRegion));
+        describeStorage(endpoint, region, pathStyle),
+        describeStorage(renewedEndpoint, renewedRegion, aws.s3PathStyleRecord()));
   }
 
   private Optional<String> onlyRecordedBucket() {
@@ -155,7 +162,14 @@ public class AwsVendedTokenProvider extends GenericCredentialProvider
     return value == null || value.isEmpty() ? null : value;
   }
 
-  private static String describeStorage(String endpoint, String region) {
-    return endpoint.isEmpty() ? "AWS S3" : endpoint + " (region " + region + ")";
+  private static String describeStorage(String endpoint, String region, String pathStyle) {
+    if (endpoint.isEmpty()) {
+      return "AWS S3";
+    }
+    return endpoint
+        + " (region "
+        + region
+        + ("false".equals(pathStyle) ? ", virtual-hosted" : "")
+        + ")";
   }
 }

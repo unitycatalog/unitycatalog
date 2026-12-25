@@ -15,8 +15,7 @@ import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CredentialPurpose;
-import io.unitycatalog.client.model.S3AssumeRole;
-import io.unitycatalog.client.model.S3CompatibleRequest;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -105,7 +104,9 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
     return SparkSession.builder()
         .appName("test")
         .master("local[*]")
-        .config("spark.sql.shuffle.partitions", "4");
+        .config("spark.sql.shuffle.partitions", "4")
+        // Delta gates geo columns behind this preview flag; its default stays off.
+        .config("spark.databricks.delta.geo.preview.enabled", "true");
   }
 
   protected SparkSession createSparkSessionWithCatalogs(
@@ -199,9 +200,10 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
           "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider,"
               + "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
       if (usesAmbientS3Keys()) {
-        // Unity Catalog vends only the endpoint, so the engine brings the storage's keys, the way
-        // an engine set up for that storage would. The routing comes from the vend alone, so the
-        // tests see whether it reaches S3A; only the bucket that gets no vend is routed here.
+        // Unity Catalog vends only the location's settings (endpoint, region, path style), so the
+        // engine brings the storage's keys, the way an engine set up for that storage would. The
+        // routing comes from the vend alone, so the tests see whether it reaches S3A; only the
+        // bucket that gets no vend is routed here.
         TestStorage storage = s3Storage().get();
         String noCredsBucket = "spark.hadoop.fs.s3a.bucket." + NO_CREDS_BUCKET + ".";
         builder
@@ -302,10 +304,10 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
 
   /**
    * Registers the real S3-compatible storage the way a deployment does: its buckets, an {@code
-   * s3_compatible} credential, and an external location per bucket. The credential assumes the
-   * storage's role when it has one, and otherwise follows {@code
-   * server.s3-compatible-storage.static-key-vending}. The bucket for the no-credentials case gets
-   * no external location.
+   * s3_compatible_access_key} credential, and an external location per bucket at the storage's
+   * endpoint. The credential assumes the storage's role when it has one, and otherwise follows
+   * {@code server.s3-compatible-storage.static-key-vending}. The bucket for the no-credentials case
+   * gets no external location.
    */
   private void registerS3Storage(TestStorage storage) throws ApiException {
     for (String bucket : S3_BUCKETS) {
@@ -318,28 +320,25 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
             new CreateCredentialRequest()
                 .name(S3_CREDENTIAL)
                 .purpose(CredentialPurpose.STORAGE)
-                .s3Compatible(
-                    new S3CompatibleRequest()
+                .s3CompatibleAccessKey(
+                    new S3CompatibleAccessKeyRequest()
                         .accessKeyId(storage.accessKeyId())
                         .secretAccessKey(storage.secretAccessKey())
-                        .s3Endpoint(storage.s3Endpoint())
                         // Each vend is an STS session of the storage's role, narrowed by the
                         // session policy Unity Catalog sends; without STS the server's
                         // server.s3-compatible-storage.static-key-vending decides whether clients
-                        // get the key
-                        // pair.
-                        .assumeRole(
-                            storage
-                                .roleArn()
-                                .map(arn -> new S3AssumeRole().roleArn(arn))
-                                .orElse(null))));
+                        // get the key pair.
+                        .roleArn(storage.roleArn().orElse(null))));
     ExternalLocationsApi externalLocationsApi = new ExternalLocationsApi(apiClient);
     for (String bucket : S3_BUCKETS) {
       externalLocationsApi.createExternalLocation(
           new CreateExternalLocation()
               .name(bucket.replace('-', '_'))
               .url("s3://" + bucket)
-              .credentialName(S3_CREDENTIAL));
+              .credentialName(S3_CREDENTIAL)
+              .endpoint(storage.s3Endpoint())
+              // The harness reaches its storage at 127.0.0.1, so no bucket host name resolves.
+              .pathStyleAccess(true));
     }
   }
 
@@ -398,7 +397,7 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
     s3Storage()
         .ifPresent(
             storage -> {
-              enableS3CompatibleStorage();
+              setCredentialEncryptionKey();
               serverProperties.put(
                   ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey(),
                   storage.staticKeyVending().value());

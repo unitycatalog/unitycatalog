@@ -234,18 +234,121 @@ public class UCSingleCatalogStagingTableTest {
     assertThat(result).isSameAs(table);
   }
 
-  @Test
-  public void testAlterTableRejectsRenameCombinedWithOtherChanges() throws Exception {
-    TableChange property = TableChange.setProperty("delta.appendOnly", "true");
-    TableChange rename = TableChange.renameColumn(new String[] {"s"}, "full_name");
+  private static Stream<Arguments> atomicAlterTableChanges() {
+    String[] newCol = {"new_col"};
+    String[] id = {"id"};
+    return Stream.of(
+        Arguments.of(
+            "two SetProperty",
+            new TableChange[] {
+              TableChange.setProperty("a", "1"), TableChange.setProperty("b", "2")
+            }),
+        Arguments.of(
+            "two RemoveProperty",
+            new TableChange[] {TableChange.removeProperty("a"), TableChange.removeProperty("b")}),
+        Arguments.of(
+            "two AddColumn",
+            new TableChange[] {
+              TableChange.addColumn(newCol, DataTypes.IntegerType),
+              TableChange.addColumn(new String[] {"other_col"}, DataTypes.StringType)
+            }),
+        Arguments.of(
+            "column changes",
+            new TableChange[] {
+              TableChange.updateColumnType(id, DataTypes.LongType),
+              TableChange.updateColumnComment(id, "comment"),
+              TableChange.updateColumnNullability(id, true),
+              TableChange.updateColumnComment(new String[] {"name"}, "second"),
+              TableChange.updateColumnPosition(
+                  new String[] {"name"}, TableChange.ColumnPosition.first())
+            }),
+        Arguments.of(
+            "RenameColumn with other column changes",
+            new TableChange[] {
+              TableChange.renameColumn(id, "renamed_id"),
+              TableChange.updateColumnComment(new String[] {"name"}, "comment")
+            }));
+  }
 
-    for (TableChange[] changes :
-        new TableChange[][] {{property, rename}, {rename, property}, {rename, rename}}) {
-      assertThatThrownBy(() -> catalog.alterTable(IDENT, changes))
-          .isInstanceOf(UnsupportedOperationException.class)
-          .hasMessageContaining("RENAME COLUMN must be issued as its own ALTER TABLE statement");
-      verify(mockDelegate, never()).alterTable(IDENT, changes);
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("atomicAlterTableChanges")
+  public void testAlterTableDelegatesAtomicChanges(String name, TableChange[] changes)
+      throws Exception {
+    mockTableWithColumns("id", "name");
+
+    catalog.alterTable(IDENT, changes);
+
+    verify(mockDelegate).alterTable(IDENT, changes);
+  }
+
+  private static Stream<Arguments> mixedAlterTableChanges() {
+    TableChange setProperty = TableChange.setProperty("k", "v");
+    String replaceSafeHint = "spark.databricks.delta.alter.replaceColumns.safe.enabled=true";
+    return Stream.of(
+        Arguments.of(
+            "SetProperty and AddColumn",
+            "SetProperty, AddColumn",
+            new TableChange[] {
+              setProperty, TableChange.addColumn(new String[] {"c"}, DataTypes.IntegerType)
+            }),
+        Arguments.of(
+            "SetProperty and UpdateColumnType",
+            "SetProperty, UpdateColumnType",
+            new TableChange[] {
+              setProperty, TableChange.updateColumnType(new String[] {"id"}, DataTypes.LongType)
+            }),
+        Arguments.of(
+            "SetProperty and RenameColumn",
+            "SetProperty, RenameColumn",
+            new TableChange[] {setProperty, TableChange.renameColumn(new String[] {"id"}, "c")}),
+        Arguments.of(
+            "SetProperty and RemoveProperty",
+            "SetProperty, RemoveProperty",
+            new TableChange[] {setProperty, TableChange.removeProperty("other")}),
+        Arguments.of(
+            "location and another property",
+            "SetProperty(location), SetProperty",
+            new TableChange[] {
+              TableChange.setProperty(TableCatalog.PROP_LOCATION, NEW_LOCATION), setProperty
+            }),
+        Arguments.of(
+            "DeleteColumn and AddColumn that keep a column",
+            replaceSafeHint,
+            new TableChange[] {
+              TableChange.deleteColumn(new String[] {"id"}, false),
+              TableChange.addColumn(new String[] {"c"}, DataTypes.IntegerType)
+            }),
+        Arguments.of(
+            "REPLACE COLUMNS without a SparkSession",
+            replaceSafeHint,
+            new TableChange[] {
+              TableChange.deleteColumn(new String[] {"id"}, false),
+              TableChange.deleteColumn(new String[] {"name"}, false),
+              TableChange.addColumn(new String[] {"new_col"}, DataTypes.IntegerType)
+            }));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("mixedAlterTableChanges")
+  public void testAlterTableRejectsMixedChanges(
+      String name, String expectedMessagePart, TableChange[] changes) throws Exception {
+    mockTableWithColumns("id", "name");
+
+    assertThatThrownBy(() -> catalog.alterTable(IDENT, changes))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("Apply each kind in its own ALTER TABLE.")
+        .hasMessageContaining(expectedMessagePart);
+    verify(mockDelegate, never()).alterTable(eq(IDENT), any(TableChange[].class));
+  }
+
+  private void mockTableWithColumns(String... names) throws Exception {
+    Column[] columns = new Column[names.length];
+    for (int i = 0; i < names.length; i++) {
+      columns[i] = Column.create(names[i], DataTypes.StringType);
     }
+    Table table = mock(Table.class);
+    when(table.columns()).thenReturn(columns);
+    when(mockDelegate.loadTable(IDENT)).thenReturn(table);
   }
 
   @Test

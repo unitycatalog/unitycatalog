@@ -53,7 +53,9 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,15 +68,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.SnapshotsTable;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -98,6 +103,7 @@ import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
@@ -191,6 +197,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 + "\"DELETE /v1/{prefix}/namespaces/{namespace}\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/properties\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables\","
+                + "\"POST /v1/{prefix}/namespaces/{namespace}/register\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
                 + "\"DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister\","
@@ -1050,6 +1057,155 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testExternalStagedCreateLocationAndReplayedCommit() throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    SchemaInfo schemaInfo =
+        schemaOperations.createSchema(
+            new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    Path root = Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-location-limit");
+    String longest =
+        locationOfLength(
+            NormalizedURL.from(root.toUri()).toString(), Constants.MAX_STORAGE_LOCATION_LENGTH);
+    String tooLong = longest + "x";
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(TestUtils.TABLE_NAME)
+                    .withSchema(schema)
+                    .withLocation(tooLong)
+                    .stageCreate()
+                    .build()),
+        400,
+        BadRequestException.class,
+        "Storage location is too long");
+    assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
+
+    // A staged create and its renewal hand out access to the location, so both are refused at an
+    // uncommitted staging table stored outside __unitystorage, as older servers stored them.
+    String olderStaging = NormalizedURL.from(root.resolve("older_staging").toUri()).toString();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      StagingTableDAO stagingTable =
+          StagingTableDAO.builder()
+              .id(UUID.randomUUID())
+              .schemaId(UUID.fromString(schemaInfo.getSchemaId()))
+              .name("older")
+              .stagingLocation(olderStaging)
+              .build();
+      stagingTable.setDefaultFields();
+      session.persist(stagingTable);
+      tx.commit();
+    }
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName("older")
+                    .withSchema(schema)
+                    .withLocation(olderStaging)
+                    .stageCreate()
+                    .build()),
+        403);
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.refreshCredentials(
+                externalStagedCredentialsEndpoint(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "older", olderStaging)),
+        403);
+
+    TableMetadata staged =
+        icebergClient
+            .createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(TestUtils.TABLE_NAME)
+                    .withSchema(schema)
+                    .withLocation(longest)
+                    .stageCreate()
+                    .build())
+            .tableMetadata();
+    assertThat(staged.location()).isEqualTo(longest);
+    assertThat(Paths.get(URI.create(longest))).isDirectory();
+
+    // Until the commit the table is not registered, so renewal uses the staged location.
+    String refresh =
+        externalStagedCredentialsEndpoint(
+            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, longest);
+    assertThat(icebergClient.refreshCredentials(refresh).credentials()).isEmpty();
+
+    // A staged create committed at a location the create rejects writes no metadata there.
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                TestUtils.TABLE_NAME,
+                new UpdateTableRequest(
+                    List.of(new UpdateRequirement.AssertTableDoesNotExist()),
+                    List.of(
+                        new MetadataUpdate.AssignUUID(staged.uuid()),
+                        new MetadataUpdate.UpgradeFormatVersion(staged.formatVersion()),
+                        new MetadataUpdate.AddSchema(staged.schema()),
+                        new MetadataUpdate.SetCurrentSchema(-1),
+                        new MetadataUpdate.AddPartitionSpec(staged.spec()),
+                        new MetadataUpdate.SetDefaultPartitionSpec(-1),
+                        new MetadataUpdate.AddSortOrder(staged.sortOrder()),
+                        new MetadataUpdate.SetDefaultSortOrder(-1),
+                        new MetadataUpdate.SetLocation(tooLong)))),
+        400,
+        BadRequestException.class,
+        "Storage location is too long");
+    assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
+
+    UpdateTableRequest commit = stagedCreateCommit(schema, longest);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+    // The commit registers the name, so the staged refresh endpoint stops renewing.
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(refresh), 409, AlreadyExistsException.class);
+    // A replayed commit reports the name conflict before the location check, which the table's
+    // own location would otherwise fail.
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        409,
+        CommitFailedException.class);
+    // Another table at the same location is still rejected.
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "other",
+                stagedCreateCommit(schema, longest)),
+        400,
+        BadRequestException.class,
+        "overlaps");
+  }
+
+  /** A location under {@code base} that has {@code length} characters, in short path segments. */
+  private static String locationOfLength(String base, int length) {
+    StringBuilder location = new StringBuilder(base);
+    while (location.length() < length) {
+      int remaining = length - location.length();
+      // Each segment is "/" and up to 200 characters, and never leaves 1 character for the next.
+      int segment = remaining <= 201 ? remaining - 1 : remaining == 202 ? 199 : 200;
+      location.append('/').append("d".repeat(segment));
+    }
+    return location.toString();
+  }
+
+  @Test
   public void testStagedCreateAndCommit() throws ApiException, IOException {
     catalogOperations.createCatalog(
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
@@ -1083,6 +1239,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       assertThat(stagingTable).isNotNull();
       assertThat(stagingTable.isStageCommitted()).isFalse();
       stagingTableId = stagingTable.getId();
+      // Until the commit, the staged create renews its access by the staging row.
+      icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId));
 
       // the staged table is not yet a permanent UC table, so it is not loadable or listable
       TestUtils.assertIcebergApiException(
@@ -1138,6 +1296,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, request),
           409,
           CommitFailedException.class);
+
+      // The commit ends renewal by the staging row; the table's own endpoint takes over.
+      assertErrorType(
+          () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+          404,
+          NoSuchTableException.class);
     }
 
     // staging a create for an existing table is a conflict
@@ -1153,6 +1317,84 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           409,
           AlreadyExistsException.class);
     }
+
+    // Dropping the table leaves the committed staging row behind; it still renews nothing.
+    icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+        404,
+        NoSuchTableException.class);
+  }
+
+  private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
+    return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
+  }
+
+  private static String externalStagedCredentialsEndpoint(
+      String catalog, String namespace, String table, String location) {
+    return "v1/catalogs/%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            catalog,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(location));
+  }
+
+  @Test
+  public void testStagedCreateCommittedAsAnotherTableIsRejected() throws ApiException, IOException {
+    createCatalogAndNamespace();
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME2));
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    TableMetadata staged =
+        icebergClient
+            .createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(TestUtils.TABLE_NAME)
+                    .withSchema(schema)
+                    .stageCreate()
+                    .build())
+            .tableMetadata();
+    UpdateTableRequest commit =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()),
+            List.of(
+                new MetadataUpdate.AssignUUID(staged.uuid()),
+                new MetadataUpdate.UpgradeFormatVersion(staged.formatVersion()),
+                new MetadataUpdate.AddSchema(staged.schema()),
+                new MetadataUpdate.SetCurrentSchema(-1),
+                new MetadataUpdate.AddPartitionSpec(staged.spec()),
+                new MetadataUpdate.SetDefaultPartitionSpec(-1),
+                new MetadataUpdate.AddSortOrder(staged.sortOrder()),
+                new MetadataUpdate.SetDefaultSortOrder(-1),
+                new MetadataUpdate.SetLocation(staged.location())));
+
+    // A commit under another schema or name is rejected and leaves no table.
+    assertStagedCommitRejected(
+        TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged.location());
+    assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged.location());
+
+    // A legacy staging row without a schema id is rejected the same way, not with a 500.
+    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
+    assertThat(stagingTable.getSchemaId()).isNotNull();
+    setStagingTableSchemaId(stagingTable.getId(), null);
+    try {
+      assertStagedCommitRejected(
+          TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit, staged.location());
+    } finally {
+      setStagingTableSchemaId(stagingTable.getId(), stagingTable.getSchemaId());
+    }
+
+    // The staging table can still be committed as the table it was staged for.
+    assertThat(
+            icebergClient
+                .updateTable(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit)
+                .tableMetadata()
+                .uuid())
+        .isEqualTo(staged.uuid());
   }
 
   @Override
@@ -1524,6 +1766,114 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
     assertThat(loaded.tableMetadata().metadataFileLocation()).contains("/metadata/00001-");
     assertThat(loaded.tableMetadata().schema().columns()).hasSize(2);
+  }
+
+  @Test
+  public void testCommitWithAStaleSnapshotIsRetriedAfterAConflict() throws Exception {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-stale").toUri().toString();
+    icebergClient.createTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .withLocation(location)
+            .build());
+    commitToBranch("main", TestUtils.icebergAppendSnapshot(location, 1, null, 1), null);
+
+    // Two writers read the table at snapshot 1. The first appends snapshot 2 to main; the second
+    // then adds a snapshot built from what it read to a new branch, reusing sequence number 2.
+    commitToBranch("main", TestUtils.icebergAppendSnapshot(location, 2, 1L, 2), 1L);
+    String committed =
+        icebergClient
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+            .tableMetadata()
+            .metadataFileLocation();
+    TestUtils.assertIcebergApiException(
+        () -> commitToBranch("audit", TestUtils.icebergAppendSnapshot(location, 3, 1L, 2), null),
+        409,
+        CommitFailedException.class,
+        "Validation failed, please retry: ");
+    assertThat(
+            icebergClient
+                .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+                .tableMetadata()
+                .metadataFileLocation())
+        .isEqualTo(committed);
+
+    // Which is what an Iceberg client retries on: rebuilt from the refreshed table, it lands.
+    commitToBranch("audit", TestUtils.icebergAppendSnapshot(location, 3, 1L, 3), null);
+    TableMetadata retried =
+        icebergClient
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+            .tableMetadata();
+    assertThat(retried.ref("audit").snapshotId()).isEqualTo(3L);
+    assertThat(retried.currentSnapshot().snapshotId()).isEqualTo(2L);
+  }
+
+  /**
+   * Commits {@code snapshot} to {@code branch} as an Iceberg client commits an append, requiring
+   * the branch to still point at {@code expectedSnapshotId}.
+   */
+  private void commitToBranch(String branch, Snapshot snapshot, Long expectedSnapshotId)
+      throws ApiException {
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        TestUtils.TABLE_NAME,
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertRefSnapshotID(branch, expectedSnapshotId)),
+            List.of(
+                new MetadataUpdate.AddSnapshot(snapshot),
+                new MetadataUpdate.SetSnapshotRef(
+                    branch, snapshot.snapshotId(), SnapshotRefType.BRANCH, null, null, null))));
+  }
+
+  @Test
+  public void testCommitsDeleteMetadataFilesDroppedFromTheMetadataLog()
+      throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    Path tableDirectory =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-metadata-cleanup");
+    CreateTableRequest createRequest =
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .withLocation(tableDirectory.toUri().toString())
+            .setProperties(
+                new HashMap<>(
+                    Map.of(
+                        TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+                        TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1")))
+            .build();
+    icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createRequest);
+
+    for (String value : List.of("1", "2", "3")) {
+      icebergClient.updateTable(
+          TestUtils.CATALOG_NAME,
+          TestUtils.SCHEMA_NAME,
+          TestUtils.TABLE_NAME,
+          new UpdateTableRequest(
+              List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", value)))));
+    }
+
+    // The current metadata file and the one the log keeps remain; versions 0 and 1 are deleted.
+    try (Stream<Path> metadataFiles = Files.list(tableDirectory.resolve("metadata"))) {
+      assertThat(
+              metadataFiles
+                  .map(file -> file.getFileName().toString().substring(0, 6))
+                  .sorted()
+                  .toList())
+          .containsExactly("00002-", "00003-");
+    }
   }
 
   @Test
@@ -2052,6 +2402,223 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(404);
   }
 
+  /**
+   * A namespace created with a location keeps it as the schema's storage root, its comment as the
+   * schema's comment, and its managed tables under that root. The comment can be patched like a
+   * property, while the location cannot be changed or removed. A plain {@code comment} or {@code
+   * location} property written before either became part of the schema is still readable and
+   * removable.
+   */
+  @Test
+  public void testUpdateNamespaceCommentAndLocation() throws Exception {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    String storageRoot = NormalizedURL.from(icebergTableLocation.toUri()).toString();
+    icebergClient.createNamespace(
+        TestUtils.CATALOG_NAME,
+        CreateNamespaceRequest.builder()
+            .withNamespace(Namespace.of("located"))
+            .setProperties(new HashMap<>(Map.of("location", storageRoot)))
+            .build());
+    SchemaInfo schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located");
+    assertThat(schema.getStorageRoot()).isEqualTo(storageRoot);
+    assertThat(schema.getStorageLocation()).startsWith(storageRoot + "/");
+    assertThat(namespaceProperties("located")).containsOnly(Map.entry("location", storageRoot));
+    String propertiesPath = TEST_BASE_PREFIX + "/namespaces/located/properties";
+
+    // The comment is the schema's comment, and patching other properties leaves it alone.
+    UpdateNamespacePropertiesResponse updated =
+        updateNamespace(propertiesPath, "{\"updates\": {\"comment\": \"notes\"}}");
+    assertThat(updated.updated()).containsExactly("comment");
+    schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located");
+    assertThat(schema.getComment()).isEqualTo("notes");
+    assertThat(schema.getProperties()).isNullOrEmpty();
+    updateNamespace(propertiesPath, "{\"updates\": {\"purpose\": \"demo\"}}");
+    assertThat(namespaceProperties("located"))
+        .containsOnly(
+            Map.entry("location", storageRoot),
+            Map.entry("comment", "notes"),
+            Map.entry("purpose", "demo"));
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"purpose\"]}");
+    assertThat(updated.removed()).containsExactly("purpose");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isEqualTo("notes");
+
+    // The location cannot be changed or removed, and a patch that tries changes nothing.
+    Map<String, String> before = namespaceProperties("located");
+    assertThat(before)
+        .containsOnly(Map.entry("location", storageRoot), Map.entry("comment", "notes"));
+    for (String body :
+        List.of(
+            "{\"updates\": {\"location\": \"s3://bucket/new\"}}",
+            "{\"removals\": [\"location\"]}",
+            // A comment change in the same patch is not applied either.
+            "{\"updates\": {\"location\": \"s3://bucket/new\", \"comment\": \"changed\"}}",
+            "{\"updates\": {\"comment\": \"changed\"}, \"removals\": [\"location\"]}")) {
+      assertErrorType(postJson(propertiesPath, body), 501, UnsupportedOperationException.class);
+      assertThat(namespaceProperties("located")).as(body).isEqualTo(before);
+    }
+    // A location patch of a namespace that does not exist is a 404, like any other patch.
+    assertErrorType(
+        postJson(
+            TEST_BASE_PREFIX + "/namespaces/missing/properties",
+            "{\"updates\": {\"location\": \"s3://bucket/new\"}}"),
+        404,
+        NoSuchNamespaceException.class);
+
+    // Removing the comment clears it; removing it again reports it missing.
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
+    assertThat(updated.removed()).containsExactly("comment");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isNull();
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
+    assertThat(updated.missing()).containsExactly("comment");
+    assertThat(namespaceProperties("located")).containsOnly(Map.entry("location", storageRoot));
+
+    // A managed table in the namespace is stored under its location.
+    LoadTableResponse created =
+        icebergClient.createTable(
+            TestUtils.CATALOG_NAME,
+            "located",
+            CreateTableRequest.builder()
+                .withName("managed")
+                .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+                .build());
+    assertThat(created.tableMetadata().location())
+        .startsWith(schema.getStorageLocation() + "/tables/");
+    assertThat(tableOperations.getTable(TestUtils.CATALOG_NAME + ".located.managed"))
+        .extracting(TableInfo::getTableType, TableInfo::getStorageLocation)
+        .containsExactly(TableType.MANAGED, created.tableMetadata().location());
+
+    // A location property written before locations became storage roots names no storage root.
+    // Such a schema cannot be given one, but the old property can still be removed.
+    schemaOperations.createSchema(
+        new CreateSchema()
+            .catalogName(TestUtils.CATALOG_NAME)
+            .name("unlocated")
+            .properties(Map.of("location", "s3://bucket/old")));
+    assertThat(namespaceProperties("unlocated")).isEmpty();
+    String unlocatedPath = TEST_BASE_PREFIX + "/namespaces/unlocated/properties";
+    assertErrorType(
+        postJson(unlocatedPath, "{\"updates\": {\"location\": \"s3://bucket/new\"}}"),
+        501,
+        UnsupportedOperationException.class);
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".unlocated").getStorageRoot())
+        .isNull();
+    updated = updateNamespace(unlocatedPath, "{\"removals\": [\"location\"]}");
+    assertThat(updated.removed()).containsExactly("location");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".unlocated").getProperties())
+        .isNullOrEmpty();
+
+    // A plain comment property from before reads as the comment unless the schema has its own,
+    // and a comment update or removal drops it.
+    for (String name : List.of("legacy_set", "legacy_removed")) {
+      schemaOperations.createSchema(
+          new CreateSchema()
+              .catalogName(TestUtils.CATALOG_NAME)
+              .name(name)
+              .properties(Map.of("comment", "old", "purpose", "demo")));
+      assertThat(namespaceProperties(name))
+          .containsOnly(Map.entry("comment", "old"), Map.entry("purpose", "demo"));
+    }
+    schemaOperations.createSchema(
+        new CreateSchema()
+            .catalogName(TestUtils.CATALOG_NAME)
+            .name("shadowed")
+            .comment("native")
+            .properties(Map.of("comment", "old")));
+    assertThat(namespaceProperties("shadowed")).containsOnly(Map.entry("comment", "native"));
+
+    updateNamespace(
+        TEST_BASE_PREFIX + "/namespaces/legacy_set/properties",
+        "{\"updates\": {\"comment\": \"new\"}}");
+    schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".legacy_set");
+    assertThat(schema.getComment()).isEqualTo("new");
+    assertThat(schema.getProperties()).isEqualTo(Map.of("purpose", "demo"));
+    assertThat(namespaceProperties("legacy_set"))
+        .containsOnly(Map.entry("comment", "new"), Map.entry("purpose", "demo"));
+
+    updated =
+        updateNamespace(
+            TEST_BASE_PREFIX + "/namespaces/legacy_removed/properties",
+            "{\"removals\": [\"comment\"]}");
+    assertThat(updated.removed()).containsExactly("comment");
+    assertThat(updated.missing()).isEmpty();
+    schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".legacy_removed");
+    assertThat(schema.getComment()).isNull();
+    assertThat(schema.getProperties()).isEqualTo(Map.of("purpose", "demo"));
+    assertThat(namespaceProperties("legacy_removed")).containsOnly(Map.entry("purpose", "demo"));
+
+    // Removing the comment of the shadowed schema clears both.
+    updateNamespace(
+        TEST_BASE_PREFIX + "/namespaces/shadowed/properties", "{\"removals\": [\"comment\"]}");
+    schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".shadowed");
+    assertThat(schema.getComment()).isNull();
+    assertThat(schema.getProperties()).isNullOrEmpty();
+    assertThat(namespaceProperties("shadowed")).isEmpty();
+  }
+
+  private UpdateNamespacePropertiesResponse updateNamespace(String path, String body)
+      throws IOException {
+    AggregatedHttpResponse resp = postJson(path, body);
+    assertThat(resp.status().code()).isEqualTo(200);
+    return IcebergObjectMapper.mapper()
+        .readValue(resp.contentUtf8(), UpdateNamespacePropertiesResponse.class);
+  }
+
+  /**
+   * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too.
+   * A storable update sent with the bad property is not applied either, and the stored properties
+   * stay exactly as they were. The null-value case is covered on the UC REST paths.
+   */
+  @Test
+  public void testIcebergUpdatesRejectUnstorableProperties() throws Exception {
+    createCatalogAndNamespace();
+    createManagedIcebergTable("unstorable");
+    String tableFullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable";
+    String propertiesPath =
+        TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties";
+    assertThat(postJson(propertiesPath, "{\"updates\": {\"kept\": \"v\"}}").status().code())
+        .isEqualTo(200);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        "unstorable",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("kept", "v")))));
+    Map<String, String> namespaceBefore = namespaceProperties(TestUtils.SCHEMA_NAME);
+    Map<String, String> tableBefore = tableOperations.getTable(tableFullName).getProperties();
+    assertThat(namespaceBefore).containsEntry("kept", "v");
+    assertThat(tableBefore).containsEntry("kept", "v");
+
+    for (TestUtils.UnstorableProperties unstorableCase : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> updates = unstorableCase.properties();
+      if (updates.containsValue(null)) {
+        continue;
+      }
+      updates.put("kept", "changed");
+      String message = unstorableCase.message();
+
+      AggregatedHttpResponse resp =
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", updates)));
+      assertThat(resp.status().code()).isEqualTo(400);
+      assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
+      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).isEqualTo(namespaceBefore);
+
+      UpdateTableRequest commit =
+          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(updates)));
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.updateTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
+          400,
+          message);
+      assertThat(tableOperations.getTable(tableFullName).getProperties()).isEqualTo(tableBefore);
+    }
+  }
+
   /** The properties the namespace reports, as a client reading it back would see them. */
   private Map<String, String> namespaceProperties(String namespace) throws IOException {
     AggregatedHttpResponse resp =
@@ -2174,6 +2741,95 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(error.message()).doesNotContain(icebergTableLocation.toString());
   }
 
+  @Test
+  public void testGeoTypeTableLifecycleAndRejection() throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    icebergClient.createNamespace(
+        TestUtils.CATALOG_NAME,
+        CreateNamespaceRequest.builder()
+            .withNamespace(Namespace.of(TestUtils.SCHEMA_NAME))
+            .build());
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-table").toUri().toString();
+    Schema initialSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of(
+                    "EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)));
+
+    CreateTableRequest createRequest =
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(initialSchema)
+            .withLocation(location)
+            .setProperty("format-version", "3")
+            .build();
+    LoadTableResponse created =
+        icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createRequest);
+    String tableUuid = created.tableMetadata().uuid();
+
+    TableInfo tableInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(tableInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"));
+    assertThat(tableInfo.getColumns().get(0).getTypeJson())
+        .contains("\"type\":\"geometry(OGC:CRS84)\"");
+    assertThat(tableInfo.getColumns().get(1).getTypeJson())
+        .contains("\"type\":\"geography(EPSG:4326, karney)\"");
+
+    Schema updatedSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of("EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)),
+            Types.NestedField.optional(3, "geom2", Types.GeometryType.of("EPSG:4326")));
+    UpdateTableRequest updateRequest =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableUUID(tableUuid)),
+            List.of(
+                new MetadataUpdate.AddSchema(updatedSchema),
+                new MetadataUpdate.SetCurrentSchema(-1)));
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, updateRequest);
+
+    TableInfo updatedInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(updatedInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geom2", ColumnTypeName.GEOMETRY, "geometry(EPSG:4326)"));
+
+    String rejectedLocation =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-bad").toUri().toString();
+    Schema unsupportedSchema =
+        new Schema(Types.NestedField.optional(1, "g", Types.GeometryType.of("projjson:crs_def")));
+    CreateTableRequest badRequest =
+        CreateTableRequest.builder()
+            .withName("bad_geo_table")
+            .withSchema(unsupportedSchema)
+            .withLocation(rejectedLocation)
+            .setProperty("format-version", "3")
+            .build();
+    assertErrorType(
+        () -> icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, badRequest),
+        400,
+        BadRequestException.class);
+  }
+
   /** Asserts the listing refuses the given {@code pageSize} as a bad request naming the value. */
   private void assertRejectedPageSize(String pageSize, String expectedMessage) {
     AggregatedHttpResponse resp =
@@ -2212,6 +2868,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             RequestHeaders.builder(HttpMethod.POST, path).contentType(MediaType.JSON).build(), body)
         .aggregate()
         .join();
+  }
+
+  /**
+   * Asserts that committing the staged create as {@code schemaName.tableName} is rejected, and that
+   * it leaves no table and no committed staging row at {@code stagingLocation}.
+   */
+  private void assertStagedCommitRejected(
+      String schemaName, String tableName, UpdateTableRequest commit, String stagingLocation) {
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.updateTable(TestUtils.CATALOG_NAME, schemaName, tableName, commit),
+        400,
+        BadRequestException.class,
+        "was created for a different catalog, schema or table name");
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, schemaName, tableName), 404);
+    assertThat(getStagingTableByLocation(stagingLocation).isStageCommitted()).isFalse();
+  }
+
+  private void setStagingTableSchemaId(UUID stagingTableId, UUID schemaId) {
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> session.get(StagingTableDAO.class, stagingTableId).setSchemaId(schemaId));
   }
 
   private StagingTableDAO getStagingTableByLocation(String location) {
@@ -2271,7 +2950,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
         new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
-    setUniformMetadata(createTable(TestUtils.TABLE_NAME), metadataFile);
+    setUniformMetadata(createTable(TestUtils.TABLE_NAME, icebergTableLocation), metadataFile);
   }
 
   /** Makes a table visible to the Iceberg endpoints by giving it uniform Iceberg metadata. */
@@ -2287,8 +2966,15 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
-  /** Creates a plain UC table, i.e. one without uniform Iceberg metadata. */
+  /**
+   * Creates a plain UC table, i.e. one without uniform Iceberg metadata, in its own directory,
+   * since tables may not share storage.
+   */
   private TableInfo createTable(String tableName) throws ApiException, IOException {
+    return createTable(tableName, testDirectoryRoot.resolve("tables").resolve(tableName));
+  }
+
+  private TableInfo createTable(String tableName, Path location) throws ApiException, IOException {
     return tableOperations.createTable(
         new CreateTable()
             .name(tableName)
@@ -2307,7 +2993,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .typeScale(0)
                         .position(0)
                         .nullable(true)))
-            .storageLocation(icebergTableLocation.toString())
+            .storageLocation(location.toString())
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA));
   }

@@ -61,22 +61,52 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
   // Tests
   // ---------------------------------------------------------------------------
 
+  /**
+   * The securable type has shares and recipients for the privileges on the metastore, but UC grants
+   * nothing on a share or recipient, so the permissions API refuses both.
+   */
+  @Test
+  public void permissionsApiRefusesSharesAndRecipients() {
+    for (SecurableType type : List.of(SecurableType.SHARE, SecurableType.RECIPIENT)) {
+      String refusal = "Unity Catalog grants nothing on a " + type.getValue() + ": ";
+      assertApiException(() -> grantsApi.get(type, "x", null), ErrorCode.INVALID_ARGUMENT, refusal);
+      assertApiException(
+          () -> grantsApi.update(type, "x", addPrivileges(REGULAR_1, Privilege.USE_SHARE)),
+          ErrorCode.INVALID_ARGUMENT,
+          refusal);
+    }
+  }
+
   @Test
   @SneakyThrows
   public void testPermissionsServiceUseCases() {
-    // Grants are scoped to a single securable, so we exercise the catalog, schema and table levels
-    // independently and then read each one back. The base test only creates the catalog and schema,
-    // so the table is created here before privileges can be granted on it.
+    // Grants are scoped to a single securable, so we exercise the metastore, catalog, schema and
+    // table levels independently and then read each one back. The base test only creates the
+    // catalog and schema, so the table is created here before privileges can be granted on it.
     createExternalTable(
         new TablesApi(adminApiClient), CATALOG_NAME, SCHEMA_NAME, TABLE_NAME, "/tmp/" + TABLE_NAME);
+
+    // The share and recipient privileges are granted on the metastore.
+    grantsApi.update(
+        SecurableType.METASTORE,
+        METASTORE_NAME,
+        addPrivileges(
+            REGULAR_1,
+            Privilege.CREATE_SHARE,
+            Privilege.USE_SHARE,
+            Privilege.CREATE_RECIPIENT,
+            Privilege.USE_RECIPIENT));
 
     // Admin (metastore owner) grants catalog-level privileges.
     grantsApi.update(
         SecurableType.CATALOG,
         CATALOG_NAME,
         addPrivileges(REGULAR_1, Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA));
+    // The principal's case does not matter: the grant goes to the user, stored by lower-case email.
     grantsApi.update(
-        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_2, Privilege.USE_CATALOG));
+        SecurableType.CATALOG,
+        CATALOG_NAME,
+        addPrivileges(REGULAR_2.toUpperCase(), Privilege.USE_CATALOG));
 
     // Schema-level privileges for regular-1.
     grantsApi.update(
@@ -92,10 +122,27 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
 
     // Reading back as the owner exposes the full ACL. Each securable is queried separately because
     // a GET only returns the privileges granted directly on that securable.
+    PermissionsList metastorePermissions =
+        grantsApi.get(SecurableType.METASTORE, METASTORE_NAME, null);
+    assertThat(privilegesFor(metastorePermissions, REGULAR_1))
+        .containsExactlyInAnyOrder(
+            Privilege.CREATE_SHARE,
+            Privilege.USE_SHARE,
+            Privilege.CREATE_RECIPIENT,
+            Privilege.USE_RECIPIENT);
+
     PermissionsList catalogPermissions = grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, null);
     assertThat(privilegesFor(catalogPermissions, REGULAR_1))
         .containsExactlyInAnyOrder(Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA);
     assertThat(privilegesFor(catalogPermissions, REGULAR_2)).containsExactly(Privilege.USE_CATALOG);
+    assertThat(grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2.toUpperCase()))
+        .isEqualTo(
+            new PermissionsList()
+                .privilegeAssignments(
+                    List.of(
+                        new PrivilegeAssignment()
+                            .principal(REGULAR_2)
+                            .privileges(List.of(Privilege.USE_CATALOG)))));
 
     PermissionsList schemaPermissions = grantsApi.get(SecurableType.SCHEMA, SCHEMA_FULL_NAME, null);
     assertThat(privilegesFor(schemaPermissions, REGULAR_1))
@@ -256,6 +303,38 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
     PermissionsList response =
         grantsApiFor(REGULAR_1).get(SecurableType.CATALOG, CATALOG_NAME, null);
     assertThat(privilegesFor(response, REGULAR_1)).isEmpty();
+  }
+
+  @Test
+  @SneakyThrows
+  public void nonOwnerSeesOnlyTheirOwnGrantsWhateverPrincipalTheyName() {
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_1, Privilege.USE_CATALOG));
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_2, Privilege.USE_CATALOG));
+    GrantsApi regular1 = grantsApiFor(REGULAR_1);
+    PermissionsList ownGrants =
+        new PermissionsList()
+            .privilegeAssignments(
+                List.of(
+                    new PrivilegeAssignment()
+                        .principal(REGULAR_1)
+                        .privileges(List.of(Privilege.USE_CATALOG))));
+
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, null)).isEqualTo(ownGrants);
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_1)).isEqualTo(ownGrants);
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2),
+        ErrorCode.PERMISSION_DENIED,
+        "can see another principal's grants");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, "unknown@example.com"),
+        ErrorCode.NOT_FOUND,
+        "User not found: unknown@example.com");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, ""),
+        ErrorCode.NOT_FOUND,
+        "principal is empty");
   }
 
   @Test
