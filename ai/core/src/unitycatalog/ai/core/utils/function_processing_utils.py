@@ -13,6 +13,7 @@ from io import StringIO
 from typing import Annotated, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer, create_model
+from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -272,6 +273,81 @@ def is_null_default(parameter_default: Optional[str]) -> bool:
     return parameter_default is not None and parameter_default.strip().upper() == "NULL"
 
 
+def _parse_parameter_default(parameter_default: str, type_name: Any = None) -> Any:
+    """
+    Parse a stored ``parameter_default`` string into its Python value.
+
+    This is the one parser for stored defaults: the execution path
+    (``process_function_parameter_defaults``) and the tool-schema path
+    (``param_info_to_pydantic_type``) both use it, so a parameter's default
+    means the same thing in the tool schema as it does at call time.
+    ``type_name`` is the parameter's Unity Catalog type name, which the
+    DECIMAL and doubled-quote STRING forms need to be told apart from
+    plain numbers and adjacent string literals.
+
+    Only the following stored forms are parsed:
+
+    - ``NULL`` (any case), which returns None, and the names in
+      ``UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING`` (``TRUE`` and
+      ``FALSE``).
+    - Spark SQL binary literals (``X'<hex>'``), which return bytes;
+      odd-length hex follows Spark's rule and is read as if a 0 were
+      prepended.
+    - Spark SQL day-time interval literals
+      (``INTERVAL '[+|-]d h:m:s[.ffffff]' DAY TO SECOND``), which return
+      a ``datetime.timedelta``.
+    - DECIMAL defaults, which return an exact ``decimal.Decimal``, and
+      STRING defaults that escape a quote by doubling it (``'it''s'``).
+    - Python literals accepted by ``ast.literal_eval``, then JSON
+      values accepted by ``json.loads``.
+
+    Any other text is returned unchanged, as the raw string.
+    """
+    default_str = parameter_default.strip()
+    upper_str = default_str.upper()
+    # NB: Pydantic requires a NoneType definition to be explicitly set directly. If retrieving
+    # this type from a lookup mapping (as is done with True / False as registered in
+    # UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING), it will not be recognized
+    # as a NoneType properly.
+    if upper_str == "NULL":
+        return None
+    elif upper_str in UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING:
+        return UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING[upper_str]
+    elif upper_str.startswith("X'") and default_str.endswith("'") and len(default_str) > 2:
+        # Spark SQL binary literal (X'<hex>'), the form format_default_value
+        # writes for bytes defaults; ast.literal_eval cannot parse it.
+        try:
+            hex_str = default_str[2:-1]
+            if len(hex_str) % 2:
+                # Spark prepends a 0 to odd-length hex literals
+                # (X'123' parses as X'0123'); bytes.fromhex needs
+                # an even number of digits, so match Spark's rule.
+                hex_str = "0" + hex_str
+            return bytes.fromhex(hex_str)
+        except ValueError:
+            return default_str
+    elif (
+        upper_str.startswith("INTERVAL")
+        and (interval := _parse_day_time_interval_literal(default_str)) is not None
+    ):
+        # Spark SQL day-time interval literal (INTERVAL '...' DAY TO SECOND),
+        # the form format_default_value writes for timedelta defaults;
+        # ast.literal_eval and json.loads cannot parse it.
+        return interval
+    elif (decimal_default := _parse_decimal_default(type_name, default_str)) is not None:
+        return decimal_default
+    elif (quoted_default := _parse_doubled_quote_string(type_name, default_str)) is not None:
+        return quoted_default
+    else:
+        try:
+            return ast.literal_eval(default_str)
+        except (ValueError, SyntaxError):
+            try:
+                return json.loads(default_str)
+            except json.JSONDecodeError:
+                return default_str
+
+
 def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> PydanticField:
     """
     Convert Unity Catalog function parameter information to Pydantic type.
@@ -293,17 +369,13 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     pydantic_field_type = pydantic_type.pydantic_type
     default = None
     description = param_info.comment or ""
-    if param_info.parameter_default:
+    if param_info.parameter_default is not None:
         # Note: DEFAULT is supported for LANGUAGE SQL only.
+        # Build the schema default with the same parser as execution, so the
+        # schema default is the value a call would actually use.
+        default = _parse_parameter_default(param_info.parameter_default, param_info.type_name)
         if is_null_default(param_info.parameter_default):
-            default = None
             pydantic_field_type = Optional[pydantic_field_type]
-        else:
-            try:
-                default = json.loads(param_info.parameter_default)
-            except json.JSONDecodeError:
-                # If JSON decoding fails, treat it as a string
-                default = param_info.parameter_default.strip()
         description = f"{description} (Default: {param_info.parameter_default})"
     elif nullable:
         pydantic_field_type = Optional[pydantic_field_type]
@@ -313,6 +385,33 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
         default=default,
         strict=pydantic_type.strict,
     )
+
+
+class _FunctionInputParamsJsonSchema(GenerateJsonSchema):
+    """
+    JSON schema generator for generated function-input models.
+
+    Bytes defaults are encoded with standard-alphabet base64, the
+    representation the execution path decodes (``base64.b64decode``
+    with ``validate=True``) and that ``model_dump(mode="json")``
+    produces for BINARY fields. Pydantic's own default encoding is
+    UTF-8 text, which corrupts non-UTF-8 defaults and raises
+    ``UnicodeDecodeError`` on some of them, so the encoding is applied
+    here, where the default is still a Python value; the model's own
+    serialization is untouched.
+    """
+
+    def encode_default(self, dft: Any) -> Any:
+        return super().encode_default(encode_nested_bytes(dft))
+
+
+class _FunctionInputParamsModel(BaseModel):
+    """Base class for generated function-input models."""
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        kwargs.setdefault("schema_generator", _FunctionInputParamsJsonSchema)
+        return super().model_json_schema(*args, **kwargs)
 
 
 def generate_function_input_params_schema(
@@ -356,7 +455,10 @@ def generate_function_input_params_schema(
             Field(default=default, description=pydantic_field.description, alias=param_info.name),
         )
     model = create_model(
-        params_name, **fields, __config__={**FIELD_ALIAS_CONFIG, "extra": "forbid"}
+        params_name,
+        __base__=_FunctionInputParamsModel,
+        __config__={**FIELD_ALIAS_CONFIG, "extra": "forbid"},
+        **fields,
     )
 
     return PydanticFunctionInputParams(pydantic_model=model, strict=strict)
@@ -614,57 +716,9 @@ def process_function_parameter_defaults(
     if function_info.input_params and function_info.input_params.parameters:
         for param in function_info.input_params.parameters:
             if param.parameter_default is not None:
-                default_str = param.parameter_default.strip()
-                upper_str = default_str.upper()
-                # NB: Pydantic requires a NoneType definition to be explicity set directly. If retrieiving
-                # this type from a lookup mapping (as is done with True / False as registered in
-                # UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING), it will not be recognized
-                # as a NoneType properly.
-                if upper_str == "NULL":
-                    defaults[param.name] = None
-                elif upper_str in UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING:
-                    defaults[param.name] = UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING[upper_str]
-                elif (
-                    upper_str.startswith("X'")
-                    and default_str.endswith("'")
-                    and len(default_str) > 2
-                ):
-                    # Spark SQL binary literal (X'<hex>'), the form format_default_value
-                    # writes for bytes defaults; ast.literal_eval cannot parse it.
-                    try:
-                        hex_str = default_str[2:-1]
-                        if len(hex_str) % 2:
-                            # Spark prepends a 0 to odd-length hex literals
-                            # (X'123' parses as X'0123'); bytes.fromhex needs
-                            # an even number of digits, so match Spark's rule.
-                            hex_str = "0" + hex_str
-                        defaults[param.name] = bytes.fromhex(hex_str)
-                    except ValueError:
-                        defaults[param.name] = default_str
-                elif (
-                    upper_str.startswith("INTERVAL")
-                    and (interval := _parse_day_time_interval_literal(default_str)) is not None
-                ):
-                    # Spark SQL day-time interval literal (INTERVAL '...' DAY TO SECOND),
-                    # the form format_default_value writes for timedelta defaults;
-                    # ast.literal_eval and json.loads cannot parse it.
-                    defaults[param.name] = interval
-                elif (
-                    decimal_default := _parse_decimal_default(param.type_name, default_str)
-                ) is not None:
-                    defaults[param.name] = decimal_default
-                elif (
-                    quoted_default := _parse_doubled_quote_string(param.type_name, default_str)
-                ) is not None:
-                    defaults[param.name] = quoted_default
-                else:
-                    try:
-                        defaults[param.name] = ast.literal_eval(default_str)
-                    except (ValueError, SyntaxError):
-                        try:
-                            defaults[param.name] = json.loads(default_str)
-                        except json.JSONDecodeError:
-                            defaults[param.name] = default_str
+                defaults[param.name] = _parse_parameter_default(
+                    param.parameter_default, param.type_name
+                )
 
     if parameters is None:
         parameters = {}

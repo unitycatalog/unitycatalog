@@ -499,6 +499,79 @@ def test_toolkit_convert_to_dspy_schema_lets_null_default_param_be_null(generate
     assert TypeAdapter(schema["args_type"]["nick"]).validate_python(None) is None
 
 
+def test_toolkit_convert_to_dspy_schema_with_falsy_defaults():
+    mock_function_info = generate_function_info()
+    mock_function_info.input_params.parameters = [
+        FunctionParameterInfo(
+            name="flag",
+            type_name="BOOLEAN",
+            type_text="boolean",
+            type_json='{"name":"flag","type":"boolean","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=0,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="FALSE",
+        ),
+        FunctionParameterInfo(
+            name="text",
+            type_name="STRING",
+            type_text="string",
+            type_json='{"name":"text","type":"string","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=1,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="''",
+        ),
+        FunctionParameterInfo(
+            name="data",
+            type_name="BINARY",
+            type_text="binary",
+            type_json='{"name":"data","type":"binary","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=2,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="X'fbff'",
+        ),
+        FunctionParameterInfo(
+            name="amount",
+            type_name="DECIMAL",
+            type_text="decimal(10,2)",
+            type_json='{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}',
+            type_precision=10,
+            type_scale=2,
+            position=3,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="1.10",
+        ),
+        FunctionParameterInfo(
+            name="required_param",
+            type_name="STRING",
+            type_text="string",
+            type_json='{"name":"required_param","type":"string","nullable":false,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=4,
+            parameter_type=FunctionParameterType.PARAM,
+        ),
+    ]
+
+    schema = UCFunctionToolkit.convert_to_dspy_schema(mock_function_info)
+
+    # Falsy defaults are real defaults: False and "" must survive, bytes
+    # are advertised as standard-alphabet base64 and DECIMAL defaults in
+    # their exact text form, as in the core schema; a parameter without
+    # a default gets no default entry at all
+    assert schema["args_dict"]["flag"]["default"] is False
+    assert schema["args_dict"]["text"]["default"] == ""
+    assert schema["args_dict"]["data"]["default"] == "+/8="
+    assert schema["args_dict"]["amount"]["default"] == "1.10"
+    assert "default" not in schema["args_dict"]["required_param"]
+    json.dumps(schema["args_dict"])
+
+
 def test_toolkit_convert_to_dspy_schema_non_strict_mode():
     mock_function_info = generate_function_info()
 
