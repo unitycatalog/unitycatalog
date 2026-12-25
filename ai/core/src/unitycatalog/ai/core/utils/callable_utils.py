@@ -5,9 +5,11 @@ import functools
 import inspect
 import itertools
 import json
+import keyword
 import math
 import re
 import sys
+import unicodedata
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal
@@ -1869,6 +1871,29 @@ def dynamically_construct_python_function(
     return func_def
 
 
+# The name a function is defined under for execution when its Unity Catalog name is not a valid
+# Python function name.
+_STAND_IN_FUNCTION_NAME = "_uc_function"
+
+
+def execution_function_name(name: str) -> str:
+    """
+    The name that `get_callable_definition` defines a function under: its Unity Catalog name when
+    that is a Python function name, otherwise a stand-in. A Unity Catalog name can hold hyphens
+    or at signs, start with a digit, or be a Python keyword, such as `get-weather`, `2fa_check`
+    or `lambda`, and `def` would not compile with it.
+    """
+    if (
+        name.isidentifier()
+        and not keyword.iskeyword(name)
+        # Python stores an identifier in NFKC form, so a name that changes under it would not be
+        # found under itself after the definition runs.
+        and unicodedata.normalize("NFKC", name) == name
+    ):
+        return name
+    return _STAND_IN_FUNCTION_NAME
+
+
 def get_callable_definition(function_info: "FunctionInfo") -> str:
     """
     Construct a Python function from the given FunctionInfo without docstring, comments, or types.
@@ -1895,6 +1920,6 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
     param_names = []
     if function_info.input_params and function_info.input_params.parameters:
         param_names = [param.name for param in function_info.input_params.parameters]
-    function_head = f"{function_info.name}({', '.join(param_names)})"
+    function_head = f"{execution_function_name(function_info.name)}({', '.join(param_names)})"
     body = shift_stored_body(function_info.routine_definition)
     return f"def {function_head}:\n{body}\n"
