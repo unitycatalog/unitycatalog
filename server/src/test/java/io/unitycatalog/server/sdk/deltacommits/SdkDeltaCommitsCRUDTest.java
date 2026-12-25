@@ -421,6 +421,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     writeTableFile(loc, "_delta_log/00000000000000000002.json", v2Content);
     writeTableFile(loc, "_delta_log/_staged_commits/file2", v2Content);
     deltaCommitsApi.commit(commit2);
+    // The table has no UniForm, but a uniform block does not stop the replay.
+    deltaCommitsApi.commit(commitKeepingProperties(2L).uniform(uniformAt(2L)));
     verifyDeltaCommits(/* expectedLatestTableVersion= */ 4);
 
     // A staged file that differs from the published commit means another writer won v2: 409.
@@ -1681,6 +1683,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
                 .properties(constructProperties(tableInfo.getTableId(), false, properties)));
   }
 
+  /** Renames the commit's file, so the server sees another writer's commit, and sends it. */
   private void assertTakenByAnotherWriter(DeltaCommit commit) {
     commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
     assertApiException(
@@ -1867,7 +1870,15 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         ErrorCode.INVALID_ARGUMENT,
         "uniform.iceberg.converted_delta_timestamp must be an ISO 8601 UTC instant from year 1000"
             + " to 9999, such as 2025-01-04T03:13:11.423Z, but was '2025-01-04T03:13:11.423'.");
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+
+    // The location is checked before a taken version is settled, so version 1 gets the same answer.
+    deltaCommitsApi.commit(
+        createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
+    assertApiException(
+        () -> deltaCommitsApi.commit(commit6),
+        ErrorCode.INVALID_ARGUMENT,
+        "uniform.iceberg.metadata_location ('s3://elsewhere/iceberg/v1.json') must be a subpath");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, 1);
     verifyIcebergMetadata(Optional.empty());
   }
 

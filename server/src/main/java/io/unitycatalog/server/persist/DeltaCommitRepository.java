@@ -396,7 +396,7 @@ public class DeltaCommitRepository {
    *
    * <p>Replaying a commit already accepted for this table is an idempotent no-op success (not a
    * conflict), so a client that lost the response can safely resend. See {@link
-   * #exceptionForAlreadyTakenVersion}.
+   * #readNewestCommitsOrThrowIfTaken}.
    *
    * @param commit the commit request containing version info, metadata, and backfill information
    * @throws BaseException if the commit is invalid, table is not found, or commit limits are
@@ -483,6 +483,7 @@ public class DeltaCommitRepository {
           } else {
             // Settle a taken version before the uniform presence check, which may read the table's
             // current properties: a later commit may have changed them since this one was accepted.
+            // This call repeats checks made above, because the Delta update path relies on them.
             newestCommits =
                 readNewestCommitsOrThrowIfTaken(session, tableInfoDAO, commit.getCommitInfo());
             validateUniformMetadataPresence(session, commit, tableInfoDAO);
@@ -658,7 +659,9 @@ public class DeltaCommitRepository {
    *     deltaCommitOpt}, the helper runs both in one read of the commit log.
    * @param newestCommits the commit log head that {@link #readNewestCommitsOrThrowIfTaken} read
    *     earlier in this transaction for the same commit, which also ran the managed-table and
-   *     commit-info checks; when empty, those checks run and the commit log is read here.
+   *     commit-info checks. Must be present with an {@code add-commit}: reading the commit log here
+   *     does not settle a taken version. When empty, for a backfill-only request, the managed-table
+   *     check runs and the log is read here.
    * @param filesChecked true on the retry, after the published files for this request were HEADed
    */
   void applyCommitAndBackfillInSession(
