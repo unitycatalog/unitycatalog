@@ -43,6 +43,7 @@ from unitycatalog.ai.core.utils.callable_utils_oss import generate_wrapped_funct
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.function_processing_utils import (
     generate_function_input_params_schema,
+    process_function_names,
     to_tool_call_parameters,
 )
 from unitycatalog.ai.test_utils.function_utils import (
@@ -68,7 +69,7 @@ from unitycatalog.client import (
     FunctionsApi,
     SchemasApi,
 )
-from unitycatalog.client.exceptions import NotFoundException
+from unitycatalog.client.exceptions import ForbiddenException, NotFoundException
 from unitycatalog.client.rest import RESTClientObject
 
 SCHEMA = "uc_test"
@@ -3796,6 +3797,63 @@ async def test_execute_function_async_local_none_result_returns_no_output_messag
     )
     result = await offline_uc_client.execute_function_async(f"{CATALOG}.{SCHEMA}.constant_func")
     assert "The function execution has completed, but no output was produced." in result.value
+
+
+def forbidden_function_response():
+    return ForbiddenException(
+        status=403, reason="Forbidden", body='{"error_code":"PERMISSION_DENIED"}'
+    )
+
+
+def test_get_function_raises_permission_error_when_forbidden(offline_uc_client):
+    # The toolkits' filter_accessible_functions option leaves out a function whose
+    # get_function raises PermissionError, as DatabricksFunctionClient does on a 403.
+    offline_uc_client.uc.functions_client.get_function.side_effect = forbidden_function_response()
+    with pytest.raises(PermissionError) as exc_info:
+        offline_uc_client.get_function(f"{CATALOG}.{SCHEMA}.denied")
+    # Callers that catch the generated client's exception keep working.
+    assert isinstance(exc_info.value, ForbiddenException)
+    assert exc_info.value.status == 403
+    assert exc_info.value.body == '{"error_code":"PERMISSION_DENIED"}'
+
+
+@pytest.mark.asyncio
+async def test_get_function_async_raises_permission_error_when_forbidden(offline_uc_client):
+    offline_uc_client.uc.functions_client.get_function.side_effect = forbidden_function_response()
+    with pytest.raises(PermissionError) as exc_info:
+        await offline_uc_client.get_function_async(f"{CATALOG}.{SCHEMA}.denied")
+    assert isinstance(exc_info.value, ForbiddenException)
+    assert exc_info.value.status == 403
+
+
+def test_toolkit_filter_leaves_out_forbidden_functions(offline_uc_client):
+    allowed = constant_function_info("1", "INT")
+    denied_name = f"{CATALOG}.{SCHEMA}.denied"
+
+    async def get_function(function_name, **kwargs):
+        if function_name == denied_name:
+            raise forbidden_function_response()
+        return allowed
+
+    offline_uc_client.uc.functions_client.get_function.side_effect = get_function
+
+    def to_tool(*, function_name, client, filter_accessible_functions):
+        # The pattern every integration's converter follows.
+        try:
+            return client.get_function(function_name).full_name
+        except PermissionError:
+            if filter_accessible_functions:
+                return None
+            raise
+
+    tools = process_function_names(
+        function_names=[allowed.full_name, denied_name],
+        tools_dict={},
+        client=offline_uc_client,
+        uc_function_to_tool_func=to_tool,
+        filter_accessible_functions=True,
+    )
+    assert list(tools) == [allowed.full_name]
 
 
 def test_fetch_function_callable(uc_client):
