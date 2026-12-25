@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   ViewAlreadyExistsException
 }
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   Column,
   Dependency,
@@ -39,7 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, Metadata, StructType}
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -362,7 +363,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
-    builder.build()
+    if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType()))) {
+      new CharVarcharView(builder)
+    } else {
+      builder.build()
+    }
   }
 
   /**
@@ -440,7 +445,14 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    view.columns().toSeq.zipWithIndex.map { case (col, i) =>
+    // A caller may pass a loaded view back through the `ViewCatalog` API. By default its
+    // `columns()` have STRING for CHAR/VARCHAR, so storing them would lose the declared types.
+    // This does not cover a new `View` built from those columns.
+    val columns = view match {
+      case loaded: CharVarcharView => loaded.declaredColumns
+      case _ => view.columns()
+    }
+    columns.toSeq.zipWithIndex.map { case (col, i) =>
       val column = new ColumnInfo()
       column.setName(col.name)
       column.setNullable(col.nullable)
@@ -451,5 +463,29 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       Option(col.comment).foreach(column.setComment(_))
       column
     }
+  }
+}
+
+/**
+ * A loaded view with CHAR/VARCHAR columns. With default settings Spark fails a query that returns
+ * such a column if `columns()` has these types, so `columns()` returns STRING with the declared
+ * type in the metadata, as Spark's session catalog does. With
+ * `spark.sql.preserveCharVarcharTypeInfo=true` Spark keeps the types, and so does `columns()`.
+ * `View.schema()` reads the stored columns, not this override, so it keeps the declared types.
+ * `columns()`, like `schema()`, throws if a converted column has metadata Spark cannot represent.
+ */
+private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
+
+  /** The columns as Unity Catalog stores them. */
+  def declaredColumns: Array[Column] = super.columns()
+
+  // Not built from `schema()`, which also parses the metadata of columns this does not convert.
+  override def columns(): Array[Column] = declaredColumns.map {
+    case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
+      val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
+      val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+        new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
+      Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
+    case c => c
   }
 }
