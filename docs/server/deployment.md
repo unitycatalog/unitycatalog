@@ -127,9 +127,10 @@ in [Upgrading the database schema](upgrades.md).
   The server logs a warning at startup if any text column in the database uses a case-insensitive
   collation.
 
-  For an existing database, `ALTER DATABASE ... COLLATE` changes only the default for tables created
-  later. Convert each existing table instead, for example
-  `ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;`.
+  For an existing database, stop the server and convert each existing table, for example
+  `ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;`. Also run
+  `ALTER DATABASE ucdb COLLATE utf8mb4_0900_bin;`, which changes only the default for tables created
+  later, such as those that an upgrade adds.
 
 - Do not run MySQL with `binlog_format=STATEMENT` (`ROW` is the MySQL 8 default; `MIXED` also
   works). Unity Catalog runs several writes at READ COMMITTED, including dropping a table, and

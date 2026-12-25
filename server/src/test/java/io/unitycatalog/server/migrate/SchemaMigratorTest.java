@@ -1487,6 +1487,33 @@ public class SchemaMigratorTest {
         .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
   }
 
+  /**
+   * docs/server/deployment.md tells operators to convert the tables of an existing MySQL database
+   * to a collation that is not the database's default.
+   */
+  @Test
+  void acceptsMysqlTablesConvertedToAnotherCollation() {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    UpgradeTestUtils.migrateTo(db, "23");
+    UpgradeTestUtils.execute(db, "ALTER DATABASE COLLATE utf8mb4_0900_ai_ci");
+    for (String entry : SchemaSnapshot.of(db.dataSource()).entries()) {
+      if (entry.startsWith("table ")) {
+        UpgradeTestUtils.execute(
+            db,
+            "ALTER TABLE "
+                + entry.substring("table ".length())
+                + " CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin");
+      }
+    }
+
+    // The steps left to run add and widen columns of the converted tables.
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 23);
+    migrator.requireCurrentSchema();
+    assertThat(SchemaSnapshot.of(db.dataSource()))
+        .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
   @Test
   void refusesRepairedMySqlWhoseWidenedDataTypeCheckIsNotEnforced() {
     assumeTrue(db.jdbcUrl().startsWith("jdbc:mysql:"), "NOT ENFORCED checks are a MySQL feature");
