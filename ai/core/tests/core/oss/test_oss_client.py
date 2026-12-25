@@ -3392,6 +3392,66 @@ def store_created_functions(client: UnitycatalogFunctionClient) -> None:
     client.uc.functions_client.get_function.side_effect = get_function
 
 
+def factorial(n: int, product: int = 1) -> int:
+    """
+    Multiplies the numbers from 1 to n.
+
+    Args:
+        n: the last number
+        product: the product so far
+    """
+    if n <= 1:
+        return product
+    return n * factorial(n - 1)
+
+
+def add_days(
+    count: int,
+    start: datetime.date = datetime.date(2024, 1, 30),
+    step: decimal.Decimal = decimal.Decimal("1.5"),
+    label: Optional[str] = None,
+) -> str:
+    """
+    Describes a date after a number of days.
+
+    Args:
+        count: the number of days
+        start: the first date
+        step: a number that is shown
+        label: a text that is shown
+    """
+    if count > 0:
+        import datetime
+
+        return add_days(count - 1) + f"+{datetime.timedelta(days=1).days}"
+    return f"{start.isoformat()} {step} {label}"
+
+
+RECURSIVE_CASES = [
+    (factorial, {"n": 5}, 120),
+    (factorial, {"n": 1, "product": 7}, 7),
+    (add_days, {"count": 2, "label": "x"}, "2024-01-30 1.5 None+1+1"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(("func", "params", "expected"), RECURSIVE_CASES)
+async def test_recursive_call_can_leave_out_default_arguments(
+    offline_uc_client, use_async, func, params, expected
+):
+    store_created_functions(offline_uc_client)
+    offline_uc_client.create_python_function(func=func, catalog=CATALOG, schema=SCHEMA)
+    name = f"{CATALOG}.{SCHEMA}.{func.__name__}"
+
+    if use_async:
+        result = await offline_uc_client.execute_function_async(name, params)
+    else:
+        result = offline_uc_client.execute_function(name, params)
+
+    assert (result.error, result.value) == (None, expected)
+
+
 MULTILINE_STRING_CASES = [
     (render_letter, {"name": "Bo"}, "Dear Bo,\nThanks.\n"),
     (render_rows, {"count": 3}, "row 0\n    indented\nrow 2\n    indented\n"),

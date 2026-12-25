@@ -1933,6 +1933,17 @@ def test_local_execution_rejects_omitted_expression_default(type_name, type_text
         )
 
 
+def test_local_execution_recursive_call_can_leave_out_default_argument():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = _function_with_default(
+        ColumnTypeName.STRING, "string", "'lit'", "return search(q[1:]) + q[0] if q else x"
+    )
+
+    result = client._execute_uc_functions_with_local(info, {"q": "ab", "x": "given"})
+
+    assert (result.value, result.error) == ("litba", None)
+
+
 def test_local_execution_runs_with_given_value_for_expression_default():
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
     info = _function_with_default(
