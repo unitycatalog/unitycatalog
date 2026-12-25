@@ -1,7 +1,9 @@
 import ast
+import keyword
 import sys
 import json
 import logging
+import unicodedata
 
 # Configure logging
 logging.basicConfig(filename='python_engine.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -25,14 +27,31 @@ def parse_body(routine_body):
             raise original from None
         return block.body
 
+def python_name(func_name):
+    # Unity Catalog accepts function names that Python does not, such as get-weather, 2fa_check
+    # or lambda. Such a function is defined under a stand-in name; any other keeps its own, so a
+    # body can still call the function by name.
+    if (
+        func_name.isidentifier()
+        and not keyword.iskeyword(func_name)
+        and unicodedata.normalize('NFKC', func_name) == func_name
+    ):
+        return func_name
+    return '_uc_function'
+
 def define_function(func_name, routine_body, param_names):
-    func_def = ast.parse(f"def {func_name}({', '.join(param_names)}):\n    pass")
+    name = python_name(func_name)
+    func_def = ast.parse(f"def {name}({', '.join(param_names)}):\n    pass")
     body = parse_body(routine_body)
     # An empty or comment-only body parses to no statements.
     if not body:
         raise SyntaxError("the routine definition has no statements")
     func_def.body[0].body = body
-    exec(compile(func_def, '<routine_definition>', 'exec'), globals())
+    # The function gets a copy of this module's globals, so a function named like one of them,
+    # such as json or logging, does not replace what this script uses.
+    namespace = dict(globals())
+    exec(compile(func_def, '<routine_definition>', 'exec'), namespace)
+    return namespace[name]
 
 def execute_function(func_name, routine_body, params_str, args_str):
     try:
@@ -43,10 +62,10 @@ def execute_function(func_name, routine_body, params_str, args_str):
         # Log the inputs
         logging.info(f"Executing function '{func_name}' with parameters {param_names} and arguments {args}")
 
-        define_function(func_name, routine_body, param_names)
+        function = define_function(func_name, routine_body, param_names)
 
         # Execute the function with the provided arguments
-        result = eval(f"{func_name}(*args)")
+        result = function(*args)
 
         # Log the result
         logging.info(f"Result of function '{func_name}': {result}")
