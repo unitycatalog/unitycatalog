@@ -3392,6 +3392,45 @@ def store_created_functions(client: UnitycatalogFunctionClient) -> None:
     client.uc.functions_client.get_function.side_effect = get_function
 
 
+def repeat(times: int):
+    def decorator(func):
+        def wrapper(*args):
+            return [func(*args) for _ in range(times)]
+
+        return wrapper
+
+    return decorator
+
+
+def greet_three_times(name: str) -> List[str]:
+    """
+    Greets someone three times.
+
+    Args:
+        name: who to greet
+    """
+
+    @repeat(times=3)
+    def greet(who):
+        return f"Hi {who}"
+
+    return greet(name)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_helper_decorates_first_function_of_body(offline_uc_client):
+    store_created_functions(offline_uc_client)
+    offline_uc_client.create_wrapped_function(
+        primary_func=greet_three_times, functions=[repeat], catalog=CATALOG, schema=SCHEMA
+    )
+
+    result = offline_uc_client.execute_function(
+        f"{CATALOG}.{SCHEMA}.greet_three_times", {"name": "Bo"}
+    )
+
+    assert (result.error, result.value) == (None, greet_three_times("Bo"))
+
+
 MULTILINE_STRING_CASES = [
     (render_letter, {"name": "Bo"}, "Dear Bo,\nThanks.\n"),
     (render_rows, {"count": 3}, "row 0\n    indented\nrow 2\n    indented\n"),

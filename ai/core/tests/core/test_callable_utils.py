@@ -585,6 +585,73 @@ def test_nested_function_docstring_keeps_its_value(
     assert namespace["nested_docstring"]() == nested_docstring()
 
 
+def load_module_function(source: str, name: str, tmp_path):
+    module_path = tmp_path / "function_body_module.py"
+    module_path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("function_body_module", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("writer", ["oss", "databricks"])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            "    @(lambda f: lambda: f() * 2)\n    def inner():\n        return 'a'\n"
+            "    return inner()",
+            "aa",
+            id="decorated-function",
+        ),
+        pytest.param(
+            "    @(lambda f: lambda: f() + 'b')\n    # twice\n    @(lambda f: lambda: f() * 2)\n"
+            "    def inner():\n        return 'a'\n    return inner()",
+            "aab",
+            id="two-decorators",
+        ),
+        pytest.param(
+            "    @(\n        # doubles\n        lambda f: lambda: f() * 2\n    )\n"
+            "    def inner():\n        return 'a'\n    return inner()",
+            "aa",
+            id="decorator-below-its-at-sign",
+        ),
+        pytest.param(
+            "    @(lambda cls: cls.__name__)\n    class Inner:\n        pass\n    return Inner",
+            "Inner",
+            id="decorated-class",
+        ),
+        *(
+            pytest.param(
+                f"    value = 'a{character}b'\n    value += 'c'\n    return value",
+                f"a{character}bc",
+                id=f"U+{ord(character):04X}",
+            )
+            for character in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        ),
+    ],
+)
+def test_every_line_of_the_body_is_stored(build_definition, writer, body, expected, tmp_path):
+    source = f'def whole_body() -> str:\n    """Returns a string."""\n{body}\n'
+    func = load_module_function(source, "whole_body", tmp_path)
+    function_info = FunctionInfo(
+        name="whole_body",
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition=generated_body(func, writer),
+    )
+    namespace = {}
+
+    exec(build_definition(function_info), namespace)
+
+    assert func() == expected
+    assert namespace["whole_body"]() == expected
+
+
 INSPECT_STOPS_AT_COLUMN_0_BACKSLASH = pytest.mark.skipif(
     sys.version_info < (3, 12),
     reason="inspect.getsource stops at a backslash line at column 0 before Python 3.12",
