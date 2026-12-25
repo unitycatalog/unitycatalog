@@ -1118,3 +1118,130 @@ def test_built_in_names_that_the_primary_declares_global_are_quoted():
 
     assert "def list_length(values: 'list[int]') -> int:" in body
     assert _run_stored_bodies(declares_list_global, [list_length], [1, 2]) == [2, 2]
+
+
+def title_case(text: str) -> str:
+    return text.title()
+
+
+def full_name(name: str) -> str:
+    return title_case(name)
+
+
+def word_score(word: str) -> int:
+    return len(word)
+
+
+def ranked(words: list) -> list:
+    return sorted(words, key=word_score)
+
+
+def as_money(amount: float) -> str:
+    return f"""{format(amount, ".2f")}
+    each"""
+
+
+def total_of(values: list) -> int:
+    return sum(values)
+
+
+def parameter_named_like_helper(name: str, title_case: str) -> str:
+    """Has a parameter named like a helper that another helper calls."""
+    return f"{title_case} {full_name(name)}"
+
+
+def variable_named_like_helper(text: str) -> str:
+    """Assigns a variable named like a helper that another helper calls."""
+    import json
+
+    found = []
+    word_score = 0
+    for word in ranked(text.split()):
+        word_score += len(ranked([word]))
+        found.append(f"{word_score}{word}")
+    return json.dumps(found)
+
+
+def parameter_named_like_built_in(amount: float, format: str) -> str:
+    """Has a parameter named like a built-in that a helper calls."""
+    return f"{as_money(amount)} {format}"
+
+
+def variable_named_like_built_in(text: str) -> int:
+    """Assigns a variable named like a built-in that a helper calls."""
+    sum = 0
+    for number in text.split():
+        sum += total_of([int(number)])
+    return sum
+
+
+def import_named_like_helper(text: str) -> str:
+    """Imports a name that is also the name of a helper."""
+    from html import escape as title_case
+
+    return title_case(full_name(text))
+
+
+NAME_CLASHES = [
+    (parameter_named_like_helper, [title_case, full_name], ("ann lee", "Dr"), "Dr Ann Lee"),
+    (
+        variable_named_like_helper,
+        [word_score, ranked],
+        ("ccc a bb",),
+        '["1a", "2bb", "3ccc"]',
+    ),
+    (
+        parameter_named_like_built_in,
+        [as_money],
+        (3.0, "USD"),
+        "3.00\n    each USD",
+    ),
+    (variable_named_like_built_in, [total_of], ("1 2 3",), 6),
+    (import_named_like_helper, [title_case, full_name], ("a & b",), "A &amp; B"),
+]
+
+
+@pytest.mark.parametrize(
+    ("primary", "helpers", "args", "expected"),
+    NAME_CLASHES,
+    ids=[primary.__name__ for primary, *_ in NAME_CLASHES],
+)
+def test_names_of_the_primary_do_not_replace_names_that_helpers_use(
+    primary, helpers, args, expected
+):
+    assert primary(*args) == expected
+    assert _run_stored_bodies(primary, helpers, *args) == [expected, expected]
+
+
+def test_helpers_whose_names_clash_are_defined_in_a_function_of_their_own():
+    assert generate_wrapped_function_info(
+        parameter_named_like_built_in, [as_money]
+    ).routine_definition == (
+        "def _define_helpers():\n"
+        "    from builtins import format\n"
+        "    def as_money(amount: float) -> str:\n"
+        '        return f"""{format(amount, ".2f")}\n'
+        'each"""\n'
+        "    return as_money\n"
+        "\n"
+        "as_money = _define_helpers()\n"
+        "\n"
+        'return f"{as_money(amount)} {format}"'
+    )
+
+
+def pow_of_module(x: int) -> float:
+    return pow(x, 2)
+
+
+def imports_name_of_built_in_late(x: int) -> str:
+    """Imports a name that hides a built-in after its first statement."""
+    kind = type(x).__name__
+    from math import pow
+
+    return f"{kind} {pow_of_module(x)} {pow(x, 1)}"
+
+
+def test_helpers_use_the_name_that_a_later_import_of_the_primary_binds():
+    expected = "int 9.0 3.0"
+    assert _run_stored_bodies(imports_name_of_built_in_late, [pow_of_module], 3) == [expected] * 2

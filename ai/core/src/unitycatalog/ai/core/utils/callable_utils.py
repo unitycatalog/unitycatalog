@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import re
+import symtable
 import sys
 import warnings
 from dataclasses import dataclass
@@ -619,13 +620,101 @@ def _leading_imports(body: str) -> list[ast.stmt]:
     return imports[: ends[-1]] if ends else []
 
 
+def _drop_annotations(tree: ast.AST) -> ast.AST:
+    for node in ast.walk(tree):
+        if isinstance(node, _FUNCTION_DEFINITIONS):
+            node.returns = None
+        elif isinstance(node, ast.arg):
+            node.annotation = None
+        elif isinstance(node, ast.AnnAssign):
+            node.annotation = ast.Constant(None)
+    return tree
+
+
+def _names_read_from_outside(source: str) -> set[str]:
+    """
+    Returns the names that the definitions in `source` look up in the scope they are defined in,
+    when they are defined or when they are called. Names used only in annotations do not count.
+    """
+
+    def names_of(table: symtable.SymbolTable) -> set[str]:
+        at_top = table.get_type() == "module"
+        names = {
+            symbol.get_name()
+            for symbol in table.get_symbols()
+            if symbol.is_referenced()
+            and (at_top or (symbol.is_global() and not symbol.is_declared_global()))
+        }
+        return names.union(*map(names_of, table.get_children()))
+
+    code = ast.unparse(_drop_annotations(ast.parse(source)))
+    return names_of(symtable.symtable(code, "<helpers>", "exec"))
+
+
+def _separate_helpers(
+    helpers: str, primary_body: str, parameters: set[str], imported: set[str]
+) -> str:
+    """
+    Returns `helpers` unchanged, or defined in a function of their own when the primary function
+    uses one of their names for something else.
+
+    The helpers and the primary function each have their own names where they are written, but
+    in-lined helpers share the primary function's local scope. A parameter or variable of the
+    primary function would then replace a helper or a built-in that the helpers call, and a
+    helper would replace a parameter or import of the same name. In a function of their own, the
+    helpers still see the primary function's other names.
+
+    Args:
+        helpers: The definitions of the helpers.
+        primary_body: The body of the primary function.
+        parameters: The names of the primary function's parameters.
+        imported: The names bound by the imports that start `primary_body`.
+    """
+    try:
+        helper_statements = ast.parse(helpers).body
+        primary_statements = ast.parse(primary_body).body
+    except SyntaxError:
+        return helpers
+    defined = set().union(*map(_bound_names, helper_statements))
+    read = _names_read_from_outside(helpers)
+    assigned = _local_names(primary_statements)
+    # An import of the primary function gives the helpers a name that their module imports too.
+    any_imported = {
+        name
+        for statement in primary_statements
+        for node in ast.walk(statement)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for name in _bound_names(node)
+    }
+    hidden_built_ins = (parameters | assigned) & read & set(vars(builtins)) - defined - any_imported
+    kept = parameters | imported
+    if not (hidden_built_ins or defined & kept or defined & assigned & read):
+        return helpers
+
+    used = {node.id for node in ast.walk(ast.parse(primary_body)) if isinstance(node, ast.Name)}
+    function_name = "_define_helpers"
+    while function_name in used | defined | read | parameters | assigned:
+        function_name = "_" + function_name
+    lines = [f"def {function_name}():"]
+    if hidden_built_ins:
+        lines.append(f"{PRIMARY_INDENT}from builtins import {', '.join(sorted(hidden_built_ins))}")
+    lines.append(to_databricks_body(helpers, len(PRIMARY_INDENT)).rstrip("\n"))
+    names = ", ".join(sorted(defined - kept))
+    if names:
+        lines += [f"{PRIMARY_INDENT}return {names}", "", f"{names} = {function_name}()"]
+    else:
+        lines += ["", f"{function_name}()"]
+    return "\n".join(lines) + "\n"
+
+
 def inline_wrapped_functions(
     functions: list[Callable[..., Any]], primary_metadata: FunctionMetadata
 ) -> str:
     """
     Returns the primary function's body with the definitions of `functions` in-lined after the
     imports that start it, so that the helpers can use the names those imports bind and the
-    primary function's parameters.
+    primary function's parameters. Helpers whose names clash with those of the primary function
+    are defined in a function of their own, see `_separate_helpers`.
 
     Args:
         functions: List of callables to in-line.
@@ -641,6 +730,7 @@ def inline_wrapped_functions(
     helpers = extract_wrapped_functions(
         functions, {*primary_metadata.signature.parameters, *imported}, assigned
     )
+    helpers = _separate_helpers(helpers, body, set(primary_metadata.signature.parameters), imported)
     if not imports:
         return helpers + "\n" + body
     lines = body.split("\n")
