@@ -6,6 +6,7 @@ import static io.unitycatalog.server.persist.utils.TransactionManagerTest.MockTr
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -541,6 +542,34 @@ public class TransactionManagerTest {
 
       // Original isolation level should have been restored
       assertThat(isolationAfter[0]).isEqualTo(defaultIsolation[0]);
+    }
+
+    /**
+     * PostgreSQL only: the level belongs to the transaction, and the database session keeps its own
+     * default. A pooler in transaction mode gives that session to another client when the
+     * transaction ends, and a changed default would go with it.
+     */
+    @Test
+    public void testIsolationLevelLeavesPostgresSessionDefaultUnchanged() {
+      assumeTrue(SupportedDatabase.selected() == SupportedDatabase.POSTGRES_18);
+
+      List<String> levels =
+          TransactionManager.executeWithTransaction(
+              realSessionFactory,
+              session ->
+                  Stream.of("transaction_isolation", "default_transaction_isolation")
+                      .map(
+                          setting ->
+                              session
+                                  .createNativeQuery(
+                                      "SELECT current_setting('" + setting + "')", String.class)
+                                  .getSingleResult())
+                      .toList(),
+              "test",
+              true,
+              Optional.of(Connection.TRANSACTION_REPEATABLE_READ));
+
+      assertThat(levels).containsExactly("repeatable read", "read committed");
     }
 
     @Test

@@ -5,12 +5,14 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.StorageExceptions;
 import io.unitycatalog.server.exception.TransactionRollbackException;
 import java.sql.Connection;
+import java.sql.Statement;
 import java.util.Optional;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
 import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.H2Dialect;
+import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,27 +59,52 @@ public class TransactionManager {
    * @return the isolation level, a {@link Connection} constant
    */
   public static int snapshotIsolation(SessionFactory sessionFactory) {
-    Dialect dialect =
-        sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
-    return dialect instanceof H2Dialect
+    return dialect(sessionFactory) instanceof H2Dialect
         ? Connection.TRANSACTION_SERIALIZABLE
         : Connection.TRANSACTION_REPEATABLE_READ;
   }
 
+  private static Dialect dialect(SessionFactory sessionFactory) {
+    return sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
+  }
+
   /**
-   * Rolls back any implicit transaction and sets isolation. Call before starting a transaction or
-   * changing data. The pool restores isolation when the connection returns.
+   * Rolls back any implicit transaction and sets the isolation of the next one. Call before
+   * starting a transaction or changing data. Later transactions keep the connection's own level: on
+   * PostgreSQL only the next transaction changes, elsewhere the pool restores the level when the
+   * connection returns.
    */
   public static void setIsolationLevel(Session session, int isolationLevel) {
     // Without autocommit, a pooled connection may carry an open implicit transaction. H2 applies
     // the isolation change to the NEXT transaction, so that transaction must end first.
     session.doWork(
         connection -> {
-          if (!connection.getAutoCommit()) {
+          boolean autoCommit = connection.getAutoCommit();
+          if (!autoCommit) {
             connection.rollback();
           }
-          connection.setTransactionIsolation(isolationLevel);
+          if (autoCommit || !(dialect(session.getSessionFactory()) instanceof PostgreSQLDialect)) {
+            connection.setTransactionIsolation(isolationLevel);
+            return;
+          }
+          // The driver's setTransactionIsolation changes the default of the database session. A
+          // pooler in transaction mode may run the transaction itself on another session, and
+          // gives the changed one to other clients. This statement instead opens the transaction
+          // it applies to, which Hibernate then continues.
+          try (Statement statement = connection.createStatement()) {
+            statement.execute("SET TRANSACTION ISOLATION LEVEL " + sqlName(isolationLevel));
+          }
         });
+  }
+
+  private static String sqlName(int isolationLevel) {
+    return switch (isolationLevel) {
+      case Connection.TRANSACTION_READ_COMMITTED -> "READ COMMITTED";
+      case Connection.TRANSACTION_REPEATABLE_READ -> "REPEATABLE READ";
+      case Connection.TRANSACTION_SERIALIZABLE -> "SERIALIZABLE";
+      default ->
+          throw new IllegalArgumentException("Unsupported isolation level: " + isolationLevel);
+    };
   }
 
   /**
@@ -99,8 +126,7 @@ public class TransactionManager {
    * @param errorMessage the error message to use if the operation fails
    * @param readOnly whether the session should be read-only
    * @param isolationLevel optional transaction isolation level (e.g.,
-   *     Connection.TRANSACTION_REPEATABLE_READ). If present, it applies to this transaction only:
-   *     the pool restores the connection's level when the connection is returned.
+   *     Connection.TRANSACTION_REPEATABLE_READ). If present, it applies to this transaction only.
    * @param <R> the result type
    * @return the result of the operation
    * @throws BaseException if the operation or the commit fails: a {@link BaseException} is rethrown
