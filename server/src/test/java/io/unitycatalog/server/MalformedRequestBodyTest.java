@@ -32,6 +32,7 @@ public class MalformedRequestBodyTest extends BaseServerTest {
   private static final String CREDENTIAL_PATCH_PATH = CREDENTIALS_PATH + "/test_cred";
   private static final String AUTH_TOKENS_PATH = "/api/1.0/unity-control/auth/tokens";
   private static final String SCIM_USERS_PATH = "/api/1.0/unity-control/scim2/Users";
+  private static final String FUNCTIONS_PATH = "/api/2.1/unity-catalog/functions";
   private static final String DELTA_TABLES_PATH =
       "/api/2.1/unity-catalog/delta/v1/catalogs/c/schemas/s/tables";
 
@@ -198,23 +199,55 @@ public class MalformedRequestBodyTest extends BaseServerTest {
   }
 
   private void checkDatabaseErrorDoesNotLeakSqlOrSubmittedValue() {
-    String body =
-        "{\"name\":\"too_long_comment\",\"comment\":\"LEAKME123" + "x".repeat(300) + "\"}";
-    RequestHeaders headers =
-        RequestHeaders.builder()
-            .method(HttpMethod.POST)
-            .path("/api/2.1/unity-catalog/catalogs")
-            .contentType(MediaType.JSON)
-            .build();
+    // Every comment column now holds long text (MySQL stores them as mediumtext), so overflow a
+    // function's external_language, which stays at 255 on every database.
+    assertThat(post("/api/2.1/unity-catalog/catalogs", "{\"name\":\"leak_check\"}").status().code())
+        .isEqualTo(200);
+    assertThat(
+            post(
+                    "/api/2.1/unity-catalog/schemas",
+                    "{\"name\":\"s\",\"catalog_name\":\"leak_check\"}")
+                .status()
+                .code())
+        .isEqualTo(200);
+    // The same request with a short value succeeds, so only the overflow causes the failure.
+    assertThat(post(FUNCTIONS_PATH, createFunctionBody("ok_fn", "python")).status().code())
+        .isEqualTo(200);
 
-    AggregatedHttpResponse resp = client.execute(headers, HttpData.ofUtf8(body)).aggregate().join();
+    AggregatedHttpResponse resp =
+        post(FUNCTIONS_PATH, createFunctionBody("too_long_fn", "LEAKME123" + "x".repeat(300)));
 
     assertThat(resp.status().code()).isEqualTo(500);
     assertThat(resp.contentUtf8())
         .contains("\"error_code\":\"INTERNAL\"")
-        .contains("\"message\":\"Failed to add catalog\"")
+        .contains("\"message\":\"Failed to create function\"")
         .doesNotContainIgnoringCase("insert into")
         .doesNotContainIgnoringCase("SQL statement")
         .doesNotContainIgnoringCase("LEAKME123");
+  }
+
+  private static String createFunctionBody(String name, String externalLanguage) {
+    return "{\"function_info\":{\"name\":\""
+        + name
+        + "\",\"catalog_name\":\"leak_check\",\"schema_name\":\"s\","
+        + "\"input_params\":{\"parameters\":[]},\"data_type\":\"INT\","
+        + "\"full_data_type\":\"INT\",\"routine_body\":\"EXTERNAL\","
+        + "\"routine_definition\":\"return 1\",\"parameter_style\":\"S\","
+        + "\"is_deterministic\":true,\"sql_data_access\":\"NO_SQL\",\"is_null_call\":false,"
+        + "\"security_type\":\"DEFINER\",\"specific_name\":\""
+        + name
+        + "\",\"external_language\":\""
+        + externalLanguage
+        + "\"}}";
+  }
+
+  private AggregatedHttpResponse post(String path, String body) {
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.POST)
+            .path(path)
+            .contentType(MediaType.JSON)
+            .build();
+    return client.execute(headers, HttpData.ofUtf8(body)).aggregate().join();
   }
 }
