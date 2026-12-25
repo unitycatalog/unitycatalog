@@ -1118,3 +1118,94 @@ def test_built_in_names_that_the_primary_declares_global_are_quoted():
 
     assert "def list_length(values: 'list[int]') -> int:" in body
     assert _run_stored_bodies(declares_list_global, [list_length], [1, 2]) == [2, 2]
+
+
+HELPER_MODULE = """
+import functools
+
+
+def tagged(func):
+    @functools.wraps(func)
+    def run(text):
+        return "{module}:" + func(text)
+
+    return run
+
+
+def _clean(text: str) -> str:
+    return text.strip().{method}()
+
+
+def {module}_key(text: str) -> str:
+    return _clean(text)
+
+
+@tagged
+def {module}_label(text: str) -> str:
+    return text
+"""
+
+
+@pytest.fixture
+def helper_modules(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(tmp_path)
+    modules = []
+    for module, method in (("orders", "lower"), ("customers", "upper")):
+        name = f"wrapped_{module}_helpers"
+        source = HELPER_MODULE.format(module=module, method=method)
+        (tmp_path / f"{name}.py").write_text(source)
+        modules.append(importlib.import_module(name))
+        monkeypatch.delitem(sys.modules, name)
+    return modules
+
+
+def combined_keys(text: str) -> str:
+    """Calls a helper of each module, which each call their own `_clean`."""
+    return orders_key(text) + customers_key(text)  # noqa: F821
+
+
+def cleaned(text: str) -> str:
+    """Calls `_clean`."""
+    return _clean(text)  # noqa: F821
+
+
+def combined_labels(text: str) -> str:
+    """Calls a helper of each module, which each use their own `tagged` decorator."""
+    import functools  # noqa: F401
+
+    return orders_label(text) + customers_label(text)  # noqa: F821
+
+
+def _generate_oss(primary, helpers):
+    return generate_wrapped_function_info(primary, helpers)
+
+
+def _generate_sql(primary, helpers):
+    return generate_wrapped_sql_function_body(primary, helpers, "test_catalog", "test_schema")
+
+
+@pytest.mark.parametrize("generate", [_generate_oss, _generate_sql])
+def test_different_helpers_with_the_same_name_are_rejected(generate, helper_modules):
+    orders, customers = helper_modules
+    error = (
+        "named '_clean' are passed in `functions`, from the modules 'wrapped_orders_helpers' "
+        "and 'wrapped_customers_helpers'"
+    )
+    with pytest.raises(ValueError, match=error):
+        generate(
+            combined_keys,
+            [orders._clean, orders.orders_key, customers._clean, customers.customers_key],
+        )
+    with pytest.raises(ValueError, match=error):
+        generate(cleaned, [orders._clean, customers._clean])
+
+
+def test_same_helper_passed_twice_is_stored(helper_modules):
+    orders, _ = helper_modules
+    assert _run_stored_bodies(cleaned, [orders._clean, orders._clean], " Ab ") == ["ab", "ab"]
+
+
+def test_same_named_decorators_of_different_modules_are_stored(helper_modules):
+    orders, customers = helper_modules
+    helpers = [orders.tagged, orders.orders_label, customers.tagged, customers.customers_label]
+    assert _run_stored_bodies(combined_labels, helpers, "a") == ["orders:acustomers:a"] * 2
