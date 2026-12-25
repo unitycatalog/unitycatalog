@@ -1,25 +1,26 @@
 package io.unitycatalog.server.auth.decorator;
 
-import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.MetastoreRepository;
+import io.unitycatalog.server.persist.OwnershipRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.model.CreateUser;
-import io.unitycatalog.server.persist.model.Privileges;
 import java.util.UUID;
 
 public class UnityAccessUtil {
 
   private final UserRepository userRepository;
   private final MetastoreRepository metastoreRepository;
+  private final OwnershipRepository ownershipRepository;
 
   public UnityAccessUtil(Repositories repositories) {
     this.userRepository = repositories.getUserRepository();
     this.metastoreRepository = repositories.getMetastoreRepository();
+    this.ownershipRepository = repositories.getOwnershipRepository();
   }
 
   /**
@@ -60,18 +61,23 @@ public class UnityAccessUtil {
 
     CreateUser createUser = CreateUser.builder().email("admin").name("Admin").build();
 
-    User adminUser;
+    // The admin and its metastore OWNER grant commit together. A server that stopped between the
+    // two would leave an admin that the lookup above finds on every later start, and a metastore
+    // that nobody owns.
+    UUID metastoreId = metastoreRepository.getMetastoreId();
     try {
-      adminUser = userRepository.createUser(createUser);
+      userRepository.createUser(
+          createUser,
+          session ->
+              ownershipRepository.initializeOwner(session, metastoreId, createUser.getEmail()));
     } catch (BaseException e) {
-      // Another server created the admin after the lookup; that server grants OWNER.
+      // Another server created the admin, with its grant, after the lookup.
       if (e.getErrorCode() == ErrorCode.ALREADY_EXISTS) {
         return;
       }
       throw e;
     }
 
-    authorizer.grantAuthorization(
-        UUID.fromString(adminUser.getId()), metastoreRepository.getMetastoreId(), Privileges.OWNER);
+    authorizer.loadOwner(metastoreId);
   }
 }
