@@ -596,6 +596,31 @@ def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[st
         return None
 
 
+_BACKSLASH_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'", re.DOTALL)
+_RAW_CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _parse_string_with_raw_control_characters(type_name: Any, default_str: str) -> Optional[str]:
+    """
+    Parses a STRING default that holds a raw newline, carriage return or other control character,
+    as SQL allows ('a<newline>b'). unitycatalog-ai 0.8.0 and earlier stored string defaults this
+    way, and ast.literal_eval and json.loads both reject them. Returns None for any other default,
+    and for one that still does not parse, so the caller keeps its raw text.
+    """
+    if (
+        str(getattr(type_name, "value", type_name)).upper() != "STRING"
+        or not _BACKSLASH_QUOTE_STRING_RE.fullmatch(default_str)
+        or not _RAW_CONTROL_CHARACTER_RE.search(default_str)
+    ):
+        return None
+    escaped = _RAW_CONTROL_CHARACTER_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", default_str)
+    try:
+        parsed = ast.literal_eval(escaped)
+    except (ValueError, SyntaxError):
+        return None
+    return parsed if isinstance(parsed, str) else None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -664,7 +689,12 @@ def process_function_parameter_defaults(
                         try:
                             defaults[param.name] = json.loads(default_str)
                         except json.JSONDecodeError:
-                            defaults[param.name] = default_str
+                            raw_default = _parse_string_with_raw_control_characters(
+                                param.type_name, default_str
+                            )
+                            defaults[param.name] = (
+                                default_str if raw_default is None else raw_default
+                            )
 
     if parameters is None:
         parameters = {}
