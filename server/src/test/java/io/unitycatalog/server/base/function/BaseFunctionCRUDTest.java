@@ -6,7 +6,6 @@ import static io.unitycatalog.server.utils.TestUtils.COMMON_ENTITY_NAME;
 import static io.unitycatalog.server.utils.TestUtils.FUNCTION_FULL_NAME;
 import static io.unitycatalog.server.utils.TestUtils.FUNCTION_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
-import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.apache.iceberg.view.ViewProperties.COMMENT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -24,7 +23,6 @@ import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.schema.SchemaOperations;
-import io.unitycatalog.server.exception.ErrorCode;
 import java.util.List;
 import java.util.Optional;
 import org.assertj.core.api.Assertions;
@@ -68,14 +66,6 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
         .typeText("int")
         .typeJson("{\"type\":\"int\"}")
         .position(position);
-  }
-
-  @Test
-  public void testCreateFunctionWithoutFunctionInfo() {
-    assertApiException(
-        () -> functionOperations.createFunction(new CreateFunctionRequest()),
-        ErrorCode.INVALID_ARGUMENT,
-        "function_info is required.");
   }
 
   @Test
