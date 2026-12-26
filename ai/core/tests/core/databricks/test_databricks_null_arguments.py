@@ -94,3 +94,10 @@ def test_none_argument_after_an_omitted_one_is_sent_by_name(call, function):
         f"{function}(since => NULL,limit => :limit)",
         {"limit": 5},
     )
+
+
+@CALLS
+def test_none_for_required_variant_is_sent_as_sql_null(call, function):
+    function_info = generate_function_info_with_params({"x": ("variant", "variant")})
+
+    assert call(function_info, {"x": None}) == (f"{function}(NULL)", {})
