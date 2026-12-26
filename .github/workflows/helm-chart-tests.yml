@@ -385,6 +385,10 @@ jobs:
           for db in postgresql mysql; do
             out="$(helm template uc helm -f "helm/ci/$db-values.yaml" "${auth[@]}")"
             grep -qxE ' +server\.authorization\.policy-refresh=true' <<<"$out"
+            # extraProperties come last, and the last value of a property wins, so "false" turns it off.
+            out="$(helm template uc helm -f "helm/ci/$db-values.yaml" "${auth[@]}" \
+              --set-string 'server.config.extraProperties.server\.authorization\.policy-refresh=false')"
+            grep -E '^ +server\.authorization\.policy-refresh=' <<<"$out" | tail -n 1 | grep -qF '=false'
           done
           out="$(helm template uc helm "${auth[@]}")"
           ! grep -qF 'policy-refresh' <<<"$out" || exit 1
