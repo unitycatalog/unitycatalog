@@ -691,6 +691,17 @@ public class UnityCatalogServer implements AutoCloseable {
     // Registered after start() so that close() can't run during a start; a SIGTERM while starting
     // exits without it.
     unityCatalogServer.closeOnJvmShutdown();
+    // Printed, not logged: the shipped Log4j configuration writes only to etc/logs/server.log.
+    System.out.println(
+        listeningMessage(unityCatalogServer.port, unityCatalogServer.observabilityPort));
+  }
+
+  /** The console line for a started server; {@code observabilityPort} is null when disabled. */
+  static String listeningMessage(int port, Integer observabilityPort) {
+    String message = "Unity Catalog server is listening on port " + port;
+    return observabilityPort == null
+        ? message + "."
+        : message + " (observability on port " + observabilityPort + ").";
   }
 
   /**
@@ -709,14 +720,7 @@ public class UnityCatalogServer implements AutoCloseable {
     LOGGER.info("Starting Unity Catalog server...");
     server.start().join();
     cleanupWorker.start();
-    if (observabilityPort == null) {
-      LOGGER.info("Unity Catalog server started, listening on port {}.", port);
-    } else {
-      LOGGER.info(
-          "Unity Catalog server started, listening on port {} (observability on port {}).",
-          port,
-          observabilityPort);
-    }
+    LOGGER.info("Unity Catalog server started.");
   }
 
   /** Stops background cleanup and the HTTP server. The server can then be restarted. */
