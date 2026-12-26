@@ -3,6 +3,7 @@ import decimal
 import functools
 import importlib.util
 import inspect
+import json
 import re
 import sys
 import textwrap
@@ -3495,6 +3496,32 @@ def test_environment_version_rejects_backslash(environment_version):
 def test_dependencies_reject_backslash(dependency):
     with pytest.raises(ValueError, match="Dependency cannot contain a backslash"):
         construct_dependency_statement([dependency])
+
+
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        ['tomli; python_version < "3.11"'],
+        [
+            '/Volumes/c/s/v/pkg-1.0-cp312-cp312-linux_x86_64.whl; platform_machine == "x86_64"',
+            '/Volumes/c/s/v/pkg-1.0-cp312-cp312-linux_aarch64.whl; platform_machine == "aarch64"',
+        ],
+        ["pkg @ https://example.invalid/caf\u00e9/pkg-1.0-py3-none-any.whl"],
+    ],
+)
+def test_dependencies_survive_the_sql_string_literal(dependencies):
+    def func(a: int) -> int:
+        """Returns a."""
+        return a
+
+    sql_body = generate_sql_function_body(func, "cat", "sch", dependencies=dependencies)
+
+    literal = re.search(r"dependencies = '((?:[^'\\]|\\.)*)', environment_version", sql_body)[1]
+    # Databricks reads \uXXXX as that character and otherwise drops the backslash of an escape.
+    value = re.sub(
+        r"\\(?:u([0-9a-f]{4})|(.))", lambda m: chr(int(m[1], 16)) if m[1] else m[2], literal
+    )
+    assert json.loads(value) == dependencies
 
 
 @pytest.mark.parametrize(
