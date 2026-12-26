@@ -3,14 +3,17 @@ Responses from a newer server can carry enum values this client does not list ye
 privilege added to the server after the client was released. Reading them must not fail the
 whole response, and the value must be kept.
 
-These tests do NOT require a running server. They require generated models
-(run `sbt pythonClient/generate` first).
+The tests send no request, but the session fixture in conftest.py still starts a server. They
+require generated models (run `sbt pythonClient/generate` first).
 """
 
 import json
 
+import pytest
+
 from unitycatalog.client import ApiClient
 from unitycatalog.client.delta.models.delta_table_type import DeltaTableType
+from unitycatalog.client.models.create_function import CreateFunction
 from unitycatalog.client.models.data_source_format import DataSourceFormat
 from unitycatalog.client.models.permissions_change import PermissionsChange
 from unitycatalog.client.models.privilege import Privilege
@@ -90,3 +93,48 @@ def test_unknown_value_of_the_wrong_type_is_still_rejected():
         pass
     else:
         raise AssertionError("TableType(5) should fail")
+
+
+# The spec declares these enums inline on the function models, so they are plain strings in Python.
+INLINE_FUNCTION_ENUMS = ["routine_body", "parameter_style", "sql_data_access", "security_type"]
+
+
+def _function(**fields):
+    return {
+        "name": "f",
+        "catalog_name": "c",
+        "schema_name": "s",
+        "input_params": {"parameters": []},
+        "data_type": "INT",
+        "full_data_type": "INT",
+        "routine_body": "EXTERNAL",
+        "routine_definition": "return 1",
+        "parameter_style": "S",
+        "is_deterministic": True,
+        "sql_data_access": "NO_SQL",
+        "is_null_call": False,
+        "security_type": "DEFINER",
+        "specific_name": "f",
+        "properties": "{}",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("field", INLINE_FUNCTION_ENUMS)
+def test_function_listing_with_an_inline_enum_value_this_client_does_not_know(field):
+    functions = _deserialize(
+        {"functions": [_function(), _function(name="g", **{field: "SOME_NEW_VALUE"})]},
+        "ListFunctionsResponse",
+    )
+
+    known, unknown = functions.functions
+    assert getattr(known, field) == _function()[field]
+    assert getattr(unknown, field) == "SOME_NEW_VALUE"
+    assert unknown.to_dict()[field] == "SOME_NEW_VALUE"
+
+
+@pytest.mark.parametrize("field", INLINE_FUNCTION_ENUMS)
+def test_function_to_create_with_a_misspelled_inline_enum_value_is_still_rejected(field):
+    CreateFunction(**_function())
+    with pytest.raises(ValueError, match="must be one of enum values"):
+        CreateFunction(**_function(**{field: "MISSPELLED"}))
