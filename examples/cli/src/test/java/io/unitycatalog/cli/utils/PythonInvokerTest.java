@@ -97,10 +97,11 @@ public class PythonInvokerTest {
         .hasMessageContaining(error);
   }
 
-  // The server accepts these names, but Python cannot define a function under the first four, and
+  // The server accepts these names, but Python cannot define a function under the first five, and
   // the last two are names that the engine itself uses.
   @ParameterizedTest
-  @ValueSource(strings = {"get-weather", "fn@v2", "2fa_check", "lambda", "logging", "json"})
+  @ValueSource(
+      strings = {"get-weather", "fn@v2", "2fa_check", "lambda", "__debug__", "logging", "json"})
   public void testFunctionNamedUnlikeAPythonFunctionRuns(String name) throws ApiException {
     assertThat(
             PythonInvoker.invokePython(intFunction("return a + 1").name(name), PYTHON_ENGINE, "5")

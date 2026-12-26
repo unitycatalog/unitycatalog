@@ -30,10 +30,12 @@ def parse_body(routine_body):
 def python_name(func_name):
     # Unity Catalog accepts function names that Python does not, such as get-weather, 2fa_check
     # or lambda. Such a function is defined under a stand-in name; any other keeps its own, so a
-    # body can still call the function by name.
+    # body can still call the function by name. __debug__ is an identifier that Python does not let
+    # any code define.
     if (
         func_name.isidentifier()
         and not keyword.iskeyword(func_name)
+        and func_name != '__debug__'
         and unicodedata.normalize('NFKC', func_name) == func_name
     ):
         return func_name
