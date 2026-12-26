@@ -1128,6 +1128,10 @@ def test_process_function_parameter_defaults_reads_raw_control_characters(
         ("STRING", "concat('a',\n'b')"),
         ("STRING", "'a'\n|| 'b'"),
         ("DATE", "'2024-01-15\n'"),
+        # Escapes that released clients did not write: SQL and Python read them differently.
+        ("STRING", "'\\x41\n'"),
+        ("STRING", "'\\\x00'"),
+        ("STRING", "'a\\\nb\x00'"),
     ],
 )
 def test_process_function_parameter_defaults_keeps_other_defaults_with_newlines(

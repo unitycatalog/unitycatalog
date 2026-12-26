@@ -596,7 +596,8 @@ def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[st
         return None
 
 
-_BACKSLASH_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'", re.DOTALL)
+# One quoted literal whose only escapes are \\ and \', the two that released clients wrote.
+_BACKSLASH_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\[\\'])*'")
 _RAW_CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -604,8 +605,10 @@ def _parse_string_with_raw_control_characters(type_name: Any, default_str: str) 
     """
     Parses a STRING default that holds a raw newline, carriage return or other control character,
     as SQL allows ('a<newline>b'). unitycatalog-ai 0.8.0 and earlier stored string defaults this
-    way, and ast.literal_eval and json.loads both reject them. Returns None for any other default,
-    and for one that still does not parse, so the caller keeps its raw text.
+    way, with each backslash and quote escaped by a backslash, and ast.literal_eval and json.loads
+    both reject them. Returns None for any other default, so the caller keeps its raw text. That
+    includes a literal with another escape, such as '\\x41<newline>', which released clients never
+    wrote and which SQL and Python read differently.
     """
     if (
         str(getattr(type_name, "value", type_name)).upper() != "STRING"
@@ -613,12 +616,7 @@ def _parse_string_with_raw_control_characters(type_name: Any, default_str: str) 
         or not _RAW_CONTROL_CHARACTER_RE.search(default_str)
     ):
         return None
-    escaped = _RAW_CONTROL_CHARACTER_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", default_str)
-    try:
-        parsed = ast.literal_eval(escaped)
-    except (ValueError, SyntaxError):
-        return None
-    return parsed if isinstance(parsed, str) else None
+    return re.sub(r"\\(.)", r"\1", default_str[1:-1])
 
 
 @handle_pydantic_validation_errors
