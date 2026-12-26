@@ -12,6 +12,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -89,7 +90,7 @@ public class TokenRevocationRepositoryTest {
     assertThatThrownBy(() -> repository.revoke(jti, fromNow(Duration.ofHours(1))))
         .isExactlyInstanceOf(BaseException.class)
         .hasMessage("Failed to revoke token")
-        .satisfies(e -> assertThat(e.getCause()).hasMessageStartingWith("Failed to revoke token: "))
+        .satisfies(e -> assertThat(e.getCause()).hasMessage("Failed to revoke token"))
         .satisfies(e -> assertThat(e.getCause().getSuppressed()).containsExactly(readFailure));
   }
 
@@ -174,7 +175,8 @@ public class TokenRevocationRepositoryTest {
         .isExactlyInstanceOf(BaseException.class)
         .hasMessage("Failed to revoke token")
         .cause()
-        .hasMessageContaining("Failed to revoke token: ");
+        .hasMessage("Failed to revoke token")
+        .hasRootCauseInstanceOf(SQLException.class);
   }
 
   private static Date fromNow(Duration offset) {

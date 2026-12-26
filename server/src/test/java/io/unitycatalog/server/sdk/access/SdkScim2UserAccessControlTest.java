@@ -55,6 +55,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
           + "\"Operations\":[{\"op\":\"replace\",\"value\":{\"active\":true}}]}";
   private static final String USER_BODY =
       "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"displayName\":\"x\"}";
+  private static final String SCIM_ME_PATH = "/api/1.0/unity-control/scim2/Me";
   private static final String SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -63,7 +64,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
   private static final String NO_TOKEN = "No authorization found.";
 
-  private final List<String> errorLogs = new CopyOnWriteArrayList<>();
+  private final List<LogEvent> errorLogs = new CopyOnWriteArrayList<>();
   private final Logger handlerLogger = (Logger) LogManager.getLogger(BaseExceptionHandler.class);
   private final AbstractAppender errorAppender =
       new AbstractAppender(
@@ -71,7 +72,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
         @Override
         public void append(LogEvent event) {
           if (event.getLevel().isMoreSpecificThan(Level.ERROR)) {
-            errorLogs.add(event.getMessage().getFormattedMessage());
+            errorLogs.add(event.toImmutable());
           }
         }
       };
@@ -124,7 +125,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     // A regular user cannot patch another user.
     HttpResponse<String> denied =
         TestUtils.sendRaw(regularUserConfig, "PATCH", patchPath, Optional.of(DEACTIVATE));
-    assertScimError(denied.statusCode(), denied.body(), 403, "Access denied.");
+    assertScimError(denied, 403, "Access denied.");
 
     // The metastore admin can, and the user ends up deactivated.
     HttpResponse<String> allowed =
@@ -154,7 +155,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     // can still call the API afterwards.
     HttpResponse<String> patch =
         TestUtils.sendRaw(adminConfig, "PATCH", ownerPath, Optional.of(DEACTIVATE));
-    assertScimError(patch.statusCode(), patch.body(), 400, OWNER_REFUSED);
+    assertScimError(patch, 400, OWNER_REFUSED);
     assertThat(usersApi.getUser(owner.getId()).getActive()).isTrue();
 
     UserResource inactive = owner.active(false);
@@ -277,20 +278,23 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
     // A request without a token is a 401.
     assertScimError(sendWithoutToken("GET", SCIM_USERS_PATH, Optional.empty()), 401, NO_TOKEN);
+    assertScimError(sendWithoutToken("GET", SCIM_ME_PATH, Optional.empty()), 401, NO_TOKEN);
 
     // A server failure answers 500 and is logged as an error.
     HttpRequest req = HttpRequest.of(HttpMethod.POST, SCIM_USERS_PATH);
+    Scim2RuntimeException failure =
+        new Scim2RuntimeException(
+            new ServerErrorException("db down", null, new RuntimeException("cause")));
     AggregatedHttpResponse serverError =
         ScimExceptionHandler.INSTANCE
-            .handleException(
-                ServiceRequestContext.of(req),
-                req,
-                new Scim2RuntimeException(
-                    new ServerErrorException("db down", null, new RuntimeException("cause"))))
+            .handleException(ServiceRequestContext.of(req), req, failure)
             .aggregate()
             .join();
     assertThat(serverError.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
-    assertThat(errorLogs).as("a SCIM server failure is logged as an error").isNotEmpty();
+    assertThat(errorLogs)
+        .as("a SCIM server failure is logged once, with its cause")
+        .singleElement()
+        .satisfies(event -> assertThat(event.getThrown()).isSameAs(failure));
   }
 
   private HttpResponse<String> sendWithoutToken(String method, String path, Optional<String> body)
@@ -316,7 +320,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     JsonNode error = MAPPER.readTree(body);
     assertThat(error.get("schemas")).as(description).hasSize(1);
     assertThat(error.get("schemas").get(0).asText()).as(description).isEqualTo(SCIM_ERROR_SCHEMA);
-    assertThat(error.get("status").asText()).as(description).isEqualTo(String.valueOf(status));
+    assertThat(error.get("status").textValue()).as(description).isEqualTo(String.valueOf(status));
     assertThat(error.get("detail").asText()).as(description).contains(detail);
     error.forEach(field -> assertThat(field.isNull()).as(description).isFalse());
   }
