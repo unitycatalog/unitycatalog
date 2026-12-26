@@ -331,6 +331,24 @@ public class SampleDatabaseTest {
   }
 
   @Test
+  void buildsFromAFolderWhosePathHasASpace(@TempDir Path tempDir) throws Exception {
+    Path dir = tempDir.resolve("my checkout");
+    Path calls = tempDir.resolve("sbt-calls");
+    createSourceCheckout(dir, "echo \"$@\" >> '" + calls + "'\n", "exit 0\n");
+    // Without the server jar and the sample database, the launcher builds both.
+    Files.delete(dir.resolve("server/target/unitycatalog-server.jar"));
+
+    ProcessBuilder launcher = new ProcessBuilder(dir.resolve("bin/start-uc-server").toString());
+    launcher.environment().put("PATH", dir.resolve("fake") + ":" + System.getenv("PATH"));
+    launcher.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+    assertThat(launcher.start().waitFor()).isZero();
+
+    assertThat(calls).exists();
+    assertThat(Files.readAllLines(calls))
+        .containsExactly("-info clean package", "-info buildSampleDatabase");
+  }
+
+  @Test
   void theLauncherKnowsEveryServerOption() {
     // A new option must also be added to starts_server in bin/start-uc-server.
     List<String> names = new ArrayList<>();

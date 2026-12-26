@@ -278,6 +278,7 @@ run() {
   # run sbt
   execRunner "$java_cmd" \
     ${SBT_OPTS:-$default_sbt_opts} \
+    "${repository_opts[@]}" \
     $(get_mem_opts $sbt_mem) \
     ${java_opts} \
     "${java_args[@]}" \
