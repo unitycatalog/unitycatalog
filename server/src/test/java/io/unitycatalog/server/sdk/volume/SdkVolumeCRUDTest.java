@@ -88,4 +88,25 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
   }
+
+  /** A create without a volume_type is an INVALID_ARGUMENT, and creates no volume. */
+  @Test
+  public void testCreateVolumeRequiresVolumeType() {
+    CreateVolumeRequestContent request =
+        new CreateVolumeRequestContent()
+            .name("no_type_volume")
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .storageLocation("s3://bucket/no_type_volume");
+    String fullName = TestUtils.SCHEMA_FULL_NAME + ".no_type_volume";
+
+    TestUtils.assertApiException(
+        () -> volumeOperations.createVolume(request),
+        ErrorCode.INVALID_ARGUMENT,
+        "volume_type is required.");
+    TestUtils.assertApiException(
+        () -> volumeOperations.getVolume(fullName),
+        ErrorCode.NOT_FOUND,
+        "Volume not found: " + fullName);
+  }
 }
