@@ -114,6 +114,10 @@ def test_written_body_reads_back_with_strings_as_written(write, body, expected):
         ('x = "a\\nb"\nreturn x', 'x = "a\\nb"\nreturn x'),
         ("return 1 +\\n", "return 1 +\\n"),
         ("return 1", "return 1"),
+        ("c=a*b  # product\\nreturn c", "c=a*b  # product\nreturn c"),
+        ("# example\\nreturn 7", "# example\\nreturn 7"),
+        ("return 7  # one\\nof these", "return 7  # one\\nof these"),
+        ('x = "a\\nb"  # c\\nreturn x', 'x = "a\\nb"  # c\\nreturn x'),
     ],
     ids=[
         "cli-body",
@@ -124,6 +128,10 @@ def test_written_body_reads_back_with_strings_as_written(write, body, expected):
         "escape-in-string-of-multi-line-body",
         "does-not-parse-either-way",
         "no-escape",
+        "cli-body-with-comment",
+        "only-a-comment",
+        "comment-that-is-not-code-once-split",
+        "escapes-in-string-and-comment",
     ],
 )
 def test_split_escaped_line_breaks(body, expected):
@@ -132,3 +140,8 @@ def test_split_escaped_line_breaks(body, expected):
 
 def test_shift_stored_body_reads_cli_body():
     assert shift_stored_body("c=a*b\\nreturn c") == "    c=a*b\n    return c"
+
+
+def test_shift_stored_body_keeps_string_lines_of_cli_body():
+    body = 'value = """a\\nb"""\\nreturn value'
+    assert shift_stored_body(body) == '    value = """a\nb"""\n    return value'

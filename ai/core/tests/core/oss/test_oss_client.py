@@ -3819,6 +3819,8 @@ def cli_function_info(name: str, routine_definition: str) -> FunctionInfo:
 CLI_BODY_CASES = [
     ("c=a*b\\nreturn c", 12),
     ("t = a + b\\nif t > 5:\\n    t = t * 10\\nreturn t\n", 70),
+    ("c=a*b  # product\\nreturn c", 12),
+    ('value = """a\\nb"""\\nreturn value', "a\nb"),
 ]
 
 
@@ -3853,6 +3855,18 @@ async def test_function_as_callable_runs_body_with_cli_line_separators(
     )
 
     assert func(3, 4) == expected
+
+
+def test_function_as_callable_keeps_body_of_only_a_comment(offline_uc_client):
+    offline_uc_client.uc.functions_client.get_function.return_value = cli_function_info(
+        "my_function", "# example\\nreturn 7"
+    )
+
+    func = offline_uc_client.get_function_as_callable(
+        f"{CATALOG}.{SCHEMA}.my_function", register_function=False
+    )
+
+    assert func(3, 4) is None
 
 
 @pytest.mark.asyncio
