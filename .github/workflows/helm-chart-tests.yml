@@ -347,28 +347,45 @@ jobs:
           # Storage secrets reach the server as UC_ variables, not through server.properties.
           secrets=(-f helm/ci/secrets-values.yaml --set auth.enabled=true --set auth.clientSecretName=ci-oauth)
           out="$(helm template uc helm "${secrets[@]}" --set server.config.extraProperties=null)"
+          # The server container itself has the variable, once, from that entry of that Secret.
+          check_server_secret() {
+            [ "$(yq -o=json --indent 0 "select(.kind == \"Deployment\") | .spec.template.spec.containers[]
+              | select(.name == \"server\") | .env[] | select(.name == \"$1\") | .valueFrom")" \
+              = "{\"secretKeyRef\":{\"name\":\"$2\",\"key\":\"$3\"}}" ]
+          }
           # Every part of a credential, so a restart after a rotation reads one set.
           for ref in UC_S3_ACCESSKEY_0:ci-s3-credentials:accessKey UC_S3_SECRETKEY_0:ci-s3-credentials:secretKey \
             UC_ADLS_TENANTID_0:ci-adls-credentials:tenantId UC_ADLS_CLIENTID_0:ci-adls-credentials:clientId \
             UC_ADLS_CLIENTSECRET_0:ci-adls-credentials:clientSecret \
             UC_HIBERNATE_CONNECTION_PASSWORD:ci-db-password:password \
-            UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:ci-credential-encryption:ciEncryptionKey; do
+            UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:ci-credential-encryption:ciEncryptionKey \
+            UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS:ci-previous-keys:ciPreviousKeys; do
             IFS=: read -r name secret key <<<"$ref"
-            grep -A4 -- "- name: $name\$" <<<"$out" | tr -d '\n' | grep -qE "name: \"$secret\" +key: \"?$key\"?( |\$)"
+            check_server_secret "$name" "$secret" "$key" <<<"$out"
           done
           # None in the file, which the init container writes only at pod start.
-          ! grep -qE 'server\.client-secret|server\.credential-encryption-key|s3\.(accessKey|secretKey)|adls\.(tenantId|clientId|clientSecret)|hibernate\.connection\.password' <<<"$out" || exit 1
+          ! grep -qE 'server\.client-secret|server\.credential-encryption-(key|previous-keys)|s3\.(accessKey|secretKey)|adls\.(tenantId|clientId|clientSecret)|hibernate\.connection\.password' <<<"$out" || exit 1
           # The credential encryption key is passed only when its Secret is named, with any database.
           default_render="$(helm template uc helm)"
-          ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_KEY' <<<"$default_render" || exit 1
+          ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_' <<<"$default_render" || exit 1
           # With any database, in the one env list of the server container, and never in the file.
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             key_only="$(helm template uc helm $values --set server.credentialEncryptionKeySecret.name=k)"
             [ "$(grep -c -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY$' <<<"$key_only")" -eq 1 ]
-            grep -A4 -- "- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY\$" <<<"$key_only" | tr -d '\n' \
-              | grep -qE 'name: "k" +key: "?encryptionKey"?( |$)'
-            ! grep -qE 'server\.credential-encryption-key' <<<"$key_only" || exit 1
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$key_only"
+            ! grep -qE 'server\.credential-encryption-key|UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$key_only" || exit 1
           done
+          # Rotation can use a second entry in the current Secret. An upgrade with --reuse-values from an
+          # older release has no key value for the previous keys; keep the default.
+          for reuse in "" "--set server.credentialEncryptionPreviousKeysSecret.key=null"; do
+            rotation="$(helm template uc helm $reuse --set server.credentialEncryptionKeySecret.name=k \
+              --set server.credentialEncryptionPreviousKeysSecret.name=k)"
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$rotation"
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS k previousKeys <<<"$rotation"
+          done
+          if err="$(helm template uc helm --set server.credentialEncryptionPreviousKeysSecret.name=k \
+            --set server.credentialEncryptionPreviousKeysSecret.key= 2>&1)"; then exit 1; fi
+          grep -qF 'Previous credential encryption keys secret key is required' <<<"$err"
           # On MySQL, JDK_JAVA_OPTIONS follows the key in the same env list: no second env: between
           # them.
           mysql_out="$(helm template uc helm -f helm/ci/mysql-values.yaml --set server.credentialEncryptionKeySecret.name=k)"
@@ -828,12 +845,14 @@ jobs:
           done
           values=()
           [ "$DB" = file ] || values=(--values "helm/ci/$DB-values.yaml")
-          # The PostgreSQL case also passes the key for s3_compatible_access_key credentials from a
+          # The PostgreSQL case also passes the keys for s3_compatible_access_key credentials from a
           # Secret; the other cases keep the default install.
           if [ "$DB" = postgresql ]; then
             kubectl create secret generic credential-encryption --namespace uc \
-              --from-literal=encryptionKey="$(openssl rand -base64 32)"
-            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption)
+              --from-literal=encryptionKey="$(openssl rand -base64 32)" \
+              --from-literal=previousKeys="$(openssl rand -base64 32)"
+            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption
+              --set server.credentialEncryptionPreviousKeysSecret.name=credential-encryption)
           fi
           helm install uc "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --namespace uc --create-namespace --wait --timeout 600s \
             "${values[@]}" \
@@ -845,10 +864,12 @@ jobs:
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
           if [ "$DB" = postgresql ]; then
-            # The server read the key, which it checks at startup.
-            kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
-              | grep -F 'Using the UC_SERVER_CREDENTIAL_ENCRYPTION_KEY environment variable' > /dev/null \
-              || { echo "::error::The server did not read the credential encryption key"; exit 1; }
+            # The server read the keys, which it checks at startup. The log has only the variable names.
+            for name in UC_SERVER_CREDENTIAL_ENCRYPTION_KEY UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS; do
+              kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
+                | grep -F "Using the $name environment variable" > /dev/null \
+                || { echo "::error::The server did not read $name"; exit 1; }
+            done
           fi
           helm test uc --namespace uc --logs
           helm uninstall uc --namespace uc --wait

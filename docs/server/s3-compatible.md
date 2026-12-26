@@ -63,6 +63,8 @@ still works.
 
 ## Rotate the credential encryption key
 
+With the Helm chart, follow the chart's own steps instead of the numbered ones below: see [Kubernetes](#kubernetes).
+
 `server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
 comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
 re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. It
@@ -74,8 +76,7 @@ Every instance must run a server version with `server.credential-encryption-prev
 starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll
 back to an older version only once step 5 has passed, and give it the new key as
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`; until then a secret may still be stored with the old key, which it cannot
-read. If step 5 does not pass, keep this version and its previous keys. The Helm chart does not yet pass
-`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as written. Keep
+read. If step 5 does not pass, keep this version and its previous keys. Keep
 every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
 To rotate:
 
@@ -83,8 +84,10 @@ To rotate:
    Note which credentials already log
    `Cannot read the stored secret of storage credential '<name>'`. Generate a new key:
    `(umask 077; set -o noclobber; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
-2. If more than one server instance shares the database, first add the new key to the previous keys on every
-   instance and restart them all, so each one can read secrets stored with it:
+2. Do this step if instances with the old and the new settings can run at the same time: when several instances
+   share the database, or when a new instance starts before the old one stops, as in a Kubernetes rolling update
+   even with one replica. Add the new key to the previous keys on every instance and restart them all, so each one
+   can read secrets stored with it:
 
     ```sh
     export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
@@ -210,7 +213,8 @@ has one, and otherwise uses the key pair, even in `endpoint-only` mode, where cl
 
 # Kubernetes
 
-With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the
-chart's
+With the [Helm chart](helm.md), set `server.credentialEncryptionKeySecret.name` for the current key and
+`server.credentialEncryptionPreviousKeysSecret.name` for the previous keys during rotation. Each names a
+Kubernetes Secret. See the chart's
 [Storage credentials that need an encryption key](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key)
 section.

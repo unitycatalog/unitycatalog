@@ -220,4 +220,18 @@ not from the generated properties files, which are written only at pod start.
       key: {{ required "Credential encryption key secret key is required" .key | quote }}
 {{- end }}
 {{- end }}
+{{- with .Values.server.credentialEncryptionPreviousKeysSecret }}
+{{- if .name }}
+- name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      {{- /* An upgrade with --reuse-values from an older release has no key value. */}}
+      {{- $key := "previousKeys" }}
+      {{- if hasKey . "key" }}
+      {{- $key = .key }}
+      {{- end }}
+      key: {{ required "Previous credential encryption keys secret key is required" $key | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
