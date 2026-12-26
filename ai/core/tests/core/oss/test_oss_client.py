@@ -75,7 +75,7 @@ from unitycatalog.client import (
     SecurableType,
     UpdatePermissions,
 )
-from unitycatalog.client.exceptions import ApiException, NotFoundException
+from unitycatalog.client.exceptions import ApiException, NotFoundException, ServiceException
 from unitycatalog.client.rest import RESTClientObject
 
 SCHEMA = "uc_test"
@@ -2244,6 +2244,38 @@ async def test_replacing_a_function_names_the_grants_it_could_not_give_back(mock
     with pytest.raises(RuntimeError, match=r"carol@example\.com: EXECUTE\. Grant them again\."):
         await replace_counter(mocked_store_client, True, name)
     mocked_store_client.uc.functions_client.create_function.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_function_whose_grants_cannot_be_read_is_not_replaced(mocked_store_client):
+    name = f"{CATALOG}.{SCHEMA}.counter"
+    functions = mocked_store_client.uc.functions_client
+    functions.get_function.return_value = stored_python_function(name, "return 0", "INT")
+    mocked_store_client.uc.grants_client.get.side_effect = ServiceException(status=503)
+
+    with pytest.raises(ServiceException):
+        await replace_counter(mocked_store_client, True, name)
+    functions.delete_function.assert_not_awaited()
+    functions.create_function.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_create_names_the_grants_of_the_deleted_function(mocked_store_client):
+    name = f"{CATALOG}.{SCHEMA}.counter"
+    functions = mocked_store_client.uc.functions_client
+    functions.get_function.return_value = stored_python_function(name, "return 0", "INT")
+    error = ServiceException(status=503)
+    functions.create_function.side_effect = error
+    mocked_store_client.uc.grants_client.get.return_value = PermissionsList(
+        privilege_assignments=[
+            PrivilegeAssignment(principal="carol@example.com", privileges=[Privilege.EXECUTE])
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match=r"was deleted .* carol@example\.com: EXECUTE") as raised:
+        await replace_counter(mocked_store_client, True, name)
+    assert raised.value.__cause__ is error
+    functions.delete_function.assert_awaited_once()
 
 
 def run_on_new_loop_thread(make_coroutine, timeout: float = 30):

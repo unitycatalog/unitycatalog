@@ -579,6 +579,14 @@ class UnitycatalogClient:
         return await self.catalogs_client.get_catalog(name=name)
 
 
+def _describe_grants(grants: List[PrivilegeAssignment]) -> str:
+    """Names each principal and its privileges, such as `carol@example.com: EXECUTE, MANAGE`."""
+    return "; ".join(
+        f"{grant.principal}: {', '.join(getattr(p, 'value', p) for p in grant.privileges)}"
+        for grant in grants
+    )
+
+
 class UnitycatalogFunctionClient(BaseFunctionClient):
     """
     Unity Catalog function client for managing and executing functions in Unity Catalog OSS.
@@ -672,6 +680,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             properties: JSON-serialized key-value pair map encoded as a string.
             timeout: The timeout in seconds.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
 
         Returns:
             The created FunctionInfo object.
@@ -688,19 +700,19 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         grants: List[PrivilegeAssignment] = []
         try:
-            if await self.get_function_async(str(function_name), timeout=timeout):
-                if replace:
-                    _logger.info(f"Function {function_name} already exists, replacing it.")
-                    # Deleting the function deletes its grants, so they are read first and given
-                    # to the new function.
-                    grants = await self._get_function_grants(str(function_name), timeout)
-                    await self.delete_function_async(str(function_name), timeout=timeout)
-                else:
-                    raise ValueError(
-                        f"Function {function_name} already exists. Set replace=True to overwrite it."
-                    )
+            existing = await self.get_function_async(str(function_name), timeout=timeout)
         except ServiceException:
-            pass
+            existing = None
+        if existing:
+            if not replace:
+                raise ValueError(
+                    f"Function {function_name} already exists. Set replace=True to overwrite it."
+                )
+            _logger.info(f"Function {function_name} already exists, replacing it.")
+            # Deleting the function deletes its grants, so they are read first and given to the new
+            # function. If they can't be read, the error reaches the caller before anything changes.
+            grants = await self._get_function_grants(str(function_name), timeout)
+            await self.delete_function_async(str(function_name), timeout=timeout)
 
         function_info = CreateFunction(
             catalog_name=function_name.catalog,
@@ -722,9 +734,18 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             comment=comment,
         )
         function_request = CreateFunctionRequest(function_info=function_info)
-        function_metadata = await self.uc.functions_client.create_function(
-            function_request, _request_timeout=timeout
-        )
+        try:
+            function_metadata = await self.uc.functions_client.create_function(
+                function_request, _request_timeout=timeout
+            )
+        except Exception as e:
+            if not grants:
+                raise
+            raise RuntimeError(
+                f"Function {function_name} was deleted to replace it, but could not be created "
+                "again. Create it again, then grant the privileges it had: "
+                f"{_describe_grants(grants)}."
+            ) from e
         if replace:
             self.func_cache.pop(function_metadata.full_name, None)
         if grants:
@@ -758,13 +779,9 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
                 _request_timeout=timeout,
             )
         except Exception as e:
-            granted = "; ".join(
-                f"{grant.principal}: {', '.join(getattr(p, 'value', p) for p in grant.privileges)}"
-                for grant in grants
-            )
             raise RuntimeError(
                 f"Function {function_name} was replaced, but the grants it had could not be "
-                f"given back to it: {granted}. Grant them again."
+                f"given back to it: {_describe_grants(grants)}. Grant them again."
             ) from e
 
     @override
@@ -802,6 +819,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             properties: JSON-serialized key-value pair map encoded as a string.
             timeout: The timeout in seconds.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
 
         Returns:
             The created FunctionInfo object.
@@ -827,6 +848,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             catalog: The catalog name.
             schema: The schema name.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
             properties: JSON-serialized key-value pair map encoded as a string. Currently serves
                 as a reserved field for future functionality. Required in the client API, but defaulted
                 to "null" in this API.
@@ -881,6 +906,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             catalog: The catalog name.
             schema: The schema name.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
             properties: JSON-serialized key-value pair map encoded as a string.
             timeout: The timeout in seconds.
 
@@ -917,6 +946,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             catalog: The catalog name.
             schema: The schema name.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
             properties: JSON-serialized key-value pair map encoded as a string. Currently serves
                 as a reserved field for future functionality. Required in the client API, but defaulted
                 to "null" in this API.
@@ -1002,6 +1035,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             catalog: The catalog name.
             schema: The schema name.
             replace: Whether to replace the function if it already exists. Defaults to False.
+                The function is deleted and created again, which is not atomic. The new function is
+                owned by the caller, and the privileges granted on the old one are granted on it
+                again. A RuntimeError names those privileges if the function can't be created or
+                they can't be granted.
             properties: JSON-serialized key-value pair map encoded as a string.
             timeout: The timeout in seconds.
 
