@@ -688,11 +688,15 @@ server reads the password from `UC_HIBERNATE_CONNECTION_PASSWORD`.
 Set `db.type` to the same database too: the chart mounts the MySQL driver and passes the
 password only for the database `db.type` names.
 
-Example, with `db.type: mysql`:
+This value replaces the connection settings the chart generates, so include the JDBC URL and the
+user: the chart does not add `host`, `port`, `dbName`, `username` or `extraParams` to it.
+
+Example, with `db.type: mysql`, and `mysqlConfig.driver.volume` and `mysqlConfig.driver.subPath`
+set to the MySQL driver jar:
 ```
-hibernate.dialect=org.hibernate.dialect.MySQLDialect
 hibernate.connection.driver_class=com.mysql.cj.jdbc.Driver
-...other hibernate config properties...
+hibernate.connection.url=jdbc:mysql://mysql.example.com:3306/ucdb
+hibernate.connection.user=unitycatalog
 ```
 </td>
 		</tr>
