@@ -51,6 +51,7 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -258,19 +259,59 @@ class StorageCleanupWorkerTest {
   }
 
   @Test
-  void pollStopsAtTheFirstFailedAttempt() {
+  @Timeout(10)
+  void pollCleansTheTasksBehindAFailedOne() {
+    UUID nextId = UUID.randomUUID();
+    NormalizedURL nextLocation = NormalizedURL.from("s3://bucket/tables/" + nextId);
+    Claim next =
+        new Claim(
+            ManagedResourceType.TABLE,
+            nextId,
+            nextLocation.toString(),
+            LEASE_TOKEN,
+            "s3://bucket/tables");
+    Optional<Claim> failing = taskRepository.claim(LEASE_DURATION, INITIAL_DELAY);
+    when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+        .thenReturn(failing, Optional.of(next), Optional.empty());
+    when(fileOperations.getCleanupFileIO(eq(nextLocation), eq(nextId), any())).thenReturn(fileIO);
+    when(fileIO.listPrefix(nextLocation + "/")).thenReturn(List.of());
     doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+    when(taskRepository.finish(nextId, LEASE_TOKEN)).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository)
+        .reportFailure(
+            RESOURCE_ID,
+            LEASE_TOKEN,
+            new CleanupFailureReport(
+                "Storage cleanup failed: IllegalArgumentException", RETRY_BACKOFF));
+    verify(taskRepository).finish(nextId, LEASE_TOKEN);
+  }
+
+  /** The task may be ready again at once, so claiming on could repeat it without an end. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Timeout(10)
+  void pollStopsAtAnAttemptThatLostItsLease(boolean failed) {
+    if (failed) {
+      doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    }
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(false);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(false);
 
     worker.pollQuietly(mock(ScheduledExecutorService.class));
 
     verify(taskRepository).claim(LEASE_DURATION, INITIAL_DELAY);
-    verifyFailure("Storage cleanup failed: IllegalArgumentException");
   }
 
   @Test
+  @Timeout(10)
   void pollStopsClaimingOnceTheWorkerShutsDown() {
     ScheduledExecutorService owner = mock(ScheduledExecutorService.class);
     when(owner.isShutdown()).thenReturn(false, false, true);
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(true);
 
     worker.pollQuietly(owner);
 

@@ -104,15 +104,20 @@ public final class StorageCleanupWorker implements AutoCloseable {
   }
 
   /**
-   * Cleans ready tasks one after another until none is ready, an attempt fails, or {@code owner}
-   * shuts down. Taking only one task per poll would let a backlog of more drops than polls grow
-   * without bound. A failure ends the poll so a task that keeps failing is not retried in a tight
-   * loop. The owner is checked rather than the interrupt flag, which a cancelled attempt clears.
+   * Cleans ready tasks one after another until none is ready, an attempt loses its lease, or {@code
+   * owner} shuts down. Taking only one task per poll would let a backlog of more drops than polls
+   * grow without bound. A failed attempt does not end the poll: its task waits for the retry
+   * backoff, so the next claim takes another one. An attempt that lost its lease left its task
+   * ready, so claiming on could take the same task again in a tight loop. The owner is checked
+   * rather than the interrupt flag, which a cancelled attempt clears.
    */
   void pollQuietly(ScheduledExecutorService owner) {
     try {
-      while (!owner.isShutdown() && attempt() == Attempt.SUCCEEDED) {
-        // Claim the next ready task.
+      while (!owner.isShutdown()) {
+        Attempt attempt = attempt();
+        if (attempt == Attempt.NONE || attempt == Attempt.LEASE_LOST) {
+          return;
+        }
       }
     } catch (Throwable t) {
       LOGGER.warn("Storage cleanup poll failed; will retry on the next interval", t);
@@ -158,7 +163,10 @@ public final class StorageCleanupWorker implements AutoCloseable {
   private enum Attempt {
     NONE,
     SUCCEEDED,
-    FAILED
+    /** The task was rescheduled: it is not ready again before the retry backoff has passed. */
+    FAILED,
+    /** The lease expired before the outcome was recorded, so the task may be ready again now. */
+    LEASE_LOST
   }
 
   private Attempt attempt() {
@@ -172,11 +180,11 @@ public final class StorageCleanupWorker implements AutoCloseable {
         new CooperativeDeadline(clock, clock.instant().plus(attemptTimeout));
     try {
       cleanup(claim, deadline);
-      taskRepository.finish(claim.resourceId(), claim.leaseToken());
+      boolean finished = taskRepository.finish(claim.resourceId(), claim.leaseToken());
       // Counted by this attempt's outcome, even when finish() returns false because the lease
       // expired: the files were deleted, and a later attempt records its own result.
       metrics.recordSuccess(claim.resourceType());
-      return Attempt.SUCCEEDED;
+      return finished ? Attempt.SUCCEEDED : Attempt.LEASE_LOST;
     } catch (Exception exception) {
       // Surface the failure to operators: the DB only keeps a sanitized class-name string, so
       // without this a stuck cleanup is invisible. Location/id are the resource's own managed
@@ -187,16 +195,18 @@ public final class StorageCleanupWorker implements AutoCloseable {
           claim.resourceId(),
           claim.storageLocation(),
           exception);
+      boolean rescheduled;
       try {
-        taskRepository.reportFailure(
-            claim.resourceId(),
-            claim.leaseToken(),
-            new CleanupFailureReport(safeError(exception), retryBackoff));
+        rescheduled =
+            taskRepository.reportFailure(
+                claim.resourceId(),
+                claim.leaseToken(),
+                new CleanupFailureReport(safeError(exception), retryBackoff));
       } finally {
         // Count the failure even when reporting it to the database fails.
         metrics.recordFailure(claim.resourceType());
       }
-      return Attempt.FAILED;
+      return rescheduled ? Attempt.FAILED : Attempt.LEASE_LOST;
     }
   }
 

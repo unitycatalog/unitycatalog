@@ -38,6 +38,7 @@ import org.apache.iceberg.aws.s3.S3FileIO;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
@@ -166,6 +167,7 @@ class StorageCleanupWorkerE2ETest {
   }
 
   @Test
+  @Timeout(60)
   void onePollCleansEveryDroppedTable() {
     s3.createBucket(b -> b.bucket(bucket));
     List<UUID> tableIds = List.of(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
