@@ -85,7 +85,8 @@ A namespace `comment` that contains the NUL character (`\u0000`), or that is lon
 or another character outside the Basic Multilingual Plane counts as two), fails with `400 Bad Request` on
 `createNamespace` and `updateProperties`, and nothing in the request is applied. These limits hold on every database,
 so the same request behaves the same everywhere. A schema comment set through the UC REST API is not checked this way:
-there the database decides, so H2 stores a NUL character and MySQL accepts a longer comment.
+there the database decides, so H2 stores a NUL character, PostgreSQL cannot store one and the request fails with a
+server error (`500`), and MySQL accepts a longer comment.
 
 ### Tables
 
