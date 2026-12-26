@@ -371,6 +371,7 @@ jobs:
           # With any database, in the one env list of the server container, and never in the file.
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             key_only="$(helm template uc helm $values --set server.credentialEncryptionKeySecret.name=k)"
+            [ "$(grep -c -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY$' <<<"$key_only")" -eq 1 ]
             check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$key_only"
             ! grep -qE 'server\.credential-encryption-key|UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$key_only" || exit 1
           done

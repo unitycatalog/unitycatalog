@@ -66,33 +66,48 @@ server:
     name: uc-credential-encryption
 ```
 
-To [rotate the key](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key),
-set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
-Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
-`previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
-Add the entry before you set the Secret name.
+To rotate the key, put the new key in a second Secret and change the chart's values to use it. The
+first Secret is never edited, so the old key cannot be lost. Read the
+[rotation guide](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key)
+first: it says which server versions can do this and explains the log messages. Finish any earlier
+rotation, note which credentials already log `Cannot read the stored secret`, and then follow these
+steps instead of the guide's. They assume a release named `unitycatalog` in the current namespace.
 
-Where the guide sets a variable, change the matching Secret entry instead. Pods read the Secret only
-when they start, and `helm upgrade` does not restart them when only the Secret changed. So for each
-restart in the guide, including the extra one after all pods use the new current key, run these and
-wait for them to finish before the next step:
+1. Create the second Secret, with the new key as `encryptionKey` and both keys as `previousKeys`, a
+   comma-separated list. Add to the list any other key that a stored secret may still use:
 
-```sh
-kubectl rollout restart deployment/unitycatalog-server
-kubectl rollout status deployment/unitycatalog-server
-```
+    ```sh
+    old="$(kubectl get secret uc-credential-encryption -o jsonpath='{.data.encryptionKey}' | base64 -d)"
+    new="$(openssl rand -base64 32)"
+    kubectl create secret generic uc-credential-encryption-2 \
+      --from-literal=encryptionKey="${new:?}" --from-literal=previousKeys="${new:?},${old:?}"
+    ```
 
-Skip step 2 of the guide only with one replica and the default `Recreate` update strategy.
-`RollingUpdate` runs an old and a new pod at the same time even with one replica, and `kubectl rollout
-status` can return while an old pod still runs. With it, also wait until `kubectl get pods` shows no
-`Terminating` server pod.
+2. Set `server.credentialEncryptionPreviousKeysSecret.name` to `uc-credential-encryption-2` with
+   `helm upgrade`, so that every pod can read secrets stored with the new key. Only with one replica
+   and the default `Recreate` update strategy can you do this together with step 3: `RollingUpdate`
+   runs an old and a new pod at the same time even with one replica.
+3. Set `server.credentialEncryptionKeySecret.name` to `uc-credential-encryption-2` too, with
+   `helm upgrade`. The server re-encrypts the stored secrets with the new key when it starts.
+4. Restart the pods once more, to re-encrypt anything that an old pod stored during step 3:
 
-If step 5 leaves the list of previous keys empty, you can remove its entry from the Secret. Keep this
-order, because a pod cannot start while the chart names an entry that does not exist:
+    ```sh
+    kubectl rollout restart deployment/unitycatalog-server
+    kubectl rollout status deployment/unitycatalog-server
+    ```
 
-1. Set the entry to an empty value and restart the pods as above.
-2. Unset `server.credentialEncryptionPreviousKeysSecret.name` with `helm upgrade` and wait for the rollout.
-3. Delete the entry from the Secret.
+5. Unset `server.credentialEncryptionPreviousKeysSecret.name` with `helm upgrade`. If a pod logs a new
+   `Cannot read the stored secret` warning, set the name again and repeat step 4.
+6. Keep the first Secret for as long as you keep a database backup taken before step 5.
+
+After each of steps 2 to 5, wait until `kubectl rollout status` succeeds and `kubectl get pods` shows no
+`Terminating` server pod: with `RollingUpdate`, the first can happen while an old pod still runs. Then
+check the log of every server pod.
+
+If you edit a Secret in place instead, the pods keep the old values until you restart them as in step 4,
+because `helm upgrade` restarts them only when the rendered pod changes. A pod cannot start while the
+chart names a Secret or an entry that does not exist, so before you delete either, unset its name with
+`helm upgrade` and wait for the rollout.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.
