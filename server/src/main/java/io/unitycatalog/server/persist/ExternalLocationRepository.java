@@ -113,16 +113,13 @@ public class ExternalLocationRepository {
           "Storage credential '%s' is not an s3_compatible_access_key credential, so its external"
               + " locations have no endpoint or path_style_access.",
           credentialDAO.getName());
-      if (credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY
-          || credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT) {
+      if (credentialDAO.getCredentialType().isGcp()) {
         ValidationUtils.checkArgument(
             NormalizedURL.isGsPath(url),
             "Storage credential '%s' is a %s credential, so its external locations must be gs://"
                 + " paths: %s",
             credentialDAO.getName(),
-            credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY
-                ? "gcp_service_account_key"
-                : "gcp_service_account",
+            credentialDAO.getCredentialType().apiName(),
             url);
       }
       return;

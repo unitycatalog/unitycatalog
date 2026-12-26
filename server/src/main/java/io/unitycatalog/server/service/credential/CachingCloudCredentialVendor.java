@@ -216,11 +216,7 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
       Optional<CredentialVersion> credentialVersion =
           context
               .getCredentialDAO()
-              .filter(
-                  dao ->
-                      dao.getCredentialType() == CredentialType.S3_COMPATIBLE
-                          || dao.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY
-                          || dao.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT)
+              .filter(dao -> dao.getCredentialType().bindsByFingerprint())
               .map(dao -> new CredentialVersion(dao.getId(), dao.getCredentialFingerprint()));
       return new Key(
           context.getLocations(),

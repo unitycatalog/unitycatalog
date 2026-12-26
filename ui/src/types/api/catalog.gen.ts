@@ -765,8 +765,10 @@ export interface paths {
      *     again; omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
      *     `private_key_id` and `private_key` together. For `gcp_service_account`, setting
      *     `gcp_service_account` updates its `service_account_email` (even while external locations
-     *     use it), failing with `ALREADY_EXISTS` if another `gcp_service_account` credential already
-     *     uses that email. Setting none of the four keeps the stored credential.
+     *     use it). `service_account_email` must be a valid service account email, is stored and
+     *     returned in lowercase, and is compared case-insensitively for uniqueness, failing with
+     *     `ALREADY_EXISTS` if another `gcp_service_account` credential already uses that email.
+     *     Setting none of the four keeps the stored credential.
      *
      *     A credential cannot change to or from `gcp_service_account_key` or `gcp_service_account`.
      *     Other type changes are allowed only while no external location uses the credential. A
@@ -2012,7 +2014,9 @@ export interface components {
      *     (`unity_catalog_service_account_email` when the server's credentials identify a service
      *     account) `roles/iam.serviceAccountTokenCreator` on this
      *     service account, and grant this service account `roles/storage.objectViewer` (read) or
-     *     `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Each
+     *     `roles/storage.objectAdmin` (read/write) on the target GCS buckets. `service_account_email`
+     *     must be a valid service account email (using URL-safe characters only), is stored and
+     *     returned in lowercase, and is compared case-insensitively for uniqueness: each
      *     `service_account_email` may be used by at most one `gcp_service_account` credential in the
      *     metastore. Its external locations must be `gs://` paths. No private key is stored and
      *     `server.credential-encryption-key` is not required.

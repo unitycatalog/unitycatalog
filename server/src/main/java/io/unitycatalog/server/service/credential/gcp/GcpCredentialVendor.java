@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.iceberg.Files;
 import org.slf4j.Logger;
@@ -55,8 +56,8 @@ public class GcpCredentialVendor {
   private final GcpApplicationDefaultCredentials defaultCredentials;
   // How Google's token endpoints are reached, or null for the library's default; tests pass a mock.
   private final HttpTransportFactory transportFactory;
-  private final Object scopedDefaultCredentialsLock = new Object();
-  private volatile GoogleCredentials scopedDefaultCredentials;
+  private final AtomicReference<GoogleCredentials> scopedDefaultCredentials =
+      new AtomicReference<>();
 
   public GcpCredentialVendor(ServerProperties serverProperties) {
     this(serverProperties, GcpApplicationDefaultCredentials.DEFAULT);
@@ -249,35 +250,31 @@ public class GcpCredentialVendor {
   }
 
   private GoogleCredentials loadScopedDefaultCredentials() {
-    GoogleCredentials cached = scopedDefaultCredentials;
+    GoogleCredentials cached = scopedDefaultCredentials.get();
     if (cached != null) {
       return cached;
     }
-    synchronized (scopedDefaultCredentialsLock) {
-      cached = scopedDefaultCredentials;
-      if (cached != null) {
-        return cached;
-      }
-      GoogleCredentials source;
-      try {
-        source = defaultCredentials.load();
-      } catch (IOException | RuntimeException e) {
-        if (GcpApplicationDefaultCredentials.isMissingConfiguration(e)) {
-          throw new BaseException(
-              ErrorCode.FAILED_PRECONDITION,
-              "The server has no usable Google Cloud Application Default Credentials. Contact the"
-                  + " server administrator.",
-              e);
-        }
+    GoogleCredentials source;
+    try {
+      source = defaultCredentials.load();
+    } catch (IOException | RuntimeException e) {
+      if (GcpApplicationDefaultCredentials.isMissingConfiguration(e)) {
         throw new BaseException(
-            ErrorCode.UNAVAILABLE,
-            "Could not load the server's Google Cloud Application Default Credentials. Try again.",
+            ErrorCode.FAILED_PRECONDITION,
+            "The server has no usable Google Cloud Application Default Credentials. Contact the"
+                + " server administrator.",
             e);
       }
-      cached = source.createScoped(INITIAL_SCOPES);
-      scopedDefaultCredentials = cached;
-      return cached;
+      throw new BaseException(
+          ErrorCode.UNAVAILABLE,
+          "Could not load the server's Google Cloud Application Default Credentials. Try again.",
+          e);
     }
+    GoogleCredentials scoped = source.createScoped(INITIAL_SCOPES);
+    if (scopedDefaultCredentials.compareAndSet(null, scoped)) {
+      return scoped;
+    }
+    return scopedDefaultCredentials.get();
   }
 
   /**
@@ -457,9 +454,7 @@ public class GcpCredentialVendor {
 
   private boolean buildsAccessBoundary(CredentialContext context) {
     if (context.getCredentialDAO().isPresent()) {
-      CredentialDAO.CredentialType type = context.getCredentialDAO().get().getCredentialType();
-      return type == CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
-          || type == CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT;
+      return context.getCredentialDAO().get().getCredentialType().isGcp();
     }
     GcsStorageConfig config = gcsConfigurations.get(context.getStorageBase());
     return config != null

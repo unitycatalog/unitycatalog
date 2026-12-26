@@ -143,8 +143,10 @@ bin/uc credential create \
 
 1. `name`: The name of the Credential.
 2. `gcp_service_account_email`: The email of the Google Cloud service account that holds access to
-   the target GCS buckets. Each email may be used by at most one `gcp_service_account` credential
-   in the metastore. No key is stored and `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` is not required.
+   the target GCS buckets. The email must be a valid service account email (using URL-safe
+   characters only), is stored and returned in lowercase, and is compared case-insensitively for
+   uniqueness: each email may be used by at most one `gcp_service_account` credential in the
+   metastore. No key is stored and `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` is not required.
 
 Create the Credential first. When the server's Application Default Credentials identify a service
 account (for example, GKE Workload Identity, a Compute Engine service account, or a service account

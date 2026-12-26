@@ -294,33 +294,24 @@ public class CredentialRepository {
 
               // GCP credentials can only be used for gs:// paths, so updates cannot switch to or
               // from gcp_service_account_key or gcp_service_account.
-              if (requestedTypeCount == 1) {
+              CredentialType requestedType = requestedCredentialType(updateCredential);
+              if (requestedType != null
+                  && requestedType != existingCredential.getCredentialType()) {
                 CredentialType existingType = existingCredential.getCredentialType();
-                if (existingType == CredentialType.GCP_SERVICE_ACCOUNT_KEY) {
-                  ValidationUtils.checkArgument(
-                      updateCredential.getGcpServiceAccountKey() != null,
-                      "Storage credential '%s' is a gcp_service_account_key credential, so"
-                          + " aws_iam_role, s3_compatible_access_key and gcp_service_account cannot"
-                          + " be set on it.",
-                      name);
-                } else if (existingType == CredentialType.GCP_SERVICE_ACCOUNT) {
-                  ValidationUtils.checkArgument(
-                      updateCredential.getGcpServiceAccount() != null,
-                      "Storage credential '%s' is a gcp_service_account credential, so"
-                          + " aws_iam_role, s3_compatible_access_key and gcp_service_account_key"
-                          + " cannot be set on it.",
-                      name);
-                } else {
-                  ValidationUtils.checkArgument(
-                      updateCredential.getGcpServiceAccountKey() == null,
-                      "Storage credential '%s' is not a gcp_service_account_key credential, so"
-                          + " gcp_service_account_key cannot be set on it.",
-                      name);
-                  ValidationUtils.checkArgument(
-                      updateCredential.getGcpServiceAccount() == null,
-                      "Storage credential '%s' is not a gcp_service_account credential, so"
-                          + " gcp_service_account cannot be set on it.",
-                      name);
+                if (existingType.isGcp()) {
+                  throw new BaseException(
+                      ErrorCode.INVALID_ARGUMENT,
+                      String.format(
+                          "Storage credential '%s' is a %s credential, so %s cannot be set on it.",
+                          name, existingType.apiName(), otherCredentialTypeNames(existingType)));
+                }
+                if (requestedType.isGcp()) {
+                  throw new BaseException(
+                      ErrorCode.INVALID_ARGUMENT,
+                      String.format(
+                          "Storage credential '%s' is not a %s credential, so %s cannot be set on"
+                              + " it.",
+                          name, requestedType.apiName(), requestedType.apiName()));
                 }
               }
 
@@ -582,6 +573,44 @@ public class CredentialRepository {
           ErrorCode.INTERNAL,
           "No metastore found. Please check if the server is initialized properly.");
     }
+  }
+
+  private static final List<CredentialType> CREDENTIAL_TYPE_DISPLAY_ORDER =
+      List.of(
+          CredentialType.AWS_IAM_ROLE,
+          CredentialType.S3_COMPATIBLE,
+          CredentialType.GCP_SERVICE_ACCOUNT_KEY,
+          CredentialType.GCP_SERVICE_ACCOUNT);
+
+  private static CredentialType requestedCredentialType(UpdateCredentialRequest request) {
+    if (request.getAwsIamRole() != null) {
+      return CredentialType.AWS_IAM_ROLE;
+    }
+    if (request.getS3CompatibleAccessKey() != null) {
+      return CredentialType.S3_COMPATIBLE;
+    }
+    if (request.getGcpServiceAccountKey() != null) {
+      return CredentialType.GCP_SERVICE_ACCOUNT_KEY;
+    }
+    if (request.getGcpServiceAccount() != null) {
+      return CredentialType.GCP_SERVICE_ACCOUNT;
+    }
+    return null;
+  }
+
+  private static String otherCredentialTypeNames(CredentialType excluded) {
+    List<String> names =
+        Stream.concat(CREDENTIAL_TYPE_DISPLAY_ORDER.stream(), Stream.of(CredentialType.values()))
+            .distinct()
+            .filter(type -> type != excluded)
+            .map(CredentialType::apiName)
+            .toList();
+    if (names.size() <= 1) {
+      return String.join("", names);
+    }
+    return String.join(", ", names.subList(0, names.size() - 1))
+        + " and "
+        + names.get(names.size() - 1);
   }
 
   /**

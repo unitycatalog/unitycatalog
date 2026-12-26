@@ -52,6 +52,8 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
@@ -1294,5 +1296,51 @@ public class GcpCredentialVendorTest {
     assertThat(refreshCount).hasValue(1);
     assertThat(google.authHeaders)
         .containsExactly("Bearer adc-master-token-1", null, "Bearer adc-master-token-1", null);
+  }
+
+  @Test
+  public void testConcurrentMetadataOutageDoesNotSerializeProbes() throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch bothLoadsStarted = new CountDownLatch(2);
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            () -> {
+              bothLoadsStarted.countDown();
+              try {
+                release.await(30, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              throw new SocketTimeoutException("metadata probe timed out");
+            },
+            () -> new MockHttpTransport());
+    List<Thread> vends = new ArrayList<>();
+    List<BaseException> failures = java.util.Collections.synchronizedList(new ArrayList<>());
+    for (String path : List.of("gs://test-bucket/a", "gs://test-bucket/b")) {
+      Thread t =
+          new Thread(
+              () ->
+                  failures.add(
+                      catchThrowableOfType(
+                          BaseException.class,
+                          () ->
+                              vendor.vendGcpCredential(
+                                  contextWithGcpServiceAccount(
+                                      path, Set.of(CredentialContext.Privilege.SELECT))))));
+      t.start();
+      vends.add(t);
+    }
+    boolean secondProbeStartedWhileFirstIsHeld = bothLoadsStarted.await(3, TimeUnit.SECONDS);
+    release.countDown();
+    for (Thread t : vends) {
+      t.join(30_000);
+    }
+    assertThat(secondProbeStartedWhileFirstIsHeld).isTrue();
+    assertThat(failures)
+        .hasSize(2)
+        .allSatisfy(e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
   }
 }

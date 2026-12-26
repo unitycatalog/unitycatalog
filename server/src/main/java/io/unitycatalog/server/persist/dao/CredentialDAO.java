@@ -83,11 +83,39 @@ public class CredentialDAO extends IdentifiableDAO {
       List.of(SECRET_ACCESS_KEY_FIELD, PRIVATE_KEY_FIELD);
 
   public enum CredentialType {
-    AWS_IAM_ROLE,
-    GCP_SERVICE_ACCOUNT,
-    GCP_SERVICE_ACCOUNT_KEY,
-    S3_COMPATIBLE,
+    AWS_IAM_ROLE("aws_iam_role", false, false),
+    GCP_SERVICE_ACCOUNT("gcp_service_account", true, true),
+    GCP_SERVICE_ACCOUNT_KEY("gcp_service_account_key", true, true),
+    S3_COMPATIBLE("s3_compatible_access_key", false, true);
     // Add other types as necessary
+
+    private final String apiName;
+    private final boolean gcp;
+    private final boolean bindsByFingerprint;
+
+    CredentialType(String apiName, boolean gcp, boolean bindsByFingerprint) {
+      this.apiName = apiName;
+      this.gcp = gcp;
+      this.bindsByFingerprint = bindsByFingerprint;
+    }
+
+    /** The OpenAPI field name for this credential type. */
+    public String apiName() {
+      return apiName;
+    }
+
+    /** Whether this credential type accesses Google Cloud Storage ({@code gs://}) paths only. */
+    public boolean isGcp() {
+      return gcp;
+    }
+
+    /**
+     * Whether cached vended tokens for this credential type are keyed by {@code (id,
+     * credentialFingerprint)} rather than by AWS IAM role fields.
+     */
+    public boolean bindsByFingerprint() {
+      return bindsByFingerprint;
+    }
   }
 
   @Column(name = "credential_type", nullable = false)
