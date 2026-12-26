@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 from decimal import Decimal, ExtendedContext, localcontext
 from typing import Dict, List, Union
 from unittest.mock import MagicMock, patch
@@ -29,11 +30,14 @@ from pyspark.sql.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FloatType,
     IntegerType,
     LongType,
     MapType,
     StringType,
     StructType,
+    TimestampNTZType,
+    TimestampType,
 )
 
 from unitycatalog.ai.core.databricks import (
@@ -1555,6 +1559,21 @@ def _csv_rows(text):
         (DateType(), [datetime.date(2024, 1, 2)], ["2024-01-02"]),
         (DecimalType(38, 18), [Decimal("1.100000000000000000")], ["1.100000000000000000"]),
         (StringType(), ["", 'say "hi"'], ["", 'say "hi"']),
+        # collect() widens a FLOAT to a double: "0.10000000149011612".
+        (FloatType(), [0.1, None, 16777216.0], ["0.1", "", "16777216.0"]),
+        (
+            StructType()
+            .add("f", FloatType())
+            .add("fs", ArrayType(FloatType()))
+            .add("m", MapType(FloatType(), FloatType())),
+            [{"f": 0.1, "fs": [0.2, None], "m": [(0.3, 0.7)]}],
+            ['{"f": 0.1, "fs": [0.2, null], "m": {"0.3": 0.7}}'],
+        ),
+        (
+            TimestampNTZType(),
+            [datetime.datetime(2024, 1, 2, 3, 4, 5, 678900), None],
+            ["2024-01-02T03:04:05.678900", ""],
+        ),
     ],
     ids=lambda v: v.simpleString() if hasattr(v, "simpleString") else None,
 )
@@ -1568,6 +1587,29 @@ def test_execute_table_function_with_serverless_returns_exact_values(
 
     assert (result.format, result.error, result.truncated) == ("CSV", None, False)
     assert _csv_rows(result.value) == [["c"]] + [[v] for v in expected]
+
+
+def test_execute_table_function_with_serverless_returns_timestamps_in_local_time(
+    mock_workspace_client, mock_spark_session, monkeypatch
+):
+    if hasattr(time, "tzset"):
+        monkeypatch.setenv("TZ", "Asia/Kolkata")
+        time.tzset()
+    try:
+        instant = datetime.datetime(2024, 1, 2, 3, 4, 5, 678900, tzinfo=datetime.timezone.utc)
+        schema = StructType().add("c", TimestampType())
+        result = _execute_table_function_with_serverless(
+            mock_workspace_client, mock_spark_session, ConnectTableResult(schema, {"c": [instant]})
+        )
+        expected = instant.astimezone().replace(tzinfo=None).isoformat()
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+    if hasattr(time, "tzset"):
+        assert expected == "2024-01-02T08:34:05.678900"
+    assert (result.error, _csv_rows(result.value)) == (None, [["c"], [expected]])
 
 
 def test_execute_table_function_with_serverless_keeps_columns_and_rows(
