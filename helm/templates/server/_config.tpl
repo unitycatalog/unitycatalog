@@ -226,7 +226,12 @@ not from the generated properties files, which are written only at pod start.
   valueFrom:
     secretKeyRef:
       name: {{ .name | quote }}
-      key: {{ required "Previous credential encryption keys secret key is required" .key | quote }}
+      {{- /* An upgrade with --reuse-values from an older release has no key value. */}}
+      {{- $key := "previousKeys" }}
+      {{- if hasKey . "key" }}
+      {{- $key = .key }}
+      {{- end }}
+      key: {{ required "Previous credential encryption keys secret key is required" $key | quote }}
 {{- end }}
 {{- end }}
 {{- end }}

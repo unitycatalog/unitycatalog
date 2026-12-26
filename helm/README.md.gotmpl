@@ -71,8 +71,29 @@ To [rotate the key](https://github.com/unitycatalog/unitycatalog/blob/main/docs/
 set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
 Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
 `previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
-Follow the restart steps in the rotation guide, including the extra restart after all pods use
-the new current key. Unset the previous keys Secret name only when the list is empty.
+Add the entry before you set the Secret name.
+
+Where the guide sets a variable, change the matching Secret entry instead. Pods read the Secret only
+when they start, and `helm upgrade` does not restart them when only the Secret changed. So for each
+restart in the guide, including the extra one after all pods use the new current key, run these and
+wait for them to finish before the next step:
+
+```sh
+kubectl rollout restart deployment/unitycatalog-server
+kubectl rollout status deployment/unitycatalog-server
+```
+
+Skip step 2 of the guide only with one replica and the default `Recreate` update strategy.
+`RollingUpdate` runs an old and a new pod at the same time even with one replica, and `kubectl rollout
+status` can return while an old pod still runs. With it, also wait until `kubectl get pods` shows no
+`Terminating` server pod.
+
+If step 5 leaves the list of previous keys empty, you can remove its entry from the Secret. Keep this
+order, because a pod cannot start while the chart names an entry that does not exist:
+
+1. Set the entry to an empty value and restart the pods as above.
+2. Unset `server.credentialEncryptionPreviousKeysSecret.name` with `helm upgrade` and wait for the rollout.
+3. Delete the entry from the Secret.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.

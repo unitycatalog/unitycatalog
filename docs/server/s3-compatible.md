@@ -83,8 +83,10 @@ To rotate:
    Note which credentials already log
    `Cannot read the stored secret of storage credential '<name>'`. Generate a new key:
    `(umask 077; set -o noclobber; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
-2. If more than one server instance shares the database, first add the new key to the previous keys on every
-   instance and restart them all, so each one can read secrets stored with it:
+2. Do this step if instances with the old and the new settings can run at the same time: when several instances
+   share the database, or when a new instance starts before the old one stops, as in a Kubernetes rolling update
+   even with one replica. Add the new key to the previous keys on every instance and restart them all, so each one
+   can read secrets stored with it:
 
     ```sh
     export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
