@@ -1881,11 +1881,13 @@ def execution_function_name(name: str) -> str:
     The name that `get_callable_definition` defines a function under: its Unity Catalog name when
     that is a Python function name, otherwise a stand-in. A Unity Catalog name can hold hyphens
     or at signs, start with a digit, or be a Python keyword, such as `get-weather`, `2fa_check`
-    or `lambda`, and `def` would not compile with it.
+    or `lambda`, and `def` would not compile with it. Nor would it with `__debug__`, an identifier
+    that Python does not let any code define.
     """
     if (
         name.isidentifier()
         and not keyword.iskeyword(name)
+        and name != "__debug__"
         # Python stores an identifier in NFKC form, so a name that changes under it would not be
         # found under itself after the definition runs.
         and unicodedata.normalize("NFKC", name) == name

@@ -1825,7 +1825,7 @@ async def test_same_function_name_in_different_schemas_executes_own_definition(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
-@pytest.mark.parametrize("name", ["get-weather", "fn@v2", "2fa_check", "lambda"])
+@pytest.mark.parametrize("name", ["get-weather", "fn@v2", "2fa_check", "lambda", "__debug__"])
 async def test_function_named_unlike_a_python_function_executes(
     mocked_store_client, use_async, name
 ):

@@ -452,6 +452,7 @@ Bye.
         ("fn@v2", "_uc_function"),
         ("2fa_check", "_uc_function"),
         ("lambda", "_uc_function"),
+        ("__debug__", "_uc_function"),
     ],
 )
 def test_get_callable_definition_compiles_for_any_function_name(name, defined_as):

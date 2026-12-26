@@ -1967,7 +1967,7 @@ def test_local_execution_fills_omitted_interval_default():
     assert (result.value, result.error) == ("hello timedelta -3600.0", None)
 
 
-@pytest.mark.parametrize("name", ["get-weather", "2fa_check", "lambda"])
+@pytest.mark.parametrize("name", ["get-weather", "2fa_check", "lambda", "__debug__"])
 def test_local_execution_runs_function_named_unlike_a_python_function(name):
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
     info = _function_with_default(ColumnTypeName.STRING, "string", "'lit'", "return q + x")
