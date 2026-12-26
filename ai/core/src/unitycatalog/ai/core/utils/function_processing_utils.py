@@ -12,7 +12,15 @@ from hashlib import md5
 from io import StringIO
 from typing import Annotated, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
-from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer, create_model
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    create_model,
+)
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -100,6 +108,8 @@ def uc_type_json_to_pydantic_type(
                 f"Type {uc_type_json} is not supported. Supported "
                 f"types are: {UC_TYPE_JSON_MAPPING.keys()}"
             )
+        if type_name.startswith("DECIMAL"):
+            pydantic_type = Annotated[pydantic_type, WrapValidator(_keep_integer)]
         if type_name == "BINARY":
             pydantic_type = Annotated[
                 pydantic_type,
@@ -360,6 +370,15 @@ def generate_function_input_params_schema(
     )
 
     return PydanticFunctionInputParams(pydantic_model=model, strict=strict)
+
+
+def _keep_integer(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+    """
+    Keeps an integer that an LLM sends for a DECIMAL parameter as it is. A DECIMAL is validated as
+    `Decimal` or `float`, and pydantic picks `float` for an integer, which rounds an integer with
+    more than 15 digits, such as an ID in a DECIMAL(38, 0) column.
+    """
+    return value if type(value) is int else handler(value)
 
 
 def _decode_base64_text(value: Any) -> Any:
