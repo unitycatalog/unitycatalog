@@ -12,7 +12,9 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any, BinaryIO, Iterator
+import threading
+import time
+from typing import Any, BinaryIO, Iterator, Optional
 
 import cloudpickle
 
@@ -623,6 +625,45 @@ def _write_temp_script(text: str, temp_paths: list[str]) -> str:
     return f.name
 
 
+# How long to wait for the end of the runner's output once the runner has exited.
+_OUTPUT_END_TIMEOUT_SECONDS = 1
+
+
+class _OutputReader:
+    """
+    Reads one output pipe of the runner on a thread of its own.
+
+    A process that the function leaves running inherits the pipe and can keep it open for as long as
+    it runs, so the output is taken with `take_text` once the runner has exited, not at the end of the
+    pipe. After that the thread reads and discards what such a process still writes, so the process
+    keeps running, and its output fills neither the pipe, nor a file, nor this process's memory.
+    """
+
+    def __init__(self, pipe: BinaryIO):
+        self._pipe = pipe
+        self._lock = threading.Lock()
+        self._chunks: Optional[list[bytes]] = []
+        self._thread = threading.Thread(target=self._read, name="unitycatalog-output", daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        with self._pipe:
+            while chunk := self._pipe.read(65536):
+                with self._lock:
+                    if self._chunks is not None:
+                        self._chunks.append(chunk)
+
+    def wait_for_end(self, timeout: float) -> None:
+        self._thread.join(timeout)
+
+    def take_text(self) -> str:
+        """Returns the output so far, decoded the way `subprocess` decodes text output."""
+        with self._lock:
+            chunks, self._chunks = self._chunks or [], None
+        text = b"".join(chunks).decode(locale.getpreferredencoding(False), errors="replace")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _run_runner(
     args: list[str], env: dict[str, str], timeout: float
 ) -> tuple[int | None, str, str]:
@@ -630,30 +671,43 @@ def _run_runner(
     Runs the runner script and returns its exit code, or None when it timed out, and the text it
     wrote to stdout and stderr.
 
-    The output goes to temporary files, not pipes. A process that the function starts, such as a
-    command run with `subprocess` or a program left running in the background, inherits the
-    output of the runner, and reading a pipe would wait until that process exits too: past the
-    timeout, or until the timeout for a function that had already returned. On a timeout the
+    This waits for the runner, not for the end of its output. A process that the function starts,
+    such as a command run with `subprocess` or a program left running in the background, inherits
+    the output of the runner, and waiting for its end would wait until that process exits too: past
+    the timeout, or until the timeout for a function that had already returned. On a timeout the
     runner is killed, on POSIX systems with the processes it started, since it runs in its own
     session.
     """
-    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-        proc = subprocess.Popen(
-            args,
-            stdout=stdout_file,
-            stderr=stderr_file,
-            env=env,
-            start_new_session=os.name == "posix",
-        )
-        try:
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_runner(proc)
-            return None, "", ""
-        except BaseException:
-            _kill_runner(proc)
-            raise
-        return returncode, _output_text(stdout_file), _output_text(stderr_file)
+    readers: list[_OutputReader] = []
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env=env,
+        start_new_session=os.name == "posix",
+    )
+    try:
+        for pipe in (proc.stdout, proc.stderr):
+            readers.append(_OutputReader(pipe))
+        returncode = proc.wait(timeout=timeout)
+        # What the runner wrote last can still be in the pipes.
+        deadline = time.monotonic() + _OUTPUT_END_TIMEOUT_SECONDS
+        for reader in readers:
+            reader.wait_for_end(max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_runner(proc)
+        returncode = None
+    except BaseException:
+        _kill_runner(proc)
+        raise
+    finally:
+        # Also after a failure, so that the readers discard what is still written.
+        output = [reader.take_text() for reader in readers]
+    if returncode is None:
+        return None, "", ""
+    stdout, stderr = output
+    return returncode, stdout, stderr
 
 
 def _kill_runner(proc: subprocess.Popen) -> None:
@@ -666,13 +720,6 @@ def _kill_runner(proc: subprocess.Popen) -> None:
     else:
         proc.kill()
     proc.wait()
-
-
-def _output_text(output_file: BinaryIO) -> str:
-    """Reads an output file of the runner as text, the way `subprocess` decodes text output."""
-    output_file.seek(0)
-    text = output_file.read().decode(locale.getpreferredencoding(False), errors="replace")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> tuple[bool, Any]:

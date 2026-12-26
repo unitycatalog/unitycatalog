@@ -1118,6 +1118,41 @@ def test_function_that_leaves_a_process_running_returns_its_result(monkeypatch, 
     assert elapsed < 30
 
 
+def start_process_that_writes_later(report_path: str) -> str:
+    import subprocess
+    import sys
+
+    code = (
+        "import os, stat, sys, time\n"
+        "time.sleep(4)\n"
+        "sys.stdout.write('x' * 1_000_000)\n"
+        "sys.stdout.flush()\n"
+        "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
+        "    f.write(str(stat.S_ISFIFO(os.fstat(1).st_mode)))\n"
+        "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    )
+    subprocess.Popen([sys.executable, "-c", code, report_path])
+    print("printed by the function")  # noqa: T201
+    return "returned"
+
+
+def test_output_of_a_process_left_running_is_discarded(caplog, tmp_path):
+    # Its later output is not part of the function's, does not block it, and is not kept in a file.
+    report_path = tmp_path / "report"
+    src = inspect.getsource(start_process_that_writes_later)
+    with caplog.at_level(logging.DEBUG, logger="unitycatalog.ai.core.executor.local_subprocess"):
+        result = run_in_sandbox_subprocess(src, {"report_path": str(report_path)})
+
+    assert result == (True, "returned")
+    assert [r.getMessage() for r in caplog.records if "Subprocess std" in r.getMessage()] == [
+        "Subprocess stdout: printed by the function\n"
+    ]
+    deadline = time.monotonic() + 30
+    while not report_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert report_path.read_text() == "True"
+
+
 def _process_is_running(pid: int) -> bool:
     try:
         os.kill(pid, 0)
