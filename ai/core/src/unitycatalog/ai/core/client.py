@@ -121,8 +121,9 @@ _INSTALL_LOCK = threading.Lock()
 _OTHER_PROCESS = (
     "The ApiClient was set up in another process. Create a new ApiClient in the child process."
 )
-# REST client adapters that are not closed yet, closed when the interpreter exits. A closed one is
-# removed, so a long-running process that creates and closes clients doesn't keep every one alive.
+# REST client adapters whose close has not finished yet. The interpreter's exit closes them, or waits
+# for a close that another thread is still running. One that has closed is removed, so a long-running
+# process that creates and closes clients doesn't keep every one alive.
 _OPEN_REST_CLIENTS: set["_SingleLoopRESTClient"] = set()
 
 
@@ -258,21 +259,21 @@ class _SingleLoopRESTClient:
             if first:
                 loop = self._started_loop()
                 self._closed = True
-                _OPEN_REST_CLIENTS.discard(self)
         if not first:
             self._teardown_done.wait()
             return
-        close_replaced = True
-        if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
-            self._close_replaced_on_running_loop()
-            close_replaced = False
         try:
+            close_replaced = True
+            if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
+                self._close_replaced_on_running_loop()
+                close_replaced = False
             asyncio.run_coroutine_threadsafe(self._close(close_replaced), loop).result()
         finally:
             loop.call_soon_threadsafe(loop.stop)
             self._thread.join()
             loop.close()
             self._teardown_done.set()
+            _OPEN_REST_CLIENTS.discard(self)
 
     def _close_replaced_on_running_loop(self):
         """
