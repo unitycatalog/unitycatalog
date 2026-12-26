@@ -480,7 +480,10 @@ public class TableRepository {
               session, dao, Optional.of(properties.asMap()), catalog, schema, table);
         },
         "Failed to update table " + tableFullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // As in DeltaCommitRepository.postCommit: reads after the table lock must see the commit
+        // that held it, which MySQL's REPEATABLE READ snapshot would hide.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -837,23 +840,41 @@ public class TableRepository {
   }
 
   /**
-   * Checks an external table location as creating the table checks it, without writing anything. An
-   * Iceberg staged create calls this before it prepares the location, and a staged commit before it
-   * writes the first metadata file, so neither leaves files at a location the create rejects.
+   * Checks an external table's name and location as creating the table checks them, without writing
+   * anything. An Iceberg create calls this before it prepares the location, and a staged commit
+   * before it writes the first metadata file, so neither leaves files at a location the create
+   * rejects. The name is checked first and under the storage lock, so a repeated or concurrent
+   * create of the same table reports the name conflict, not an overlap with itself.
    *
-   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created there
+   * @throws BaseException with {@link ErrorCode#TABLE_ALREADY_EXISTS} if the name is taken, or
+   *     {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created at the location
    */
   public void validateExternalTableLocation(
-      NormalizedURL storageLocation, DataSourceFormat dataSourceFormat) {
+      String catalogName,
+      String schemaName,
+      String tableName,
+      NormalizedURL storageLocation,
+      DataSourceFormat dataSourceFormat) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
+          UUID schemaId =
+              repositories
+                  .getSchemaRepository()
+                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+          if (findBySchemaIdAndName(session, schemaId, tableName) != null) {
+            throw new BaseException(
+                ErrorCode.TABLE_ALREADY_EXISTS,
+                "Table already exists: " + schemaName + "." + tableName);
+          }
           validateExternalTableLocation(
               session, storageLocation, storageLocation.toString(), dataSourceFormat);
           return null;
         },
         "Failed to validate external table location",
-        /* readOnly= */ true);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -868,8 +889,7 @@ public class TableRepository {
         !storageLocation.isCloudStorageRoot(),
         "External table storage location must include a non-empty path prefix: %s",
         requestedLocation);
-    ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
-    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+    ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
     repositories
         .getStorageLocationValidator()
         .validateLocation(
@@ -1038,12 +1058,6 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    for (String key : createTable.getProperties().keySet()) {
-      ValidationUtils.checkArgument(
-          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
-          "Iceberg property keys cannot be longer than %s characters.",
-          PropertyDAO.MAX_KEY_LENGTH);
-    }
     TableInfo result =
         persistTable(
             createTable,
@@ -1120,6 +1134,14 @@ public class TableRepository {
       Optional<RegistrationStorage> registrationStorage,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
+    TableType tableType =
+        ValidationUtils.checkNotNull(createTable.getTableType(), "table_type is required.");
+    // The external and managed branches below both read the location.
+    boolean needsLocation = tableType == TableType.EXTERNAL || tableType == TableType.MANAGED;
+    ValidationUtils.checkArgument(
+        !needsLocation || createTable.getStorageLocation() != null,
+        "storage_location is required for table_type %s.",
+        tableType);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     DataSourceFormat format = createTable.getDataSourceFormat();
     // `columns` arrives as null (not an empty list) when a client omits the field entirely, so
@@ -1162,7 +1184,6 @@ public class TableRepository {
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
-          TableType tableType = Objects.requireNonNull(createTable.getTableType());
           // `tableUUID` is the table's primary key. The shape is uniform across the three
           // creatable branches (external, managed, metric view); the only divergence is the
           // source of the UUID (the staging id for staged creates, otherwise a new UUID).

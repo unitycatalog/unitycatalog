@@ -15,6 +15,19 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 - A database from before 0.7.0 must first be started on 0.7.0. Do not run 0.7.0 and 0.8.0 servers together;
   restore the backup to go back. See [schema upgrades](upgrades.md).
 
+**User emails are lower case and unique.**
+
+- Schema step V33 lower-cases `uc_users.email` and adds a unique key. The upgrade refuses, and changes nothing, while
+  two or more users share an email address ignoring case. This includes exact duplicates and groups of three or more.
+  Stop all servers, run `bin/start-uc-server --fix-duplicates` to rename all but one user of each group, then run
+  the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key). If that command renamed a
+  user, rotate the token signing key before you start the servers, because tokens name the user by email.
+- Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `owner`,
+  `created_by` and `updated_by` values keep the case they were stored with.
+- With OPA authorization, the caller's email in the decision input (`input.principal.email`) is the stored,
+  lower-case address. Policy data that names a user by a mixed-case email (`Bob@x.com`) no longer matches it:
+  lower-case those emails before you upgrade, or compare them with `lower(...)` in the policy.
+
 **Some older databases need repair before upgrading.**
 
 - H2 databases with nullable `name` columns, older quickstart databases, and databases first created by 0.1.0 may need

@@ -40,6 +40,9 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
     };
   }
 
+  // ExternalLocationUtils.validatePathAccess refuses a path at, under, or above a managed table
+  // for every caller, so step 3a below applies only to tables that are not managed.
+
   // The authorization will determine which securable to authorize against in this order:
   // 1. if the path is a parent of any data securable or external location, fail with error.
   // 2. if the path is a part of more than one data securable or more than one external location,

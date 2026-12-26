@@ -43,6 +43,7 @@ import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.control.api.UsersApi;
 import io.unitycatalog.control.model.Email;
 import io.unitycatalog.control.model.UserResource;
+import io.unitycatalog.server.utils.Names;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.EnumSet;
@@ -104,7 +105,8 @@ final class DataSet {
 
   /** The copy {@code release} (a git ref) writes, with its storage under {@code storageRoot}. */
   DataSet(String release, Path storageRoot) {
-    copy = release.replaceAll("\\W", "_");
+    // Names and emails are stored lowercase, so the copy's label is lowercase too.
+    copy = Names.lower(release.replaceAll("\\W", "_"));
     storage = storageRoot.toUri().toString();
     catalog = "upgrade_catalog_" + copy;
     schema = catalog + ".upgrade_schema";
