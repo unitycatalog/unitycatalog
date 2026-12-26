@@ -820,7 +820,8 @@ server:
 
   credentialEncryptionPreviousKeysSecret:
     # -- (string) Name of an existing Secret with previous keys for credential encryption.
-    # Leave unset to omit `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`.
+    # Leave unset to omit `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`. The server refuses to start
+    # with previous keys but no current key.
     # @default -- not set
     name:
 

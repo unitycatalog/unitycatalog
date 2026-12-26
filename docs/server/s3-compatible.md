@@ -63,6 +63,8 @@ still works.
 
 ## Rotate the credential encryption key
 
+With the Helm chart, follow the chart's own steps instead of the numbered ones below: see [Kubernetes](#kubernetes).
+
 `server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
 comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
 re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. It
@@ -74,8 +76,7 @@ Every instance must run a server version with `server.credential-encryption-prev
 starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll
 back to an older version only once step 5 has passed, and give it the new key as
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`; until then a secret may still be stored with the old key, which it cannot
-read. If step 5 does not pass, keep this version and its previous keys. For Helm deployments, follow the chart's
-own steps instead: see [Kubernetes](#kubernetes). Keep
+read. If step 5 does not pass, keep this version and its previous keys. Keep
 every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
 To rotate:
 
