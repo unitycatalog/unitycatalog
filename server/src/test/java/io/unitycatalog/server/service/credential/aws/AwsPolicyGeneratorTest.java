@@ -94,6 +94,24 @@ public class AwsPolicyGeneratorTest {
         .doesNotContain("*", "*/", "*/*");
   }
 
+  @Test
+  public void testEncodedTrailingSlashAllowsListingUnderKey() throws Exception {
+    String policy =
+        AwsPolicyGenerator.generatePolicy(
+            Set.of(SELECT), List.of(NormalizedURL.from("s3://bucket/external/%61%2F")));
+
+    // Listing with the prefix external/a/ returns every key under it, although the credential reads
+    // only external/a/ itself and the keys under external/a//. ExternalLocationUtils relies on this
+    // when it compares the key with managed storage.
+    JsonNode node = JSON_MAPPER.readTree(policy);
+    assertThat(node.get("Statement").get(1).findPath("s3:prefix"))
+        .map(JsonNode::asText)
+        .containsExactly("external/a/", "external/a//", "external/a//*");
+    assertThat(node.get("Statement").get(0).get("Resource"))
+        .map(JsonNode::asText)
+        .containsExactly("arn:aws:s3:::bucket/external/a//*", "arn:aws:s3:::bucket/external/a/");
+  }
+
   @ParameterizedTest(name = "{index}: {0} becomes {1}")
   @CsvSource({
     "%2A, ${*}",

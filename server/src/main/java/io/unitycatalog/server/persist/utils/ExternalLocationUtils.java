@@ -1337,12 +1337,14 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Whether {@code key} is {@code prefix} or a key under it, as a credential scope matches it. The
-   * vendors scope a non-empty key to itself and {@code key + "/"}, even when the key already ends
-   * with a slash, and an empty key (the bucket root) to the whole bucket.
+   * Whether {@code key} is {@code prefix} or a key under it, as a credential scope matches it. An
+   * empty prefix (the bucket root) covers the whole bucket. A prefix that already ends with a slash
+   * covers every key that starts with it: the AWS session policy also allows listing with the key
+   * itself as the prefix, so a credential for {@code a/} can list the names of all keys under it.
    */
   private static boolean isSameOrUnderKey(String key, String prefix) {
-    return prefix.isEmpty() || key.equals(prefix) || key.startsWith(prefix + "/");
+    String subtree = prefix.endsWith("/") ? prefix : prefix + "/";
+    return prefix.isEmpty() || key.equals(prefix) || key.startsWith(subtree);
   }
 
   /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */

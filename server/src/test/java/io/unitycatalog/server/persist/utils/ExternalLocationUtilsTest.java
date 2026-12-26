@@ -926,11 +926,13 @@ public class ExternalLocationUtilsTest {
 
     // An escaped spelling of external/a gets a credential scope that covers the catalog's keys. The
     // credential vendors also strip leading slashes, so an encoded one (%2F) reaches the same key.
+    // With an encoded trailing slash, an S3 credential can still list the names under external/a/.
     for (String path :
         List.of(
             external + "/a",
             external + "/%61",
             external + "/%61/%2E%2E",
+            external + "/%61%2F",
             bucket + "/%2Fexternal/%61")) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
@@ -942,11 +944,10 @@ public class ExternalLocationUtilsTest {
                   + NormalizedURL.from(path)
                   + "' is not accessible through an external location.");
     }
-    // Siblings that share only a name prefix, other folders, and external/a/ with an encoded
-    // trailing slash (its credential covers only external/a/ and keys under external/a//) stay
-    // reachable.
+    // Siblings that share only a name prefix, and other folders, stay reachable, also with an
+    // encoded trailing slash.
     for (String path :
-        List.of(external + "/%61b", external + "/ab", external + "/c", external + "/%61%2F")) {
+        List.of(external + "/%61b", external + "/ab", external + "/c", external + "/%61b%2F")) {
       assertThatCode(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .doesNotThrowAnyException();
