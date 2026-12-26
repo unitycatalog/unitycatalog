@@ -400,7 +400,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, cloudpickle, json, pickle, traceback, asyncio, os, types
+import sys, cloudpickle, json, pickle, traceback, asyncio, os, time, types
 
 try:
     import resource
@@ -474,6 +474,22 @@ class LimitedFile:
             raise ResultTooLarge()
         return self.f.write(data)
 
+def stop_daemon_children(multiprocessing_module):
+    # A pool replaces a worker that has stopped, so look again until none is left, for a second at
+    # most.
+    deadline = time.monotonic() + 1
+    while True:
+        children = [c for c in multiprocessing_module.active_children() if c.daemon]
+        if not children:
+            return
+        late = time.monotonic() >= deadline
+        for child in children:
+            child.kill() if late else child.terminate()
+        if late:
+            return
+        for child in children:
+            child.join(max(0, deadline - time.monotonic()))
+
 def main():
     limit_resources()
     result_path = sys.argv[2]
@@ -507,11 +523,26 @@ def main():
 
 if __name__ == "__main__":
     main()
-    # The result file is written. Exit without waiting for threads that the function left
-    # running, as a normal exit would, since the calling process waits for this one to exit.
+    # The result file is written. A normal exit would wait for threads that the function left
+    # running, and the calling process waits for this one to exit, so exit with os._exit. It also
+    # skips atexit handlers, so do here what multiprocessing's and logging's do: flush the log
+    # handlers, and stop daemon child processes, which would otherwise hold the output of this
+    # process open and keep running.
+    logging_module = sys.modules.get("logging")
+    if logging_module is not None:
+        try:
+            logging_module.shutdown()
+        except Exception:
+            pass
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
+        except Exception:
+            pass
+    multiprocessing_module = sys.modules.get("multiprocessing")
+    if multiprocessing_module is not None:
+        try:
+            stop_daemon_children(multiprocessing_module)
         except Exception:
             pass
     os._exit(0)
