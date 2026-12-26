@@ -1,3 +1,4 @@
+import array
 import ast
 import datetime
 import decimal
@@ -171,8 +172,71 @@ _MIN_CONTAINER_BYTES = 64
 _MIN_ITEM_BYTES = 8
 
 
+# The most keys of one dict that may share a hash. Inserting a key compares it with every key
+# already in the dict that has the same hash, so a dict of N such keys takes about N * N / 2
+# comparisons to build. Keys of different values almost never share a hash by chance, but the
+# function can write the result file itself and choose keys that do, such as the multiples of
+# `sys.hash_info.modulus`, which would make the calling process hang while loading the result.
+_MAX_KEYS_PER_HASH = 16
+
+_TOO_MANY_EQUAL_HASH_KEYS_MESSAGE = (
+    f"the result holds more than {_MAX_KEYS_PER_HASH} keys of one dict with the same hash"
+)
+
+# The most bits of an int key that may share its hash with a Decimal key of the same dict. Python
+# converts the int to a Decimal to compare the two, which takes time that grows with the square of
+# its size: under a microsecond for 256 bits, but 12 seconds for 256 KB. Keys that long share a
+# hash only when the function chose them to.
+_MAX_INT_BITS_EQUAL_DECIMAL_HASH = 256
+
+_LONG_INT_AND_DECIMAL_KEYS_MESSAGE = (
+    f"the result holds an int key of more than {_MAX_INT_BITS_EQUAL_DECIMAL_HASH} bits and a "
+    "Decimal key of one dict with the same hash"
+)
+
+# The values that opcodes without an argument push, and the opcodes that push their argument.
+_SCALAR_VALUES = {"NONE": None, "NEWTRUE": True, "NEWFALSE": False}
+_NUMBER_OPCODES = {"BININT", "BININT1", "BININT2", "LONG1", "LONG4", "BINFLOAT"}
+_BYTES_OPCODES = {"SHORT_BINBYTES", "BINBYTES", "BINBYTES8"}
+
+
+class _Container:
+    """A list, tuple, dict or set on the scan's stack, which the scan does not build."""
+
+    __slots__ = ("type_name", "hash_counts", "decimal_hashes", "long_int_hashes")
+
+    def __init__(self, type_name: str):
+        self.type_name = type_name
+        # For a dict: the number of keys with each hash that `_has_distinct_hash` doesn't cover.
+        self.hash_counts: dict[int, int] | None = None
+        # For a dict: the hashes of its Decimal keys, and of its int keys of more than
+        # `_MAX_INT_BITS_EQUAL_DECIMAL_HASH` bits.
+        self.decimal_hashes: set[int] | None = None
+        self.long_int_hashes: set[int] | None = None
+
+
+def _has_distinct_hash(key: Any) -> bool:
+    """
+    Whether no other value of the types a result may hold has the hash of `key` without being
+    equal to it, unless it is counted in `_Container.hash_counts`. The hash of a str or bytes
+    value depends on a random seed per process, so the function can't choose such keys to share a
+    hash, and an int between -(modulus - 1) and modulus - 1 other than -1 is its own hash.
+    """
+    key_type = type(key)
+    if key_type is str or key_type is bytes or key is None or key_type is bool:
+        return True
+    return key_type is int and key != -1 and abs(key) < sys.hash_info.modulus
+
+
 class _ResultLimitError(Exception):
     """Raised for a result that the calling process does not load, with the error to report."""
+
+
+def _json_form_error(value_type_name: str, kind: str) -> _ResultLimitError:
+    return _ResultLimitError(
+        f"The function's result can't be sent as JSON: the result holds a {kind} of type "
+        f"{value_type_name}; a result may hold only {_RESULT_TYPES_TEXT}"
+    )
 
 
 def _result_too_large_message(memory_limit: int) -> str:
@@ -225,20 +289,61 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     result nested more than `_MAX_RESULT_DEPTH` deep, before the load hashes a deeply nested
     tuple as a dict key or set item, which recurses without a limit.
 
-    It follows the unpickler's stack, holding the nesting depth of each value: 0 for a scalar.
+    Raises `_ResultLimitError` before the load hashes a value in a way that the scan can't
+    bound: a set or frozenset, a list, tuple or dict as a dict key, more than
+    `_MAX_KEYS_PER_HASH` keys of one dict with the same hash, or a long int key with the hash of
+    a Decimal key. Sets and such keys can't be sent as JSON, inserting many distinct keys with one
+    hash takes time that grows with the square of their number, and comparing a long int with a
+    Decimal takes time that grows with the square of its size, outside the execution timeout.
+
+    It follows the unpickler's stack, holding each value: a scalar or a tuple of them, which it
+    builds the way the load does to hash a dict key, or a `_Container`. It keeps the nesting depth
+    only of the values that are lists, tuples, dicts or sets other than the empty tuple, in arrays
+    next to the stack; any other value has depth 0, or 1 for the empty tuple. So for a value or a
+    mark on the stack the scan keeps a pointer, as the load does and as it counts, plus no more
+    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. It raises
+    `pickle.UnpicklingError` for a value it fails to build, so the load never reads opcodes that
+    the scan did not check.
     """
     max_bytes = memory_limit * MB_CONVERSION
     max_opcodes = max_bytes // _MIN_ITEM_BYTES
     used_bytes = 0
-    stack: list[int] = []
-    marks: list[int] = []
+    values: list[Any] = []
+    # The positions in `values` of the values with a depth of their own, in increasing order, and
+    # those depths.
+    nested_at = array.array("q")
+    nested_depths = bytearray()
+    marks = array.array("q")
     # The strings written by the opcodes just before this one, for STACK_GLOBAL.
     strings: list[str] = []
 
-    def pop() -> int:
-        if len(stack) <= (marks[-1] if marks else 0):
+    def push(depth: int, value: Any) -> None:
+        if depth > _MAX_RESULT_DEPTH:
+            raise _ResultLimitError(
+                f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
+            )
+        if depth and not _is_empty_tuple(value):
+            nested_at.append(len(values))
+            nested_depths.append(depth)
+        values.append(value)
+
+    def take(start: int) -> tuple[int, list[Any]]:
+        """Removes the values from position `start` up, and returns their greatest depth and them."""
+        depth = 0
+        while nested_at and nested_at[-1] >= start:
+            nested_at.pop()
+            depth = max(depth, nested_depths.pop())
+        taken = values[start:]
+        del values[start:]
+        if not depth and any(_is_empty_tuple(value) for value in taken):
+            depth = 1
+        return depth, taken
+
+    def pop() -> tuple[int, Any]:
+        if len(values) <= (marks[-1] if marks else 0):
             raise pickle.UnpicklingError("unpickling stack underflow")
-        return stack.pop()
+        depth, [value] = take(len(values) - 1)
+        return depth, value
 
     try:
         for count, (opcode, arg, _) in enumerate(pickletools.genops(pickled_result), 1):
@@ -265,6 +370,7 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                     )
                 if tuple(strings) not in _RESULT_CLASSES:
                     raise _class_not_allowed_error(*strings)
+                global_class = _RESULT_CLASSES[tuple(strings)]
             if name in _STRING_OPCODES:
                 strings = [*strings[-1:], arg]
             elif name != "FRAME":
@@ -274,37 +380,66 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                     f"the result uses the {name} opcode, which the runner never writes"
                 )
             before = opcode.stack_before
-            marked: list[int] = []
+            # The values above the topmost mark, and their greatest depth, for an opcode that
+            # takes them.
+            marked_depth, marked_values = 0, []
             if before and before[-1] is pickletools.stackslice:
                 if not marks:
                     raise pickle.UnpicklingError("could not find MARK")
-                mark = marks.pop()
-                marked = stack[mark:]
-                del stack[mark:]
+                marked_depth, marked_values = take(marks.pop())
                 before = before[:-2]
             popped = [pop() for _ in before][::-1]
             if name in _CONTAINER_OPCODES:
-                items = popped + marked
-                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(items)
-                stack.append(1 + max(items, default=0))
+                item_values = _item_values(popped, marked_values)
+                max_item_depth = max([marked_depth, *(depth for depth, _ in popped)])
+                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(item_values)
+                if name == "FROZENSET":
+                    raise _json_form_error("frozenset", "value")
+                push(1 + max_item_depth, _container(name, item_values))
             elif name in _IN_PLACE_OPCODES:
-                items = popped[1:] + marked
-                used_bytes += _MIN_ITEM_BYTES * len(items)
-                stack.append(max([popped[0], *(1 + depth for depth in items)]))
+                item_values = _item_values(popped[1:], marked_values)
+                used_bytes += _MIN_ITEM_BYTES * len(item_values)
+                depth, container = popped[0]
+                if name == "ADDITEMS":
+                    raise _json_form_error("set", "value")
+                if name in ("SETITEM", "SETITEMS") and isinstance(container, _Container):
+                    for key in item_values[0::2]:
+                        _count_key(container, key)
+                if item_values:
+                    depth = max([depth, 1 + marked_depth, *(1 + d for d, _ in popped[1:])])
+                push(depth, container)
             elif name == "EMPTY_TUPLE":
                 # Shared, so it takes no memory, but it is one level of nesting.
-                stack.append(1)
+                push(1, ())
+            elif name == "REDUCE":
+                (_, cls), (_, args) = popped
+                if type(args) is not tuple:
+                    raise pickle.UnpicklingError(
+                        "the result builds a value from a list, dict or set, which the runner "
+                        "never writes"
+                    )
+                if cls is decimal.Decimal and [type(arg) for arg in args] != [str]:
+                    # Building a Decimal from a long int takes time that grows with the square of
+                    # its size.
+                    raise pickle.UnpicklingError(
+                        "the result builds a Decimal from something other than one str, which "
+                        "the runner never writes"
+                    )
+                try:
+                    value = cls(*args)
+                except Exception as e:
+                    # The load may not fail here too, for example when the scan ran out of memory.
+                    raise pickle.UnpicklingError(f"{type(e).__name__}: {e}") from None
+                push(0, value)
             else:
                 for pushed in opcode.stack_after:
                     if pushed is pickletools.markobject:
-                        marks.append(len(stack))
+                        marks.append(len(values))
+                    elif name == "STACK_GLOBAL":
+                        push(0, global_class)
                     else:
-                        stack.append(0)
-            if stack and stack[-1] > _MAX_RESULT_DEPTH:
-                raise _ResultLimitError(
-                    f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
-                )
-            if used_bytes + _MIN_ITEM_BYTES * (len(stack) + len(marks)) > max_bytes:
+                        push(0, _pushed_value(name, arg))
+            if used_bytes + _MIN_ITEM_BYTES * (len(values) + len(marks)) > max_bytes:
                 raise _ResultLimitError(
                     "The function's result holds more lists, tuples, dicts and items in them "
                     f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
@@ -314,6 +449,84 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 )
     except ValueError as e:
         raise pickle.UnpicklingError(str(e)) from None
+
+
+def _pushed_value(name: str, arg: Any) -> Any:
+    """The value that an opcode other than a container's or REDUCE pushes."""
+    if name in _SCALAR_VALUES:
+        return _SCALAR_VALUES[name]
+    if name in _NUMBER_OPCODES or name in _STRING_OPCODES:
+        return arg
+    if name in _BYTES_OPCODES:
+        return arg
+    if name == "BYTEARRAY8":
+        return bytearray(arg)
+    raise pickle.UnpicklingError(
+        f"the result uses the {name} opcode, which the runner never writes"
+    )
+
+
+def _item_values(popped: list[tuple[int, Any]], marked_values: list[Any]) -> list[Any]:
+    """
+    The values an opcode adds to a list, tuple, dict or set. An opcode takes them either above a
+    mark or one by one, so the marked values, which may be many, are not copied again.
+    """
+    if not popped:
+        return marked_values
+    return [value for _, value in popped] + marked_values
+
+
+def _is_empty_tuple(value: Any) -> bool:
+    return type(value) is tuple and not value
+
+
+def _container(name: str, items: list[Any]) -> Any:
+    """The value that a container opcode pushes: a tuple of scalars, or a `_Container`."""
+    if name.startswith("TUPLE"):
+        values = tuple(items)
+        if not any(isinstance(value, _Container) for value in values):
+            return values
+        return _Container("tuple")
+    return _Container({"EMPTY_LIST": "list", "EMPTY_DICT": "dict", "EMPTY_SET": "set"}[name])
+
+
+def _count_key(container: _Container, key: Any) -> None:
+    """Counts a key added to a dict, or raises for one that the load can't hash in bounded time."""
+    if isinstance(key, _Container):
+        raise _json_form_error(key.type_name, "dict key")
+    if type(key) is tuple:
+        raise _json_form_error("tuple", "dict key")
+    if _has_distinct_hash(key):
+        return
+    try:
+        key_hash = hash(key)
+    except TypeError:
+        # The load fails on this key too, before it compares it with any other.
+        return
+    if container.hash_counts is None:
+        container.hash_counts = {}
+    count = container.hash_counts.get(key_hash, 0) + 1
+    if count > _MAX_KEYS_PER_HASH:
+        raise _ResultLimitError(
+            f"The function's result can't be sent as JSON: {_TOO_MANY_EQUAL_HASH_KEYS_MESSAGE}"
+        )
+    container.hash_counts[key_hash] = count
+    if type(key) is decimal.Decimal:
+        if container.decimal_hashes is None:
+            container.decimal_hashes = set()
+        container.decimal_hashes.add(key_hash)
+        other_hashes = container.long_int_hashes
+    elif type(key) is int and key.bit_length() > _MAX_INT_BITS_EQUAL_DECIMAL_HASH:
+        if container.long_int_hashes is None:
+            container.long_int_hashes = set()
+        container.long_int_hashes.add(key_hash)
+        other_hashes = container.decimal_hashes
+    else:
+        return
+    if other_hashes is not None and key_hash in other_hashes:
+        raise _ResultLimitError(
+            f"The function's result can't be sent as JSON: {_LONG_INT_AND_DECIMAL_KEYS_MESSAGE}"
+        )
 
 
 def _raise_value_without_json_form(result: Any) -> None:
