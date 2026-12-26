@@ -12,7 +12,7 @@ from google.generativeai.types import CallableFunctionDeclaration, content_types
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic_core import to_jsonable_python
 
-from unitycatalog.ai.core.base import FunctionExecutionResult
+from unitycatalog.ai.core.base import FunctionExecutionResult, InvalidFunctionCallError
 from unitycatalog.ai.core.client import BaseFunctionClient
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import (
@@ -444,11 +444,12 @@ class UCFunctionToolkit(BaseModel):
                     parameters=_restore_integers(arguments, params_type_json),
                     enable_retriever_tracing=mlflow_tracing_enabled("gemini"),
                 )
-            except ValueError as e:
+            except InvalidFunctionCallError as e:
                 # The Gemini SDK does not catch errors of a function call, so a call with
                 # arguments the function rejects would stop the loop over the calls of a
                 # response and lose the results of the calls that already ran. Send the error to
-                # the model instead, in the same form as the error of a function that fails.
+                # the model instead, in the same form as the error of a function that fails. Any
+                # other error is raised, since the model can't correct it.
                 result = FunctionExecutionResult(error=str(e))
 
             return result.to_json()

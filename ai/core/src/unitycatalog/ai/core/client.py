@@ -13,7 +13,11 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import nest_asyncio
 from typing_extensions import override
 
-from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
+from unitycatalog.ai.core.base import (
+    BaseFunctionClient,
+    FunctionExecutionResult,
+    InvalidFunctionCallError,
+)
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import (
     NO_OUTPUT_MESSAGE,
@@ -1096,10 +1100,16 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         input_params = (function_info.input_params and function_info.input_params.parameters) or []
         param_types = {param.name: _parameter_type(param) for param in input_params}
         arguments = process_function_parameter_defaults(function_info, parameters)
-        return {
-            name: convert_json_argument(name, value, param_types.get(name))
-            for name, value in arguments.items()
-        }
+        converted = {}
+        for name, value in arguments.items():
+            try:
+                converted[name] = convert_json_argument(name, value, param_types.get(name))
+            except ValueError as e:
+                # A default that can't be converted is an error of the function, not of the call.
+                if name not in parameters:
+                    raise
+                raise InvalidFunctionCallError(str(e)) from e
+        return converted
 
     def _get_callable(self, function_info: FunctionInfo) -> Callable[..., Any]:
         """

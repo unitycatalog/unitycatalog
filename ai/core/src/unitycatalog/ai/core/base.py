@@ -19,6 +19,14 @@ _uc_function_client = None
 _client_lock = threading.Lock()
 
 
+class InvalidFunctionCallError(ValueError):
+    """
+    A function call that whoever made it, such as a model, can correct, for example one with
+    arguments that the function rejects. Errors in the setup or in running the function are not of
+    this type.
+    """
+
+
 @dataclass
 class FunctionExecutionResult:
     """
@@ -161,6 +169,9 @@ class BaseFunctionClient(ABC):
             input_params: The function's input parameters definition. It should be
                 of type InputParams in unitycatalog, or FunctionParameterInfos in databricks.
             parameters: The parameters to validate.
+
+        Raises:
+            InvalidFunctionCallError: If the parameters do not match the definition.
         """
         parameters = deepcopy(parameters)
         if input_params and input_params.parameters:
@@ -172,17 +183,19 @@ class BaseFunctionClient(ABC):
                     except ValueError as e:
                         invalid_params[param.name] = str(e)
                 elif param.parameter_default is None:
-                    raise ValueError(f"Parameter {param.name} is required but not provided.")
+                    raise InvalidFunctionCallError(
+                        f"Parameter {param.name} is required but not provided."
+                    )
             if invalid_params:
-                raise ValueError(f"Invalid parameters provided: {invalid_params}.")
+                raise InvalidFunctionCallError(f"Invalid parameters provided: {invalid_params}.")
             if extra_params := parameters.keys() - {
                 param.name for param in input_params.parameters
             }:
-                raise ValueError(
+                raise InvalidFunctionCallError(
                     f"Extra parameters provided that are not defined in the function's input parameters: {extra_params}."
                 )
         elif parameters:
-            raise ValueError(
+            raise InvalidFunctionCallError(
                 f"Function does not have input parameters, but parameters {parameters} were provided."
             )
 

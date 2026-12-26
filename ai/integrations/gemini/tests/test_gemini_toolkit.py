@@ -1397,3 +1397,16 @@ def test_automatic_function_calling_sends_rejected_arguments_to_model(client, se
         execution_result.to_json(),
         json.dumps({"error": error}),
     ]
+
+
+def test_tool_raises_errors_the_model_cannot_correct(client):
+    with (
+        mock.patch.object(client, "get_function", return_value=CIRCLE_AREA),
+        mock.patch.object(client, "_execute_uc_function", side_effect=ValueError("no local mode")),
+    ):
+        tool = UCFunctionToolkit.uc_function_to_gemini_tool(
+            function_name="ml.test.circle_area", client=client
+        )
+
+        with pytest.raises(ValueError, match="no local mode"):
+            tool.fn(radius=1)
