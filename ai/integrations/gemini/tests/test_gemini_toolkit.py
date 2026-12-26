@@ -674,7 +674,8 @@ def test_function_call_sends_arguments_as_json_values(function_info, encoded):
     client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
     toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
     declaration = toolkit.generate_callable_tool_list()[0]
-    arguments = {**JSON_ARGUMENTS, "data": encoded}
+    # Gemini holds every number of a function call as a double, which is exact up to 2**53.
+    arguments = {**JSON_ARGUMENTS, "data": encoded, "account_id": 2**53}
 
     declaration.to_proto()
     declaration(protos.FunctionCall(name=declaration.name, args=arguments))

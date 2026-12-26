@@ -356,6 +356,7 @@ def test_toolkit_crewai_kwarg_passthrough(client):
     ],
     ids=["databricks", "oss"],
 )
+@pytest.mark.filterwarnings("error:Pydantic serializer warnings")
 @pytest.mark.asyncio
 async def test_tool_sends_arguments_as_json_values(function_info, encoded, use_async, native):
     client = mock.create_autospec(BaseFunctionClient, instance=True)

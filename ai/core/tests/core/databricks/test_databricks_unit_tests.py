@@ -1298,6 +1298,12 @@ EXACT_DECIMALS = [
     ("decimal(38,18)", "-0.000000000000000001"),
 ]
 
+# Integers around the limits of a signed 64-bit integer, and one with 27 digits.
+DECIMAL_INTEGERS = [
+    ("decimal(38,0)", value)
+    for value in (0, 2**63 - 1, 2**63, -(2**63), -(2**63) - 1, 123456789012345678901234567)
+]
+
 
 def decimal_function_info(type_text: str, default: str | None = None) -> FunctionInfo:
     function_info = generate_function_info_with_params(
@@ -1307,7 +1313,7 @@ def decimal_function_info(type_text: str, default: str | None = None) -> Functio
     return function_info
 
 
-@pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
+@pytest.mark.parametrize(("type_text", "value"), [*EXACT_DECIMALS, *DECIMAL_INTEGERS])
 def test_execute_function_with_warehouse_sends_exact_decimal(
     mock_workspace_client, type_text, value
 ):
@@ -1320,12 +1326,14 @@ def test_execute_function_with_warehouse_sends_exact_decimal(
     client = DatabricksFunctionClient(client=mock_workspace_client, warehouse_id="wh-1")
     client.get_function = MagicMock(return_value=decimal_function_info(type_text))
 
-    client.execute_function("catalog.schema.test", {"amount": Decimal(value)})
+    argument = value if isinstance(value, int) else Decimal(value)
+    client.execute_function("catalog.schema.test", {"amount": argument})
 
     parameters = mock_workspace_client.statement_execution.execute_statement.call_args.kwargs[
         "parameters"
     ]
     amount = next(p for p in parameters if p.name == "amount")
+    assert isinstance(amount.value, str)
     assert (Decimal(amount.value), amount.type) == (Decimal(value), type_text)
     assert "E" not in amount.value.upper()
 
@@ -1334,6 +1342,7 @@ def test_execute_function_with_warehouse_sends_exact_decimal(
     ("type_text", "value"),
     [
         *EXACT_DECIMALS,
+        *DECIMAL_INTEGERS,
         # More digits than Spark's maximum precision of 38, though the value fits the parameter.
         ("decimal(10,2)", "1." + "0" * 38),
         ("decimal(10,2)", str(Decimal(0.1))),
@@ -1348,11 +1357,13 @@ def test_execute_function_with_serverless_sends_exact_decimal(
     client.spark = mock_spark_session
     client.get_function = MagicMock(return_value=decimal_function_info(type_text))
 
-    client.execute_function("catalog.schema.test", {"amount": Decimal(value)})
+    argument = value if isinstance(value, int) else Decimal(value)
+    client.execute_function("catalog.schema.test", {"amount": argument})
 
     sql_query = mock_spark_session.sql.call_args.kwargs["sqlQuery"]
     sent = mock_spark_session.sql.call_args.kwargs["args"]["amount"]
     assert f"CAST(:amount AS {type_text})" in sql_query
+    assert isinstance(sent, str)
     assert Decimal(sent) == Decimal(value)
     assert "E" not in sent.upper()
 

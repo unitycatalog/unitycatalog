@@ -1105,14 +1105,15 @@ def get_execute_function_sql_command(
                         else param_value
                     )
                     arg_clause += interval_str
-                elif param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                    param_value, Decimal
+                elif param_info.type_name == ColumnTypeName.DECIMAL and _is_exact_decimal(
+                    param_value
                 ):
                     # Bind the exact digits as text. A bound Decimal gets a literal type inferred
                     # from its digits, which can exceed precision 38 before the cast to the
-                    # parameter's type.
+                    # parameter's type. A bound int is sent as a 64-bit integer, which a
+                    # DECIMAL(38, 0) value can exceed.
                     arg_clause += f"CAST(:{param_info.name} AS {param_info.type_text})"
-                    params_dict[param_info.name] = format(param_value, "f")
+                    params_dict[param_info.name] = format(Decimal(param_value), "f")
                 else:
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value
@@ -1126,6 +1127,11 @@ def get_execute_function_sql_command(
 class ParameterizedStatement:
     statement: str
     parameters: List["StatementParameterListItem"]
+
+
+def _is_exact_decimal(value: Any) -> bool:
+    """Whether `value` is a `Decimal` or an `int`, whose digits are sent as text. Not a `bool`."""
+    return isinstance(value, Decimal) or type(value) is int
 
 
 def _unused_param_name(name: str, taken: Set[str]) -> str:
@@ -1216,10 +1222,10 @@ def get_execute_function_sql_stmt(
                         )
                     )
                 else:
-                    if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                        param_value, Decimal
+                    if param_info.type_name == ColumnTypeName.DECIMAL and _is_exact_decimal(
+                        param_value
                     ):
-                        param_value = format(param_value, "f")
+                        param_value = format(Decimal(param_value), "f")
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(
