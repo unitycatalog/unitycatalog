@@ -287,8 +287,12 @@ public class HibernateConfigurator implements AutoCloseable {
     }
     // Hibernate's own pool gave the driver every other hibernate.connection.<name> as <name>, such
     // as sslmode or sslrootcert, so this pool does too. hibernate.hikari.dataSource.<name> wins.
+    // A data source class gets only its own hibernate.hikari.dataSource.<name> properties: the pool
+    // does not use hibernate.connection.url for it either, and fails on a name the class has no
+    // setter for.
+    boolean usesDriver = hikariConfig.getDataSourceClassName() == null;
     for (String name : hibernateProperties.stringPropertyNames()) {
-      if (!name.startsWith(CONNECTION_PREFIX)) {
+      if (!usesDriver || !name.startsWith(CONNECTION_PREFIX)) {
         continue;
       }
       String driverName = name.substring(CONNECTION_PREFIX.length());

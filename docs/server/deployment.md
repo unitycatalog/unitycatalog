@@ -97,7 +97,9 @@ in [Upgrading the database schema](upgrades.md).
     plus a separate Casbin connection). Optional pool settings use `hibernate.hikari.*` keys.
     As with Hibernate, any other `hibernate.connection.<name>` property, such as
     `hibernate.connection.sslmode`, reaches the JDBC driver as `<name>`;
-    `hibernate.hikari.dataSource.<name>` takes precedence over it.
+    `hibernate.hikari.dataSource.<name>` takes precedence over it. A pool set up with
+    `hibernate.hikari.dataSourceClassName` gets only the `hibernate.hikari.dataSource.<name>`
+    properties.
     Autocommit defaults to false so Hibernate can roll back JDBC work. The Casbin JDBC adapter still
     holds one pooled connection for the process lifetime; Casbin enables autocommit on that
     checkout so policy reads do not sit idle-in-transaction.

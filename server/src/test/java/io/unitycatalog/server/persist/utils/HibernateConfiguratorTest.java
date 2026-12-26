@@ -117,6 +117,24 @@ class HibernateConfiguratorTest {
         .containsOnly(entry("sslmode", "verify-full"), entry("sslrootcert", "/etc/uc/root.crt"));
   }
 
+  /** The pool fails on a property that the data source class has no setter for. */
+  @Test
+  void passesNoConnectionPropertyToADataSourceClass() throws Exception {
+    Properties properties = h2Properties();
+    String url = (String) properties.remove("hibernate.connection.url");
+    properties.remove("hibernate.connection.driver_class");
+    properties.setProperty("hibernate.hikari.dataSourceClassName", "org.h2.jdbcx.JdbcDataSource");
+    properties.setProperty("hibernate.hikari.dataSource.URL", url);
+    properties.setProperty("hibernate.connection.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("URL", url));
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
+        Connection connection = configurator.getDataSource().getConnection()) {
+      assertThat(connection.isValid(5)).isTrue();
+    }
+  }
+
   @Test
   void prefersTheHikariDataSourcePropertyToTheConnectionProperty() {
     Properties properties = h2Properties();

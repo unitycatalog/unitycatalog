@@ -1765,11 +1765,11 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * The URL as {@code hibernate.connection.url}, with {@code IFEXISTS=FALSE}, or as the URL of a
-   * pool set up by data source class.
+   * The URL as {@code hibernate.connection.url}, with {@code IFEXISTS=FALSE} in it or as a
+   * connection property, or as the URL of a pool set up by data source class.
    */
   @ParameterizedTest
-  @CsvSource({"PLAIN", "IFEXISTS_FALSE", "DATA_SOURCE_URL", "WRAPPED"})
+  @CsvSource({"PLAIN", "IFEXISTS_FALSE", "CONNECTION_IFEXISTS_FALSE", "DATA_SOURCE_URL", "WRAPPED"})
   void serverRefusesToStartOnAMissingH2FileWithoutCreatingIt(String form, @TempDir Path dir) {
     Properties properties = db.hibernateProperties();
     java.util.function.Consumer<String> setUrl =
@@ -1782,6 +1782,11 @@ public class SchemaMigratorTest {
             case "IFEXISTS_FALSE" -> {
               properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
               properties.setProperty("hibernate.connection.url", url + ";IFEXISTS=FALSE");
+            }
+            case "CONNECTION_IFEXISTS_FALSE" -> {
+              properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+              properties.setProperty("hibernate.connection.url", url);
+              properties.setProperty("hibernate.connection.IfExists", "FALSE");
             }
             case "WRAPPED" -> {
               properties.setProperty(
