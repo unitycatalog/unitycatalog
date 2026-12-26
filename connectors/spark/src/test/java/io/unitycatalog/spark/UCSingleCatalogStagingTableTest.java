@@ -488,10 +488,15 @@ public class UCSingleCatalogStagingTableTest {
       assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
           .isInstanceOf(ApiException.class)
           .hasMessage("Unity Catalog does not support non-Delta managed table.");
+      // CTAS shares the check.
+      assertThatThrownBy(() -> catalog.stageCreate(IDENT, SCHEMA, PARTITIONS, props))
+          .isInstanceOf(ApiException.class)
+          .hasMessage("Unity Catalog does not support non-Delta managed table.");
     }
 
     verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
     verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
+    verify(mockDelegate, never()).stageCreate(eq(IDENT), eq(SCHEMA), any(), any());
   }
 
   /**

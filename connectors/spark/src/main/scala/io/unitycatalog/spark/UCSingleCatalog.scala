@@ -183,15 +183,20 @@ class UCSingleCatalog
 
   /**
    * Returns the properties UC should pass to the Delta catalog delegate for a managed Delta
-   * CREATE / CTAS. Runs {@link #validateAndDefaultManagedDeltaCreateProperties} on the input
-   * first. When the UC Delta API path is ready, we skip UC's legacy `createStagingTable` and
-   * pass the validated properties through untouched -- the Delta catalog stages and finalizes
-   * via the UC Delta API. Otherwise we fall back to the legacy staging path so older Delta
-   * builds keep working.
+   * CREATE / CTAS, or for CREATE OR REPLACE of a missing table. UC doesn't support non-Delta
+   * managed tables, so a non-Delta provider is rejected first, before a staging table is created
+   * or Delta gets a create without a location. Then runs
+   * {@link #validateAndDefaultManagedDeltaCreateProperties} on the input. When the UC Delta API
+   * path is ready, we skip UC's legacy `createStagingTable` and pass the validated properties
+   * through untouched -- the Delta catalog stages and finalizes via the UC Delta API. Otherwise we
+   * fall back to the legacy staging path so older Delta builds keep working.
    */
   private def managedDeltaCreatePropsForDelegate(
       ident: Identifier,
       properties: util.Map[String, String]): util.Map[String, String] = {
+    if (!hasDeltaProvider(properties)) {
+      throw new ApiException("Unity Catalog does not support non-Delta managed table.")
+    }
     // Materialize the effective provider (same resolution as `hasDeltaProvider`) so the Delta
     // delegate and `UCProxy.createTable`'s `requireProviderSpecified` see an explicit `provider`.
     val withProvider = withMaterializedProvider(properties)
@@ -316,15 +321,8 @@ class UCSingleCatalog
     }
 
     if (UCSingleCatalog.isManagedTable(properties, ident)) {
-      if (hasDeltaProvider(properties)) {
-        // Managed Delta table
-        val newProps = managedDeltaCreatePropsForDelegate(ident, properties)
-        delegate.createTable(ident, schema, partitions, newProps)
-      } else {
-        // Managed (no LOCATION, no EXTERNAL) but not Delta: UC doesn't support non-Delta managed
-        // tables. Surface the same friendly error the legacy staging path used to produce.
-        throw new ApiException("Unity Catalog does not support non-Delta managed table.")
-      }
+      val newProps = managedDeltaCreatePropsForDelegate(ident, properties)
+      delegate.createTable(ident, schema, partitions, newProps)
     } else if (hasLocationClause) {
       val newProps = prepareExternalTableProperties(properties)
       delegate.createTable(ident, schema, partitions, newProps)
@@ -732,12 +730,8 @@ class UCSingleCatalog
         properties,
         "CREATE OR REPLACE TABLE")
     }.getOrElse {
-      if (!hasDeltaProvider(properties)) {
-        // Reject before a staging table is created or Delta gets a create without a location.
-        // Keep this after the lookup, so an existing table keeps its own errors and a managed
-        // Delta table can be replaced without USING.
-        throw new ApiException("Unity Catalog does not support non-Delta managed table.")
-      }
+      // Creating a missing table. This checks the provider only here, so existing tables keep
+      // their current validation.
       managedDeltaCreatePropsForDelegate(ident, properties)
     }
     UCSingleCatalog.requireProviderSpecified("CREATE OR REPLACE TABLE", newProps)
@@ -824,15 +818,8 @@ class UCSingleCatalog
     UCSingleCatalog.checkSingleLevelNamespace(ident)
     val stagingCatalog = requireStagingCatalog("CREATE TABLE AS SELECT (CTAS)")
     if (UCSingleCatalog.isManagedTable(properties, ident)) {
-      if (hasDeltaProvider(properties)) {
-        // Managed Delta table
-        val newProps = managedDeltaCreatePropsForDelegate(ident, properties)
-        stagingCatalog.stageCreate(ident, schema, partitions, newProps)
-      } else {
-        // Managed (no LOCATION, no EXTERNAL) but not Delta: UC doesn't support non-Delta managed
-        // tables. Surface the same friendly error the legacy staging path used to produce.
-        throw new ApiException("Unity Catalog does not support non-Delta managed table.")
-      }
+      val newProps = managedDeltaCreatePropsForDelegate(ident, properties)
+      stagingCatalog.stageCreate(ident, schema, partitions, newProps)
     } else if (properties.containsKey(TableCatalog.PROP_LOCATION)) {
       val newProps = prepareExternalTableProperties(properties)
       stagingCatalog.stageCreate(ident, schema, partitions, newProps)
