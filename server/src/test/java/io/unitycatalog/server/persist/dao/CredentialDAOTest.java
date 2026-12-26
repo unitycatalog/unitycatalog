@@ -12,6 +12,7 @@ import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.model.GcpServiceAccountRequest;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyResponse;
 import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
@@ -395,5 +396,103 @@ public class CredentialDAOTest {
     // The stored value is left as it was.
     assertThat(storedJson(dao)).isEqualTo("not json");
     assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
+  }
+
+  @Test
+  public void testGcpServiceAccountDoesNotNeedServerKeyAndNormalizesEmail() throws Exception {
+    CredentialDAO dao =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("gcs_impersonated")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccount(
+                    new GcpServiceAccountRequest()
+                        .serviceAccountEmail("Data-SA@My-Project.iam.gserviceaccount.com")),
+            "caller",
+            new EncryptedCredentialSecretStore(Optional.empty()));
+
+    assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT);
+    assertThat(dao.getGcpServiceAccountResponse().getServiceAccountEmail())
+        .isEqualTo("data-sa@my-project.iam.gserviceaccount.com");
+    assertThat(dao.getGcpServiceAccountResponse().getUnityCatalogServiceAccountEmail()).isNull();
+
+    CredentialInfo withMaster =
+        dao.toCredentialInfo(
+            Optional.empty(), Optional.of("uc-master@uc-project.iam.gserviceaccount.com"));
+    assertThat(withMaster.getGcpServiceAccount().getServiceAccountEmail())
+        .isEqualTo("data-sa@my-project.iam.gserviceaccount.com");
+    assertThat(withMaster.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
+        .isEqualTo("uc-master@uc-project.iam.gserviceaccount.com");
+    assertThat(
+            dao.toCredentialInfo(Optional.empty())
+                .getGcpServiceAccount()
+                .getUnityCatalogServiceAccountEmail())
+        .isNull();
+
+    String initialFingerprint = dao.getCredentialFingerprint();
+    dao.setGcpServiceAccount(
+        new GcpServiceAccountRequest()
+            .serviceAccountEmail("DATA-SA@MY-PROJECT.IAM.GSERVICEACCOUNT.COM"));
+    assertThat(dao.getCredentialFingerprint()).isEqualTo(initialFingerprint);
+
+    dao.setGcpServiceAccount(
+        new GcpServiceAccountRequest()
+            .serviceAccountEmail("other-sa@my-project.iam.gserviceaccount.com"));
+    assertThat(dao.getCredentialFingerprint()).isNotEqualTo(initialFingerprint);
+  }
+
+  static Stream<String> invalidGcpServiceAccountEmails() {
+    return Stream.of(
+        null,
+        "",
+        "   ",
+        "not-an-email",
+        "my-project.svc.id.goog",
+        "@my-project.iam.gserviceaccount.com",
+        "sa@",
+        "sa@no-dot",
+        "sa..two@my-project.iam.gserviceaccount.com",
+        "sa @my-project.iam.gserviceaccount.com",
+        "sa/../../other@my-project.iam.gserviceaccount.com",
+        "sa?foo=bar@my-project.iam.gserviceaccount.com",
+        "sa%2Fbar@my-project.iam.gserviceaccount.com",
+        "a".repeat(1000) + "@my-project.iam.gserviceaccount.com");
+  }
+
+  @ParameterizedTest
+  @MethodSource("invalidGcpServiceAccountEmails")
+  public void testGcpServiceAccountRejectsInvalidEmail(String email) {
+    assertThatThrownBy(
+            () ->
+                CredentialDAO.from(
+                    new CreateCredentialRequest()
+                        .name("gcs_bad")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .gcpServiceAccount(
+                            new GcpServiceAccountRequest().serviceAccountEmail(email)),
+                    "caller",
+                    SECRET_STORE))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
+  @Test
+  public void testGcpServiceAccountCannotBeCombinedWithOtherCredentialTypes() {
+    assertThatThrownBy(
+            () ->
+                CredentialDAO.from(
+                    new CreateCredentialRequest()
+                        .name("both")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .awsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN))
+                        .gcpServiceAccount(
+                            new GcpServiceAccountRequest()
+                                .serviceAccountEmail("data@proj.iam.gserviceaccount.com")),
+                    "caller",
+                    SECRET_STORE))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 }

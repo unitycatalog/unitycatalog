@@ -654,14 +654,38 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key`
+     *     and `gcp_service_account`; otherwise the request fails with `INVALID_ARGUMENT`.
      *
      *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
      *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
      *     its external locations must be `gs://` paths. A request for access under such a location is
      *     vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
      *     the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+     *     reached, and `INTERNAL` if Google rejects the server's clock.
+     *
+     *     A `gcp_service_account` credential identifies a Google Cloud service account that the server
+     *     impersonates using its own Google Cloud Application Default Credentials (for example, GKE
+     *     Workload Identity or a Compute Engine service account). No private key is stored and
+     *     `server.credential-encryption-key` is not required. Creating one checks that the server has
+     *     usable Application Default Credentials (failing with `FAILED_PRECONDITION` if not, or
+     *     `UNAVAILABLE` if Google's metadata server cannot be reached) and enforces that
+     *     `service_account_email` is unique among `gcp_service_account` credentials in the metastore
+     *     (failing with `ALREADY_EXISTS` if already in use). It does not call IAM impersonation at
+     *     creation time so administrators can first create the credential to obtain
+     *     `unity_catalog_service_account_email` (when the server's credentials identify a service
+     *     account) and then grant `roles/iam.serviceAccountTokenCreator`
+     *     on `service_account_email`, and grant `service_account_email` `roles/storage.objectViewer`
+     *     (read) or `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Unity Catalog
+     *     does not verify creator-level entitlement to
+     *     `service_account_email`: treat `CREATE_STORAGE_CREDENTIAL` and `MANAGE` on
+     *     `gcp_service_account` credentials as administrative privileges, and on GCP grant
+     *     `roles/iam.serviceAccountTokenCreator` to the server's service account only on target
+     *     service accounts intended for Unity Catalog storage access. Its external locations must be
+     *     `gs://` paths. A request for access under such a location impersonates
+     *     `service_account_email` and downscopes the token to the requested path, failing with
+     *     `FAILED_PRECONDITION` if the server lacks credentials or Google refuses impersonation,
+     *     `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
      *     reached, and `INTERNAL` if Google rejects the server's clock.
      *
      *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
@@ -734,23 +758,26 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
-     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
-     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
-     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
-     *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
-     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key`
+     *     and `gcp_service_account`. Setting more than one fails with `INVALID_ARGUMENT`. The
+     *     supplied value replaces the credential-specific fields in full, preserving the ID, owner,
+     *     grants and external locations. For `s3_compatible_access_key`, supply `secret_access_key`
+     *     again; omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+     *     `private_key_id` and `private_key` together. For `gcp_service_account`, setting
+     *     `gcp_service_account` updates its `service_account_email` (even while external locations
+     *     use it), failing with `ALREADY_EXISTS` if another `gcp_service_account` credential already
+     *     uses that email. Setting none of the four keeps the stored credential.
      *
-     *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
-     *     allowed only while no external location uses the credential. A disallowed type change
-     *     fails with `INVALID_ARGUMENT`.
+     *     A credential cannot change to or from `gcp_service_account_key` or `gcp_service_account`.
+     *     Other type changes are allowed only while no external location uses the credential. A
+     *     disallowed type change fails with `INVALID_ARGUMENT`.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
      *     including for tables and volumes other principals own. The server itself connects to that
-     *     endpoint. Replacing the GCP key changes the identity used for every path under the
-     *     credential's external locations.
+     *     endpoint. Replacing the GCP key or updating `service_account_email` changes the identity
+     *     used for every path under the credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -774,9 +801,10 @@ export interface paths {
      * Create an external location
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+     *     `gcp_service_account` must have a `gs://` URL; a location with a credential other than
+     *     `s3_compatible_access_key` must not have an `endpoint`. Otherwise the request fails with
+     *     `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -828,9 +856,9 @@ export interface paths {
      *     scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+     *     `gcp_service_account` must have a `gs://` URL; a location with a credential other than
+     *     `s3_compatible_access_key` must not have an `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
      *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
@@ -1773,6 +1801,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1805,6 +1834,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1815,6 +1845,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1973,6 +2004,37 @@ export interface components {
     GcpServiceAccountKeyResponse: {
       email: components['schemas']['GcpServiceAccountEmail'];
       private_key_id: components['schemas']['GcpPrivateKeyId'];
+    };
+    /**
+     * @description A Google Cloud service account impersonated by the Unity Catalog server using its own
+     *     Google Cloud Application Default Credentials to vend short-lived, path-scoped access
+     *     tokens for Google Cloud Storage. Grant the server's Google Cloud principal
+     *     (`unity_catalog_service_account_email` when the server's credentials identify a service
+     *     account) `roles/iam.serviceAccountTokenCreator` on this
+     *     service account, and grant this service account `roles/storage.objectViewer` (read) or
+     *     `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Each
+     *     `service_account_email` may be used by at most one `gcp_service_account` credential in the
+     *     metastore. Its external locations must be `gs://` paths. No private key is stored and
+     *     `server.credential-encryption-key` is not required.
+     */
+    GcpServiceAccountRequest: {
+      service_account_email: components['schemas']['GcpServiceAccountEmail'];
+    };
+    /**
+     * @description A Google Cloud service account impersonated by the Unity Catalog server using its own
+     *     Google Cloud Application Default Credentials to vend short-lived, path-scoped access
+     *     tokens for Google Cloud Storage.
+     */
+    GcpServiceAccountResponse: {
+      service_account_email: components['schemas']['GcpServiceAccountEmail'];
+      /**
+       * @description The service account email of the Unity Catalog server's Google Cloud Application
+       *     Default Credentials, when resolved during credential creation. Grant this service
+       *     account `roles/iam.serviceAccountTokenCreator` on `service_account_email`. Ordinary
+       *     reads and updates reuse the previously resolved value without calling cloud metadata
+       *     and return `null` when none has been resolved yet.
+       */
+      unity_catalog_service_account_email?: string;
     };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
@@ -2180,7 +2242,8 @@ export interface components {
       /**
        * Format: int64
        * @description Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-       *     produce the latest Iceberg metadata at the metadata_location.
+       *     produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+       *     table's current converted Delta version, or the commit is rejected with 409 Conflict.
        *     Example: 1042
        */
       base_converted_delta_version?: number;
@@ -3869,7 +3932,11 @@ export interface operations {
         };
         content?: never;
       };
-      /** @description Conflict. Indicates that a different commit with the same version already exists. */
+      /**
+       * @description Conflict. Either a different commit with the same version already exists, or the uniform
+       *     base_converted_delta_version does not match the table's current converted Delta version.
+       *     For a base mismatch, reload the table and convert again from its current Iceberg metadata.
+       */
       409: {
         headers: {
           [name: string]: unknown;

@@ -42,6 +42,11 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add(createCredentialRequest.getAwsIamRole().getRoleArn());
     }
     addS3CompatibleArgs(argsList, createCredentialRequest.getS3CompatibleAccessKey());
+    if (createCredentialRequest.getGcpServiceAccount() != null
+        && createCredentialRequest.getGcpServiceAccount().getServiceAccountEmail() != null) {
+      argsList.add("--gcp_service_account_email");
+      argsList.add(createCredentialRequest.getGcpServiceAccount().getServiceAccountEmail());
+    }
     return executeWithKeyFile(
         argsList,
         createCredentialRequest.getGcpServiceAccountKey(),
@@ -122,6 +127,11 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
         && updateCredentialRequest.getAwsIamRole().getRoleArn() != null) {
       argsList.add("--aws_iam_role_arn");
       argsList.add(updateCredentialRequest.getAwsIamRole().getRoleArn());
+    }
+    if (updateCredentialRequest.getGcpServiceAccount() != null
+        && updateCredentialRequest.getGcpServiceAccount().getServiceAccountEmail() != null) {
+      argsList.add("--gcp_service_account_email");
+      argsList.add(updateCredentialRequest.getGcpServiceAccount().getServiceAccountEmail());
     }
     addS3CompatibleArgs(argsList, updateCredentialRequest.getS3CompatibleAccessKey());
     return executeWithKeyFile(

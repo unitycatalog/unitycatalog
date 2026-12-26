@@ -30,7 +30,6 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
-import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.PermissionsList;
@@ -139,8 +138,7 @@ public class PermissionServiceHierarchyTest {
         .thenReturn(new RegisteredModelInfo().id(id(REGISTERED_MODEL)));
     when(externalLocations.getExternalLocation(names.get(EXTERNAL_LOCATION)))
         .thenReturn(new ExternalLocationInfo().id(id(EXTERNAL_LOCATION)));
-    when(credentials.getCredential(names.get(CREDENTIAL)))
-        .thenReturn(new CredentialInfo().id(id(CREDENTIAL)));
+    when(credentials.getCredentialId(names.get(CREDENTIAL))).thenReturn(id(CREDENTIAL));
     when(authorizer.getHierarchyParent(resources.get(TABLE))).thenReturn(resources.get(SCHEMA));
     when(authorizer.getHierarchyParent(resources.get(SCHEMA))).thenReturn(resources.get(CATALOG));
     service = new PermissionService(authorizer, repositories, mock(ServerProperties.class));

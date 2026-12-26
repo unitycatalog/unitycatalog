@@ -13,12 +13,15 @@ import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
 import io.unitycatalog.server.model.GcpServiceAccountKeyResponse;
+import io.unitycatalog.server.model.GcpServiceAccountRequest;
+import io.unitycatalog.server.model.GcpServiceAccountResponse;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyResponse;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext;
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
+import io.unitycatalog.server.utils.GcpApplicationDefaultCredentials;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
 import io.unitycatalog.server.utils.PureResourceNames;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -34,6 +37,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Date;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -80,6 +84,7 @@ public class CredentialDAO extends IdentifiableDAO {
 
   public enum CredentialType {
     AWS_IAM_ROLE,
+    GCP_SERVICE_ACCOUNT,
     GCP_SERVICE_ACCOUNT_KEY,
     S3_COMPATIBLE,
     // Add other types as necessary
@@ -144,23 +149,31 @@ public class CredentialDAO extends IdentifiableDAO {
         Stream.of(
                     createRequest.getAwsIamRole(),
                     createRequest.getS3CompatibleAccessKey(),
-                    createRequest.getGcpServiceAccountKey())
+                    createRequest.getGcpServiceAccountKey(),
+                    createRequest.getGcpServiceAccount())
                 .filter(Objects::nonNull)
                 .count()
             == 1,
-        "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-            + " gcp_service_account_key.");
+        "Specify exactly one of aws_iam_role, s3_compatible_access_key, gcp_service_account_key"
+            + " and gcp_service_account.");
     if (createRequest.getAwsIamRole() != null) {
       dao.setAwsIamRole(createRequest.getAwsIamRole());
     } else if (createRequest.getS3CompatibleAccessKey() != null) {
       dao.setS3CompatibleAccessKey(createRequest.getS3CompatibleAccessKey(), secretStore);
-    } else {
+    } else if (createRequest.getGcpServiceAccountKey() != null) {
       dao.setGcpServiceAccountKey(createRequest.getGcpServiceAccountKey(), secretStore);
+    } else {
+      dao.setGcpServiceAccount(createRequest.getGcpServiceAccount());
     }
     return dao;
   }
 
   public CredentialInfo toCredentialInfo(Optional<String> masterAwsIamRoleArn) {
+    return toCredentialInfo(masterAwsIamRoleArn, Optional.empty());
+  }
+
+  public CredentialInfo toCredentialInfo(
+      Optional<String> masterAwsIamRoleArn, Optional<String> masterGcpServiceAccountEmail) {
     CredentialInfo credentialInfo =
         new CredentialInfo()
             .id(getId().toString())
@@ -183,6 +196,12 @@ public class CredentialDAO extends IdentifiableDAO {
         break;
       case GCP_SERVICE_ACCOUNT_KEY:
         credentialInfo.setGcpServiceAccountKey(getGcpServiceAccountKeyResponse());
+        break;
+      case GCP_SERVICE_ACCOUNT:
+        GcpServiceAccountResponse gcpServiceAccount = getGcpServiceAccountResponse();
+        masterGcpServiceAccountEmail.ifPresent(
+            gcpServiceAccount::setUnityCatalogServiceAccountEmail);
+        credentialInfo.setGcpServiceAccount(gcpServiceAccount);
         break;
       // TODO: support Azure.
       default:
@@ -332,6 +351,40 @@ public class CredentialDAO extends IdentifiableDAO {
     }
   }
 
+  /**
+   * Validates a {@code gcp_service_account} credential and stores its normalized target service
+   * account email, replacing the stored credential. No secret is stored.
+   *
+   * @param gcpServiceAccount the credential to store
+   */
+  public void setGcpServiceAccount(GcpServiceAccountRequest gcpServiceAccount) {
+    String email = normalizeAndValidateGcpServiceAccountEmail(gcpServiceAccount);
+    setCredential(
+        CredentialType.GCP_SERVICE_ACCOUNT,
+        new GcpServiceAccountResponse().serviceAccountEmail(email));
+  }
+
+  /**
+   * Validates {@code gcp_service_account.service_account_email} and returns it in lowercase so
+   * equivalent Google Cloud service account emails are stored and compared consistently.
+   */
+  public static String normalizeAndValidateGcpServiceAccountEmail(
+      GcpServiceAccountRequest gcpServiceAccount) {
+    String email = gcpServiceAccount.getServiceAccountEmail();
+    ValidationUtils.checkArgument(
+        email != null && !email.isBlank(),
+        "gcp_service_account.service_account_email is required.");
+    ValidationUtils.checkArgument(
+        email.length() <= MAX_GCP_FIELD_LENGTH,
+        "gcp_service_account.service_account_email is longer than %d characters.",
+        MAX_GCP_FIELD_LENGTH);
+    ValidationUtils.checkArgument(
+        GcpApplicationDefaultCredentials.isValidServiceAccountEmail(email),
+        "gcp_service_account.service_account_email must be a valid Google Cloud service account"
+            + " email.");
+    return email.toLowerCase(Locale.ROOT);
+  }
+
   private static void checkLength(String field, String value, int maxLength) {
     ValidationUtils.checkArgument(
         value.length() <= maxLength,
@@ -381,6 +434,10 @@ public class CredentialDAO extends IdentifiableDAO {
   public GcpServiceAccountKeyResponse getGcpServiceAccountKeyResponse() {
     return parseCredential(
         CredentialType.GCP_SERVICE_ACCOUNT_KEY, GcpServiceAccountKeyResponse.class);
+  }
+
+  public GcpServiceAccountResponse getGcpServiceAccountResponse() {
+    return parseCredential(CredentialType.GCP_SERVICE_ACCOUNT, GcpServiceAccountResponse.class);
   }
 
   /**
