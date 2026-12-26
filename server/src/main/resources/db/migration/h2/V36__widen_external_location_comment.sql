@@ -1,0 +1,1 @@
+ALTER TABLE uc_external_locations ALTER COLUMN "COMMENT" VARCHAR(65536);

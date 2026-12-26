@@ -101,7 +101,7 @@ public class CredentialDAO extends IdentifiableDAO {
   @Column(name = "purpose", nullable = false)
   private CredentialPurpose purpose;
 
-  @Column(name = "comment")
+  @Column(name = "comment", length = 65536)
   private String comment;
 
   @Column(name = "owner")
