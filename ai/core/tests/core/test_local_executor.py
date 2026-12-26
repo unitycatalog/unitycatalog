@@ -528,6 +528,37 @@ async def test_result_is_returned_while_a_thread_of_the_function_still_runs_asyn
     assert time.monotonic() - start < 10
 
 
+def leave_process_running(beat_path: str, daemon: bool) -> str:
+    """Returns once a process that it started, and that runs for 20 seconds, is running."""
+    code = (
+        "import time\n"
+        "for _ in range(400):\n"
+        "    with open(path, 'a') as f:\n"
+        "        f.write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
+    multiprocessing.Process(target=exec, args=(code, {"path": beat_path}), daemon=daemon).start()
+    while not os.path.exists(beat_path):
+        time.sleep(0.05)
+    return "returned"
+
+
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+@pytest.mark.parametrize("daemon", [True, False])
+def test_process_that_the_function_leaves_running_is_stopped(monkeypatch, tmp_path, daemon):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    # The sandbox restricts open() in the function's process, and a forked child inherits that.
+    monkeypatch.setattr(local_executor, "_disable_unwanted_imports", lambda func: None)
+    beat_path = tmp_path / "beat"
+
+    result = run_in_sandbox(leave_process_running, {"beat_path": str(beat_path), "daemon": daemon})
+
+    assert result == (True, "returned")
+    beats = beat_path.stat().st_size
+    time.sleep(1)
+    assert beat_path.stat().st_size == beats
+
+
 def print_and_return():
     sys.stdout.write("printed by the function")
     return "returned"

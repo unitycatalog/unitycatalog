@@ -8,6 +8,7 @@ import multiprocessing.connection
 import os
 import pickle
 import sys
+import time
 import traceback
 from typing import Any, Callable, Optional
 
@@ -211,13 +212,39 @@ def _sandboxed_wrapper(
 
 
 def _exit_after_result():
-    """Flushes the standard streams and exits without waiting for other threads."""
+    """
+    Flushes the standard streams, stops the child processes and exits without waiting for other
+    threads. `os._exit` skips multiprocessing's own exit handler, which stops daemon processes, so
+    without this step a pool or a process that the function left running would outlive the call.
+    """
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
         except Exception:
             pass
+    try:
+        _stop_child_processes()
+    except Exception:
+        pass
     os._exit(0)
+
+
+def _stop_child_processes():
+    """
+    Stops the processes that the function started with `multiprocessing` and left running. A pool
+    replaces a worker that has stopped, so this looks again until none is left, for a second at
+    most, so that it doesn't hold back the result.
+    """
+    deadline = time.monotonic() + 1
+    while children := multiprocessing.active_children():
+        if time.monotonic() >= deadline:
+            for child in children:
+                child.kill()
+            return
+        for child in children:
+            child.terminate()
+        for child in children:
+            child.join(max(0, deadline - time.monotonic()))
 
 
 def _receive_result(
