@@ -117,6 +117,11 @@ public enum CliParams {
       "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
           + " credential",
       "gcp_service_account_key_file"),
+  GCP_SERVICE_ACCOUNT_EMAIL(
+      "gcp_service_account_email",
+      "The email of the Google Cloud service account to impersonate for a gcp_service_account"
+          + " credential",
+      "gcp_service_account_email"),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",
