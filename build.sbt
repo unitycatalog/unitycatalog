@@ -500,7 +500,7 @@ lazy val server = (project in file("server"))
       // Embedded OpenSharing: shares and recipients, and the Delta Sharing protocol. It runs on the
       // Hibernate and the Armeria server above, and brings Delta Kernel's defaults, Parquet, and
       // Hadoop's S3, Azure and GCS file systems, which read the shared tables.
-      "io.opensharing" % "opensharing-server-core" % "0.1.1",
+      "io.opensharing" % "opensharing-server-core" % "0.2.0",
 
       // Auth dependencies
       "com.unboundid.product.scim2" % "scim2-sdk-common" % "3.2.0",

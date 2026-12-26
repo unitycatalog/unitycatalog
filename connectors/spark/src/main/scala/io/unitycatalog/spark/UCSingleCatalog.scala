@@ -308,6 +308,7 @@ class UCSingleCatalog
       properties: util.Map[String, String]): Table = {
     val schema = CatalogV2UtilWithColumnMetadata.v2ColumnsToStructType(columns)
     UCSingleCatalog.checkSingleLevelNamespace(ident)
+    if (!hasDeltaProvider(properties)) rejectGeneratedColumns(ident, columns)
     val hasExternalClause = properties.containsKey(TableCatalog.PROP_EXTERNAL)
     val hasLocationClause = properties.containsKey(TableCatalog.PROP_LOCATION)
     if (hasExternalClause && !hasLocationClause) {
@@ -332,6 +333,23 @@ class UCSingleCatalog
       // TODO: for path-based tables, Spark should generate a location property using the qualified
       //       path string.
       delegate.createTable(ident, schema, partitions, properties)
+    }
+  }
+
+  /**
+   * Rejects generated and identity columns, which only Delta computes. Spark lets them through for
+   * every format because DeltaCatalog declares support for them, and other formats would then never
+   * compute these columns.
+   */
+  private def rejectGeneratedColumns(ident: Identifier, columns: Array[Column]): Unit = {
+    val generated = columns.filter { column =>
+      column.generationExpression() != null || column.identityColumnSpec() != null
+    }
+    if (generated.nonEmpty) {
+      throw new ApiException(
+        s"Generated and identity columns are only supported for Delta tables, but " +
+          s"${UCSingleCatalog.fullTableNameForApi(name(), ident)} is not one: " +
+          generated.map(_.name()).mkString(", "))
     }
   }
 

@@ -5,16 +5,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
+import com.sun.net.httpserver.HttpServer;
+import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.auth.TokenProviderUtils;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.client.retry.RetryPolicy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -312,6 +319,50 @@ public class ApiClientBuilderTest {
 
     assertThat(sentHeaders(client).allValues("Authorization")).containsExactly("Bearer token-1");
     assertThat(sentHeaders(client).allValues("Authorization")).containsExactly("Bearer token-2");
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "http://localhost:8080, HTTP_1_1",
+    "HTTP://localhost:8080, HTTP_1_1",
+    "https://uc.example.com, HTTP_2",
+    "HTTPS://uc.example.com, HTTP_2"
+  })
+  public void testHttpVersionByScheme(String uri, HttpClient.Version expected) {
+    ApiClient client =
+        ApiClientBuilder.create()
+            .uri(uri)
+            .tokenProvider(TokenProviderUtils.create(TEST_TOKEN))
+            .build();
+    assertThat(client.getHttpClient().version()).isEqualTo(expected);
+  }
+
+  @Test
+  public void testPlainHttpRequestDoesNotAskForAnUpgrade() throws Exception {
+    List<String> upgradeHeaders = new CopyOnWriteArrayList<>();
+    HttpServer server =
+        HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          upgradeHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Upgrade")));
+          byte[] body = "{\"catalogs\":[]}".getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    server.start();
+    try {
+      ApiClient client =
+          ApiClientBuilder.create()
+              .uri("http://127.0.0.1:" + server.getAddress().getPort())
+              .tokenProvider(TokenProviderUtils.create(TEST_TOKEN))
+              .build();
+      new CatalogsApi(client).listCatalogs(null, null, /* includeBrowse= */ false);
+    } finally {
+      server.stop(0);
+    }
+    assertThat(upgradeHeaders).containsExactly("null");
   }
 
   private static HttpHeaders sentHeaders(ApiClient client) {
