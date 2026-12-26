@@ -1,9 +1,18 @@
 package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.ColumnTypeName;
 import java.util.List;
 import java.util.stream.Stream;
+import org.apache.spark.sql.RowFactory;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.provider.Arguments;
 
 /**
@@ -68,5 +77,43 @@ public abstract class IcebergTableReadWriteTest extends BaseTableReadWriteTest {
   // testTableOperations (and the other cloud-parameterized base tests) run once on the file scheme.
   protected static Stream<Arguments> cloudParameters() {
     return Stream.of(Arguments.of("file", false, false));
+  }
+
+  /**
+   * ALTER TABLE ADD COLUMNS commits a new Iceberg schema, from which the server replaces the
+   * columns UC stores. Spark reads its schema from the Iceberg metadata, so it would show the new
+   * column even if UC still stored the old ones.
+   */
+  @Test
+  public void testAlterTableAddColumnsUpdatesUcColumns() throws Exception {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    String table = setupTable(CATALOG_NAME, TEST_TABLE);
+    sql("INSERT INTO %s VALUES (1, 'a')", table);
+    assertThat(tableOperations.getTable(table).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+
+    sql("ALTER TABLE %s ADD COLUMNS (d DOUBLE COMMENT 'added')", table);
+
+    List<ColumnInfo> columns = tableOperations.getTable(table).getColumns();
+    assertThat(columns)
+        .extracting(
+            ColumnInfo::getName,
+            ColumnInfo::getPosition,
+            ColumnInfo::getTypeName,
+            ColumnInfo::getTypeText,
+            ColumnInfo::getComment,
+            ColumnInfo::getNullable)
+        .containsExactly(
+            tuple("i", 0, ColumnTypeName.INT, "int", null, true),
+            tuple("s", 1, ColumnTypeName.STRING, "string", null, true),
+            tuple("d", 2, ColumnTypeName.DOUBLE, "double", "added", true));
+    JsonNode addedTypeJson = new ObjectMapper().readTree(columns.get(2).getTypeJson());
+    assertThat(addedTypeJson.get("type").asText()).isEqualTo("double");
+    assertThat(addedTypeJson.get("nullable").asBoolean()).isTrue();
+
+    sql("INSERT INTO %s VALUES (2, 'b', 2.5)", table);
+    assertThat(sql("SELECT i, s, d FROM %s ORDER BY i", table))
+        .containsExactly(RowFactory.create(1, "a", null), RowFactory.create(2, "b", 2.5));
   }
 }
