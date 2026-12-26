@@ -4,6 +4,7 @@ from unittest import mock
 from unittest.mock import Mock
 
 import pytest
+from databricks.sdk.errors.platform import NotFound
 from databricks.sdk.service.catalog import (
     ColumnTypeName,
     FunctionInfo,
@@ -330,7 +331,10 @@ def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
         mock.patch.object(
             client,
             "get_function",
-            side_effect=[function_info, function_info if function_exists else None],
+            side_effect=[
+                function_info,
+                function_info if function_exists else NotFound("Function does not exist."),
+            ],
         ),
         mock.patch.object(
             client, "_execute_uc_function", return_value=execution_result
@@ -351,3 +355,19 @@ def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
             "tool_call_id": "call_rejected",
         },
     ]
+
+
+@pytest.mark.parametrize("error", [ValueError("no local mode"), NotFound("no warehouse")])
+def test_generate_tool_call_messages_raises_errors_the_model_cannot_correct(
+    client: DatabricksFunctionClient, error
+):
+    response = mock_chat_completion_response(
+        function=Function(name="ml__test__no_parameters", arguments="{}")
+    )
+
+    with (
+        mock.patch.object(client, "get_function", return_value=FunctionInfo(name="no_parameters")),
+        mock.patch.object(client, "_execute_uc_function", side_effect=error),
+        pytest.raises(type(error), match=str(error)),
+    ):
+        generate_tool_call_messages(response=response, client=client)

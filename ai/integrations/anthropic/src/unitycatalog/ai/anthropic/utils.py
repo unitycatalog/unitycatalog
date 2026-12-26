@@ -4,7 +4,11 @@ from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, ValidationError
 
 from anthropic.types import ContentBlock, Message, ToolUseBlock
-from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
+from unitycatalog.ai.core.base import (
+    BaseFunctionClient,
+    FunctionExecutionResult,
+    InvalidFunctionCallError,
+)
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import construct_original_function_name
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
@@ -18,11 +22,12 @@ def _execute_function(
     """
     Executes the function, and returns an error result instead of raising when the function does
     not exist or rejects the arguments, so the model can correct the call and the results of the
-    other tool calls in the response are kept.
+    other tool calls in the response are kept. Any other error, such as a function that the
+    execution mode can't run, is raised, since the model can't correct it.
     """
     try:
         return client.execute_function(function_name, arguments, **kwargs)
-    except ValueError as e:
+    except InvalidFunctionCallError as e:
         return FunctionExecutionResult(error=str(e))
 
 

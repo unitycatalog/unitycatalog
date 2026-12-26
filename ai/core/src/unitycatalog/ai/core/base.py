@@ -19,6 +19,14 @@ _uc_function_client = None
 _client_lock = threading.Lock()
 
 
+class InvalidFunctionCallError(ValueError):
+    """
+    A function call that whoever made it, such as a model, can correct, for example one with
+    arguments that the function rejects. Errors in the setup or in running the function are not of
+    this type.
+    """
+
+
 @dataclass
 class FunctionExecutionResult:
     """
@@ -161,6 +169,9 @@ class BaseFunctionClient(ABC):
             input_params: The function's input parameters definition. It should be
                 of type InputParams in unitycatalog, or FunctionParameterInfos in databricks.
             parameters: The parameters to validate.
+
+        Raises:
+            InvalidFunctionCallError: If the parameters do not match the definition.
         """
         parameters = deepcopy(parameters)
         if input_params and input_params.parameters:
@@ -172,17 +183,19 @@ class BaseFunctionClient(ABC):
                     except ValueError as e:
                         invalid_params[param.name] = str(e)
                 elif param.parameter_default is None:
-                    raise ValueError(f"Parameter {param.name} is required but not provided.")
+                    raise InvalidFunctionCallError(
+                        f"Parameter {param.name} is required but not provided."
+                    )
             if invalid_params:
-                raise ValueError(f"Invalid parameters provided: {invalid_params}.")
+                raise InvalidFunctionCallError(f"Invalid parameters provided: {invalid_params}.")
             if extra_params := parameters.keys() - {
                 param.name for param in input_params.parameters
             }:
-                raise ValueError(
+                raise InvalidFunctionCallError(
                     f"Extra parameters provided that are not defined in the function's input parameters: {extra_params}."
                 )
         elif parameters:
-            raise ValueError(
+            raise InvalidFunctionCallError(
                 f"Function does not have input parameters, but parameters {parameters} were provided."
             )
 
@@ -211,12 +224,22 @@ class BaseFunctionClient(ABC):
             FunctionExecutionResult: The result of executing the function.
 
         Raises:
-            ValueError: If the function does not exist, or the parameters do not match its
-                input parameters.
+            InvalidFunctionCallError: If the function does not exist, or the parameters do not
+                match its input parameters. This is a ValueError.
         """
         function_info = self.get_function(function_name, **kwargs)
+        return self._execute_function_info(function_name, function_info, parameters, **kwargs)
+
+    def _execute_function_info(
+        self,
+        function_name: str,
+        function_info: Any,
+        parameters: Optional[Dict[str, Any]],
+        **kwargs: Any,
+    ) -> FunctionExecutionResult:
+        """Execute the function that `get_function` returned for the name, None if there is none."""
         if function_info is None:
-            raise ValueError(f"Function {function_name} does not exist.")
+            raise InvalidFunctionCallError(f"Function {function_name} does not exist.")
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 

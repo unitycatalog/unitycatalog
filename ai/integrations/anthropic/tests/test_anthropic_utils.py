@@ -14,7 +14,11 @@ from unitycatalog.ai.anthropic.utils import (
     extract_tool_call_data,
     generate_tool_call_messages,
 )
-from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
+from unitycatalog.ai.core.base import (
+    BaseFunctionClient,
+    FunctionExecutionResult,
+    InvalidFunctionCallError,
+)
 from unitycatalog.ai.core.databricks import DatabricksFunctionClient
 from unitycatalog.ai.test_utils.client_utils import TEST_IN_DATABRICKS
 from unitycatalog.ai.test_utils.function_utils import (
@@ -629,7 +633,7 @@ def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
     error = "Parameter unit is required but not provided."
     mock_client.execute_function.side_effect = [
         FunctionExecutionResult(format="SCALAR", value="65 degrees"),
-        ValueError(error),
+        InvalidFunctionCallError(error),
     ]
 
     *_, tool_response_message = generate_tool_call_messages(
@@ -650,3 +654,16 @@ def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
             "is_error": True,
         },
     ]
+
+
+def test_generate_tool_call_messages_raises_errors_the_model_cannot_correct(
+    mock_message_multiple_tools, mock_client, dummy_history
+):
+    mock_client.execute_function.side_effect = ValueError("Use 'serverless' execution mode.")
+
+    with pytest.raises(ValueError, match="Use 'serverless' execution mode."):
+        generate_tool_call_messages(
+            response=mock_message_multiple_tools,
+            conversation_history=dummy_history,
+            client=mock_client,
+        )
