@@ -15,6 +15,8 @@ import io.unitycatalog.server.model.CreateFunctionRequest;
 import io.unitycatalog.server.model.Dependency;
 import io.unitycatalog.server.model.DependencyList;
 import io.unitycatalog.server.model.FunctionInfo;
+import io.unitycatalog.server.model.FunctionParameterInfo;
+import io.unitycatalog.server.model.FunctionParameterInfos;
 import io.unitycatalog.server.model.ListFunctionsResponse;
 import io.unitycatalog.server.model.UpdateFunction;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
@@ -62,8 +64,11 @@ public class FunctionRepository {
   }
 
   public FunctionInfo createFunction(CreateFunctionRequest createFunctionRequest) {
-    ValidationUtils.validateSqlObjectName(createFunctionRequest.getFunctionInfo().getName());
-    CreateFunction createFunction = createFunctionRequest.getFunctionInfo();
+    CreateFunction createFunction =
+        ValidationUtils.checkNotNull(
+            createFunctionRequest.getFunctionInfo(), "function_info is required.");
+    ValidationUtils.validateSqlObjectName(createFunction.getName());
+    validateRequiredFields(createFunction);
     // Nothing stores function dependencies yet, so refuse them rather than drop them.
     // TODO(#2664): store function dependencies, then remove this guard.
     List<Dependency> dependencies =
@@ -158,6 +163,40 @@ public class FunctionRepository {
         },
         "Failed to create function",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Rejects a create that leaves out a required field the function or its parameter rows cannot be
+   * stored without.
+   */
+  private static void validateRequiredFields(CreateFunction createFunction) {
+    ValidationUtils.checkNotNull(
+        createFunction.getParameterStyle(), "parameter_style is required.");
+    ValidationUtils.checkNotNull(createFunction.getRoutineBody(), "routine_body is required.");
+    ValidationUtils.checkNotNull(createFunction.getSecurityType(), "security_type is required.");
+    validateParameters(createFunction.getInputParams(), "input_params");
+    validateParameters(createFunction.getReturnParams(), "return_params");
+  }
+
+  private static void validateParameters(FunctionParameterInfos parameters, String field) {
+    if (parameters == null || parameters.getParameters() == null) {
+      return;
+    }
+    for (FunctionParameterInfo parameter : parameters.getParameters()) {
+      ValidationUtils.checkArgument(parameter != null, "%s must not contain null.", field);
+      ValidationUtils.checkArgument(
+          parameter.getName() != null, "name is required in each parameter of %s.", field);
+      ValidationUtils.checkArgument(
+          parameter.getTypeText() != null,
+          "type_text is required in parameter '%s' of %s.",
+          parameter.getName(),
+          field);
+      ValidationUtils.checkArgument(
+          parameter.getTypeName() != null,
+          "type_name is required in parameter '%s' of %s.",
+          parameter.getName(),
+          field);
+    }
   }
 
   private void addNamespaceData(FunctionInfo functionInfo, String catalogName, String schemaName) {
