@@ -710,23 +710,34 @@ public final class SchemaMigrator implements AutoCloseable {
    * H2, whose LOWER() and UPPER() follow that default. In Turkish or Azerbaijani, LOWER() turns the
    * I of UC_FUNCTIONS into a dotless i, so the CHECK lookup of V25 finds nothing and setting up or
    * upgrading the database stops. The steps' SQL must do the same whatever the server's locale.
+   *
+   * <p>The default locale belongs to the whole process, so runs on different H2 databases take
+   * turns: otherwise the one that ends first would restore the locale under the other.
    */
   private <T> T inRootLocaleOnH2(Supplier<T> action) {
-    Locale previous = Locale.getDefault();
-    if (kind != DatabaseKind.H2 || previous.equals(Locale.ROOT)) {
+    if (kind != DatabaseKind.H2) {
       return action.get();
     }
-    Locale display = Locale.getDefault(Locale.Category.DISPLAY);
-    Locale format = Locale.getDefault(Locale.Category.FORMAT);
-    Locale.setDefault(Locale.ROOT);
+    ROOT_LOCALE_LOCK.lock();
     try {
-      return action.get();
+      Locale previous = Locale.getDefault();
+      Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+      Locale format = Locale.getDefault(Locale.Category.FORMAT);
+      Locale.setDefault(Locale.ROOT);
+      try {
+        return action.get();
+      } finally {
+        Locale.setDefault(previous);
+        Locale.setDefault(Locale.Category.DISPLAY, display);
+        Locale.setDefault(Locale.Category.FORMAT, format);
+      }
     } finally {
-      Locale.setDefault(previous);
-      Locale.setDefault(Locale.Category.DISPLAY, display);
-      Locale.setDefault(Locale.Category.FORMAT, format);
+      ROOT_LOCALE_LOCK.unlock();
     }
   }
+
+  /** Held while {@link #inRootLocaleOnH2} has changed the default locale. */
+  private static final ReentrantLock ROOT_LOCALE_LOCK = new ReentrantLock();
 
   private int checkSchemaInCurrentLocale(PrintStream out, ConsoleTable style) {
     try {
@@ -1066,6 +1077,10 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   private int fixDuplicates(BufferedReader in, PrintStream out, ConsoleTable style) {
+    return inRootLocaleOnH2(() -> fixDuplicatesUnderLock(in, out, style));
+  }
+
+  private int fixDuplicatesUnderLock(BufferedReader in, PrintStream out, ConsoleTable style) {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
       refuseIfUnsupported(state());
       requireValidHistory(true);
