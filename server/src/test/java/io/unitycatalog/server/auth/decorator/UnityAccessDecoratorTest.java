@@ -6,6 +6,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -29,8 +30,10 @@ import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.Repositories;
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -94,6 +97,9 @@ class UnityAccessDecoratorTest {
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED);
       assertThat(extractors.constructed()).hasSize(1);
+      NameExtractor extractor = extractors.constructed().get(0);
+      verify(extractor).extract(Map.of("name", "allowed"));
+      verify(extractor).extract(Map.of("name", "denied"));
     }
 
     // A different method on the same service has its own expression.
@@ -146,14 +152,26 @@ class UnityAccessDecoratorTest {
   }
 
   @Test
-  void deniesSuccessfulResponseWhenFilterIsSkipped() throws Exception {
+  void requiresFilteringOnEveryRequest() throws Exception {
+    Method list = Routes.class.getMethod("list");
+    HttpResponse filtered =
+        serve(
+            list,
+            (ctx, req) -> {
+              ctx.attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+                  .filter(SecurableType.TABLE, List.of());
+              return HttpResponse.of(HttpStatus.OK);
+            });
+    assertThat(filtered.aggregate(eventLoop).get(10, TimeUnit.SECONDS).status())
+        .isEqualTo(HttpStatus.OK);
+
     HttpResponseWriter writer = HttpResponse.streaming();
     writer.write(ResponseHeaders.of(HttpStatus.OK));
     writer.write(HttpData.ofUtf8("payload"));
     writer.close();
     HttpResponse response =
         serve(
-            Routes.class.getMethod("list"),
+            list,
             (ctx, req) -> {
               assertThat(ctx.attr(UnityAccessDecorator.RESULT_FILTER_ATTR)).isNotNull();
               return writer;
