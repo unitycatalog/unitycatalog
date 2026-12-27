@@ -1151,6 +1151,14 @@ public class TableRepository {
       Optional<RegistrationStorage> registrationStorage,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
+    TableType tableType =
+        ValidationUtils.checkNotNull(createTable.getTableType(), "table_type is required.");
+    // The external and managed branches below both read the location.
+    boolean needsLocation = tableType == TableType.EXTERNAL || tableType == TableType.MANAGED;
+    ValidationUtils.checkArgument(
+        !needsLocation || createTable.getStorageLocation() != null,
+        "storage_location is required for table_type %s.",
+        tableType);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     DataSourceFormat format = createTable.getDataSourceFormat();
     // `columns` arrives as null (not an empty list) when a client omits the field entirely, so
@@ -1193,7 +1201,6 @@ public class TableRepository {
             throw new BaseException(
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
-          TableType tableType = Objects.requireNonNull(createTable.getTableType());
           // `tableUUID` is the table's primary key. The shape is uniform across the three
           // creatable branches (external, managed, metric view); the only divergence is the
           // source of the UUID (the staging id for staged creates, otherwise a new UUID).
@@ -2034,11 +2041,13 @@ public class TableRepository {
   }
 
   /**
-   * Renames a table within the same schema. Looks up the source table by its three-part name
-   * (throwing {@link ErrorCode#TABLE_NOT_FOUND} if absent) and rejects a collision with an existing
-   * table of the target name in the same schema (throwing {@link ErrorCode#TABLE_ALREADY_EXISTS}).
-   * Renaming a table to its current name is an idempotent no-op. Metadata-only: the table UUID,
-   * schema, and storage location are all unchanged.
+   * Renames a table within the same schema. Locks the source row by its id and old name, so a drop
+   * or rename that committed while this waited makes it throw {@link ErrorCode#TABLE_NOT_FOUND}
+   * rather than act on another table. Throws {@link ErrorCode#TABLE_ALREADY_EXISTS} if the target
+   * name is taken in the same schema. Writes only {@code name}, {@code updated_at} and {@code
+   * updated_by}, so a commit that landed meanwhile keeps its columns. Renaming a table to its
+   * current name is an idempotent no-op. Metadata-only: the table UUID, schema, and storage
+   * location are all unchanged.
    */
   public void renameTable(String catalog, String schema, String table, String newName) {
     renameTable(catalog, schema, table, newName, dao -> {}, () -> tableNotFound(table));
