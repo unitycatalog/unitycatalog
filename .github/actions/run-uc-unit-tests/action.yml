@@ -7,8 +7,11 @@ description: >-
 
 inputs:
   spark-version:
-    description: Spark version for this matrix row.
-    required: true
+    description: >-
+      Spark version for this matrix row. Required for spark-tests; server-tests projects do not
+      use Spark, so it is left empty there.
+    required: false
+    default: ''
   delta-version:
     description: Delta version for this matrix row.
     required: true
@@ -133,7 +136,7 @@ runs:
         cp project/test-durations.csv target/test-durations.csv
         # One `all` command: separate commands would stop at the first that fails and skip the
         # projects after it. sbt gets 4 GB: hadoop's tests need serverShaded/assembly (see above).
-        python3 dev/run-tests.py -p 2 --sbt-heap 4g -- -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION \
+        python3 dev/run-tests.py -p 2 --sbt-heap 4g -- -DdeltaVersion=$DELTA_VERSION \
           "all serverModels/test client/test pythonClient/test server/test cli/test sampleDatabase/test hadoop/test controlApi/test controlModels/test apiDocs/test"
 
     # dev/run-tests.py keeps sbt's full output in target/test-logs/ and prints only sbt's result lines

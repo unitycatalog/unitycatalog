@@ -48,8 +48,8 @@ on:
 permissions:
   contents: read
 
-# The test matrices are inlined below. Each row sets spark-source-build, which controls ONLY how
-# Spark is provided (it has no effect on Delta):
+# The test matrices are inlined below. Each spark-tests row sets spark-source-build, which controls
+# ONLY how Spark is provided (it has no effect on Delta):
 #   - false: run against published Spark artifacts.
 #   - true:  the test job restores the Spark Maven cache, builds Spark from the metadata
 #            ref on a miss, saves the cache, then runs tests against it.
@@ -79,11 +79,11 @@ jobs:
     runs-on: ubuntu-latest
 
     # Build a human-readable job name from the matrix entry, e.g.:
-    #   "Server tests 1/2 (Spark 4.0.0, Delta 4.4.1, H2)"
-    #   "Server tests 2/2 (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
+    #   "Server tests 1/2 (Delta 4.4.1, H2)"
+    #   "Server tests 2/2 (Delta 4.4.1, MYSQL_8, Java 21)"
     name: >-
       Server tests ${{ matrix.test-shard }}
-      (Spark ${{ matrix.spark-version }}, Delta ${{ matrix.delta-version }}, ${{ matrix.test-database }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
+      (Delta ${{ matrix.delta-version }}, ${{ matrix.test-database }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
     # The schema step checks run only with this set.
     env:
       UC_TEST_MIGRATION_CHECKS: 'true'
@@ -91,45 +91,32 @@ jobs:
       fail-fast: false
       matrix:
         # PostgreSQL 18 also covers JDK 25, and MySQL 8 JDK 21, since the database path does not
-        # depend on the JDK; rows without java-version run on JDK 17. PostgreSQL runs Spark 4.2
-        # because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and
-        # Spark 4.2.0 upgrades to Hadoop 3.5.0. tests-complete checks that the shards of a database
-        # ran every suite once. Keep the shard counts the same as tests-complete expects.
+        # depend on the JDK; rows without java-version run on JDK 17. These projects do not use
+        # Spark, so the rows set no Spark version. tests-complete checks that the shards of a
+        # database ran every suite once. Keep the shard counts the same as tests-complete expects.
         include:
           - test-shard: "1/2"
-            spark-version: "4.0.0"
             delta-version: "4.4.1"
             test-database: "H2"
-            spark-source-build: false
           - test-shard: "2/2"
-            spark-version: "4.0.0"
             delta-version: "4.4.1"
             test-database: "H2"
-            spark-source-build: false
           - test-shard: "1/2"
-            spark-version: "4.2.0"
             delta-version: "4.4.1"
             test-database: "POSTGRES_18"
             java-version: "25"
-            spark-source-build: false
           - test-shard: "2/2"
-            spark-version: "4.2.0"
             delta-version: "4.4.1"
             test-database: "POSTGRES_18"
             java-version: "25"
-            spark-source-build: false
           - test-shard: "1/2"
-            spark-version: "4.0.0"
             delta-version: "4.4.1"
             test-database: "MYSQL_8"
             java-version: "21"
-            spark-source-build: false
           - test-shard: "2/2"
-            spark-version: "4.0.0"
             delta-version: "4.4.1"
             test-database: "MYSQL_8"
             java-version: "21"
-            spark-source-build: false
 
     steps:
       # Local composite actions require checkout before uses: ./.github/actions/...
@@ -137,11 +124,9 @@ jobs:
       - name: Run UC unit tests
         uses: ./.github/actions/run-uc-unit-tests
         with:
-          spark-version: ${{ matrix.spark-version }}
           delta-version: ${{ matrix.delta-version }}
           validation-mode: server-tests
           test-database: ${{ matrix.test-database }}
-          use-spark-source-cache: ${{ matrix.spark-source-build }}
           # Rows without java-version pass an empty string, not the action's default, so fall back
           # to JDK 17 here.
           java-version: ${{ matrix.java-version || '17' }}
@@ -164,14 +149,13 @@ jobs:
     # workflow_dispatch both block, so a maintainer dispatching the workflow by hand sees the
     # same failure a nightly run would surface.
     continue-on-error: ${{ contains(fromJSON('["push", "pull_request"]'), github.event_name) && (matrix.non-blocking || false) }}
-    env:
-      UC_TEST_MIGRATION_CHECKS: 'false'
     strategy:
       fail-fast: false
       matrix:
-        # PostgreSQL runs Spark 4.2 on JDK 25 and MySQL Spark 4.0 on JDK 21, for the reasons given
-        # in the server-tests matrix. Spark 4.2 has no Iceberg support, so the Spark connector's
-        # Iceberg suites are not compiled there; they run on the Spark 4.0 and 4.1 rows.
+        # PostgreSQL runs Spark 4.2 on JDK 25 because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and
+        # 3.4.2, which cannot run on JDK 25, and Spark 4.2.0 upgrades to Hadoop 3.5.0. MySQL runs
+        # Spark 4.0 on JDK 21. Spark 4.2 has no Iceberg support, so the Spark connector's Iceberg
+        # suites are not compiled there; they run on the Spark 4.0 and 4.1 rows.
         include:
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
