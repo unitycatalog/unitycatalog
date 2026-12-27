@@ -109,6 +109,11 @@ class HibernateConfiguratorTest {
     properties.setProperty("hibernate.connection.sslmode", "verify-full");
     properties.setProperty("hibernate.connection.sslrootcert", "/etc/uc/root.crt");
     properties.setProperty("hibernate.connection.pool_size", "4");
+    properties.setProperty("hibernate.connection.min_pool_size", "1");
+    properties.setProperty("hibernate.connection.initial_pool_size", "1");
+    properties.setProperty("hibernate.connection.pool_validation_interval", "30");
+    properties.setProperty("hibernate.connection.init_sql", "SELECT 1");
+    properties.setProperty("hibernate.connection.creator_factory_class", "example.Factory");
     properties.setProperty("hibernate.connection.isolation", "2");
     properties.setProperty("hibernate.connection.autocommit", "true");
     properties.setProperty("hibernate.connection.password", "secret");
@@ -129,6 +134,32 @@ class HibernateConfiguratorTest {
 
     assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
         .containsOnly(entry("URL", url));
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
+        Connection connection = configurator.getDataSource().getConnection()) {
+      assertThat(connection.isValid(5)).isTrue();
+    }
+  }
+
+  @Test
+  void passesNoConnectionPropertyToADataSourceInstance() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.hikari.dataSource", "org.h2.jdbcx.JdbcDataSource");
+    properties.setProperty("hibernate.connection.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties()).isEmpty();
+  }
+
+  /** H2 and MySQL ignore the case of property names, and H2 refuses one that is set twice. */
+  @Test
+  void comparesConnectionPropertyNamesIgnoringCase() throws Exception {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.PASSWORD", "other");
+    properties.setProperty("hibernate.connection.Pool_Size", "4");
+    properties.setProperty("hibernate.connection.mode", "MySQL");
+    properties.setProperty("hibernate.hikari.dataSource.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("MODE", "PostgreSQL"));
     try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
         Connection connection = configurator.getDataSource().getConnection()) {
       assertThat(connection.isValid(5)).isTrue();
