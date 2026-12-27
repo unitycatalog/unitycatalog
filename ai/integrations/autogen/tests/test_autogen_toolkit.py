@@ -560,6 +560,34 @@ async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
     }
 
 
+ID_STRUCT = (
+    "struct<_id:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_pydantic_reserved_names():
+    function_info = generate_function_info_with_params(
+        {"_id": ("string", "string"), "model_config": ("string", "string"), "doc": ID_STRUCT}
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    await tool.run_json(arguments, CancellationToken())
+
+    properties = tool.schema["parameters"]["properties"]
+    assert list(properties) == list(arguments)
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
 @pytest.mark.asyncio
 async def test_tool_sends_decoded_nested_binary_as_base64_to_databricks_warehouse():
     map_type = {

@@ -84,7 +84,7 @@ def add_numbers(a: float, b: float) -> float:
     return a + b
 
 # Create the function within the Unity Catalog catalog and schema specified
-function_info = uc_client.create_python_function(
+function_info = client.create_python_function(
     func=add_numbers,
     catalog=CATALOG,
     schema=SCHEMA,

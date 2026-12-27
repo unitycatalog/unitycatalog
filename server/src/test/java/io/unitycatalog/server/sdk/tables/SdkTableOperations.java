@@ -8,7 +8,9 @@ import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.base.table.ViewOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import java.util.HashMap;
 import java.util.List;
@@ -16,7 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-public class SdkTableOperations implements TableOperations {
+public class SdkTableOperations implements TableOperations, ViewOperations {
   private final TablesApi tablesApi;
 
   public SdkTableOperations(ApiClient apiClient) {
@@ -66,6 +68,11 @@ public class SdkTableOperations implements TableOperations {
         /* readStreamingTableAsManaged= */ true,
         /* readMaterializedViewAsManaged= */ true,
         /* includeBrowse= */ false);
+  }
+
+  @Override
+  public TableInfo updateTable(String tableFullName, UpdateTable updateTable) throws ApiException {
+    return tablesApi.updateTable(tableFullName, updateTable);
   }
 
   @Override

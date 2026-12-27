@@ -1,6 +1,8 @@
 package io.unitycatalog.server.service.credential.azure;
 
 import com.azure.core.credential.TokenCredential;
+import com.azure.core.exception.ClientAuthenticationException;
+import com.azure.core.exception.HttpResponseException;
 import com.azure.core.http.HttpClient;
 import com.azure.core.util.Context;
 import com.azure.identity.ClientSecretCredentialBuilder;
@@ -8,30 +10,49 @@ import com.azure.storage.common.sas.SasProtocol;
 import com.azure.storage.file.datalake.DataLakeDirectoryClient;
 import com.azure.storage.file.datalake.DataLakeServiceClient;
 import com.azure.storage.file.datalake.DataLakeServiceClientBuilder;
+import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.UserDelegationKey;
 import com.azure.storage.file.datalake.sas.DataLakeServiceSasSignatureValues;
 import com.azure.storage.file.datalake.sas.PathSasPermission;
+import com.microsoft.aad.msal4j.AuthenticationErrorCode;
+import com.microsoft.aad.msal4j.MsalClientException;
+import com.microsoft.aad.msal4j.MsalServiceException;
+import com.microsoft.aad.msal4j.MsalThrottlingException;
+import io.netty.channel.ChannelException;
+import io.netty.resolver.dns.DnsNameResolverTimeoutException;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.UnknownHostException;
+import java.security.cert.CertPathBuilderException;
+import java.security.cert.CertificateException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.Exceptions;
 
 /** Generates temporary Azure storage credentials for a {@link CredentialContext}. */
 public interface AzureCredentialGenerator {
@@ -81,8 +102,12 @@ public interface AzureCredentialGenerator {
    * removing the service principal's right to request keys (such as removing the {@code Storage
    * Blob Delegator} role, rotating {@code clientSecret}, or disabling the app) can allow vended
    * access to continue for up to ~100 minutes. Changes to the service principal's data-plane roles
-   * still take effect on each storage request, and invoking Revoke User Delegation Keys on the
-   * storage account or restarting the server stops access immediately.
+   * still take effect on each storage request. Restarting the server drops the cached key so no new
+   * SAS is signed with it, while already-vended SAS tokens remain valid until they expire (up to
+   * ~50 minutes). Invoking Revoke User Delegation Keys on the storage account invalidates all SAS
+   * tokens immediately; because the cached key is not automatically evicted, newly vended SAS
+   * tokens for that account are rejected by storage until the cache window expires or the server
+   * restarts.
    */
   class DatalakeCredentialGenerator implements AzureCredentialGenerator {
     private static final Logger LOGGER = LoggerFactory.getLogger(DatalakeCredentialGenerator.class);
@@ -121,6 +146,12 @@ public interface AzureCredentialGenerator {
      */
     static final Duration UDK_LIFETIME_FROM_NOW = UDK_CACHE_WINDOW.plus(UDK_REFRESH_MARGIN);
 
+    private static final int MAX_CAUSE_CHAIN_DEPTH = 16;
+
+    // Matches the HTTP status code embedded by MSAL's MsalServiceExceptionFactory when an Entra
+    // response has an empty body or JSON without error fields and statusCode() is null.
+    private static final Pattern MSAL_STATUS_CODE_PATTERN =
+        Pattern.compile("status code:?\\s*(\\d{3})");
     private final String accountHost;
     private final Clock clock;
     private final DataLakeServiceClient serviceClient;
@@ -135,7 +166,7 @@ public interface AzureCredentialGenerator {
       this(
           accountHost,
           clock,
-          () -> createTokenCredential(config, httpClient),
+          () -> createTokenCredential(config, accountHost, httpClient),
           (account, cred) ->
               new DataLakeServiceClientBuilder()
                   .httpClient(Objects.requireNonNull(httpClient, "httpClient"))
@@ -216,15 +247,42 @@ public interface AzureCredentialGenerator {
     }
 
     private static TokenCredential createTokenCredential(
-        ADLSStorageConfig config, HttpClient httpClient) {
+        ADLSStorageConfig config, String accountHost, HttpClient httpClient) {
       Objects.requireNonNull(config, "config");
       Objects.requireNonNull(httpClient, "httpClient");
-      return new ClientSecretCredentialBuilder()
-          .tenantId(config.getTenantId())
-          .clientId(config.getClientId())
-          .clientSecret(config.getClientSecret())
-          .httpClient(httpClient)
-          .build();
+      if (config.getTenantId() == null
+          || config.getTenantId().isBlank()
+          || config.getClientId() == null
+          || config.getClientId().isBlank()
+          || config.getClientSecret() == null
+          || config.getClientSecret().isBlank()) {
+        LOGGER.warn(
+            "Missing or blank Azure Entra credential configuration for account '{}'."
+                + " Verify the configured tenantId, clientId, and clientSecret.",
+            accountHost);
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Invalid Azure Entra credential configuration for the storage account."
+                + " Verify the configured tenantId, clientId, and clientSecret.");
+      }
+      try {
+        return new ClientSecretCredentialBuilder()
+            .tenantId(config.getTenantId())
+            .clientId(config.getClientId())
+            .clientSecret(config.getClientSecret())
+            .httpClient(httpClient)
+            .build();
+      } catch (RuntimeException e) {
+        LOGGER.warn(
+            "Failed to initialize Azure Entra credentials for account '{}' ({})."
+                + " Verify the configured tenantId, clientId, and clientSecret.",
+            accountHost,
+            e.getClass().getSimpleName());
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Invalid Azure Entra credential configuration for the storage account."
+                + " Verify the configured tenantId, clientId, and clientSecret.");
+      }
     }
 
     private UserDelegationKey getOrFetchUserDelegationKey() {
@@ -254,8 +312,20 @@ public interface AzureCredentialGenerator {
             return fetched.key();
           } catch (Throwable t) {
             cachedUdk.compareAndSet(next, null);
-            next.completeExceptionally(t);
-            throw t;
+            if (t instanceof BaseException || t instanceof Error) {
+              next.completeExceptionally(t);
+              throw t;
+            }
+            LOGGER.warn(
+                "Unexpected error while processing Azure user delegation key for account '{}': {}",
+                accountHost,
+                t.getMessage(),
+                t);
+            BaseException wrapped =
+                new BaseException(
+                    ErrorCode.INTERNAL, "Failed to vend temporary Azure storage credentials.", t);
+            next.completeExceptionally(wrapped);
+            throw wrapped;
           }
         }
       }
@@ -275,16 +345,11 @@ public interface AzureCredentialGenerator {
             ErrorCode.UNAVAILABLE, "Interrupted while waiting for Azure user delegation key.", e);
       } catch (ExecutionException e) {
         Throwable cause = e.getCause();
-        if (cause instanceof RuntimeException runtimeException) {
-          throw runtimeException;
-        }
         if (cause instanceof Error error) {
           throw error;
         }
-        throw new BaseException(
-            ErrorCode.INTERNAL,
-            "Failed to obtain Azure user delegation key.",
-            cause != null ? cause : e);
+        // getOrFetchUserDelegationKey completes the future only with a BaseException or an Error.
+        throw (BaseException) cause;
       }
     }
 
@@ -294,7 +359,12 @@ public interface AzureCredentialGenerator {
       OffsetDateTime udkStart = now.minus(CLOCK_SKEW_BACKDATE);
       OffsetDateTime udkExpiry = now.plus(UDK_LIFETIME_FROM_NOW);
       long fetchStartNanos = System.nanoTime();
-      UserDelegationKey key = serviceClient.getUserDelegationKey(udkStart, udkExpiry);
+      UserDelegationKey key;
+      try {
+        key = serviceClient.getUserDelegationKey(udkStart, udkExpiry);
+      } catch (Exception e) {
+        throw mapAzureException(e, accountHost);
+      }
       long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - fetchStartNanos);
       LOGGER.debug(
           "Fetched Azure user delegation key for account '{}' in {} ms.", accountHost, elapsedMs);
@@ -388,6 +458,432 @@ public interface AzureCredentialGenerator {
             ErrorCode.INVALID_ARGUMENT, "Unsupported privileges for Azure credential vending.");
       }
       return result;
+    }
+
+    /**
+     * Maps Azure SDK, Entra/MSAL authentication, storage, and transport failures to actionable
+     * {@link BaseException}s without exposing secrets or sensitive credential fields to callers.
+     */
+    static BaseException mapAzureException(Throwable failure, String accountHost) {
+      if (failure instanceof BaseException baseException) {
+        return baseException;
+      }
+
+      Throwable unwrapped = unwrapException(failure);
+      if (unwrapped instanceof BaseException baseException) {
+        return baseException;
+      }
+
+      // Detect InterruptedException before SDK/network mappings so interrupting an SDK retry sleep
+      // restores the thread's interrupt flag and returns UNAVAILABLE instead of INTERNAL.
+      InterruptedException interruptedException =
+          findInCauseChain(unwrapped, InterruptedException.class);
+      if (interruptedException != null) {
+        Thread.currentThread().interrupt();
+        LOGGER.warn(
+            "Interrupted while fetching Azure user delegation key for account '{}'.",
+            accountHost,
+            failure);
+        return new BaseException(
+            ErrorCode.UNAVAILABLE,
+            "Interrupted while fetching Azure user delegation key.",
+            unwrapped);
+      }
+
+      // Inspect MSAL exceptions before ClientAuthenticationException so transient Entra throttling
+      // or 5xx outages wrapped by azure-identity still map to UNAVAILABLE instead of
+      // FAILED_PRECONDITION.
+      MsalServiceException msalServiceException =
+          findInCauseChain(unwrapped, MsalServiceException.class);
+      if (msalServiceException != null) {
+        return mapMsalServiceException(msalServiceException, accountHost, unwrapped, failure);
+      }
+
+      MsalClientException msalClientException =
+          findInCauseChain(unwrapped, MsalClientException.class);
+      if (msalClientException != null) {
+        return mapMsalClientException(msalClientException, accountHost, unwrapped, failure);
+      }
+
+      ClientAuthenticationException authException =
+          findInCauseChain(unwrapped, ClientAuthenticationException.class);
+      if (authException != null) {
+        TransportFailure transport = classifyTransportFailure(authException);
+        if (transport == TransportFailure.PERMANENT_TLS) {
+          LOGGER.warn(
+              "TLS handshake with Azure Entra failed while vending credentials for account '{}':"
+                  + " {}",
+              accountHost,
+              authException.getMessage(),
+              failure);
+          return new BaseException(
+              ErrorCode.FAILED_PRECONDITION,
+              "TLS handshake with Azure Entra failed. Verify the server's trust store and proxy"
+                  + " settings.",
+              unwrapped);
+        }
+        if (transport == TransportFailure.TRANSIENT || transport == TransportFailure.UNKNOWN_HOST) {
+          LOGGER.warn(
+              "Transient network error during Azure Entra authentication for account '{}': {}",
+              accountHost,
+              authException.getMessage(),
+              failure);
+          return new BaseException(
+              ErrorCode.UNAVAILABLE,
+              "Failed to reach Azure Entra while issuing temporary storage credentials. Try again.",
+              unwrapped);
+        }
+        LOGGER.warn(
+            "Azure Entra authentication failed while vending credentials for account '{}': {}",
+            accountHost,
+            authException.getMessage(),
+            failure);
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure authentication failed for the storage account. Verify the configured Azure"
+                + " Entra credentials (tenant ID, client ID, and client secret).",
+            unwrapped);
+      }
+
+      DataLakeStorageException dlException =
+          findInCauseChain(unwrapped, DataLakeStorageException.class);
+      if (dlException != null) {
+        return mapStorageHttpError(
+            dlException.getStatusCode(),
+            dlException.getErrorCode(),
+            accountHost,
+            unwrapped,
+            failure);
+      }
+
+      HttpResponseException httpException =
+          findInCauseChain(unwrapped, HttpResponseException.class);
+      if (httpException != null && httpException.getResponse() != null) {
+        return mapStorageHttpError(
+            httpException.getResponse().getStatusCode(), null, accountHost, unwrapped, failure);
+      }
+
+      return switch (classifyTransportFailure(unwrapped)) {
+        case PERMANENT_TLS -> {
+          LOGGER.warn(
+              "TLS handshake with Azure failed while vending credentials for account '{}': {}",
+              accountHost,
+              unwrapped.getMessage(),
+              failure);
+          yield new BaseException(
+              ErrorCode.FAILED_PRECONDITION,
+              "TLS handshake with Azure failed. Verify the server's trust store and proxy"
+                  + " settings.",
+              unwrapped);
+        }
+        case UNKNOWN_HOST -> {
+          LOGGER.warn(
+              "Could not resolve Azure Storage host for account '{}': {}",
+              accountHost,
+              unwrapped.getMessage(),
+              failure);
+          yield new BaseException(
+              ErrorCode.FAILED_PRECONDITION,
+              "Azure storage account host could not be resolved. Verify the configured storage"
+                  + " account name.",
+              unwrapped);
+        }
+        case TRANSIENT -> {
+          LOGGER.warn(
+              "Transient network or timeout error while vending Azure credentials for account"
+                  + " '{}': {}",
+              accountHost,
+              unwrapped.getMessage(),
+              failure);
+          yield new BaseException(
+              ErrorCode.UNAVAILABLE,
+              "Failed to reach Azure while issuing temporary storage credentials. Try again.",
+              unwrapped);
+        }
+        case NONE -> {
+          LOGGER.warn(
+              "Unexpected error while vending Azure credentials for account '{}': {}",
+              accountHost,
+              unwrapped.getMessage(),
+              failure);
+          yield new BaseException(
+              ErrorCode.INTERNAL, "Failed to vend temporary Azure storage credentials.", unwrapped);
+        }
+      };
+    }
+
+    private static BaseException mapMsalServiceException(
+        MsalServiceException msalException,
+        String accountHost,
+        Throwable unwrapped,
+        Throwable original) {
+      Integer statusCode = extractMsalStatusCode(msalException);
+      String errorCode = msalException.errorCode();
+      LOGGER.warn(
+          "Azure Entra authentication service error (status={}, errorCode={}) while vending"
+              + " credentials for account '{}'.",
+          statusCode,
+          errorCode,
+          accountHost,
+          original);
+      TransportFailure transport = classifyTransportFailure(msalException);
+      if (transport == TransportFailure.PERMANENT_TLS) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "TLS handshake with Azure Entra failed. Verify the server's trust store and proxy"
+                + " settings.",
+            unwrapped);
+      }
+      if (msalException instanceof MsalThrottlingException
+          || isTransientMsalErrorCode(errorCode)
+          || (statusCode != null && isTransientHttpStatus(statusCode))
+          || transport == TransportFailure.TRANSIENT
+          || transport == TransportFailure.UNKNOWN_HOST) {
+        return new BaseException(
+            ErrorCode.UNAVAILABLE,
+            "Azure Entra authentication is temporarily unavailable while issuing temporary"
+                + " storage credentials. Try again.",
+            unwrapped);
+      }
+      return new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Azure authentication failed for the storage account. Verify the configured Azure Entra"
+              + " credentials (tenant ID, client ID, and client secret).",
+          unwrapped);
+    }
+
+    private static BaseException mapMsalClientException(
+        MsalClientException msalException,
+        String accountHost,
+        Throwable unwrapped,
+        Throwable original) {
+      String errorCode = msalException.errorCode();
+      LOGGER.warn(
+          "Azure Entra client error (errorCode={}) while vending credentials for account '{}'.",
+          errorCode,
+          accountHost,
+          original);
+      TransportFailure transport = classifyTransportFailure(msalException);
+      if (transport == TransportFailure.PERMANENT_TLS) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "TLS handshake with Azure Entra failed. Verify the server's trust store and proxy"
+                + " settings.",
+            unwrapped);
+      }
+      if (transport == TransportFailure.TRANSIENT
+          || transport == TransportFailure.UNKNOWN_HOST
+          || isTransientMsalErrorCode(errorCode)) {
+        return new BaseException(
+            ErrorCode.UNAVAILABLE,
+            "Failed to reach Azure Entra while issuing temporary storage credentials. Try again.",
+            unwrapped);
+      }
+      return new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Azure authentication failed for the storage account. Verify the configured Azure Entra"
+              + " credentials (tenant ID, client ID, and client secret).",
+          unwrapped);
+    }
+
+    private static Integer extractMsalStatusCode(MsalServiceException msalException) {
+      if (msalException.statusCode() != null) {
+        return msalException.statusCode();
+      }
+      String message = msalException.getMessage();
+      if (message != null) {
+        Matcher matcher = MSAL_STATUS_CODE_PATTERN.matcher(message);
+        if (matcher.find()) {
+          return Integer.parseInt(matcher.group(1));
+        }
+      }
+      return null;
+    }
+
+    private static BaseException mapStorageHttpError(
+        int statusCode,
+        String azureErrorCode,
+        String accountHost,
+        Throwable unwrapped,
+        Throwable original) {
+      LOGGER.warn(
+          "Azure Storage returned HTTP {} (errorCode={}) while fetching user delegation key for"
+              + " account '{}'.",
+          statusCode,
+          azureErrorCode,
+          accountHost,
+          original);
+      // Match recognized Azure storage error codes before generic status-code fallbacks so e.g.
+      // HTTP 403 AccountIsDisabled reports a disabled account instead of a missing RBAC role.
+      if ("AccountIsDisabled".equals(azureErrorCode)) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure storage account is disabled and cannot issue user delegation SAS tokens.",
+            unwrapped);
+      }
+      if ("HierarchicalNamespaceNotEnabled".equals(azureErrorCode)
+          || "FeatureNotSupportedForAccount".equals(azureErrorCode)) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure storage account does not support user delegation SAS tokens"
+                + " (verify that hierarchical namespace / ADLS Gen2 is enabled).",
+            unwrapped);
+      }
+      if ("AccountRequiresHttps".equals(azureErrorCode)) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure storage account requires HTTPS to issue user delegation SAS tokens.",
+            unwrapped);
+      }
+      if (statusCode == 401) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure Storage rejected authentication while issuing a user delegation key. Verify"
+                + " the configured Azure Entra credentials.",
+            unwrapped);
+      }
+      if (statusCode == 403) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure Storage denied permission to issue a user delegation key. Verify the service"
+                + " principal's Storage Blob Delegator role and the storage account's network"
+                + " rules.",
+            unwrapped);
+      }
+      if (statusCode == 400) {
+        // UC builds the UDK request itself, so HTTP 400 indicates a server or SDK bug.
+        return new BaseException(
+            ErrorCode.INTERNAL,
+            "Azure Storage rejected the user delegation key request as invalid.",
+            unwrapped);
+      }
+      if (statusCode == 404) {
+        return new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Azure storage account was not found while issuing a user delegation key.",
+            unwrapped);
+      }
+      if (isTransientHttpStatus(statusCode)) {
+        return new BaseException(
+            ErrorCode.UNAVAILABLE,
+            "Azure Storage is temporarily unavailable while issuing a user delegation key. Try"
+                + " again.",
+            unwrapped);
+      }
+      return new BaseException(
+          ErrorCode.INTERNAL,
+          "Failed to obtain Azure user delegation key from Azure Storage.",
+          unwrapped);
+    }
+
+    private static Throwable unwrapException(Throwable t) {
+      Throwable current = t;
+      for (int depth = 0; depth < MAX_CAUSE_CHAIN_DEPTH && current != null; depth++) {
+        Throwable reactorUnwrapped = Exceptions.unwrap(current);
+        if (reactorUnwrapped != current) {
+          current = reactorUnwrapped;
+          continue;
+        }
+        if ((current instanceof CompletionException
+                || current instanceof ExecutionException
+                || current.getClass() == RuntimeException.class)
+            && current.getCause() != null
+            && current.getCause() != current) {
+          current = current.getCause();
+          continue;
+        }
+        break;
+      }
+      return current;
+    }
+
+    private static <T extends Throwable> T findInCauseChain(Throwable t, Class<T> type) {
+      Throwable current = t;
+      for (int depth = 0; depth < MAX_CAUSE_CHAIN_DEPTH && current != null; depth++) {
+        if (type.isInstance(current)) {
+          return type.cast(current);
+        }
+        if (current.getCause() == current) {
+          break;
+        }
+        current = current.getCause();
+      }
+      return null;
+    }
+
+    private enum TransportFailure {
+      PERMANENT_TLS,
+      UNKNOWN_HOST,
+      TRANSIENT,
+      NONE
+    }
+
+    private static boolean isTransientHttpStatus(int statusCode) {
+      return statusCode == 408 || statusCode == 429 || statusCode >= 500;
+    }
+
+    private static boolean isTransientMsalErrorCode(String errorCode) {
+      return AuthenticationErrorCode.THROTTLED_REQUEST.equalsIgnoreCase(errorCode)
+          || AuthenticationErrorCode.HTTP_TIMEOUT.equalsIgnoreCase(errorCode)
+          || AuthenticationErrorCode.INVALID_JSON.equalsIgnoreCase(errorCode)
+          || "temporarily_unavailable".equalsIgnoreCase(errorCode)
+          || "server_error".equalsIgnoreCase(errorCode);
+    }
+
+    private static boolean isTransientDnsFailure(UnknownHostException unknownHost) {
+      if (findInCauseChain(unknownHost, DnsNameResolverTimeoutException.class) != null
+          || findInCauseChain(unknownHost, TimeoutException.class) != null) {
+        return true;
+      }
+      String message = unknownHost.getMessage();
+      if (message == null) {
+        return false;
+      }
+      String lower = message.toLowerCase(Locale.ROOT);
+      return lower.contains("temporary failure in name resolution") || lower.contains("timed out");
+    }
+
+    private static TransportFailure classifyTransportFailure(Throwable t) {
+      if (findPermanentTlsFailure(t) != null) {
+        return TransportFailure.PERMANENT_TLS;
+      }
+      UnknownHostException unknownHost = findInCauseChain(t, UnknownHostException.class);
+      if (unknownHost != null) {
+        return isTransientDnsFailure(unknownHost)
+            ? TransportFailure.TRANSIENT
+            : TransportFailure.UNKNOWN_HOST;
+      }
+      return isTransientNetworkFailure(t) ? TransportFailure.TRANSIENT : TransportFailure.NONE;
+    }
+
+    private static Throwable findPermanentTlsFailure(Throwable t) {
+      SSLPeerUnverifiedException peerUnverified =
+          findInCauseChain(t, SSLPeerUnverifiedException.class);
+      if (peerUnverified != null) {
+        return peerUnverified;
+      }
+      CertificateException certException = findInCauseChain(t, CertificateException.class);
+      if (certException != null) {
+        return certException;
+      }
+      return findInCauseChain(t, CertPathBuilderException.class);
+    }
+
+    private static boolean isTransientNetworkFailure(Throwable t) {
+      Throwable current = t;
+      for (int depth = 0; depth < MAX_CAUSE_CHAIN_DEPTH && current != null; depth++) {
+        if (current instanceof IOException
+            || current instanceof UncheckedIOException
+            || current instanceof TimeoutException
+            || current instanceof ChannelException) {
+          return true;
+        }
+        if (current.getCause() == current) {
+          break;
+        }
+        current = current.getCause();
+      }
+      return false;
     }
 
     private record CachedUdk(UserDelegationKey key, long serveUntilEpochMs) {}

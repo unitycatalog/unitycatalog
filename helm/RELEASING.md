@@ -34,16 +34,25 @@ gh workflow run release-images.yml --repo unitycatalog/unitycatalog -f tag=vX.Y.
 ```
 
 When the run passes, download the archives and push them unchanged, so Docker Hub serves the images the run tested.
-Before publishing, authenticate with `skopeo login docker.io`.
+Before publishing, authenticate with `skopeo login docker.io`, and run the block from a checkout that has the tag
+`vX.Y.Z`. The block stops before it pushes anything unless the run is a successful `Release images` run started by
+hand, both images were built from the tag's commit, and both checksums match. It downloads into a new temporary
+directory, so archives from an earlier release are never reused.
 
 ```sh
-gh run download <run-id> --repo unitycatalog/unitycatalog --dir release-images
-cd release-images
 (
   set -e
+  dir=$(mktemp -d)
+  [ "$(gh run view <run-id> --repo unitycatalog/unitycatalog --json workflowName,event,conclusion \
+    -q '.workflowName + " " + .event + " " + .conclusion')" = "Release images workflow_dispatch success" ]
+  gh run download <run-id> --repo unitycatalog/unitycatalog --dir "$dir"
+  want=$(git rev-parse 'vX.Y.Z^{commit}')
   for image in unitycatalog unitycatalog-ui; do
-    (cd "$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
-    skopeo copy --all --preserve-digests "oci-archive:$image-oci/$image.oci.tar" \
+    [ "$(cat "$dir/$image-oci/$image.commit")" = "$want" ]
+    (cd "$dir/$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
+  done
+  for image in unitycatalog unitycatalog-ui; do
+    skopeo copy --all --preserve-digests "oci-archive:$dir/$image-oci/$image.oci.tar" \
       "docker://docker.io/unitycatalog/$image:vX.Y.Z"
   done
 )

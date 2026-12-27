@@ -9,6 +9,7 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
@@ -57,7 +58,7 @@ public class EncryptedCredentialSecretStoreTest {
     byte[] payload = Base64.getDecoder().decode(parts[2]);
     payload[payload.length - 1] ^= 1;
     String changed = parts[0] + ":" + parts[1] + ":" + Base64.getEncoder().encodeToString(payload);
-    assertCannotLoad(STORE, changed, CONTEXT, "does not decrypt");
+    assertCannotLoad(STORE, changed, CONTEXT, "does not decrypt with key " + parts[1]);
     // The failure keeps its cause for the logs.
     assertThatThrownBy(() -> STORE.load(changed, CONTEXT))
         .hasCauseInstanceOf(AEADBadTagException.class);
@@ -127,6 +128,81 @@ public class EncryptedCredentialSecretStoreTest {
         .isInstanceOf(BaseException.class)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+  }
+
+  private static EncryptedCredentialSecretStore storeFrom(String key, String previousKeys) {
+    Properties properties = new Properties();
+    if (key != null) {
+      properties.setProperty("server.credential-encryption-key", key);
+    }
+    properties.setProperty("server.credential-encryption-previous-keys", previousKeys);
+    return EncryptedCredentialSecretStore.from(new ServerProperties(properties));
+  }
+
+  @Test
+  public void testValueStoredWithAPreviousKeyLoadsAfterRotation() {
+    String stored = STORE.store("value-1", CONTEXT);
+    String oldKeyId = stored.split(":", 3)[1];
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+
+    String otherKey =
+        Base64.getEncoder().encodeToString("k".repeat(32).getBytes(StandardCharsets.UTF_8));
+    EncryptedCredentialSecretStore rotated =
+        storeFrom(newKey, otherKey + ", " + TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+    assertThat(rotated.load(stored, CONTEXT)).isEqualTo("value-1");
+    // New values use the current key.
+    String restored = rotated.store("value-1", CONTEXT);
+    assertThat(restored.split(":", 3)[1]).isNotEqualTo(oldKeyId);
+    assertThat(storeFrom(newKey, "").load(restored, CONTEXT)).isEqualTo("value-1");
+    // Only a value stored with a previous key is stored again.
+    assertThat(rotated.isOutdated(stored)).isTrue();
+    assertThat(rotated.isOutdated(restored)).isFalse();
+    assertThat(STORE.isOutdated(stored)).isFalse();
+    assertThat(rotated.isOutdated(stored.replaceFirst("v1", "v2"))).isFalse();
+
+    // Without the old key, the error names its id and where to add it.
+    assertCannotLoad(
+        storeFrom(newKey, ""),
+        stored,
+        CONTEXT,
+        "encrypted with key "
+            + oldKeyId
+            + ", which the server does not have; add it to"
+            + " server.credential-encryption-previous-keys");
+  }
+
+  @Test
+  public void testPreviousKeysAreChecked() {
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    for (String previous :
+        List.of("not base64!", Base64.getEncoder().encodeToString(new byte[16]))) {
+      assertThatThrownBy(
+              () -> storeFrom(newKey, TestUtils.CREDENTIAL_ENCRYPTION_KEY + "," + previous))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(
+              "server.credential-encryption-previous-keys must be 32 bytes encoded in base64")
+          .hasMessageNotContaining(previous)
+          .hasMessageNotContaining(TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+    }
+    // Previous keys can only be read with a current key to re-encrypt with.
+    assertThatThrownBy(() -> storeFrom(null, TestUtils.CREDENTIAL_ENCRYPTION_KEY))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("server.credential-encryption-previous-keys is set without")
+        .hasMessageNotContaining(TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+    // The same key twice is allowed, as during a rotation; two different keys with one id are not.
+    storeFrom(newKey, newKey + "," + newKey);
+    String collidingKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAxJM=";
+    String otherCollidingKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0/Q=";
+    for (String[] keys :
+        List.of(
+            new String[] {collidingKey, otherCollidingKey},
+            new String[] {newKey, collidingKey + "," + otherCollidingKey})) {
+      assertThatThrownBy(() -> storeFrom(keys[0], keys[1]))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage(
+              "Two different credential encryption keys have the same key id 93613343;"
+                  + " replace one of them.");
+    }
   }
 
   @Test

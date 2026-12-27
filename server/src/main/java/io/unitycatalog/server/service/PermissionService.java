@@ -6,8 +6,10 @@ import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.SHARE;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static io.unitycatalog.server.utils.ValidationUtils.checkArgument;
@@ -148,6 +150,21 @@ public class PermissionService implements UnityCatalogRestService {
     return getAuthorization(CREDENTIAL, name, principal);
   }
 
+  // UC grants nothing on a share or recipient, but the securable type that clients send has both,
+  // for the privileges on the metastore. These routes refuse them in UC's terms; an unknown route
+  // would be a server error.
+  @Get("/share/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse getShareAuthorization() {
+    throw noGrantsOn(SHARE);
+  }
+
+  @Get("/recipient/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse getRecipientAuthorization() {
+    throw noGrantsOn(RECIPIENT);
+  }
+
   /**
    * Resolves the principal a grants listing is filtered by, so a mistyped or empty principal is an
    * error rather than an empty list.
@@ -250,6 +267,8 @@ public class PermissionService implements UnityCatalogRestService {
                                           resourceId,
                                           Privileges.MANAGE,
                                           Privileges.READ_METADATA)))));
+              // Unreachable: their own routes refuse them, and getResourceId would too.
+              case SHARE, RECIPIENT -> false;
             };
 
     if (!canReadAllGrants && principalFilterId.filter(id -> !id.equals(principalId)).isPresent()) {
@@ -376,6 +395,31 @@ public class PermissionService implements UnityCatalogRestService {
     return updateAuthorization(CREDENTIAL, name, request);
   }
 
+  @Patch("/share/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse updateShareAuthorization() {
+    throw noGrantsOn(SHARE);
+  }
+
+  @Patch("/recipient/{name}")
+  @AuthorizeExpression("#permit")
+  public HttpResponse updateRecipientAuthorization() {
+    throw noGrantsOn(RECIPIENT);
+  }
+
+  /** The refusal of a permissions request on {@code type}, a share or a recipient. */
+  private static BaseException noGrantsOn(SecurableType type) {
+    String privileges =
+        type == SHARE ? "CREATE SHARE and USE SHARE" : "CREATE RECIPIENT and USE RECIPIENT";
+    return new BaseException(
+        ErrorCode.INVALID_ARGUMENT,
+        "Unity Catalog grants nothing on a "
+            + type.getValue()
+            + ": "
+            + privileges
+            + " are privileges on the metastore.");
+  }
+
   private HttpResponse updateAuthorization(
       SecurableType securableType, String name, UpdatePermissions request) {
     UUID resourceId = getResourceId(securableType, name);
@@ -489,7 +533,13 @@ public class PermissionService implements UnityCatalogRestService {
                       REGISTERED_MODEL,
                       EXTERNAL_LOCATION,
                       CREDENTIAL);
-              case CREATE_CATALOG, CREATE_STORAGE_CREDENTIAL -> Set.of(METASTORE);
+              case CREATE_CATALOG,
+                  CREATE_STORAGE_CREDENTIAL,
+                  CREATE_SHARE,
+                  USE_SHARE,
+                  CREATE_RECIPIENT,
+                  USE_RECIPIENT ->
+                  Set.of(METASTORE);
               case USE_CATALOG, CREATE_SCHEMA -> Set.of(CATALOG);
               case USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_VOLUME, CREATE_MODEL ->
                   Set.of(CATALOG, SCHEMA);

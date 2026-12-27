@@ -32,6 +32,7 @@ public class UnityCatalogCliTest {
   private String responseBody;
   private final List<String> requestPaths = new CopyOnWriteArrayList<>();
   private final List<String> authorizationHeaders = new CopyOnWriteArrayList<>();
+  private final List<String> upgradeHeaders = new CopyOnWriteArrayList<>();
 
   @BeforeEach
   public void setUp() throws IOException {
@@ -42,6 +43,7 @@ public class UnityCatalogCliTest {
           requestPaths.add(exchange.getRequestURI().getRawPath());
           authorizationHeaders.add(
               String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
+          upgradeHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Upgrade")));
           byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
           exchange.getResponseHeaders().set("Content-Type", "application/json");
           exchange.sendResponseHeaders(200, body.length);
@@ -82,6 +84,8 @@ public class UnityCatalogCliTest {
     runCli(serverPath, "catalog", "list");
     assertThat(requestPaths).containsExactly(expectedPrefix + "/api/2.1/unity-catalog/catalogs");
     assertThat(authorizationHeaders).containsExactly("Bearer test-token");
+    // HTTP/1.1, without the h2c upgrade that can corrupt a large response.
+    assertThat(upgradeHeaders).containsExactly("null");
   }
 
   @ParameterizedTest
@@ -91,6 +95,7 @@ public class UnityCatalogCliTest {
     runCli(serverPath, "user", "list");
     assertThat(requestPaths).containsExactly(expectedPrefix + "/api/1.0/unity-control/scim2/Users");
     assertThat(authorizationHeaders).containsExactly("Bearer test-token");
+    assertThat(upgradeHeaders).containsExactly("null");
   }
 
   @ParameterizedTest

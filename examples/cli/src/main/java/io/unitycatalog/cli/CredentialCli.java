@@ -162,7 +162,8 @@ public class CredentialCli {
             .newName(json.optString(CliParams.NEW_NAME.getServerParam(), null))
             .comment(json.optString(CliParams.COMMENT.getServerParam(), null))
             .awsIamRole(extractAwsIamRole(json).orElse(null))
-            .s3CompatibleAccessKey(extractS3CompatibleAccessKey(json).orElse(null));
+            .s3CompatibleAccessKey(extractS3CompatibleAccessKey(json).orElse(null))
+            .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null));
     CredentialInfo credentialInfo = credentialsApi.updateCredential(name, updateCredentialRequest);
     return objectWriter.writeValueAsString(credentialInfo);
   }

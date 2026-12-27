@@ -200,7 +200,11 @@ public class PermissionServiceHierarchyTest {
     server.start().join();
     try {
       WebClient client = WebClient.of("http://127.0.0.1:" + server.activeLocalPort());
-      for (SecurableType type : SecurableType.values()) {
+      // The permissions API refuses shares and recipients, which have no entry in names.
+      for (SecurableType type :
+          Arrays.stream(SecurableType.values())
+              .filter(t -> t != SecurableType.SHARE && t != SecurableType.RECIPIENT)
+              .toList()) {
         String path = "/permissions/" + type.getValue() + "/" + names.get(type);
         assertThat(getPermissions(client, path + "?principal=" + BOB))
             .as(path)

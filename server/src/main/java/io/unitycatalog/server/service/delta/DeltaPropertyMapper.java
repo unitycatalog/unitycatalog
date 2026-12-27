@@ -57,18 +57,24 @@ public final class DeltaPropertyMapper {
   private static final String FEATURE_ENABLED = "enabled";
 
   /**
-   * Builds the stored UC property map by layering client-supplied entries first, then overlaying
-   * protocol- and domain-metadata-derived entries on top. The structured {@code protocol} and
-   * {@code domain-metadata} blocks are the canonical source for the keys this method derives
-   * ({@code delta.feature.*}, {@code clusteringColumns}, {@code
-   * delta.rowTracking.rowIdHighWaterMark}); a stray client property under those names cannot
-   * silently override the projection. Client-only properties (e.g. {@code
+   * Builds the stored UC property map from the client-supplied entries plus the entries derived
+   * from {@code protocol}, {@code domain-metadata} and {@code last-commit-timestamp-ms}.
+   *
+   * <p>Client-sent synthetic keys ({@link UcManagedDeltaContract#isSyntheticPropertyKey}) are
+   * dropped, not persisted: the server sets them itself, from the structured request fields and its
+   * commit bookkeeping, so a stray client entry can neither override a projection nor store a key
+   * with no source (e.g. an unlisted {@code delta.feature.<name>} or a {@code clusteringColumns}
+   * without clustering domain metadata). Other client properties (e.g. {@code
    * delta.rowTracking.materializedRowIdColumnName}) flow through untouched.
    */
   public static Map<String, String> buildStoredProperties(DeltaCreateTableRequest req) {
     Map<String, String> merged = new HashMap<>();
     if (req.getProperties() != null) {
-      merged.putAll(req.getProperties());
+      for (Map.Entry<String, String> entry : req.getProperties().entrySet()) {
+        if (!UcManagedDeltaContract.isSyntheticPropertyKey(entry.getKey())) {
+          merged.put(entry.getKey(), entry.getValue());
+        }
+      }
     }
     deriveFromProtocol(merged, req.getProtocol());
     deriveFromDomainMetadata(merged, req.getDomainMetadata());
@@ -90,7 +96,7 @@ public final class DeltaPropertyMapper {
    * entry for it.
    *
    * @throws BaseException with INVALID_ARGUMENT if {@code min-reader-version} or {@code
-   *     min-writer-version} is missing
+   *     min-writer-version} is missing, or a feature name is null
    */
   public static void deriveFromProtocol(Map<String, String> props, DeltaProtocol protocol) {
     if (protocol == null) return;
@@ -102,8 +108,8 @@ public final class DeltaPropertyMapper {
             protocol.getMinWriterVersion(), "protocol.min-writer-version is required.");
     props.put(TableProperties.MIN_READER_VERSION, minReader.toString());
     props.put(TableProperties.MIN_WRITER_VERSION, minWriter.toString());
-    addFeatureProperties(props, protocol.getReaderFeatures());
-    addFeatureProperties(props, protocol.getWriterFeatures());
+    addFeatureProperties(props, protocol.getReaderFeatures(), "reader-features");
+    addFeatureProperties(props, protocol.getWriterFeatures(), "writer-features");
   }
 
   /**
@@ -220,9 +226,11 @@ public final class DeltaPropertyMapper {
     }
   }
 
-  private static void addFeatureProperties(Map<String, String> props, List<String> features) {
+  private static void addFeatureProperties(
+      Map<String, String> props, List<String> features, String field) {
     if (features == null) return;
     for (String feature : features) {
+      ValidationUtils.checkArgument(feature != null, "protocol.%s must not contain null.", field);
       props.put(TableProperties.FEATURE_PREFIX + feature, FEATURE_SUPPORTED);
     }
   }

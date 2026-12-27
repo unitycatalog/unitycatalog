@@ -5,8 +5,10 @@ import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.pool.ProxyConnection;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -22,9 +24,11 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -35,6 +39,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -146,6 +151,7 @@ public final class SchemaMigrator implements AutoCloseable {
   private final DatabaseKind kind;
   private final SchemaTrack track;
   private final String[] locations;
+  private final List<JavaMigration> javaSteps;
   private final HikariDataSource ownedPool; // null: the caller's pool
 
   /**
@@ -167,23 +173,48 @@ public final class SchemaMigrator implements AutoCloseable {
     config.setPoolName("schema-migrator");
     HikariDataSource pool = new HikariDataSource(config);
     try {
-      return new SchemaMigrator(pool, DatabaseKind.of(pool), track, List.of(), pool);
+      return new SchemaMigrator(pool, DatabaseKind.of(pool), track, List.of(), List.of(), pool);
     } catch (RuntimeException e) {
       pool.close();
       throw e;
     }
   }
 
+  /** A schema command of {@code bin/start-uc-server}. */
+  public enum Command {
+    CHECK("--check-schema"),
+    UPGRADE("--upgrade-schema"),
+    FIX_DUPLICATES("--fix-duplicates");
+
+    private final String option;
+
+    Command(String option) {
+      this.option = option;
+    }
+  }
+
   /**
-   * Runs {@code bin/start-uc-server --check-schema} (when {@code upgrade} is false) or {@code
-   * --upgrade-schema} on the database that the configuration files in {@code configurationFolder}
-   * set, printing what it found to {@code out}. Returns the exit code: 0 when the check or the
-   * upgrade went through, 1 otherwise, also for a missing configuration file. An in-memory database
-   * is set up by the server itself: the upgrade succeeds without doing anything, and the check
-   * fails.
+   * Runs {@code bin/start-uc-server --check-schema}, {@code --upgrade-schema} or {@code
+   * --fix-duplicates} (which reads the operator's answers from {@code in}) on the database that the
+   * configuration files in {@code configurationFolder} set, printing what it found to {@code out}.
+   * Returns the exit code: 0 when the check, the upgrade or the fix went through, 1 otherwise, also
+   * for a missing configuration file. An in-memory database is set up by the server itself: the
+   * upgrade and the fix succeed without doing anything, and the check fails.
    */
-  public static int runCommand(boolean upgrade, Path configurationFolder, PrintStream out) {
-    String command = "bin/start-uc-server " + (upgrade ? "--upgrade-schema" : "--check-schema");
+  public static int runCommand(
+      Command command, Path configurationFolder, InputStream in, PrintStream out) {
+    return runCommand(
+        command, configurationFolder, in, out, SchemaMigrator::fromHibernateProperties);
+  }
+
+  /** The same, where {@code migrators} makes the migrator of each track, for tests with steps. */
+  static int runCommand(
+      Command command,
+      Path configurationFolder,
+      InputStream in,
+      PrintStream out,
+      BiFunction<Properties, SchemaTrack, SchemaMigrator> migrators) {
+    String commandLine = "bin/start-uc-server " + command.option;
     try {
       Path serverFile = configurationFolder.resolve("server.properties");
       Path hibernateFile = configurationFolder.resolve("hibernate.properties");
@@ -193,19 +224,24 @@ public final class SchemaMigrator implements AutoCloseable {
               "The configuration file "
                   + file.toAbsolutePath()
                   + " is not found: run "
-                  + command
+                  + commandLine
                   + " in the Unity Catalog folder, the one that holds etc/conf.");
         }
       }
       ServerProperties serverProperties = new ServerProperties(serverFile.toString());
       Properties hibernateProperties =
           HibernateConfigurator.setupHibernateProperties(serverProperties, hibernateFile);
-      if (!upgrade) {
+      if (command != Command.UPGRADE) {
         openH2OnlyIfItExists(hibernateProperties);
       }
-      // Unity Catalog's track first. An upgrade stops at the first track it can't bring up to date,
-      // so a later one is upgraded only on top of the earlier ones; a check reports every track.
+      // Unity Catalog's track first. An upgrade or a fix stops at the first track it can't bring up
+      // to date, so a later one is upgraded only on top of the earlier ones; a check reports every
+      // track.
       List<SchemaTrack> tracks = SchemaTrack.enabled(serverProperties.isOpenSharingEnabled());
+      // One reader for every track: a second one would not see what the first has buffered.
+      BufferedReader answers = reader(in);
+      // The style is chosen once, for every track.
+      ConsoleTable style = ConsoleTable.detect();
       int exitCode = 0;
       for (SchemaTrack track : tracks) {
         if (tracks.size() > 1) {
@@ -213,12 +249,12 @@ public final class SchemaMigrator implements AutoCloseable {
         }
         int trackExitCode;
         boolean inMemory;
-        try (SchemaMigrator migrator = fromHibernateProperties(hibernateProperties, track)) {
+        try (SchemaMigrator migrator = migrators.apply(hibernateProperties, track)) {
           inMemory = migrator.isInMemory();
-          trackExitCode = runCommand(migrator, upgrade, out);
+          trackExitCode = runCommand(migrator, command, answers, out, style);
         }
         // An in-memory database is the same for every track.
-        if (inMemory || (upgrade && trackExitCode != 0)) {
+        if (inMemory || (command != Command.CHECK && trackExitCode != 0)) {
           return trackExitCode;
         }
         if (exitCode == 0) {
@@ -227,20 +263,25 @@ public final class SchemaMigrator implements AutoCloseable {
       }
       return exitCode;
     } catch (RuntimeException e) {
-      LOGGER.error("{} failed", command, e);
+      LOGGER.error("{} failed", commandLine, e);
       out.println(
-          !upgrade && isH2DatabaseNotFound(e)
-              ? "The H2 database file that hibernate.connection.url names is not found, and a"
-                  + " check does not create it: check the configuration, and run "
-                  + command
+          command != Command.UPGRADE && isH2DatabaseNotFound(e)
+              ? "The H2 database file that hibernate.connection.url names is not found, and this"
+                  + " command does not create it: check the configuration, and run "
+                  + commandLine
                   + " in the Unity Catalog folder, the one that holds etc/conf."
-              : e.getMessage());
+              : shown(e));
       return 1;
     }
   }
 
-  /** {@link #runCommand(boolean, Path, PrintStream)} on one track. */
-  private static int runCommand(SchemaMigrator migrator, boolean upgrade, PrintStream out) {
+  /** {@link #runCommand(Command, Path, InputStream, PrintStream)} on one track. */
+  private static int runCommand(
+      SchemaMigrator migrator,
+      Command command,
+      BufferedReader in,
+      PrintStream out,
+      ConsoleTable style) {
     if (migrator.isInMemory()) {
       // The server sets it up when it starts, so an upgrade has nothing to do and succeeds, as in a
       // deployment that runs the upgrade before every start. A check has nothing to report on a
@@ -248,11 +289,18 @@ public final class SchemaMigrator implements AutoCloseable {
       out.println(
           "The database is in memory: the server sets it up itself when it starts, so there is"
               + " nothing to "
-              + (upgrade ? "upgrade." : "check."));
-      return upgrade ? 0 : 1;
+              + switch (command) {
+                case CHECK -> "check.";
+                case UPGRADE -> "upgrade.";
+                case FIX_DUPLICATES -> "fix.";
+              });
+      return command == Command.CHECK ? 1 : 0;
     }
-    if (!upgrade) {
-      return migrator.checkSchema(out);
+    if (command == Command.CHECK) {
+      return migrator.checkSchema(out, style);
+    }
+    if (command == Command.FIX_DUPLICATES) {
+      return migrator.fixDuplicates(in, out, style) == 0 ? 0 : 1;
     }
     migrator.upgradeSchema();
     out.println("The database schema is at version " + migrator.latestVersion() + ".");
@@ -440,12 +488,24 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /** Applies this release's steps of {@code track} to {@code dataSource}. */
   public SchemaMigrator(DataSource dataSource, SchemaTrack track) {
-    this(dataSource, DatabaseKind.of(dataSource), track, List.of(), null);
+    this(dataSource, DatabaseKind.of(dataSource), track, List.of(), List.of(), null);
   }
 
   /** Also applies the steps in {@code extraLocations} (tests' own steps). */
   SchemaMigrator(DataSource dataSource, List<String> extraLocations) {
-    this(dataSource, DatabaseKind.of(dataSource), SchemaTrack.UNITY_CATALOG, extraLocations, null);
+    this(dataSource, SchemaTrack.UNITY_CATALOG, extraLocations, List.of());
+  }
+
+  /**
+   * Also applies the steps in {@code extraLocations} and the Java steps {@code extraJavaSteps}
+   * (tests' own steps) to {@code track}.
+   */
+  SchemaMigrator(
+      DataSource dataSource,
+      SchemaTrack track,
+      List<String> extraLocations,
+      List<JavaMigration> extraJavaSteps) {
+    this(dataSource, DatabaseKind.of(dataSource), track, extraLocations, extraJavaSteps, null);
   }
 
   private SchemaMigrator(
@@ -453,6 +513,7 @@ public final class SchemaMigrator implements AutoCloseable {
       DatabaseKind kind,
       SchemaTrack track,
       List<String> extraLocations,
+      List<JavaMigration> extraJavaSteps,
       HikariDataSource ownedPool) {
     requireCurrentSchema(dataSource, kind, track);
     this.dataSource = dataSource;
@@ -462,6 +523,9 @@ public final class SchemaMigrator implements AutoCloseable {
     locations.add("classpath:" + track.stepsFolder() + "/" + kind.folder());
     locations.addAll(extraLocations);
     this.locations = locations.toArray(String[]::new);
+    List<JavaMigration> javaSteps = new ArrayList<>(List.of(track.javaMigrations()));
+    javaSteps.addAll(extraJavaSteps);
+    this.javaSteps = javaSteps;
     this.ownedPool = ownedPool;
   }
 
@@ -541,7 +605,7 @@ public final class SchemaMigrator implements AutoCloseable {
     return Flyway.configure()
         .dataSource(dataSource)
         .locations(locations)
-        .javaMigrations(track.javaMigrations())
+        .javaMigrations(javaSteps.toArray(JavaMigration[]::new))
         .table(track.historyTable())
         .failOnMissingLocations(true)
         .validateMigrationNaming(true);
@@ -558,8 +622,9 @@ public final class SchemaMigrator implements AutoCloseable {
    * that the step is tried again. This also sets up an empty database, and adopts a database
    * without schema history when its schema is exactly that of {@link #ADOPTED_RELEASE} (the steps
    * after the first run) or of a later step (the steps up to it are recorded without running, and
-   * the steps after it run). A second run at the same time waits for the first: on H2, one in this
-   * process. Returns the number of steps it ran or recorded.
+   * the steps after it run). Before any step it also refuses when existing rows break a unique key
+   * that a step adds, and {@link #fixDuplicates} repairs them. A second run at the same time waits
+   * for the first: on H2, one in this process. Returns the number of steps it ran or recorded.
    */
   public int upgradeSchema() {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
@@ -571,14 +636,17 @@ public final class SchemaMigrator implements AutoCloseable {
       boolean adopted = hasLastStepsSchemaWithoutHistory();
       // Before any step runs, so that a step that would fail or clash with another application's
       // names leaves the database as it is, and a check reports what the upgrade does.
+      List<String> running = new ArrayList<>();
       simulate(
           pendingSteps(),
           adopted,
           (step, runs) -> {
             if (runs) {
               refuseTakenNames(step);
+              running.add(step);
             }
           });
+      refuseDuplicates(running, ConsoleTable.detect());
       int changed = 0;
       for (String step : pendingSteps()) {
         SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
@@ -624,36 +692,53 @@ public final class SchemaMigrator implements AutoCloseable {
    * @return 0 when the schema allows the upgrade, 1 when it would refuse
    */
   int checkSchema(PrintStream out) {
+    return checkSchema(out, ConsoleTable.detect());
+  }
+
+  /** {@link #checkSchema(PrintStream)} printing in {@code style}. */
+  int checkSchema(PrintStream out, ConsoleTable style) {
     try {
       refuseIfUnsupported(state());
       requireValidHistory(true);
       String recorded = recordedVersion();
-      out.println(
-          "Database schema version: "
-              + (recorded == null ? "none" : recorded)
-              + "; this release ends at "
-              + latestVersion()
-              + ".");
       List<String> pending = pendingSteps();
-      out.println(pending.isEmpty() ? "Pending steps: none." : "Pending steps:");
+      out.println(
+          "Schema: version "
+              + (recorded == null ? "none" : recorded)
+              + " "
+              + style.arrow()
+              + " "
+              + latestVersion()
+              + (pending.isEmpty()
+                  ? " (no pending steps)"
+                  : " (%d pending step%s)"
+                      .formatted(pending.size(), pending.size() == 1 ? "" : "s")));
       Map<String, String> descriptions = descriptions();
-      SchemaSnapshot schema =
-          simulate(
-              pending,
-              hasLastStepsSchemaWithoutHistory(),
-              (step, runs) -> {
-                out.println(
-                    "  "
-                        + step
-                        + " "
-                        + descriptions.get(step)
-                        + (runs
-                            ? ": runs"
-                            : ": recorded without running (its change is already there)"));
-                if (runs) {
-                  refuseTakenNames(step);
-                }
-              });
+      List<String> running = new ArrayList<>();
+      List<List<String>> steps = new ArrayList<>();
+      SchemaSnapshot schema;
+      try {
+        schema =
+            simulate(
+                pending,
+                hasLastStepsSchemaWithoutHistory(),
+                (step, runs) -> {
+                  steps.add(
+                      List.of(
+                          "V" + step,
+                          descriptions.get(step),
+                          runs ? "will run" : "already applied, recorded only"));
+                  if (runs) {
+                    refuseTakenNames(step);
+                    running.add(step);
+                  }
+                });
+      } finally {
+        if (!steps.isEmpty()) {
+          out.println();
+          out.print(style.table(List.of("Step", "What it does", "Status"), steps, List.of()));
+        }
+      }
       SchemaSnapshot expected = expected(latestVersion());
       if (!schema.equals(expected)) {
         throw new IllegalStateException(
@@ -662,12 +747,328 @@ public final class SchemaMigrator implements AutoCloseable {
                 + ":\n"
                 + differences(schema, expected));
       }
-      out.println("The schema allows the upgrade: --upgrade-schema would run the steps above.");
+      // After the schema comparison, so a schema that differs is reported as such.
+      refuseDuplicates(running, style);
+      out.println();
+      out.println(
+          style.ok()
+              + " The schema allows the upgrade: --upgrade-schema would run the steps above.");
       return 0;
     } catch (IllegalStateException e) {
-      out.println(e.getMessage());
-      out.println("The schema does not allow the upgrade.");
+      out.println();
+      out.println(shown(e));
+      out.println();
+      out.println(style.error() + " The schema does not allow the upgrade.");
       return 1;
+    }
+  }
+
+  /** The declared unique-key step with version {@code step}, or null when there is none. */
+  UniqueKeyMigration declaredStep(String step) {
+    return javaSteps.stream()
+        .filter(m -> m instanceof UniqueKeyMigration && step.equals(m.getVersion().getVersion()))
+        .map(UniqueKeyMigration.class::cast)
+        .findFirst()
+        .orElse(null);
+  }
+
+  /**
+   * The unique keys that the running steps {@code runningSteps} add or lower-case under, and that
+   * existing rows can break.
+   *
+   * <ul>
+   *   <li>Only a table and columns the database has now count: a key on what an earlier pending
+   *       step creates is left out, before a SQL step's key is required to have a declaration. The
+   *       0.7.0 baseline is left out too.
+   *   <li>Each key is judged by the columns that the running steps lower-case up to it, in step
+   *       order and, inside a declared step, in key order.
+   *   <li>That includes a unique index that is already there or that an earlier step or key adds:
+   *       it is checked under the lower-casing declaration's fix column, and refused, naming the
+   *       index, when the declaration has none. See {@link UniqueKeys#groups}.
+   * </ul>
+   */
+  private List<UniqueKeys.Target> uniqueKeys(List<String> runningSteps) {
+    SchemaSnapshot current = SchemaSnapshot.of(dataSource, track);
+    // table -> its columns that a running step has lower-cased so far
+    Map<String, Set<String>> lowercased = new HashMap<>();
+    Map<List<Object>, UniqueKeys.Target> targets = new LinkedHashMap<>();
+    for (String step : runningSteps) {
+      String previous = previousStep(step);
+      if (previous.equals(EMPTY_BASELINE_VERSION)) {
+        continue;
+      }
+      SchemaSnapshot before = expected(previous);
+      SchemaSnapshot after = expected(step);
+      UniqueKeyMigration declared = declaredStep(step);
+      if (declared == null) {
+        List<UniqueKeys.Added> breakable =
+            UniqueKeys.uniqueIndexesAdded(before, after).stream()
+                .filter(added -> current.hasColumns(added.table(), added.columns()))
+                .toList();
+        for (UniqueKeyMigration.Key key :
+            UniqueKeys.declared(breakable, UniqueKeys.declarationsOf(track, step), track, step)) {
+          addTarget(targets, current, step, key, after, lowercased);
+        }
+        continue;
+      }
+      // The unique indexes there are when a key of the step runs, by name.
+      Map<String, UniqueKeys.Added> indexes = new LinkedHashMap<>(UniqueKeys.uniqueIndexes(before));
+      for (UniqueKeyMigration.Key key : declared.keys()) {
+        lowercased.computeIfAbsent(key.table(), t -> new HashSet<>()).addAll(key.lowercase());
+        for (Map.Entry<String, UniqueKeys.Added> index : indexes.entrySet()) {
+          UniqueKeys.Added covering = index.getValue();
+          if (covering.table().equals(key.table())
+              && !Collections.disjoint(covering.columns(), key.lowercase())
+              && current.hasColumns(covering.table(), covering.columns())) {
+            if (key.fix() == null || !covering.columns().contains(key.fix())) {
+              throw new IllegalStateException(
+                  "Schema step "
+                      + step
+                      + " lower-cases "
+                      + String.join(", ", key.lowercase())
+                      + " of "
+                      + key.table()
+                      + ", which the unique index "
+                      + index.getKey()
+                      + " covers, and does not declare a fix column and validator for that"
+                      + " index.");
+            }
+            addTarget(
+                targets,
+                current,
+                step,
+                new UniqueKeyMigration.Key(
+                    covering.table(),
+                    covering.columns(),
+                    List.of(),
+                    key.fix(),
+                    key.validator(),
+                    null),
+                after,
+                lowercased);
+          }
+        }
+        if (key.unique()) {
+          addTarget(targets, current, step, key, after, lowercased);
+          indexes.put(
+              key.table() + "." + key.constraintName(),
+              new UniqueKeys.Added(key.table(), key.columns()));
+        }
+      }
+    }
+    return List.copyOf(targets.values());
+  }
+
+  /**
+   * Adds {@code key}, judged by the columns of {@code lowercased} that it covers, unless its table
+   * and columns do not exist yet or the same key is already there.
+   */
+  private static void addTarget(
+      Map<List<Object>, UniqueKeys.Target> targets,
+      SchemaSnapshot current,
+      String step,
+      UniqueKeyMigration.Key key,
+      SchemaSnapshot after,
+      Map<String, Set<String>> lowercased) {
+    if (!current.hasColumns(key.table(), key.columns())) {
+      return;
+    }
+    UniqueKeyMigration.Key judged =
+        key.lowercasing(
+            key.columns().stream()
+                .filter(lowercased.getOrDefault(key.table(), Set.of())::contains)
+                .toList());
+    targets.putIfAbsent(
+        List.of(judged.table(), judged.columns(), judged.lowercase()),
+        new UniqueKeys.Target(step, judged, after.primaryKey(judged.table())));
+  }
+
+  /**
+   * The keys of {@code targets} that rows break, with how many groups and rows. Reads in a
+   * transaction that it rolls back, and set read-only where the database honors that: a check
+   * changes nothing.
+   */
+  private List<UniqueKeys.Duplicates> duplicates(List<UniqueKeys.Target> targets) {
+    List<UniqueKeys.Duplicates> found = new ArrayList<>();
+    if (targets.isEmpty()) {
+      return found;
+    }
+    Connection connection = null;
+    boolean autoCommit = true;
+    boolean readOnly = false;
+    try {
+      connection = dataSource.getConnection();
+      autoCommit = connection.getAutoCommit();
+      readOnly = connection.isReadOnly();
+      // PostgreSQL ignores setReadOnly in auto-commit mode, so the transaction comes first.
+      connection.setAutoCommit(false);
+      // A pool that tests connections with its own query (hibernate.hikari.connectionTestQuery)
+      // hands this one out in a transaction, and PostgreSQL refuses setReadOnly inside one.
+      connection.rollback();
+      connection.setReadOnly(true);
+      for (UniqueKeys.Target target : targets) {
+        UniqueKeys.Duplicates duplicates = UniqueKeys.count(connection, target);
+        if (duplicates.groups() > 0) {
+          found.add(duplicates);
+        }
+      }
+      return found;
+    } catch (SQLException e) {
+      throw new IllegalStateException(
+          "Could not check the unique keys of the pending steps: " + e.getMessage(), e);
+    } finally {
+      if (connection != null) {
+        try {
+          connection.rollback();
+          connection.setReadOnly(readOnly);
+        } catch (SQLException | RuntimeException e) {
+          LOGGER.warn("Could not end the duplicate check's transaction; closing its connection", e);
+          RunLock.closeUnderlying(dataSource, connection);
+        }
+        RunLock.restoreAutoCommit(dataSource, connection, autoCommit);
+        RunLock.close(connection);
+      }
+    }
+  }
+
+  /** Throws when rows break a unique key of one of the running steps, naming each. */
+  private void refuseDuplicates(List<String> runningSteps, ConsoleTable style) {
+    List<UniqueKeys.Duplicates> found = duplicates(uniqueKeys(runningSteps));
+    if (found.isEmpty()) {
+      return;
+    }
+    throw new DuplicatesRefused(
+        duplicatesMessage(found, new ConsoleTable(false)), duplicatesMessage(found, style));
+  }
+
+  /**
+   * The refusal of an upgrade that would leave duplicates: plain for logs, styled for the screen.
+   */
+  private static final class DuplicatesRefused extends IllegalStateException {
+    private final String styled;
+
+    DuplicatesRefused(String plain, String styled) {
+      super(plain);
+      this.styled = styled;
+    }
+  }
+
+  /** What an exception says on the operator's screen: the styled text where there is one. */
+  private static String shown(RuntimeException e) {
+    return e instanceof DuplicatesRefused refused ? refused.styled : e.getMessage();
+  }
+
+  private static String duplicatesMessage(List<UniqueKeys.Duplicates> found, ConsoleTable style) {
+    StringBuilder message = new StringBuilder();
+    List<String> steps = found.stream().map(d -> d.target().step()).distinct().toList();
+    for (String step : steps) {
+      List<List<String>> rows = new ArrayList<>();
+      for (UniqueKeys.Duplicates d : found) {
+        if (d.target().step().equals(step)) {
+          rows.add(
+              List.of(
+                  d.target().key().label(), String.valueOf(d.groups()), String.valueOf(d.rows())));
+        }
+      }
+      message
+          .append(style.error())
+          .append(" Step V")
+          .append(step)
+          .append(" would leave existing rows that break a unique key\n")
+          .append(
+              style.table(
+                  List.of("unique key", "duplicate groups", "rows involved"), rows, List.of(1, 2)))
+          .append(examples(found, step));
+    }
+    return message + "  Fix: stop all servers, then run bin/start-uc-server --fix-duplicates";
+  }
+
+  /**
+   * The first groups of each key of {@code step}, one line per group: the key's fix column and the
+   * ids of its rows, so that an operator can rename them with the previous release's API.
+   */
+  private static String examples(List<UniqueKeys.Duplicates> found, String step) {
+    StringBuilder lines = new StringBuilder();
+    for (UniqueKeys.Duplicates d : found) {
+      if (!d.target().step().equals(step)) {
+        continue;
+      }
+      lines.append("  ").append(d.target().key().label()).append(", first groups:\n");
+      for (List<UniqueKeys.Row> group : d.examples()) {
+        lines.append("    ").append(d.target().key().fix()).append(" ");
+        lines.append(
+            group.stream()
+                .map(
+                    row ->
+                        ConsoleTable.oneLine(row.fixValue())
+                            + " (id "
+                            + DuplicateFixer.show(row.id())
+                            + ")")
+                .collect(Collectors.joining(", ")));
+        lines.append("\n");
+      }
+      if (d.groups() > d.examples().size()) {
+        lines.append("    and ").append(d.groups() - d.examples().size()).append(" more groups\n");
+      }
+    }
+    return lines.toString();
+  }
+
+  /**
+   * For {@code bin/start-uc-server --fix-duplicates}: under the run lock, walks the groups of rows
+   * that break a unique key of a pending step, and renames the rows the operator picks (read from
+   * {@code in}). Returns the number of groups still left, 0 when the upgrade can go on.
+   */
+  int fixDuplicates(InputStream in, PrintStream out) {
+    return fixDuplicates(reader(in), out, ConsoleTable.detect());
+  }
+
+  /** {@link #fixDuplicates(InputStream, PrintStream)} printing in {@code style}. */
+  int fixDuplicates(InputStream in, PrintStream out, ConsoleTable style) {
+    return fixDuplicates(reader(in), out, style);
+  }
+
+  /** The reader of the operator's answers, which every track's fix reads from. */
+  private static BufferedReader reader(InputStream in) {
+    return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+  }
+
+  private int fixDuplicates(BufferedReader in, PrintStream out, ConsoleTable style) {
+    try (RunLock lock = RunLock.acquire(dataSource, kind)) {
+      refuseIfUnsupported(state());
+      requireValidHistory(true);
+      List<String> running = new ArrayList<>();
+      simulate(
+          pendingSteps(),
+          hasLastStepsSchemaWithoutHistory(),
+          (step, runs) -> {
+            if (runs) {
+              running.add(step);
+            }
+          });
+      List<UniqueKeys.Target> targets = uniqueKeys(running);
+      List<UniqueKeys.Target> broken =
+          duplicates(targets).stream().map(UniqueKeys.Duplicates::target).toList();
+      if (broken.isEmpty()) {
+        out.println(style.ok() + " No unique key of the pending steps is broken by existing rows.");
+        return 0;
+      }
+      new DuplicateFixer(dataSource, kind, in, out, style).run(broken, targets);
+      long left = duplicates(targets).stream().mapToLong(UniqueKeys.Duplicates::groups).sum();
+      out.println();
+      out.println();
+      if (left == 0) {
+        out.println(style.ok() + " No duplicates are left. Next, either:");
+        out.println("  " + style.bullet() + " run bin/start-uc-server --upgrade-schema, or");
+        out.println(
+            "  "
+                + style.bullet()
+                + " redeploy with Helm (its upgrade-schema init container runs it)");
+      } else {
+        out.println(
+            style.error() + " " + left + " group(s) are left: run this command again to fix them.");
+      }
+      return (int) left;
     }
   }
 
@@ -846,8 +1247,9 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   /**
-   * The text of {@code step}'s SQL script, from the first of the step locations that has it, or an
-   * empty string for a Java migration step.
+   * The text of {@code step}'s SQL script, from the first of the step locations that has it; for a
+   * {@link UniqueKeyMigration} the {@code ALTER TABLE} statements that add its keys, for any other
+   * Java migration step an empty string.
    */
   private String stepScript(String step) {
     String script =
@@ -857,7 +1259,8 @@ public final class SchemaMigrator implements AutoCloseable {
             .findFirst()
             .orElseThrow();
     if (!script.endsWith(".sql")) {
-      return "";
+      UniqueKeyMigration declared = declaredStep(step);
+      return declared == null ? "" : String.join(";\n", declared.statements());
     }
     for (String location : locations) {
       String path = location.replaceFirst("^classpath:", "") + "/" + script;
@@ -917,7 +1320,7 @@ public final class SchemaMigrator implements AutoCloseable {
       if (!runs) {
         continue; // its change is already in the database, and so are its names
       }
-      for (JavaMigration migration : track.javaMigrations()) {
+      for (JavaMigration migration : javaSteps) {
         if (migration instanceof DropRangeCheckMigration drop
             && step.equals(migration.getVersion().getVersion())
             && existingTables.contains(drop.table())) {
@@ -1788,7 +2191,7 @@ public final class SchemaMigrator implements AutoCloseable {
      * fails, closes the schema migration's database connection underneath, so the pool does not
      * hand it out again with the wrong setting.
      */
-    private static void restoreAutoCommit(
+    static void restoreAutoCommit(
         DataSource dataSource, Connection connection, boolean autoCommit) {
       try {
         connection.setAutoCommit(autoCommit);
@@ -1863,7 +2266,7 @@ public final class SchemaMigrator implements AutoCloseable {
      * aborted, and closed directly when that left it open (a driver's abort may do nothing, as H2's
      * does).
      */
-    private static void closeUnderlying(DataSource dataSource, Connection connection) {
+    static void closeUnderlying(DataSource dataSource, Connection connection) {
       boolean evicted = false;
       try {
         // Hikari ignores an eviction of a connection that is not its own, so a wrapped connection

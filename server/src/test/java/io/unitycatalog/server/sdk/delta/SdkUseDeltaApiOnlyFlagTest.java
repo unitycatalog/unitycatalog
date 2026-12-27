@@ -149,7 +149,7 @@ public class SdkUseDeltaApiOnlyFlagTest extends DeltaBaseTableCRUDTestEnv {
         createTestingTable(
             "tbl_external",
             TableType.EXTERNAL,
-            Optional.of(testDirectoryRoot.toString()),
+            Optional.of(testDirectoryRoot.resolve("external").toString()),
             tableOperations);
 
     // 10. UC getTable on the EXTERNAL table -- allowed.

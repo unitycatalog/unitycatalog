@@ -8,19 +8,26 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
+import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -68,18 +75,16 @@ public class SchemaGateTest {
     writeConfiguration(conf, db.jdbcUrl());
     SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
 
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(true, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.CURRENT);
     assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
 
     writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
     ByteArrayOutputStream out = new ByteArrayOutputStream();
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(out, true, UTF_8))).isZero();
+    assertThat(runCommand(true, conf, new PrintStream(out, true, UTF_8))).isZero();
     assertThat(out.toString(UTF_8)).contains("Unity Catalog's schema:", "OpenSharing's schema:");
     assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(false, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
   }
 
   /**
@@ -93,12 +98,12 @@ public class SchemaGateTest {
     writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    assertThat(runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
     String output = out.toString(UTF_8);
     assertThat(output)
         .contains("Unity Catalog's schema:", "unexpected table uc_other", "OpenSharing's schema:");
     assertThat(output.substring(output.indexOf("OpenSharing's schema:")))
-        .contains("Pending steps:", "The schema allows the upgrade");
+        .contains("| Step ", "The schema allows the upgrade");
   }
 
   /** The server's entities have to match the tracks it checks. */
@@ -180,12 +185,53 @@ public class SchemaGateTest {
         "\nhibernate.hikari.maximumPoolSize=1\nhibernate.hikari.connectionTimeout=1000\n",
         StandardOpenOption.APPEND);
 
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(true, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.CURRENT);
     // On H2 the check opens the file that now exists, with IFEXISTS=TRUE added to its URL.
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
+    assertThat(runCommand(false, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
+    // Nothing pending breaks a unique key, so there is nothing to fix and no question to answer.
+    ByteArrayOutputStream fixed = new ByteArrayOutputStream();
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream(new byte[0]),
+                new PrintStream(fixed, true, UTF_8)))
         .isZero();
+    assertThat(fixed.toString(UTF_8)).contains("No unique key of the pending steps is broken");
+  }
+
+  /**
+   * One run of {@code --fix-duplicates} reads the answers for every track from the same input:
+   * groups on Unity Catalog's track and on OpenSharing's are fixed by one piped input.
+   */
+  @Test
+  void fixDuplicatesReadsOneInputForEveryTrack(@TempDir Path conf) throws Exception {
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    for (SchemaTrack track : SchemaTrack.values()) {
+      SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track);
+      UpgradeTestUtils.migrateTo(db, migrator, "1001");
+      UpgradeTestUtils.executeStatements(
+          db,
+          UpgradeTestUtils.resource(
+              UpgradeTestUtils.uniqueFixturesFolder(track) + "/" + kind.folder() + "/V1002.sql"));
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream("2\nuc_new\n2\nos_new\n".getBytes(UTF_8)),
+                new PrintStream(out, true, UTF_8),
+                (properties, track) ->
+                    UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track)))
+        .isZero();
+    assertThat(out.toString(UTF_8))
+        .contains("Unity Catalog's schema:")
+        .contains("OpenSharing's schema:")
+        .contains("No duplicates are left");
   }
 
   /**
@@ -209,7 +255,7 @@ public class SchemaGateTest {
 
     for (boolean upgrade : List.of(false, true)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
-      assertThat(SchemaMigrator.runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
+      assertThat(runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
           .isEqualTo(upgrade ? 0 : 1);
       assertThat(out.toString(UTF_8))
           .contains("The database is in memory: the server sets it up itself when it starts")
@@ -242,8 +288,7 @@ public class SchemaGateTest {
 
     for (boolean upgrade : List.of(false, true)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
-      assertThat(SchemaMigrator.runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
-          .isOne();
+      assertThat(runCommand(upgrade, conf, new PrintStream(out, true, UTF_8))).isOne();
       assertThat(out.toString(UTF_8)).contains(message);
     }
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.EMPTY);
@@ -275,15 +320,100 @@ public class SchemaGateTest {
     }
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    assertThat(runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
 
+    assertThat(out.toString(UTF_8)).contains("is not found").contains("etc/conf");
+    // --fix-duplicates reads the database too, and doesn't create it either.
+    out.reset();
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream(new byte[0]),
+                new PrintStream(out, true, UTF_8)))
+        .isOne();
     assertThat(out.toString(UTF_8)).contains("is not found").contains("etc/conf");
     try (var files = Files.list(data)) {
       assertThat(files).isEmpty();
     }
   }
 
+  /**
+   * A pool that tests the connections it hands out with its own query leaves a transaction open on
+   * them, and the check, which reads in a read-only transaction, must cope: PostgreSQL refuses to
+   * go read-only inside one. Hikari skips the test for a connection used in the last 500 ms, so
+   * each borrow waits longer than that.
+   */
+  @Test
+  void checkReadsDuplicatesThroughAPoolThatTestsItsConnections(@TempDir Path conf)
+      throws Exception {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator setup = UpgradeTestUtils.withUniqueTestSteps(db.dataSource());
+    UpgradeTestUtils.migrateTo(db, setup, "1001");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V1002.sql"));
+    writeConfiguration(conf, db.jdbcUrl());
+    Files.writeString(
+        conf.resolve("hibernate.properties"),
+        "\nhibernate.hikari.connectionTestQuery=SELECT 1\n",
+        StandardOpenOption.APPEND);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    List<HikariDataSource> pools = new ArrayList<>();
+
+    int exit;
+    try {
+      exit =
+          SchemaMigrator.runCommand(
+              SchemaMigrator.Command.CHECK,
+              conf,
+              InputStream.nullInputStream(),
+              new PrintStream(out, true, UTF_8),
+              (properties, track) -> {
+                HikariDataSource pool =
+                    new HikariDataSource(HibernateConfigurator.hikariConfig(properties));
+                pools.add(pool);
+                DataSource slow =
+                    (DataSource)
+                        Proxy.newProxyInstance(
+                            DataSource.class.getClassLoader(),
+                            new Class<?>[] {DataSource.class},
+                            (proxy, method, args) -> {
+                              if (method.getName().equals("getConnection")) {
+                                Thread.sleep(700);
+                              }
+                              try {
+                                return method.invoke(pool, args);
+                              } catch (InvocationTargetException e) {
+                                throw e.getCause();
+                              }
+                            });
+                return UpgradeTestUtils.withUniqueTestSteps(slow, track);
+              });
+    } finally {
+      pools.forEach(HikariDataSource::close);
+    }
+
+    assertThat(out.toString(UTF_8))
+        .doesNotContain("Could not check")
+        .contains("| uc_unique_test (parent_id, name) |                1 |             2 |");
+    assertThat(exit).isOne();
+  }
+
   /** An empty {@code server.properties}, and {@code hibernate.properties} for {@code url}. */
+  /** {@code --upgrade-schema} or {@code --check-schema}, with no answers to read. */
+  private static int runCommand(boolean upgrade, Path conf, PrintStream out) {
+    return SchemaMigrator.runCommand(
+        upgrade ? SchemaMigrator.Command.UPGRADE : SchemaMigrator.Command.CHECK,
+        conf,
+        InputStream.nullInputStream(),
+        out);
+  }
+
   private void writeConfiguration(Path conf, String url) throws IOException {
     writeConfiguration(conf, url, "\n");
   }

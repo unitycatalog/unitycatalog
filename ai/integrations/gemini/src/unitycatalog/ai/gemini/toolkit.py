@@ -17,6 +17,7 @@ from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_clie
 from unitycatalog.ai.core.utils.function_processing_utils import (
     param_info_to_pydantic_type,
     process_function_names,
+    pydantic_field_name,
 )
 from unitycatalog.ai.core.utils.pydantic_utils import (
     PydanticFunctionInputParams,
@@ -354,13 +355,14 @@ class UCFunctionToolkit(BaseModel):
         if param_infos is None:
             raise ValueError("Function input parameters are None.")
 
+        names = {param_info.name for param_info in param_infos}
         for param_info in param_infos:
             pydantic_field = param_info_to_pydantic_type(
                 _gemini_param_info(param_info), strict=strict
             )
-            fields_dict[param_info.name] = (
+            fields_dict[pydantic_field_name(param_info.name, names)] = (
                 pydantic_field.pydantic_type,
-                Field(description=pydantic_field.description),
+                Field(description=pydantic_field.description, alias=param_info.name),
             )
 
         parameters = _build_schema(function_info.name, fields_dict)

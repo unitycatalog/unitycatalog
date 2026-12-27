@@ -40,23 +40,14 @@ def convert_pydantic_exception_to_readable(
     if isinstance(validation_error, ValidationError):
         errors = validation_error.errors()
         friendly_messages = []
-        error_str = str(validation_error)
 
         for error in errors:
             field_path = " -> ".join(str(loc) for loc in error["loc"])
             error_type = error.get("type", "")
             msg = error.get("msg", "")
+            input_value = error.get("input")
 
-            input_value = error.get("input_value", "")
-            ctx = error.get("ctx", {})
-            if ctx and isinstance(ctx, dict):
-                input_value = ctx.get("input_value", input_value)
-
-            is_null = (
-                (isinstance(input_value, str) and input_value.upper() == "NULL")
-                or "NULL" in error_str.upper()
-                and field_path in error_str
-            )
+            is_null = isinstance(input_value, str) and input_value.upper() == "NULL"
 
             if is_null:
                 friendly_messages.append(

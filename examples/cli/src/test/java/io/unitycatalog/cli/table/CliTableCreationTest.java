@@ -56,15 +56,19 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 public class CliTableCreationTest extends BaseServerTest {
@@ -577,6 +581,168 @@ public class CliTableCreationTest extends BaseServerTest {
     }
     assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
         .isInstanceOf(ApiException.class);
+  }
+
+  @Test
+  public void testCreateExternalParquetTableWithSpacesInLocalPath()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("sales data");
+    Files.createDirectory(tableDir);
+    String localPath = tableDir.toString();
+
+    TableInfo created =
+        tableOperations.createTable(
+            new CreateTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .name(TABLE_NAME)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.PARQUET)
+                .storageLocation(localPath)
+                .columns(COLUMNS));
+
+    String expectedUri = Paths.get(localPath).toUri().toString();
+    assertThat(expectedUri).endsWith("/");
+    expectedUri = expectedUri.substring(0, expectedUri.length() - 1);
+
+    assertThat(created.getStorageLocation()).isEqualTo(expectedUri);
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation())
+        .isEqualTo(expectedUri);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"sales data, false", "sales data, true", "100% sales, false"})
+  public void testDeltaTableWithSpecialCharactersInLocalPathWritesAtRegisteredLocation(
+      String dirName, boolean asEncodedUri) throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve(dirName);
+    String location = asEncodedUri ? tableDir.toUri().toString() : tableDir.toString();
+
+    TableInfo created =
+        tableOperations.execute(
+            TableInfo.class,
+            "create",
+            List.of(
+                "--full_name",
+                TABLE_FULL_NAME,
+                "--columns",
+                "id INT, name STRING",
+                "--storage_location",
+                location,
+                "--format",
+                "DELTA"));
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(Paths.get(URI.create(created.getStorageLocation()))).isEqualTo(tableDir);
+    assertThat(tableDir.resolve("_delta_log").resolve("00000000000000000001.json")).isRegularFile();
+    assertThat(listFileNames(tableDir)).anyMatch(name -> name.endsWith(".parquet"));
+    // Nothing was written to a sibling named after the encoded location, such as sales%20data.
+    String encodedName = Paths.get(tableDir.toUri().getRawPath()).getFileName().toString();
+    assertThat(encodedName).isNotEqualTo(dirName);
+    assertThat(testDirectoryRoot.resolve(encodedName)).doesNotExist();
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "read, false",
+    "write, false",
+    "create, false",
+    "create through .., false",
+    "write, true",
+    "create, true"
+  })
+  public void testOperationFailsWhenLogIsAtEncodedLocation(String operation, boolean emptyLog)
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("sales data");
+    List<String> createArgs =
+        List.of(
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, name STRING",
+            "--storage_location",
+            tableDir.toString(),
+            "--format",
+            "DELTA");
+    tableOperations.execute(TableInfo.class, "create", createArgs);
+    // The table's log is in the directory named after the encoded location.
+    Path encodedDir = testDirectoryRoot.resolve("sales%20data");
+    Files.move(tableDir, encodedDir);
+    Path decodedLog = tableDir.resolve("_delta_log");
+    if (emptyLog) {
+      Files.createDirectories(decodedLog);
+    }
+
+    ThrowingCallable call =
+        switch (operation) {
+          case "read" -> () -> readTableRowCount(TABLE_FULL_NAME);
+          case "write" -> () -> tableOperations.writeTable(TABLE_FULL_NAME);
+          case "create" -> () -> tableOperations.execute(TableInfo.class, "create", createArgs);
+          default -> {
+            // A location that reaches the same directory through a missing one.
+            List<String> args = new ArrayList<>(createArgs);
+            args.set(
+                args.indexOf(tableDir.toString()),
+                testDirectoryRoot.resolve("missing") + "/../" + tableDir.getFileName());
+            yield () -> tableOperations.execute(TableInfo.class, "create", args);
+          }
+        };
+    assertThatThrownBy(call)
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(tableDir.toString())
+        .hasMessageContaining(encodedDir.toString())
+        .hasMessageContaining(
+            operation.startsWith("create") ? "Cannot create" : "has no Delta log");
+    if (emptyLog) {
+      assertThat(decodedLog).isEmptyDirectory();
+    } else {
+      assertThat(tableDir).doesNotExist();
+    }
+    assertThat(encodedDir.resolve("_delta_log").resolve("00000000000000000001.json"))
+        .doesNotExist();
+  }
+
+  @Test
+  public void testCreateExternalTableWithMalformedCloudUriFails() {
+    String malformedUri = "s3://bad bucket/data";
+    assertThatThrownBy(
+            () ->
+                tableOperations.createTable(
+                    new CreateTable()
+                        .catalogName(CATALOG_NAME)
+                        .schemaName(SCHEMA_NAME)
+                        .name(TABLE_NAME)
+                        .tableType(TableType.EXTERNAL)
+                        .dataSourceFormat(DataSourceFormat.PARQUET)
+                        .storageLocation(malformedUri)
+                        .columns(COLUMNS)))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(
+            "Storage location must be a valid URL or local filesystem path: " + malformedUri);
+    assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
+        .isInstanceOf(ApiException.class);
+  }
+
+  @Test
+  public void testCreateDeltaTableWithEncodedDotSegmentFails() {
+    String location = testDirectoryRoot.resolve("sandbox").toUri() + "/%2e%2e/unintended";
+    assertThatThrownBy(
+            () ->
+                tableOperations.execute(
+                    TableInfo.class,
+                    "create",
+                    List.of(
+                        "--full_name",
+                        TABLE_FULL_NAME,
+                        "--columns",
+                        "id INT",
+                        "--storage_location",
+                        location,
+                        "--format",
+                        "DELTA")))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(location);
+    assertThat(testDirectoryRoot.resolve("unintended")).doesNotExist();
   }
 
   @Test

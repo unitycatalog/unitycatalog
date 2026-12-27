@@ -163,6 +163,7 @@ weather_agent = AssistantAgent(
     model_client=model_client,
     tools=tools,
     reflect_on_tool_use=False,
+)
 ```
 
 ### Initialize a Conversation with your Agents

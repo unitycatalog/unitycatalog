@@ -253,10 +253,11 @@ async def run_in_sandbox_async(
     The function is executed with a timeout and resource limits for CPU and memory.
     The function's result, or a description of the failure, is returned.
 
-    On a timeout, the process is terminated and the thread reading its result
-    finishes once the process is gone. Known limitation: if the process dies partway
-    through sending its result while another process forked from this one still holds
-    the sending end of the pipe, that thread stays blocked until the other process exits.
+    On a timeout the process is terminated. If the call is cancelled or fails otherwise, the
+    process is killed. The thread reading its result finishes once the process is gone. Known
+    limitation: if the process dies partway through sending its result while another process
+    forked from this one still holds the sending end of the pipe, that thread stays blocked
+    until the other process exits.
 
     Parameters:
         func: The callable to execute.
@@ -290,6 +291,14 @@ async def run_in_sandbox_async(
         p.terminate()
         await loop.run_in_executor(None, p.join)
         return False, TIMEOUT_ERROR_MESSAGE
+    finally:
+        # Still alive only after a cancellation or another error, including one while waiting
+        # for a terminated process to exit. The join is bounded because it runs on the event
+        # loop: a child stuck in uninterruptible I/O is reaped later by a thread still waiting
+        # on it, or by multiprocessing's cleanup of finished children.
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=1)
 
 
 def run_in_sandbox(func: Callable[..., Any], params: dict[str, Any]) -> tuple[bool, Any]:

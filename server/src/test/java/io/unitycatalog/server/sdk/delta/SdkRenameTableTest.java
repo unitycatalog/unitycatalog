@@ -90,7 +90,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         createTestingTable(
             "parquetSource",
             TableType.EXTERNAL,
-            Optional.of(testDirectoryRoot.toString()),
+            Optional.of(testDirectoryRoot.resolve("external").toString()),
             DataSourceFormat.PARQUET,
             tableOperations);
     for (String newName : new String[] {unusedTarget, parquet.getName(), existingTarget}) {

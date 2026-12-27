@@ -160,7 +160,12 @@ public class ColumnUtils {
       throw new IllegalStateException("Column " + column.getName() + " has null/empty typeJson");
     }
     try {
-      return TYPE_MAPPER.readValue(typeJson, DeltaStructField.class);
+      DeltaStructField field = TYPE_MAPPER.readValue(typeJson, DeltaStructField.class);
+      if (field == null) {
+        throw new IllegalStateException(
+            "Column " + column.getName() + " has typeJson null, expected a JSON object");
+      }
+      return field;
     } catch (JsonProcessingException e) {
       throw new IllegalStateException(
           "Failed to parse typeJson for column " + column.getName() + ": " + typeJson, e);

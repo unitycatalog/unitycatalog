@@ -161,4 +161,24 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                     TestUtils.CATALOG_NEW_NAME + "." + TestUtils.SCHEMA_NAME))
         .isInstanceOf(Exception.class);
   }
+
+  /** Renaming a schema to its current name changes nothing, as for tables. */
+  @Test
+  public void testRenameSchemaToItsCurrentName() throws ApiException {
+    createCatalogAndSchema(Optional.empty());
+    SchemaInfo before = schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME);
+
+    assertThat(
+            schemaOperations.updateSchema(
+                TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().newName(TestUtils.SCHEMA_NAME)))
+        .isEqualTo(before);
+    SchemaInfo updated =
+        schemaOperations.updateSchema(
+            TestUtils.SCHEMA_FULL_NAME,
+            new UpdateSchema()
+                .newName(TestUtils.SCHEMA_NAME)
+                .comment(TestUtils.SCHEMA_NEW_COMMENT));
+    assertThat(updated.getFullName()).isEqualTo(TestUtils.SCHEMA_FULL_NAME);
+    assertThat(updated.getComment()).isEqualTo(TestUtils.SCHEMA_NEW_COMMENT);
+  }
 }

@@ -2,13 +2,19 @@ package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
+import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.client.api.TablesApi;
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.TableInfo;
 import java.io.File;
 import java.util.List;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -123,6 +129,47 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
     assertThat(rows.get(1).getString(0)).isEqualTo("us");
     assertThat(rows.get(1).getLong(1)).isEqualTo(3L);
 
+    // CREATE OR REPLACE swaps the definition in place: same view identity, new measure, and
+    // queries see the new aggregation (eu=max(3)=3, us=max(1,2)=2).
+    TablesApi tablesApi = new TablesApi(createApiClient(serverConfig));
+    TableInfo before = tablesApi.getTable(tbl("mv_e2e"), true, true, false);
+    sql(
+        "CREATE OR REPLACE VIEW %s WITH METRICS LANGUAGE YAML AS $$\n"
+            + "version: \"0.1\"\n"
+            + "source: %s\n"
+            + "dimensions:\n"
+            + "  - name: region\n"
+            + "    expr: region\n"
+            + "measures:\n"
+            + "  - name: cnt_max\n"
+            + "    expr: max(cnt)\n"
+            + "$$",
+        tbl("mv_e2e"), tbl("events"));
+    TableInfo after = tablesApi.getTable(tbl("mv_e2e"), true, true, false);
+    assertSameIdentity(before, after);
+    assertThat(after.getViewDefinition()).contains("max(cnt)").doesNotContain("sum(cnt)");
+    assertThat(after.getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("region", "cnt_max");
+    List<Row> replacedRows =
+        sql(
+            "SELECT region, measure(cnt_max) FROM %s GROUP BY region ORDER BY region",
+            tbl("mv_e2e"));
+    assertThat(replacedRows)
+        .containsExactly(RowFactory.create("eu", 3), RowFactory.create("us", 2));
+
+    // ALTER VIEW SET/UNSET TBLPROPERTIES keeps the definition and dependencies: Spark 4.2 passes
+    // no dependencies for a metric view, and its YAML has none to derive.
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('team' = 'analytics')", tbl("mv_e2e"));
+    TableInfo withProperty = tablesApi.getTable(tbl("mv_e2e"), true, true, false);
+    assertThat(withProperty.getProperties()).containsEntry("team", "analytics");
+    assertThat(withProperty.getViewDefinition()).isEqualTo(after.getViewDefinition());
+    assertThat(withProperty.getViewDependencies()).isEqualTo(after.getViewDependencies());
+    sql("ALTER VIEW %s UNSET TBLPROPERTIES ('team')", tbl("mv_e2e"));
+    TableInfo withoutProperty = tablesApi.getTable(tbl("mv_e2e"), true, true, false);
+    assertThat(withoutProperty.getProperties()).doesNotContainKey("team");
+    assertThat(withoutProperty.getViewDependencies()).isEqualTo(after.getViewDependencies());
+
     // Spark refuses ALTER TABLE ... RENAME TO on a view (analyzer) and ALTER VIEW ... RENAME TO on
     // a table (planner), before the connector is called.
     assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed")))
@@ -139,7 +186,7 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
     // name. Rename it back for the DROP checks below.
     sql("ALTER VIEW %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed"));
     assertThat(viewNames()).contains("mv_renamed").doesNotContain("mv_e2e");
-    assertThat(sql("SELECT region, measure(cnt_sum) FROM %s GROUP BY region", tbl("mv_renamed")))
+    assertThat(sql("SELECT region, measure(cnt_max) FROM %s GROUP BY region", tbl("mv_renamed")))
         .hasSize(2);
     sql("ALTER VIEW %s RENAME TO %s", tbl("mv_renamed"), tbl("mv_e2e"));
     assertThat(viewNames()).contains("mv_e2e").doesNotContain("mv_renamed");

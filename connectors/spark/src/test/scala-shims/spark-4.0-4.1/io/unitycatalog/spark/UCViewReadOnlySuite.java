@@ -117,6 +117,16 @@ public class UCViewReadOnlySuite {
         .isEqualTo("COMPENSATION");
   }
 
+  /** A replace on Spark 4.2 without COMMENT stores an empty comment, which reads as none. */
+  @Test
+  public void testLoadTablePlainViewShowsEmptyCommentAsNone() throws Exception {
+    List<ColumnInfo> columns = List.of(intColumn("c"));
+    assertThat(loadPlainViewCatalogTable(plainViewRow(columns).comment("")).comment().isEmpty())
+        .isTrue();
+    assertThat(loadPlainViewCatalogTable(plainViewRow(columns).comment("kept")).comment().get())
+        .isEqualTo("kept");
+  }
+
   @Test
   public void testLoadTablePlainViewKeepsTypeJsonMetadata() throws Exception {
     ColumnInfo column =
@@ -309,15 +319,21 @@ public class UCViewReadOnlySuite {
   /** Stubs UC {@code VIEW} row {@code v1} and returns the resolved V1 VIEW {@code CatalogTable}. */
   private CatalogTable loadPlainViewCatalogTable(
       List<ColumnInfo> columns, Map<String, String> properties) throws Exception {
-    TableInfo row =
-        new TableInfo()
-            .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
-            .name("v1")
-            .tableType(TableType.VIEW)
-            .viewDefinition(PLAIN_VIEW_QUERY)
-            .columns(columns)
-            .properties(properties);
+    return loadPlainViewCatalogTable(plainViewRow(columns).properties(properties));
+  }
+
+  private static TableInfo plainViewRow(List<ColumnInfo> columns) {
+    return new TableInfo()
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .name("v1")
+        .tableType(TableType.VIEW)
+        .viewDefinition(PLAIN_VIEW_QUERY)
+        .columns(columns);
+  }
+
+  /** Stubs {@code row} as UC row {@code v1} and returns the resolved V1 VIEW table. */
+  private CatalogTable loadPlainViewCatalogTable(TableInfo row) throws Exception {
     when(mockTablesApi.getTable(
             eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(row);

@@ -236,7 +236,7 @@ def extract_properties(data: dict[str, Any]) -> dict[str, Any]:
 
     if overlapping_keys := (set(data) - {"properties"}) & set(properties):
         raise KeyError(
-            f"Key collision detected for keys: {', '.join(overlapping_keys)}. Cannot merge 'properties'."
+            f"Key collision detected for keys: {', '.join(sorted(overlapping_keys))}. Cannot merge 'properties'."
         )
 
     merged_data = {**{k: v for k, v in data.items() if k != "properties"}, **properties}

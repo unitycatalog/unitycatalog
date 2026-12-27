@@ -30,14 +30,30 @@ def generate_tool_call_messages(
     Returns:
         A list of messages containing the assistant message and the function call results.
         The result of a function that failed is the JSON of its execution result, with the error.
+
+    Raises:
+        json.JSONDecodeError: If a tool call's arguments are not valid JSON. Raised before any
+            function in the response runs.
+        ValueError: If a tool call's arguments are not a JSON object. Raised before any function
+            in the response runs.
     """
     client = validate_or_set_default_client(client)
     message = response.choices[choice_index].message
     tool_calls = message.tool_calls
     function_calls = []
     if tool_calls:
+        # Check every call's arguments before running any, so a bad call does not follow side
+        # effects of earlier ones.
+        parsed_tool_calls = []
         for tool_call in tool_calls:
             arguments = json.loads(tool_call.function.arguments)
+            if not isinstance(arguments, dict):
+                raise ValueError(
+                    f"Tool call '{tool_call.id}' for function '{tool_call.function.name}' "
+                    f"must have JSON object arguments, got {type(arguments).__name__}."
+                )
+            parsed_tool_calls.append((tool_call, arguments))
+        for tool_call, arguments in parsed_tool_calls:
             func_name = construct_original_function_name(tool_call.function.name)
             result = client.execute_function(
                 func_name, arguments, enable_retriever_tracing=mlflow_tracing_enabled("openai")

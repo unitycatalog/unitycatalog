@@ -102,16 +102,25 @@ def test_generate_tool_call_messages_with_function_calls(
 ):
     from unitycatalog.ai.gemini.utils import generate_tool_call_messages
 
-    # Create a mock tool library function that returns a predefined Part
-    def mock_tool_lib(fc):
-        response_dict = {
-            "name": "get_temperature",
-            "response": {"result": '{"format": "SCALAR", "value": "31.9 C", "truncated": false}'},
-        }
-        return to_part(protos.FunctionResponse(response_dict))
+    # Create a mock tool library matching FunctionLibrary's __getitem__ and __call__
+    class MockToolLib:
+        def __getitem__(self, fc):
+            if fc.name == "get_temperature":
+                return self
+            raise KeyError(fc.name)
 
-        # Patch inside the test using a context manager
+        def __call__(self, fc):
+            response_dict = {
+                "name": "get_temperature",
+                "response": {
+                    "result": '{"format": "SCALAR", "value": "31.9 C", "truncated": false}'
+                },
+            }
+            return to_part(protos.FunctionResponse(response_dict))
 
+    mock_tool_lib = MockToolLib()
+
+    # Patch inside the test using a context manager
     with patch(
         "google.generativeai.types.content_types.to_function_library", return_value=mock_tool_lib
     ):
@@ -170,3 +179,86 @@ def test_generate_tool_call_messages_no_function_calls_in_response(
         # Since no function calls, just the candidate content is appended
         assert function_response_parts is None
         assert len(updated_history) == len(example_conversation_history) + 1
+
+
+def _build_function_call_response(
+    function_calls: list[protos.FunctionCall],
+) -> GenerateContentResponse:
+    raw_response = protos.GenerateContentResponse(
+        candidates=[
+            protos.Candidate(
+                content=protos.Content(
+                    role="model",
+                    parts=[protos.Part(function_call=fc) for fc in function_calls],
+                )
+            )
+        ]
+    )
+    return GenerateContentResponse.from_response(raw_response)
+
+
+def _record_call_model(executed: list[str], *extra_tools) -> GenerativeModel:
+    def record_call(label: str) -> str:
+        executed.append(label)
+        return f"ran:{label}"
+
+    return GenerativeModel("gemini-1.5-pro", tools=[record_call, *extra_tools])
+
+
+def test_generate_tool_call_messages_runs_valid_batch_in_order(example_conversation_history):
+    executed: list[str] = []
+    model = _record_call_model(executed)
+    response = _build_function_call_response(
+        [
+            protos.FunctionCall(name="record_call", args={"label": "a"}),
+            protos.FunctionCall(name="record_call", args={"label": "b"}),
+        ]
+    )
+
+    _, parts = generate_tool_call_messages(
+        model=model, response=response, conversation_history=example_conversation_history
+    )
+
+    assert executed == ["a", "b"]
+    assert [p.function_response.response["result"] for p in parts] == ["ran:a", "ran:b"]
+
+
+@pytest.mark.parametrize(
+    ("bad_tool", "error", "argument"),
+    [
+        pytest.param(
+            "manual_tool",
+            ValueError,
+            "Function declaration 'manual_tool' is not callable.",
+            id="declaration_without_callable",
+        ),
+        # The tool name alone, as FunctionLibrary raises it.
+        pytest.param("unknown_tool", KeyError, "unknown_tool", id="unknown_tool"),
+    ],
+)
+def test_generate_tool_call_messages_rejects_batch_before_executing(
+    example_conversation_history, bad_tool, error, argument
+):
+    executed: list[str] = []
+
+    # A declaration without a Python callable cannot be executed.
+    manual_declaration = content_types.FunctionDeclaration(
+        name="manual_tool", description="A declaration without a Python callable."
+    )
+    model = _record_call_model(executed, manual_declaration)
+    response = _build_function_call_response(
+        [
+            protos.FunctionCall(name="record_call", args={"label": "first"}),
+            protos.FunctionCall(name=bad_tool, args={}),
+        ]
+    )
+
+    with pytest.raises(error) as raised:
+        generate_tool_call_messages(
+            model=model,
+            response=response,
+            conversation_history=example_conversation_history,
+        )
+
+    assert raised.value.args == (argument,)
+    assert executed == []

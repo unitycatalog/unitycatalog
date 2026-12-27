@@ -20,6 +20,7 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
+import io.unitycatalog.server.utils.PureResourceNames;
 import io.unitycatalog.server.utils.ValidationUtils;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -228,8 +229,27 @@ public class CredentialDAO extends IdentifiableDAO {
     }
   }
 
+  /**
+   * Stores an {@code aws_iam_role} credential, replacing the stored credential. The role's trust
+   * policy names the external ID, so it stays the same while the role does and is new for a new
+   * role. A stored role without an external ID, as earlier releases could store, gets a new one. A
+   * stored role that cannot be read fails the update instead of being replaced, since its external
+   * ID, which a trust policy may name, would be lost.
+   *
+   * @param awsIamRole the credential to store
+   */
   public void setAwsIamRole(AwsIamRoleRequest awsIamRole) {
-    setCredential(CredentialType.AWS_IAM_ROLE, fromAwsIamRoleRequest(awsIamRole));
+    AwsIamRoleResponse stored =
+        credentialType == CredentialType.AWS_IAM_ROLE ? getAwsIamRoleResponse() : null;
+    String externalId =
+        stored != null
+                && stored.getExternalId() != null
+                && Objects.equals(awsIamRole.getRoleArn(), stored.getRoleArn())
+            ? stored.getExternalId()
+            : UUID.randomUUID().toString();
+    setCredential(
+        CredentialType.AWS_IAM_ROLE,
+        new AwsIamRoleResponse().roleArn(awsIamRole.getRoleArn()).externalId(externalId));
   }
 
   /**
@@ -259,10 +279,14 @@ public class CredentialDAO extends IdentifiableDAO {
         "s3_compatible_access_key.secret_access_key is required.");
     // role_arn turns STS on, and sts_endpoint only says where it is.
     // Sent unchanged as AssumeRole's RoleArn.
+    String roleArn = accessKey.getRoleArn();
     ValidationUtils.checkArgument(
-        accessKey.getRoleArn() == null || accessKey.getRoleArn().startsWith("arn:"),
-        "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
-            + " arn:aws:iam:::role/uc-tables.");
+        roleArn == null
+            || roleArn.startsWith("arn:")
+            || PureResourceNames.s3ResourcePrefix(roleArn).isPresent(),
+        "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume, such as"
+            + " arn:aws:iam:::role/uc-tables or"
+            + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables.");
     ValidationUtils.checkArgument(
         accessKey.getStsEndpoint() == null || accessKey.getRoleArn() != null,
         "s3_compatible_access_key.sts_endpoint is allowed only with role_arn.");
@@ -323,12 +347,6 @@ public class CredentialDAO extends IdentifiableDAO {
       throw new IllegalArgumentException(
           "Failed to parse credential of " + inputCredential.getClass().getSimpleName(), e);
     }
-  }
-
-  private static AwsIamRoleResponse fromAwsIamRoleRequest(AwsIamRoleRequest awsIamRoleRequest) {
-    return new AwsIamRoleResponse()
-        .roleArn(awsIamRoleRequest.getRoleArn())
-        .externalId(UUID.randomUUID().toString());
   }
 
   private static S3CompatibleAccessKeyResponse fromS3CompatibleAccessKeyRequest(
@@ -417,5 +435,47 @@ public class CredentialDAO extends IdentifiableDAO {
   /** What the {@code private_key} belongs to, for its store. */
   public SecretContext getGcpPrivateKeyContext() {
     return new SecretContext(getId(), getName(), PRIVATE_KEY_FIELD);
+  }
+
+  /**
+   * @param secretStore the store that keeps it
+   * @return whether this credential holds a secret that {@code secretStore} would store differently
+   */
+  public boolean hasOutdatedSecret(CredentialSecretStore secretStore) {
+    JsonNode stored = readCredential(credentialType).get(secretField());
+    return stored != null && stored.isTextual() && secretStore.isOutdated(stored.asText());
+  }
+
+  /**
+   * @param secretStore the store that keeps it
+   * @return the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
+   *     credential
+   */
+  public String getSecret(CredentialSecretStore secretStore) {
+    return credentialType == CredentialType.S3_COMPATIBLE
+        ? getS3SecretAccessKey(secretStore)
+        : getGcpPrivateKey(secretStore);
+  }
+
+  /**
+   * Stores the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
+   * credential again, such as to encrypt it with the current key; the other fields stay as they
+   * are.
+   *
+   * @param secret the secret, as {@link #getSecret} returns it
+   * @param secretStore the store that keeps it
+   */
+  public void storeSecret(String secret, CredentialSecretStore secretStore) {
+    ObjectNode stored = readCredential(credentialType);
+    stored.put(
+        secretField(),
+        secretStore.store(secret, new SecretContext(getId(), getName(), secretField())));
+    setCredential(credentialType, stored);
+  }
+
+  private String secretField() {
+    return credentialType == CredentialType.S3_COMPATIBLE
+        ? SECRET_ACCESS_KEY_FIELD
+        : PRIVATE_KEY_FIELD;
   }
 }

@@ -5,13 +5,21 @@ import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.SHARE;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
+import io.opensharing.recipient.AuthenticationType;
+import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.share.ShareEntity;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
@@ -43,6 +51,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -78,7 +88,8 @@ public class OpaInputBuilderTest {
     properties.setProperty(Property.POLICY_REFRESH_ENABLED.getKey(), "false");
     serverProperties = new ServerProperties(properties);
     testDatabase = TestDatabases.newDatabase();
-    hibernateConfigurator = testDatabase.hibernateConfigurator();
+    // OpenSharing's tables and entities, for its shares and recipients.
+    hibernateConfigurator = testDatabase.openSharingHibernateConfigurator();
     inputBuilder = new OpaInputBuilder(hibernateConfigurator.getSessionFactory());
     persist(user, catalog, schema);
   }
@@ -165,6 +176,38 @@ public class OpaInputBuilderTest {
     assertInput(TABLE, staging, parents);
     assertInput(CREDENTIAL, credential, List.of());
     assertInput(EXTERNAL_LOCATION, location, List.of());
+    ShareEntity share = new ShareEntity();
+    share.setName("sales_share");
+    share.setOwnerId(user.getId().toString());
+    RecipientEntity recipient = new RecipientEntity();
+    recipient.setName("acme");
+    recipient.setOwnerId(user.getId().toString());
+    recipient.setAuthenticationType(AuthenticationType.TOKEN);
+    persist(share, recipient);
+    assertInput(
+        SHARE,
+        share.getId(),
+        Map.of(
+            "id",
+            share.getId().toString(),
+            "type",
+            "SHARE",
+            "name",
+            "sales_share",
+            "parents",
+            List.of()));
+    assertInput(
+        RECIPIENT,
+        recipient.getId(),
+        Map.of(
+            "id",
+            recipient.getId().toString(),
+            "type",
+            "RECIPIENT",
+            "name",
+            "acme",
+            "parents",
+            List.of()));
   }
 
   @ParameterizedTest
@@ -276,11 +319,64 @@ public class OpaInputBuilderTest {
             .name("missing_catalog")
             .schemaId(orphanSchema.getId())
             .build();
-    persist(orphanSchema, missingSchemaTable, missingCatalogTable);
+    // The staging row of a dropped table stays behind as committed.
+    StagingTableDAO droppedTableStaging =
+        StagingTableDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dropped_table")
+            .schemaId(schema.getId())
+            .stagingLocation("s3://test-bucket/dropped")
+            .build();
+    droppedTableStaging.setDefaultFields();
+    droppedTableStaging.setStageCommitted(true);
+    persist(orphanSchema, missingSchemaTable, missingCatalogTable, droppedTableStaging);
 
     assertNotFound(user.getId(), SCHEMA, orphanSchema.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingSchemaTable.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingCatalogTable.getId(), missingId);
+    assertNotFound(user.getId(), TABLE, droppedTableStaging.getId(), droppedTableStaging.getId());
+  }
+
+  @Test
+  void resolvesTableCreatedBetweenTableAndStagingLookups() {
+    StagingTableDAO staging =
+        StagingTableDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .schemaId(schema.getId())
+            .stagingLocation("s3://test-bucket/orders")
+            .build();
+    staging.setDefaultFields();
+    persist(staging);
+    TableInfoDAO table =
+        TableInfoDAO.builder().id(staging.getId()).name("orders").schemaId(schema.getId()).build();
+    // The create commits after the builder missed the table and before it reads the staging row.
+    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
+    SessionFactory racing = mock(SessionFactory.class, delegatesTo(sessionFactory));
+    doAnswer(
+            open -> {
+              Session real = sessionFactory.openSession();
+              Session session = mock(Session.class, delegatesTo(real));
+              doAnswer(
+                      get -> {
+                        sessionFactory.inTransaction(
+                            create -> {
+                              create
+                                  .get(StagingTableDAO.class, staging.getId())
+                                  .setStageCommitted(true);
+                              create.persist(table);
+                            });
+                        return real.get(StagingTableDAO.class, staging.getId());
+                      })
+                  .when(session)
+                  .get(StagingTableDAO.class, staging.getId());
+              return session;
+            })
+        .when(racing)
+        .openSession();
+    inputBuilder = new OpaInputBuilder(racing);
+
+    assertInput(TABLE, table, List.of(identity(SCHEMA, schema), identity(CATALOG, catalog)));
   }
 
   private static Map<String, String> identity(SecurableType type, IdentifiableDAO resource) {

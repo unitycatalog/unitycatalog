@@ -87,6 +87,9 @@ spec:
               mountPath: /home/unitycatalog/etc/conf
             - name: jwt-key-volume
               mountPath: /home/unitycatalog/etc/confJwtKey
+          {{- with .Values.server.deployment.initContainer.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
           {{- if and (eq .Values.server.db.type "postgresql") .Values.server.db.postgresqlConfig.ssl.enabled }}
           {{- if .Values.server.db.postgresqlConfig.ssl.rootCert }}
@@ -177,6 +180,9 @@ spec:
           {{- with $upgradeEnv }}
           env:
             {{- join "\n" . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.server.deployment.resources }}
+          resources: {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}
       {{- $obsPort := .Values.server.deployment.obsPort }}
@@ -277,6 +283,9 @@ spec:
             periodSeconds: 10
             failureThreshold: 30 # 5 minutes
           {{- end }}
+          {{- end }}
+          {{- with .Values.server.deployment.resources }}
+          resources: {{- toYaml . | nindent 12 }}
           {{- end }}
 
           volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}

@@ -2,7 +2,9 @@ package io.unitycatalog.client.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -10,6 +12,7 @@ import static org.mockito.Mockito.when;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.client.retry.RetryPolicy;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -19,6 +22,8 @@ import java.time.Instant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentMatchers;
 
 public class HttpRetryHandlerTest {
@@ -79,6 +84,57 @@ public class HttpRetryHandlerTest {
     // Total: 300ms
     Instant expectedTime = start.plusMillis(300);
     assertThat(clock.now()).isAfterOrEqualTo(expectedTime);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"429, 200", "503, 503"})
+  public void testClosesOnlyDiscardedResponseStreams(int secondStatus, int finalStatus)
+      throws IOException, InterruptedException {
+    RetryPolicy retryPolicy =
+        JitterDelayRetryPolicy.builder().maxAttempts(3).delayJitterFactor(0.0).build();
+    HttpClient mockClient = mock(HttpClient.class);
+    HttpRequest request =
+        HttpRequest.newBuilder().uri(URI.create("http://localhost:8080/api/test")).build();
+    HttpResponse.BodyHandler<InputStream> bodyHandler = HttpResponse.BodyHandlers.ofInputStream();
+    InputStream firstBody = mock(InputStream.class);
+    InputStream secondBody = mock(InputStream.class);
+    InputStream finalBody = mock(InputStream.class);
+    HttpResponse<InputStream> firstResponse = createMockResponse(503, firstBody);
+    HttpResponse<InputStream> secondResponse = createMockResponse(secondStatus, secondBody);
+    HttpResponse<InputStream> finalResponse = createMockResponse(finalStatus, finalBody);
+
+    when(mockClient.send(request, bodyHandler))
+        .thenReturn(firstResponse)
+        .thenReturn(secondResponse)
+        .thenReturn(finalResponse);
+
+    HttpRetryHandler handler = new HttpRetryHandler(retryPolicy, clock);
+    assertThat(handler.call(mockClient, request, bodyHandler)).isSameAs(finalResponse);
+    verify(firstBody).close();
+    verify(secondBody).close();
+    verify(finalBody, never()).close();
+  }
+
+  @Test
+  public void testCloseFailureDoesNotPreventRetry() throws IOException, InterruptedException {
+    RetryPolicy retryPolicy =
+        JitterDelayRetryPolicy.builder().maxAttempts(2).delayJitterFactor(0.0).build();
+    HttpClient mockClient = mock(HttpClient.class);
+    HttpRequest request =
+        HttpRequest.newBuilder().uri(URI.create("http://localhost:8080/api/test")).build();
+    HttpResponse.BodyHandler<InputStream> bodyHandler = HttpResponse.BodyHandlers.ofInputStream();
+    InputStream failedBody = mock(InputStream.class);
+    doThrow(new IOException("close failed")).when(failedBody).close();
+    HttpResponse<InputStream> failedResponse = createMockResponse(503, failedBody);
+    HttpResponse<InputStream> successResponse = createMockResponse(200, mock(InputStream.class));
+
+    when(mockClient.send(request, bodyHandler))
+        .thenReturn(failedResponse)
+        .thenReturn(successResponse);
+
+    HttpRetryHandler handler = new HttpRetryHandler(retryPolicy, clock);
+    assertThat(handler.call(mockClient, request, bodyHandler)).isSameAs(successResponse);
+    verify(failedBody).close();
   }
 
   @Test
@@ -466,8 +522,8 @@ public class HttpRetryHandlerTest {
   }
 
   @SuppressWarnings("unchecked")
-  private HttpResponse<String> createMockResponse(int statusCode, String body) {
-    HttpResponse<String> response = mock(HttpResponse.class);
+  private <T> HttpResponse<T> createMockResponse(int statusCode, T body) {
+    HttpResponse<T> response = mock(HttpResponse.class);
     when(response.statusCode()).thenReturn(statusCode);
     when(response.body()).thenReturn(body);
     return response;

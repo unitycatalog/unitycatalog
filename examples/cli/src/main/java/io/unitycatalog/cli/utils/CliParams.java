@@ -108,8 +108,9 @@ public enum CliParams {
       "s3_sts_endpoint"),
   S3_ROLE_ARN(
       "s3_role_arn",
-      "The ARN of the role to assume, for example arn:aws:iam:::role/uc-tables; storage that"
-          + " ignores the role, such as MinIO, still needs an ARN-shaped value",
+      "The ARN or PRN of the role to assume, for example arn:aws:iam:::role/uc-tables or"
+          + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables; storage that ignores the"
+          + " role, such as MinIO, still needs an arn: value",
       "s3_role_arn"),
   GCP_SERVICE_ACCOUNT_KEY_FILE(
       "gcp_service_account_key_file",

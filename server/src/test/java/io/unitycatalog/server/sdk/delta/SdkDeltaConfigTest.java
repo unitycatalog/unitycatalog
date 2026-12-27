@@ -2,6 +2,10 @@ package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.linecorp.armeria.server.annotation.Delete;
+import com.linecorp.armeria.server.annotation.Get;
+import com.linecorp.armeria.server.annotation.Head;
+import com.linecorp.armeria.server.annotation.Post;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.delta.api.DeltaConfigurationApi;
 import io.unitycatalog.client.delta.model.DeltaCatalogConfig;
@@ -10,8 +14,13 @@ import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
+import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.utils.TestUtils;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -56,6 +65,17 @@ public class SdkDeltaConfigTest extends BaseServerTest {
     assertThat(config.getEndpoints())
         .anySatisfy(endpoint -> assertThat(endpoint).contains(TestUtils.CATALOG_NAME))
         .noneSatisfy(endpoint -> assertThat(endpoint).contains("{catalog}"));
+    // The config advertises exactly the routes DeltaApiService serves, besides config itself.
+    List<String> routes =
+        Arrays.stream(DeltaApiService.class.getMethods())
+            .flatMap(SdkDeltaConfigTest::routesOf)
+            .filter(route -> !route.equals("GET /v1/config"))
+            .toList();
+    assertThat(config.getEndpoints())
+        .containsExactlyInAnyOrderElementsOf(
+            routes.stream()
+                .map(route -> route.replace("{catalog}", TestUtils.CATALOG_NAME))
+                .toList());
 
     // Error: missing catalog returns 400 with InvalidParameterValueException
     TestUtils.assertDeltaApiException(
@@ -68,5 +88,16 @@ public class SdkDeltaConfigTest extends BaseServerTest {
         () -> configApi.getConfig("nonexistent", "1.0"),
         DeltaErrorType.NO_SUCH_CATALOG_EXCEPTION,
         "nonexistent");
+  }
+
+  /** The {@code "METHOD /v1/..."} signatures a handler method is routed on. */
+  private static Stream<String> routesOf(Method method) {
+    return Stream.of(
+            Optional.ofNullable(method.getAnnotation(Get.class)).map(a -> "GET " + a.value()),
+            Optional.ofNullable(method.getAnnotation(Post.class)).map(a -> "POST " + a.value()),
+            Optional.ofNullable(method.getAnnotation(Delete.class)).map(a -> "DELETE " + a.value()),
+            Optional.ofNullable(method.getAnnotation(Head.class)).map(a -> "HEAD " + a.value()))
+        .flatMap(Optional::stream)
+        .map(route -> route.replaceFirst(" /delta/", " /"));
   }
 }

@@ -457,6 +457,7 @@ def test_extract_properties_empty_properties():
     [
         ({"location": "abc", "metadata": "conflict"}, "metadata"),
         ({"location": "abc", "metadata": "conflict", "name": "conflict_name"}, "metadata, name"),
+        ({"location": "abc", "name": "conflict_name", "metadata": "conflict"}, "metadata, name"),
     ],
 )
 def test_extract_properties_key_collisions(properties, expected_keys):
@@ -466,14 +467,9 @@ def test_extract_properties_key_collisions(properties, expected_keys):
         "name": "something else",
     }
 
-    expected_keys_set = set(expected_keys.split(", "))
-    pattern = (
-        re.escape("Key collision detected for keys: ")
-        + ".*".join(re.escape(key) for key in expected_keys_set)
-        + r".*Cannot merge \'properties\'."
-    )
+    message = f"Key collision detected for keys: {expected_keys}. Cannot merge 'properties'."
 
-    with pytest.raises(KeyError, match=pattern):
+    with pytest.raises(KeyError, match=re.escape(message)):
         extract_properties(data)
 
 

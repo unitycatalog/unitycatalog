@@ -1,8 +1,18 @@
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
 PLACEHOLDER = "..."
+
+_RST_PARAM_PATTERN = re.compile(
+    r"^:(?:param|parameter|arg|argument|key|keyword)\s+([^:\s][^:]*):(.*)$"
+)
+_RST_RETURN_PATTERN = re.compile(r"^:returns?:(.*)$")
+_RST_IGNORED_DIRECTIVE_PATTERN = re.compile(
+    r"^:(?:type\s+[^:\s][^:]*|rtype|raises?(?:\s+[^:\s][^:]*)?|except(?:ion)?(?:\s+[^:\s][^:]*)?):"
+)
+_RST_FIELD_PATTERN = re.compile(r"^:[^:\s`][^:`]*:(?:\s|$)")
 
 
 @dataclass
@@ -50,8 +60,12 @@ def parse_docstring(docstring: str) -> DocstringInfo:
 def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
     """Splits the docstring into sections: description, args, and returns."""
     lines = docstring.strip().splitlines()
-    sections = {"description": [], "args": [], "returns": []}
-    current_section = "description"
+    sections: dict[str, list[str]] = {"description": [], "args": [], "returns": []}
+    current_section: Optional[str] = "description"
+    in_google_section = False
+    field_indent: Optional[int] = None
+    # Indentation of the docstring body, as `inspect.cleandoc` computes it.
+    base_indent = min((len(x) - len(x.lstrip()) for x in lines[1:] if x.strip()), default=0)
     section_titles = {"Args:": "args", "Arguments:": "args", "Returns:": "returns"}
 
     for line in lines:
@@ -66,8 +80,49 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
                 matched_section = True
                 break
         if matched_section:
+            in_google_section = True
             continue
-        sections[current_section].append(line)
+        if in_google_section:
+            sections[current_section].append(line)
+            continue
+
+        # A field ends at a line indented no deeper than it; later text is description.
+        indent = len(line) - len(line.lstrip())
+        is_field = _RST_FIELD_PATTERN.match(stripped_line) is not None
+        if field_indent is not None and stripped_line and indent <= field_indent and not is_field:
+            current_section, field_indent = "description", None
+        if field_indent is None and indent > base_indent:
+            # An indented block in the description, such as a literal block, holds no fields.
+            sections["description"].append(line)
+            continue
+
+        if param_match := _RST_PARAM_PATTERN.match(stripped_line):
+            current_section, field_indent = "args", indent
+            leading_ws = line[:indent]
+            param_name = param_match.group(1).split()[-1]
+            desc = param_match.group(2).strip()
+            formatted = (
+                f"{leading_ws}{param_name}: {desc}" if desc else f"{leading_ws}{param_name}:"
+            )
+            sections["args"].append(formatted)
+            continue
+
+        if return_match := _RST_RETURN_PATTERN.match(stripped_line):
+            current_section, field_indent = "returns", indent
+            content = return_match.group(1).strip()
+            if content:
+                sections["returns"].append(content)
+            continue
+
+        # Skip metadata fields, and any other field inside a field list, with their bodies.
+        if _RST_IGNORED_DIRECTIVE_PATTERN.match(stripped_line) or (
+            field_indent is not None and is_field
+        ):
+            current_section, field_indent = None, indent
+            continue
+
+        if current_section is not None:
+            sections[current_section].append(line)
     return sections
 
 

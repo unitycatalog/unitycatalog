@@ -764,6 +764,56 @@ public class CloudCredentialVendorTest {
   }
 
   @Test
+  public void testS3CompatiblePrnRoleVendsWithPrnSessionPolicy() {
+    String rolePrn = "prn::iam:array-id/local:obj-account-id/42:role/vend";
+    String stsEndpoint = "https://sts.flashblade.example.com";
+    useS3Compatible(
+        new S3CompatibleAccessKeyRequest()
+            .accessKeyId("key-id-1")
+            .secretAccessKey("key-value-1")
+            .stsEndpoint(stsEndpoint)
+            .roleArn(rolePrn));
+    StsClient mockStsClient = Mockito.mock(StsClient.class);
+    ArgumentCaptor<AssumeRoleRequest> requestCaptor =
+        ArgumentCaptor.forClass(AssumeRoleRequest.class);
+    when(mockStsClient.assumeRole(requestCaptor.capture()))
+        .thenReturn(
+            AssumeRoleResponse.builder()
+                .credentials(
+                    Credentials.builder()
+                        .accessKeyId("vended-id")
+                        .secretAccessKey("vended-value")
+                        .sessionToken("vended-session")
+                        .expiration(SESSION_EXPIRATION)
+                        .build())
+                .build());
+    StsClientBuilder mockBuilder = Mockito.mock(StsClientBuilder.class);
+    when(mockBuilder.region(any())).thenReturn(mockBuilder);
+    when(mockBuilder.credentialsProvider(any())).thenReturn(mockBuilder);
+    when(mockBuilder.endpointOverride(any())).thenReturn(mockBuilder);
+    when(mockBuilder.build()).thenReturn(mockStsClient);
+
+    try (MockedStatic<StsClient> mockedStsClient = Mockito.mockStatic(StsClient.class)) {
+      mockedStsClient.when(StsClient::builder).thenReturn(mockBuilder);
+      credentialsOperations =
+          new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
+      TemporaryCredentials credentials =
+          vendCredential(COMPAT_PATH, Set.of(CredentialContext.Privilege.UPDATE));
+      assertThat(credentials.getAwsTempCredentials().getAccessKeyId()).isEqualTo("vended-id");
+    }
+
+    AssumeRoleRequest assumeRoleRequest = requestCaptor.getValue();
+    assertThat(assumeRoleRequest.roleArn()).isEqualTo(rolePrn);
+    assertThat(assumeRoleRequest.policy())
+        .contains("\"prn::s3:array-id/local:obj-account-id/42:compat-bucket/data/*\"")
+        .contains("\"prn::s3:array-id/local:obj-account-id/42:compat-bucket/data\"")
+        .contains("\"prn::s3:array-id/local:obj-account-id/42:compat-bucket\"")
+        .doesNotContain("arn:")
+        .doesNotContain("kms:");
+    verify(mockBuilder).endpointOverride(URI.create(stsEndpoint));
+  }
+
+  @Test
   public void testS3CompatibleSignsWithTheCredentialVersionItRead() {
     String stsEndpoint = "http://storage.example.com:9000";
     String roleArn = "arn:aws:iam::123456789012:role/compat-role";

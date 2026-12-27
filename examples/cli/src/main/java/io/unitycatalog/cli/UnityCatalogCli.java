@@ -7,6 +7,7 @@ import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.internal.ApiClientUtils;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -253,7 +254,9 @@ public class UnityCatalogCli {
 
   private static ApiClient getApiClient(CommandLine cmd) {
     ApiClient apiClient = new ApiClient();
-    apiClient.updateBaseUri(getBaseUri(cmd, UC_BASE_PATH));
+    String baseUri = getBaseUri(cmd, UC_BASE_PATH);
+    apiClient.setHttpClientBuilder(ApiClientUtils.httpClientBuilder(URI.create(baseUri)));
+    apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       apiClient.setRequestInterceptor(
@@ -266,7 +269,9 @@ public class UnityCatalogCli {
 
   private static io.unitycatalog.control.ApiClient getControlClient(CommandLine cmd) {
     io.unitycatalog.control.ApiClient controlClient = new io.unitycatalog.control.ApiClient();
-    controlClient.updateBaseUri(getBaseUri(cmd, CONTROL_BASE_PATH));
+    String baseUri = getBaseUri(cmd, CONTROL_BASE_PATH);
+    controlClient.setHttpClientBuilder(ApiClientUtils.httpClientBuilder(URI.create(baseUri)));
+    controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       controlClient.setRequestInterceptor(

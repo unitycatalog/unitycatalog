@@ -1,9 +1,11 @@
 import json
 from copy import deepcopy
+from typing import Any
 from unittest import mock
 
 import dspy
 import pytest
+from pydantic import TypeAdapter
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.dspy.toolkit import UCFunctionToolkit, _inline_schema_refs
@@ -136,7 +138,7 @@ def _without_schema_titles(schema):
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": {"m": {"type": "object", "additionalProperties": True}},
+                    "properties": {"m": TypeAdapter(dict[str, Any]).json_schema()},
                     "required": ["m"],
                 },
             },
@@ -191,6 +193,20 @@ def test_inline_schema_refs_preserves_siblings_and_literal_data():
         ],
     }
     assert schema == original
+
+
+def test_inline_schema_refs_keeps_boolean_schemas():
+    # Pydantic before 2.11 leaves out "additionalProperties": true for a MAP of VARIANT values, so
+    # the toolkit test above does not reach a boolean schema on those versions.
+    variant_map = {"type": "object", "additionalProperties": True}
+    schema = {
+        "properties": {"point": {"$ref": "#/$defs/Point"}},
+        "$defs": {"Point": {"type": "object", "properties": {"m": variant_map}}},
+    }
+
+    assert _inline_schema_refs(schema) == {
+        "properties": {"point": {"type": "object", "properties": {"m": variant_map}}},
+    }
 
 
 def test_inline_schema_refs_isolates_shared_mutable_leaves():

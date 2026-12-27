@@ -107,7 +107,7 @@ use of this API:
 - **type compatibility**: Not all python types are supported in SQL. Ensure that your function is using compatible types according to the
  [compatibility matrix](usage.md#python-to-sql-compatiblity-matrix).
 - **docstring verbosity and formatting**: The UC functions toolkit will read, parse, and extract important information from your docstring.
-    - Docstrings must be formatted according to the [Google docstring syntax](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) (shown below).
+    - Docstrings must be formatted according to the [Google docstring syntax](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) (shown below) or use reST field lists (`:param x:` and `:returns:`).
     - The more descriptive the function description and argument descriptions that your docstring provides, the greater the chances are that an LLM will understand when and how to use your function.
 
 ``` python

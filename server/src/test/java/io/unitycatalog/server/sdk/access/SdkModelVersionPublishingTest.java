@@ -14,6 +14,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.api.ModelVersionsApi;
 import io.unitycatalog.client.api.RegisteredModelsApi;
@@ -34,12 +35,14 @@ import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdateModelVersion;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -304,6 +307,28 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         .isEqualTo(anonymous);
   }
 
+  @Test
+  public void creatorWithMixedCaseStoredEmailCanFinalizeVersion() throws Exception {
+    // A version created before emails were lower-cased keeps its stored mixed-case creator.
+    ModelVersionInfo version = ownerVersions.createModelVersion(createVersionRequest());
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session
+              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
+              .setCreatedBy("Principal-1@Localhost");
+          return null;
+        },
+        "Failed to set test model version creator",
+        /* readOnly= */ false);
+    ModelVersionInfo finalized =
+        ownerVersions.finalizeModelVersion(
+            MODEL_FULL_NAME,
+            version.getVersion(),
+            new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(version.getVersion()));
+    assertThat(finalized.getStatus()).isEqualTo(ModelVersionStatus.READY);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void publishingRequiresBothUsageGrants(boolean modelOwner) throws Exception {
@@ -461,6 +486,32 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         PRINCIPAL_2, SecurableType.CATALOG, CATALOG_NAME, Privilege.CREATE_MODEL_VERSION);
     publisherCredentials.generateTemporaryModelVersionCredentials(
         credentialRequest(version, ModelVersionOperation.READ_WRITE_MODEL_VERSION));
+
+    ServerConfig publisherConfig = createTestUserServerConfig(PRINCIPAL_2);
+    ObjectNode credentialJson =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", "other_schema")
+            .put("model_name", MODEL_NAME)
+            .put("version", version.getVersion())
+            .put("operation", ModelVersionOperation.READ_WRITE_MODEL_VERSION.getValue());
+    for (String field : List.of("catalog_name", "schema_name", "model_name")) {
+      ObjectNode missing = credentialJson.deepCopy();
+      missing.remove(field);
+      ObjectNode empty = credentialJson.deepCopy().put(field, "");
+      for (ObjectNode invalid : List.of(missing, empty)) {
+        TestUtils.assertHttpApiException(
+            TestUtils.sendRawJsonPost(
+                publisherConfig,
+                "/api/2.1/unity-catalog/temporary-model-version-credentials",
+                invalid.toString(),
+                "application/json"),
+            ErrorCode.INVALID_ARGUMENT,
+            field + " is required.");
+      }
+    }
+
     assertThat(
             publisherVersions
                 .finalizeModelVersion(

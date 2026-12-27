@@ -36,16 +36,17 @@ export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
 
 The subshell's `umask 077` creates the file readable only by its owner; make a key file created before it was
 protected the same way with `chmod 600 uc-credential-encryption.key`. The server reads the key when it starts, so
-start or restart it with the variable set, and every server instance that shares the database needs the same key.
+start or restart it with the variable set. Outside a [key rotation](#rotate-the-credential-encryption-key), every
+server instance that shares the database needs the same key.
 
-The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep the same key for as
-long as `s3_compatible_access_key` credentials exist. Each stored secret is checked against the key it was
-encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
-`Cannot read the stored value of storage credential ...`. An affected credential can then be updated with its key
-pair again, which stores its secret with the current key. The update replaces the credential's whole
-`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn` if the credential has
-one, and `--s3_sts_endpoint` if it has one; a credential without a role must be updated without `--s3_role_arn`,
-or it starts using STS:
+The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep each key, as the
+current key or as a previous key, for as long as a stored secret uses it. Each stored secret is checked against the
+key it was encrypted with, so without that key the server cannot read the secret and fails with
+`Cannot read the stored value of storage credential ...`; to change the key, rotate it as below. A credential whose
+key is lost can be updated with its key pair again, which stores its secret with the current key. The update
+replaces the credential's whole `s3_compatible_access_key` object rather than merging into it, so repeat
+`--s3_role_arn` if the credential has one, and `--s3_sts_endpoint` if it has one; a credential without a role must
+be updated without `--s3_role_arn`, or it starts using STS:
 
 ```sh
 bin/uc credential update \
@@ -59,6 +60,70 @@ Without a key the server refuses to create an
 `s3_compatible_access_key` credential, and it cannot read the secret of an existing one, so it can neither use
 the credential for its own storage access nor vend its keys; an `endpoint-only` vend, which reads no secret,
 still works.
+
+## Rotate the credential encryption key
+
+`server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
+comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
+re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. It
+waits up to two seconds for each row's lock, and tries three times. If another instance holds a lock through all
+three attempts, it logs a warning instead, leaves the secrets readable with the previous key, and re-encrypts them
+at a later start.
+
+Every instance must run a server version with `server.credential-encryption-previous-keys` before the rotation
+starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll
+back to an older version only once step 5 has passed, and give it the new key as
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`; until then a secret may still be stored with the old key, which it cannot
+read. If step 5 does not pass, keep this version and its previous keys. The Helm chart does not yet pass
+`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as written. Keep
+every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
+To rotate:
+
+1. Finish step 6 of any earlier rotation first, so that its new key is not overwritten.
+   Note which credentials already log
+   `Cannot read the stored secret of storage credential '<name>'`. Generate a new key:
+   `(umask 077; set -o noclobber; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
+2. If more than one server instance shares the database, first add the new key to the previous keys on every
+   instance and restart them all, so each one can read secrets stored with it:
+
+    ```sh
+    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
+    ```
+
+3. On every instance, make the new key current and move the old key into the previous keys, then restart them:
+
+    ```sh
+    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
+    export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.new.key)"
+    ```
+
+   The first instance to restart re-encrypts the stored secrets with the new key. An instance that skipped step 2
+   cannot read them until it restarts too.
+4. Once no instance runs with the old key as its current key, restart any one instance again with the same two
+   variables. An instance that restarted with the step 2 settings during step 3 re-encrypted secrets back
+   to the old key. This restart undoes that change and also re-encrypts any secrets written with the old key
+   during the rollout. A large count in `Re-encrypted the stored secrets of <n> storage credentials` is expected
+   in that case. If the server logs `Could not lock the stored credential values to re-encrypt them after 3 attempts`,
+   restart it again. Continue only after a restart without that warning.
+5. Remove the old key, and the new key if step 2 added it, from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`.
+   Restart every instance. Check for new `Cannot read the stored secret` warnings. Ignore those you noted in step 1.
+   If any appear, put the previous keys back, restart, and repeat step 4.
+6. Make the new key the one the next rotation starts from. Archive the old key under a name of its own, and keep it
+   as long as any database backup taken before step 5 is kept, since such a backup holds secrets encrypted with it:
+
+    ```sh
+    mv uc-credential-encryption.key "uc-credential-encryption.retired-$(date -u +%Y%m%dT%H%M%SZ).key"
+    mv uc-credential-encryption.new.key uc-credential-encryption.key
+    ```
+
+Each previous key must be 32 bytes encoded in base64, and previous keys without a current key stop the server at
+startup. A secret encrypted with a key the server has neither as current nor previous fails with an error that names
+that key's id. After restoring a database backup taken before step 5, add the archived key with that id to the
+previous keys and restart, which re-encrypts its values. To print the id of each key file:
+
+```sh
+for f in uc-credential-encryption*.key; do echo "$f $(openssl base64 -d -A -in "$f" | openssl dgst -sha256 -r | cut -c1-8)"; done
+```
 
 # Create a storage credential
 
@@ -79,8 +144,10 @@ receive the long-lived key pair: it assumes the role at the storage's STS, signi
 credential's own key pair, and narrows each session by a session policy, when the storage enforces session
 policies. Use a role whenever the storage has an STS service. Some storage, such as MinIO and RustFS, ignores the
 role: its STS gives the session the key's own permissions, still narrowed by the session policy, but it needs an
-ARN-shaped value all the same. Add `--s3_sts_endpoint <url>` only if the storage serves STS somewhere other than
-the endpoint of the external location covering the path.
+`arn:` value all the same. For storage that identifies roles with a Pure Resource Name (`prn:`), such as
+Everpure FlashBlade (`prn::iam:array-id/local:obj-account-id/<n>:role/<name>`), pass the role PRN; the server
+writes matching `prn:` S3 resources in the session policy. Add `--s3_sts_endpoint <url>` only if the storage
+serves STS somewhere other than the endpoint of the external location covering the path.
 
 Omit `--s3_role_arn` only for storage without an STS service, such as Garage. Clients then get the location's
 settings but no keys by default, or the key pair itself, which is not scoped to the path, when the server sets

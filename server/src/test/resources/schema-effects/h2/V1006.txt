@@ -1,0 +1,10 @@
++ column uc_unique_case.id type=uuid size=16 nullable=NO default=null
++ column uc_unique_case.label type=character varying size=255 nullable=YES default=null
++ column uc_unique_case.name type=character varying size=255 nullable=YES default=null
++ column uc_unique_case.parent_id type=uuid size=16 nullable=YES default=null
++ column uc_unique_case.tag type=character varying size=255 nullable=YES default=null
++ index uc_unique_case.primary_key_* unique=true column=id#1
++ index uc_unique_case.uc_unique_case_parent_id_name_key_index_* unique=true column=name#2
++ index uc_unique_case.uc_unique_case_parent_id_name_key_index_* unique=true column=parent_id#1
++ pk uc_unique_case.id#1
++ table uc_unique_case

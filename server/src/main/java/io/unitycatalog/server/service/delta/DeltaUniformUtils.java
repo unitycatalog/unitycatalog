@@ -37,6 +37,7 @@ import java.util.Optional;
  *   <li>{@link UniformIcebergFields} -- type-safe carrier for the validated fields
  *       (metadata-location, version, timestamp-ms, optional base-version) so no field is normalized
  *       or parsed twice.
+ *   <li>{@link #requireBaseConvertedDeltaVersionMatches} -- commit-time sequential check.
  *   <li>{@link #applyToDao} -- writes the triple to the DAO; no-op when absent.
  *   <li>{@link #clearUnlessIcebergEnabled} -- clears the triple once UniForm-Iceberg is off.
  * </ul>
@@ -99,9 +100,10 @@ public final class DeltaUniformUtils {
    * fields are non-null and the location is within the size bound, so downstream code (subpath
    * check, DAO write) reads them without re-checking. {@code baseConvertedDeltaVersion} is the
    * wire-side optional (a sequential-validation hook for incremental conversion) carried through so
-   * {@link #validateCreate} can reject it without re-reading the wire object; modeled as {@link
-   * Optional} since the wire shape itself marks it optional. Holding the values as a single carrier
-   * guarantees nothing is normalized or parsed twice.
+   * {@link #validateCreate} can reject it and {@link #requireBaseConvertedDeltaVersionMatches} can
+   * check it without re-reading the wire object; modeled as {@link Optional} since the wire shape
+   * itself marks it optional. Holding the values as a single carrier guarantees nothing is
+   * normalized or parsed twice.
    */
   public record UniformIcebergFields(
       NormalizedURL metadataLocation,
@@ -417,6 +419,28 @@ public final class DeltaUniformUtils {
         fieldNames.metadataLocation,
         metadataLocation,
         tableLocation);
+  }
+
+  /**
+   * Commit-time sequential check: a supplied {@code base-converted-delta-version} must equal the
+   * table's stored converted Delta version, so a converter that worked from stale Iceberg metadata
+   * cannot replace a newer metadata location. No-op when the version is not supplied.
+   *
+   * @throws BaseException with {@link ErrorCode#UPDATE_REQUIREMENT_CONFLICT} on mismatch, including
+   *     when the table has no stored converted Delta version
+   */
+  public static void requireBaseConvertedDeltaVersionMatches(
+      TableInfoDAO dao, Optional<UniformIcebergFields> fields) {
+    Optional<Long> base = fields.flatMap(UniformIcebergFields::baseConvertedDeltaVersion);
+    Long stored = dao.getUniformIcebergConvertedDeltaVersion();
+    if (base.isPresent() && !base.get().equals(stored)) {
+      throw new BaseException(
+          ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+          String.format(
+              "UniForm base converted Delta version %d does not match the table's converted Delta"
+                  + " version %s. Reload the table and convert from its current Iceberg metadata.",
+              base.get(), stored == null ? "(none)" : stored));
+    }
   }
 
   /**

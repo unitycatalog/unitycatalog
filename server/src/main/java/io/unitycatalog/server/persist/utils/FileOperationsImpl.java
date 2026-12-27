@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.apache.iceberg.aws.AwsClientProperties;
+import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.azure.adlsv2.ADLSFileIO;
@@ -44,8 +45,7 @@ public class FileOperationsImpl implements FileOperations {
   private static final Logger LOGGER = LoggerFactory.getLogger(FileOperationsImpl.class);
 
   private final StorageCredentialVendor storageCredentialVendor;
-  // The configured s3.region.N per bucket; other AWS buckets are looked up by s3BucketRegions.
-  private final Map<NormalizedURL, String> configuredS3Regions = new HashMap<>();
+  // Holds the configured s3.region.N per bucket, and looks up the others.
   private final S3BucketRegions s3BucketRegions;
 
   public FileOperationsImpl(
@@ -63,16 +63,19 @@ public class FileOperationsImpl implements FileOperations {
       StorageCredentialVendor storageCredentialVendor,
       ServerProperties serverProperties,
       Supplier<S3ClientBuilder> s3ClientBuilderSupplier) {
+    this(
+        storageCredentialVendor,
+        new S3BucketRegions(serverProperties.getS3Configurations(), s3ClientBuilderSupplier));
+  }
+
+  /**
+   * Creates file operations that look up bucket regions through the given, shared, lookup, which
+   * holds the server's configured regions.
+   */
+  public FileOperationsImpl(
+      StorageCredentialVendor storageCredentialVendor, S3BucketRegions s3BucketRegions) {
     this.storageCredentialVendor = storageCredentialVendor;
-    this.s3BucketRegions = new S3BucketRegions(s3ClientBuilderSupplier);
-    serverProperties
-        .getS3Configurations()
-        .forEach(
-            (bucket, config) -> {
-              if (config.getRegion() != null) {
-                configuredS3Regions.put(bucket, config.getRegion());
-              }
-            });
+    this.s3BucketRegions = s3BucketRegions;
   }
 
   // TODO: Cache fileIOs
@@ -124,7 +127,15 @@ public class FileOperationsImpl implements FileOperations {
       NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline) {
     return switch (UriScheme.fromURI(rootPath.toUri())) {
       case FILE, NULL -> new SimpleLocalFileIO(Paths.get(rootPath.toUri()), deadline);
-      case S3, GS -> {
+      case S3 -> {
+        // Not a ResolvingFileIO: deleting objects by their exact keys needs the S3FileIO's client.
+        S3FileIO fileIO = new S3FileIO();
+        fileIO.initialize(
+            serverFileIOConfig(
+                rootPath, CredentialContext.READ_WRITE, CredentialUse.cleanup(resourceId)));
+        yield new InterruptiblePrefixOperations(fileIO, rootPath + "/", deadline);
+      }
+      case GS -> {
         ResolvingFileIO fileIO = new ResolvingFileIO();
         fileIO.initialize(
             serverFileIOConfig(
@@ -290,8 +301,6 @@ public class FileOperationsImpl implements FileOperations {
    *     failed transiently (retriable); see {@link S3BucketRegions#getAwsRegion}
    */
   private String getRegion(NormalizedURL path) {
-    String bucket = path.getS3Bucket();
-    String configured = configuredS3Regions.get(NormalizedURL.from("s3://" + bucket));
-    return configured != null ? configured : s3BucketRegions.getAwsRegion(bucket);
+    return s3BucketRegions.getAwsRegion(path.getS3Bucket());
   }
 }

@@ -17,6 +17,8 @@ Delta's wire format uses bare JSON strings for primitive types (`"long"`, `"deci
 
 `DeltaStructType` is the only subtype the generated models parse directly (the `columns` of a table), so it is the only subtype whose `from_dict` is patched. It rejects anything that does not parse to a struct with `fields`. The other subtypes keep their generated `from_dict`.
 
+The module also patches `to_dict` and `from_dict` on every `DeltaTableUpdate` and `DeltaTableRequirement` subtype. The generator leaves the own fields of these allOf subtypes out of `from_dict`, so without the patch they are dropped on parse, and `to_dict` serializes nested Delta types (the `columns` of a `set-columns` update) in pydantic form instead of `_type_to_dict`'s wire form. The patched methods cover every field of the model and call `to_dict` and `from_dict` of nested models.
+
 ## Registration
 
 Auto-imported via `PythonClientPostBuild.scala` which copies the module into `unitycatalog/client/delta/internal/serde/` in the generated package and patches the Delta `models/__init__.py` with an import. No manual setup needed.

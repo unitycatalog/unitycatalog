@@ -36,6 +36,9 @@ from xml.etree import ElementTree
 JVM_FOOTPRINT_PER_HEAP = 1.8
 # Memory left for the OS and everything else on the machine.
 RESERVED_BYTES = 4 << 30
+# How long stop_process_group waits for the group to exit after SIGTERM, then after SIGKILL.
+TERM_TIMEOUT_SECONDS = 10
+KILL_TIMEOUT_SECONDS = 10
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DURATIONS_FILE = os.path.join(ROOT, "target", "test-durations.csv")
 LOG_DIR = os.path.join(ROOT, "target", "test-logs")
@@ -251,17 +254,49 @@ def run_sbt(args, log_path):
 
 
 def stop_process_group(proc):
-    """Stops proc and everything in its process group: SIGTERM, then SIGKILL after 10s."""
-    for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+    """Stops proc and everything in its process group, then reaps proc.
+
+    Sends SIGTERM, then SIGKILL to whatever is left after TERM_TIMEOUT_SECONDS.
+    """
+    try:
+        for sig, timeout in ((signal.SIGTERM, TERM_TIMEOUT_SECONDS),
+                             (signal.SIGKILL, KILL_TIMEOUT_SECONDS)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                proc.wait()
+                return
+            except PermissionError:
+                pass  # macOS raises this when the members left are still exiting.
+            if wait_for_process_group(proc, timeout):
+                return
+    except BaseException:
+        # A second Ctrl-C during the SIGTERM wait should kill the group before propagating.
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.poll()
+        raise
+    print(f"Warning: process group {proc.pid} still has members after SIGKILL")
+    proc.poll()
+
+
+def wait_for_process_group(proc, timeout):
+    """Waits for proc's process group to empty; returns False after timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        proc.poll()  # An exited leader stays a member until it is reaped.
+        try:
+            os.killpg(proc.pid, 0)
         except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            proc.wait()
+            return True
+        except PermissionError:
+            pass  # As above: not empty yet.
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def describe_failure(case, suite_name):

@@ -12,7 +12,7 @@
 | **columns** | [**List**](ColumnInfo.md) | The array of __ColumnInfo__ definitions of the table&#39;s columns. | [optional] [default to null] |
 | **storage\_location** | **String** | Storage root URL for table (for **MANAGED**, **EXTERNAL** tables) | [optional] [default to null] |
 | **comment** | **String** | User-provided free-form text description. | [optional] [default to null] |
-| **properties** | **Map** | A map of key-value properties attached to the securable. | [optional] [default to null] |
+| **properties** | **Map** | A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). | [optional] [default to null] |
 | **owner** | **String** | Username of current owner of table. | [optional] [default to null] |
 | **created\_at** | **Long** | Time at which this table was created, in epoch milliseconds. | [optional] [default to null] |
 | **created\_by** | **String** | Username of table creator. | [optional] [default to null] |

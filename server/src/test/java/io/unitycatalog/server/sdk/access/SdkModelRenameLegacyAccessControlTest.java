@@ -91,10 +91,19 @@ public class SdkModelRenameLegacyAccessControlTest extends SdkAccessControlBaseC
     UpdateRegisteredModel rename =
         new UpdateRegisteredModel().newName("renamed").comment("renamed comment");
     if (canRename) {
+      // Renaming to the current name is a no-op; the conflict case needs a second model.
+      callerApi.updateRegisteredModel(fullName, new UpdateRegisteredModel().newName("model"));
+      assertThat(observerApi.getRegisteredModel(fullName, /* includeBrowse= */ false).getName())
+          .isEqualTo("model");
+      observerApi.createRegisteredModel(
+          new CreateRegisteredModel()
+              .name("other")
+              .catalogName(TestUtils.CATALOG_NAME)
+              .schemaName(TestUtils.SCHEMA_NAME));
       assertApiException(
           () ->
               callerApi.updateRegisteredModel(
-                  fullName, new UpdateRegisteredModel().newName("model")),
+                  fullName, new UpdateRegisteredModel().newName("other")),
           ErrorCode.ALREADY_EXISTS,
           "Registered model already exists");
       callerApi.updateRegisteredModel(fullName, rename);

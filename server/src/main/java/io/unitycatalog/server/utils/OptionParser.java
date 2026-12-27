@@ -19,6 +19,7 @@ public class OptionParser {
   private Integer observabilityPort;
   private boolean checkSchema;
   private boolean upgradeSchema;
+  private boolean fixDuplicates;
 
   private final Options options = new Options();
 
@@ -55,6 +56,14 @@ public class OptionParser {
                     + " exit: 0 on success, 1 if not. Stop every server of the previous release"
                     + " first; after a failure, fix the cause it names (or restore the backup, see"
                     + " docs/server/upgrades.md) and run it again.")
+            .build());
+    schemaCommands.addOption(
+        Option.builder()
+            .longOpt("fix-duplicates")
+            .desc(
+                "Walk through the rows that break a unique key that --upgrade-schema adds, and"
+                    + " rename the ones you pick, then exit: 0 when none is left, 1 if not. Stop"
+                    + " every server first; it reads the answers from standard input.")
             .build());
     options.addOptionGroup(schemaCommands);
     options.addOption(
@@ -100,6 +109,7 @@ public class OptionParser {
       }
       setCheckSchema(cmd.hasOption("check-schema"));
       setUpgradeSchema(cmd.hasOption("upgrade-schema"));
+      setFixDuplicates(cmd.hasOption("fix-duplicates"));
     } catch (ParseException e) {
       System.out.println();
       System.out.println("Parsing Failed. Reason: " + e.getMessage());

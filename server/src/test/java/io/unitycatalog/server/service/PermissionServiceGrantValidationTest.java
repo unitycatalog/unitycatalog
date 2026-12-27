@@ -133,6 +133,8 @@ public class PermissionServiceGrantValidationTest {
       case REGISTERED_MODEL -> service.updateRegisteredModelAuthorization(NAME, request);
       case EXTERNAL_LOCATION -> service.updateExternalLocationAuthorization(NAME, request);
       case CREDENTIAL -> service.updateCredentialAuthorization(NAME, request);
+      // The permissions API refuses shares and recipients, so no test sends one.
+      case SHARE, RECIPIENT -> throw new IllegalArgumentException("no grants on " + type);
     };
   }
 
@@ -205,7 +207,11 @@ public class PermissionServiceGrantValidationTest {
   }
 
   @ParameterizedTest
-  @EnumSource(SecurableType.class)
+  // The permissions API refuses shares and recipients, so they have no handler to validate.
+  @EnumSource(
+      value = SecurableType.class,
+      mode = EnumSource.Mode.EXCLUDE,
+      names = {"SHARE", "RECIPIENT"})
   public void everyHandlerValidatesThenAppliesChangesInOrder(SecurableType type) throws Exception {
     assertThatThrownBy(
             () ->
@@ -256,7 +262,11 @@ public class PermissionServiceGrantValidationTest {
               Set.of(
                   Privilege.CREATE_CATALOG,
                   Privilege.CREATE_STORAGE_CREDENTIAL,
-                  Privilege.CREATE_EXTERNAL_LOCATION);
+                  Privilege.CREATE_EXTERNAL_LOCATION,
+                  Privilege.CREATE_SHARE,
+                  Privilege.USE_SHARE,
+                  Privilege.CREATE_RECIPIENT,
+                  Privilege.USE_RECIPIENT);
           case CATALOG ->
               Set.of(
                   Privilege.BROWSE,
@@ -309,12 +319,16 @@ public class PermissionServiceGrantValidationTest {
                   Privilege.READ_FILES,
                   Privilege.WRITE_FILES,
                   Privilege.CREATE_EXTERNAL_TABLE);
+          case SHARE, RECIPIENT -> Set.of();
         };
+    // UC grants nothing on embedded OpenSharing's shares and recipients, READ METADATA included.
+    boolean takesReadMetadata = type != SecurableType.SHARE && type != SecurableType.RECIPIENT;
 
     for (Privilege privilege : Privilege.values()) {
       List<PermissionsChange> changes =
           List.of(new PermissionsChange().principal("reader").add(List.of(privilege)));
-      if (privilege == Privilege.READ_METADATA || validPrivileges.contains(privilege)) {
+      if ((takesReadMetadata && privilege == Privilege.READ_METADATA)
+          || validPrivileges.contains(privilege)) {
         assertThatCode(() -> PermissionService.validateAddedPrivileges(type, changes))
             .doesNotThrowAnyException();
       } else {

@@ -59,6 +59,14 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
     sql("ALTER TABLE %s REPLACE COLUMNS (i INT, s STRING, n INT)", FULL_NAME);
     assertThat(session.table(FULL_NAME).schema().fieldNames()).containsExactly("i", "s", "n");
 
+    // Partial drop/add with safe replace on needs multiple commits; do not suggest enabling it.
+    Throwable partialThrown =
+        assertRejectedWithoutChange(
+            "REPLACE COLUMNS is applied in one commit only when every top-level column is dropped.",
+            TableChange.deleteColumn(new String[] {"i"}, false),
+            TableChange.addColumn(new String[] {"x"}, DataTypes.IntegerType));
+    assertThat(partialThrown.getMessage()).doesNotContain(REPLACE_COLUMNS_SAFE + "=true");
+
     // With the setting off, Delta runs the drops and the adds as two separate commands.
     session.conf().set(REPLACE_COLUMNS_SAFE, "false");
     TableChange[] replaceChanges = {
@@ -79,7 +87,8 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
   }
 
   /** Asserts the call is rejected and leaves the table's properties and schema as they were. */
-  private void assertRejectedWithoutChange(String expectedMessagePart, TableChange... changes) {
+  private Throwable assertRejectedWithoutChange(
+      String expectedMessagePart, TableChange... changes) {
     StructType schemaBefore = session.table(FULL_NAME).schema();
     List<String> propertiesBefore = tableProperties();
 
@@ -92,6 +101,7 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
         .isInstanceOf(UnsupportedOperationException.class)
         .hasMessageContaining("Apply each kind in its own ALTER TABLE.")
         .hasMessageContaining(expectedMessagePart);
+    return thrown;
   }
 
   private List<String> tableProperties() {

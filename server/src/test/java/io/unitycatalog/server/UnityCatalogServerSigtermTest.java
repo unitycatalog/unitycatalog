@@ -300,7 +300,8 @@ class UnityCatalogServerSigtermTest {
     public static void main(String[] args) {
       exitWhenParentDies();
       int migrationExit =
-          SchemaMigrator.runCommand(/* upgrade= */ true, Path.of("etc", "conf"), System.out);
+          SchemaMigrator.runCommand(
+              SchemaMigrator.Command.UPGRADE, Path.of("etc", "conf"), System.in, System.out);
       if (migrationExit != 0) {
         throw new IllegalStateException("Schema migration failed with exit code " + migrationExit);
       }
@@ -316,7 +317,8 @@ class UnityCatalogServerSigtermTest {
       exitWhenParentDies();
       Path configurationFolder = Path.of(args[0]);
       int migrationExit =
-          SchemaMigrator.runCommand(/* upgrade= */ true, configurationFolder, System.out);
+          SchemaMigrator.runCommand(
+              SchemaMigrator.Command.UPGRADE, configurationFolder, System.in, System.out);
       if (migrationExit != 0) {
         throw new IllegalStateException("Schema migration failed with exit code " + migrationExit);
       }

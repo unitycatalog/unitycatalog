@@ -53,6 +53,9 @@ spec:
               value: "http://{{ include "unitycatalog.server.fullname" . }}:{{ .Values.server.service.port }}"
             - name: USERS_FILE
               value: /scripts/users.json
+          {{- with .Values.server.createUsersJob.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: jwt-key-volume
               mountPath: /key

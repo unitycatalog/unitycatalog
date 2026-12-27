@@ -210,7 +210,7 @@ public class AuthService implements RegisteredService {
     } catch (JWTVerificationException e) {
       LOGGER.error("Token rejected: verification failed", e);
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Token verification failed: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Token verification failed", e);
     }
 
     validateAudience(decodedJWT);

@@ -85,13 +85,14 @@ runs:
       shell: bash
       env:
         UC_TEST_DATABASE: ${{ inputs.test-database }}
+      # -J-Xmx is sbt's own heap: serverShaded/assembly, which the connector tests use, keeps about 1.8 GB live.
       run: |
         if [[ "${{ inputs.validation-mode }}" == "spark-tests" ]]; then
           echo "Running spark connector tests"
-          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx2G spark/jacoco
+          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx4G spark/jacoco
         else
           echo "Running all tests"
-          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx2G +jacoco
+          build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx4G +jacoco
         fi
 
     # A test writes files under a temporary directory (such as JUnit's @TempDir) or target/ only.

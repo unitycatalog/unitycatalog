@@ -1,0 +1,2 @@
++ index uc_unique_test.uc_unique_test_parent_id_tag_key_index_* unique=true column=parent_id#1
++ index uc_unique_test.uc_unique_test_parent_id_tag_key_index_* unique=true column=tag#2

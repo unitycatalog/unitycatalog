@@ -241,4 +241,28 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
     assertThatThrownBy(() -> schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NEW_NAME))
         .isInstanceOf(Exception.class);
   }
+
+  /** Renaming a volume to its current name changes nothing, as for tables. */
+  @Test
+  public void testRenameVolumeToItsCurrentName() throws ApiException {
+    volumeOperations.createVolume(
+        new CreateVolumeRequestContent()
+            .name(VOLUME_NAME)
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .volumeType(VolumeType.EXTERNAL)
+            .storageLocation("/tmp/volume1"));
+    VolumeInfo before = volumeOperations.getVolume(VOLUME_FULL_NAME);
+
+    assertThat(
+            volumeOperations.updateVolume(
+                VOLUME_FULL_NAME, new UpdateVolumeRequestContent().newName(VOLUME_NAME)))
+        .isEqualTo(before);
+    volumeOperations.updateVolume(
+        VOLUME_FULL_NAME,
+        new UpdateVolumeRequestContent().newName(VOLUME_NAME).comment("new volume comment"));
+    VolumeInfo updated = volumeOperations.getVolume(VOLUME_FULL_NAME);
+    assertThat(updated.getVolumeId()).isEqualTo(before.getVolumeId());
+    assertThat(updated.getComment()).isEqualTo("new volume comment");
+  }
 }

@@ -4,6 +4,7 @@ import io.unitycatalog.client.delta.api.DeltaTablesApi;
 import io.unitycatalog.client.delta.api.DeltaTemporaryCredentialsApi;
 import io.unitycatalog.client.delta.model.DeltaCreateStagingTableRequest;
 import io.unitycatalog.client.delta.model.DeltaCreateTableRequest;
+import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.client.delta.model.DeltaPrimitiveType;
 import io.unitycatalog.client.delta.model.DeltaProtocol;
@@ -75,6 +76,13 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
   @Override
   protected void assertDeniedInSurfaceFormat(Executable executable, String containsMessage) {
     TestUtils.assertDeltaPermissionDenied(executable, containsMessage);
+  }
+
+  @Override
+  protected void assertInvalidArgumentInSurfaceFormat(
+      Executable executable, String containsMessage) {
+    TestUtils.assertDeltaApiException(
+        executable, DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION, containsMessage);
   }
 
   @Override

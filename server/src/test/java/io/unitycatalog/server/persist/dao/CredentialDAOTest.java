@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.AwsIamRoleResponse;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
@@ -17,6 +19,7 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.security.KeyPairGenerator;
 import java.util.Base64;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -265,6 +268,45 @@ public class CredentialDAOTest {
   }
 
   @Test
+  public void testS3CompatiblePrnRoleValidation() {
+    String validPrn = "prn::iam:array-id/local:obj-account-id/42:role/vend";
+    S3CompatibleAccessKeyRequest prnRequest =
+        new S3CompatibleAccessKeyRequest()
+            .accessKeyId("key-id-1")
+            .secretAccessKey("key-value-1")
+            .stsEndpoint("https://sts.example.com")
+            .roleArn(validPrn);
+    assertThat(s3CompatibleDao(prnRequest).getS3CompatibleAccessKeyResponse())
+        .isEqualTo(
+            new S3CompatibleAccessKeyResponse()
+                .accessKeyId("key-id-1")
+                .stsEndpoint("https://sts.example.com")
+                .roleArn(validPrn));
+
+    for (String invalid :
+        List.of(
+            "prn:",
+            "prn:foo",
+            "prn::iam:array-id/local:role/vend",
+            "prn:::array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:obj-account-id/42:",
+            "prn::iam:*:*:role/vend",
+            "prn:*:iam:array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/?:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:${aws:username}:role/vend")) {
+      assertThatThrownBy(
+              () ->
+                  s3CompatibleDao(
+                      new S3CompatibleAccessKeyRequest()
+                          .accessKeyId("key-id-1")
+                          .secretAccessKey("key-value-1")
+                          .roleArn(invalid)))
+          .as(invalid)
+          .satisfies(DAO_REFUSAL);
+    }
+  }
+
+  @Test
   public void testCredentialStoredBeforeS3CompatibleStillReads() {
     // The blob shape persisted by servers predating s3_compatible_access_key.
     CredentialDAO dao =
@@ -280,5 +322,78 @@ public class CredentialDAOTest {
     assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
     assertThat(dao.getAwsIamRoleResponse().getExternalId()).isEqualTo("ext-id");
     assertThat(dao.toCredentialInfo(Optional.empty()).getS3CompatibleAccessKey()).isNull();
+  }
+
+  @Test
+  public void testExternalIdIsKeptForTheSameRoleAndGeneratedOtherwise() {
+    CredentialDAO dao =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("aws")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)),
+            "caller",
+            SECRET_STORE);
+    String externalId = dao.getAwsIamRoleResponse().getExternalId();
+    assertThat(externalId).isNotBlank();
+
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(dao.getAwsIamRoleResponse())
+        .isEqualTo(new AwsIamRoleResponse().roleArn(ROLE_ARN).externalId(externalId));
+
+    String otherRoleArn = "arn:aws:iam::123456789012:role/other-role";
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(otherRoleArn));
+    assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(otherRoleArn);
+    assertThat(dao.getAwsIamRoleResponse().getExternalId()).isNotBlank().isNotEqualTo(externalId);
+
+    // A role that becomes another type of credential and then the same role again gets a new
+    // external ID: the stored credential no longer holds the old one.
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    String beforeConversion = dao.getAwsIamRoleResponse().getExternalId();
+    dao.setS3CompatibleAccessKey(
+        new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("secret"),
+        SECRET_STORE);
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    assertThat(dao.getAwsIamRoleResponse().getExternalId())
+        .isNotBlank()
+        .isNotEqualTo(beforeConversion);
+
+    // A role stored without an external ID gets one when the same role is set again.
+    CredentialDAO withoutExternalId =
+        CredentialDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws")
+            .purpose(CredentialPurpose.STORAGE)
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("{\"role_arn\":\"" + ROLE_ARN + "\"}")
+            .createdAt(new Date())
+            .build();
+    withoutExternalId.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(withoutExternalId.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    assertThat(withoutExternalId.getAwsIamRoleResponse().getExternalId()).isNotBlank();
+  }
+
+  @Test
+  public void testUpdateOfAnUnreadableStoredRoleFails() throws Exception {
+    // Replacing it would drop the external ID that the role's trust policy may name.
+    CredentialDAO dao =
+        CredentialDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws")
+            .purpose(CredentialPurpose.STORAGE)
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("not json")
+            .createdAt(new Date())
+            .build();
+
+    assertThatThrownBy(() -> dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
+    // The stored value is left as it was.
+    assertThat(storedJson(dao)).isEqualTo("not json");
+    assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
   }
 }

@@ -22,6 +22,7 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -84,8 +85,16 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
+    // A request is counted after its response is sent, and its counter can be scraped at 0.0
+    // before it increments: wait until the root request and setUp's creates are each counted once.
+    List<String> methods = List.of("GET", "createCatalog", "createSchema");
     List<String> before = httpRequestMetrics();
-    assertThat(before).isNotEmpty();
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (!hasMetricsFor(before, methods) && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+      before = httpRequestMetrics();
+    }
+    assertThat(hasMetricsFor(before, methods)).as("metrics for %s in %s", methods, before).isTrue();
 
     // The synchronous startup probe has already checked the H2 database.
     for (String path : List.of("/livez", "/readyz")) {
@@ -102,6 +111,14 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     for (String path : List.of("/livez", "/readyz", "/metrics")) {
       assertThat(sendRawGet(serverConfig, path).statusCode()).as(path).isEqualTo(404);
     }
+  }
+
+  private static boolean hasMetricsFor(List<String> lines, List<String> methods) {
+    return methods.stream()
+        .allMatch(
+            m ->
+                lines.stream()
+                    .anyMatch(l -> l.contains("method=\"" + m + "\"") && l.endsWith(" 1.0")));
   }
 
   private List<String> httpRequestMetrics() throws Exception {

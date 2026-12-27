@@ -74,13 +74,14 @@ class OptionParserTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"--check-schema", "--upgrade-schema"})
+  @ValueSource(strings = {"--check-schema", "--upgrade-schema", "--fix-duplicates"})
   void testParseSchemaCommand(String command) {
     NoExitOptionsParser optionParser = new NoExitOptionsParser();
     optionParser.parse(new String[] {command});
     assertThat(optionParser.getExitCode()).isEqualTo(-128);
     assertThat(optionParser.isCheckSchema()).isEqualTo(command.equals("--check-schema"));
     assertThat(optionParser.isUpgradeSchema()).isEqualTo(command.equals("--upgrade-schema"));
+    assertThat(optionParser.isFixDuplicates()).isEqualTo(command.equals("--fix-duplicates"));
   }
 
   @Test
