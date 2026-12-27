@@ -25,6 +25,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -572,10 +573,27 @@ public class RepositoryUtilsTest {
     assertThat(updated.getComment()).isEqualTo("after");
   }
 
+  /** The update writes a null value, as when the audit user is null with authorization off. */
+  @Test
+  public void updateByKeySetsANullValue() {
+    UUID id = persistCatalog("update_null", "before");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
+          Map<String, Object> set = new HashMap<>();
+          set.put("comment", null);
+          RepositoryUtils.updateByKey(
+              session, entity, Map.of("name", "update_null"), set, NOT_FOUND);
+          return null;
+        });
+    assertThat(findCatalog(id).getComment()).isNull();
+  }
+
   /** An update or delete whose key no longer matches changes nothing and reports not found. */
   @Test
   public void updateByKeyAndDeleteByKeyMatchNothingWhenTheKeyDiffers() {
     UUID id = persistCatalog("by_key", "c");
+    UUID otherId = persistCatalog("renamed", "other");
     inTransaction(
         session -> {
           CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
@@ -600,6 +618,9 @@ public class RepositoryUtilsTest {
           return null;
         });
     assertThat(findCatalog(id).getComment()).isEqualTo("c");
+    assertThat(findCatalog(id).getName()).isEqualTo("by_key");
+    assertThat(findCatalog(otherId).getComment()).isEqualTo("other");
+    assertThat(findCatalog(otherId).getName()).isEqualTo("renamed");
 
     inTransaction(
         session -> {

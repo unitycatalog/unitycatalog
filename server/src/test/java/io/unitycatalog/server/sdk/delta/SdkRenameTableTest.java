@@ -193,7 +193,35 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         "Table not found");
   }
 
-  /** A commit that lands while a rename waits keeps its columns. */
+  /** A rename that waits while another rename of the same table commits gets 404. */
+  @Test
+  public void renameLosingToARenameIsNotFound() throws Exception {
+    Handle table = createDeltaManaged("renameWinnerSource", Map.of());
+
+    TestUtils.assertDeltaApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    TestDatabase.setColumn(
+                        held, TableInfoDAO.class, table.tableId(), "name", "renameWinnerTarget"),
+                () -> {
+                  deltaTablesApi.renameTable(
+                      TestUtils.CATALOG_NAME,
+                      TestUtils.SCHEMA_NAME,
+                      "renameWinnerSource",
+                      new DeltaRenameTableRequest().newName("renameLoserTarget2"));
+                  return null;
+                }),
+        DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
+        "Table not found");
+
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(TableInfoDAO.class, table.tableId()).getName())
+          .isEqualTo("renameWinnerTarget");
+    }
+  }
+
+  /** A commit that lands while a rename waits keeps the metadata location it wrote. */
   @Test
   public void renameAfterACommitKeepsTheCommittedMetadataLocation() throws Exception {
     Handle table = createDeltaManaged("renameCommitSource", Map.of());

@@ -3,11 +3,13 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.control.model.User;
@@ -18,12 +20,18 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.util.Map;
 import java.util.UUID;
+import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 
 class UserRepositoryTest {
 
@@ -58,6 +66,22 @@ class UserRepositoryTest {
         .satisfies(
             e ->
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void createUserRejectsAnEmailThatOutgrowsTheColumnWhenLowerCased() {
+    // 255 characters; the dotted capital I lower-cases to two, so the stored value would be 256.
+    String email = "İ" + "a".repeat(242) + "@example.com";
+    assertThatThrownBy(
+            () -> userRepository.createUser(CreateUser.builder().name("Long").email(email).build()))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            e ->
+                assertThat(((BaseException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    assertThatThrownBy(() -> userRepository.getUserByEmail(email))
+        .satisfies(
+            e -> assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
   }
 
   @Test
@@ -114,6 +138,34 @@ class UserRepositoryTest {
   }
 
   @Test
+  void localizedPostgresViolationStillMapsToTheConflict() {
+    // On a server with a non-English lc_messages Hibernate finds no constraint name in the message
+    // text, so the name comes from the driver's structured field.
+    ServerErrorMessage server =
+        new ServerErrorMessage(
+            "SERROR\0C23505\0Mdoppelter Schlüsselwert verletzt Unique-Constraint"
+                + " »uc_users_email_key«\0nuc_users_email_key\0\0");
+    Session session = mock(Session.class);
+    doThrow(new ConstraintViolationException("localized", new PSQLException(server), null))
+        .when(session)
+        .flush();
+
+    assertThatThrownBy(
+            () ->
+                UniqueViolations.flushOrAlreadyExists(
+                    session,
+                    Map.of(
+                        "uc_users_email_key",
+                        new UniqueViolations.Conflict(ErrorCode.ALREADY_EXISTS, "email taken"))))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS);
+              assertThat(e.getMessage()).contains("email taken");
+            });
+  }
+
+  @Test
   void bootstrapCreatesTheAdminWhenTheLookupFindsNone() {
     UUID metastoreId = UUID.randomUUID();
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
@@ -137,6 +189,43 @@ class UserRepositoryTest {
                     .initializeAdmin(mock(UnityCatalogAuthorizer.class)))
         .isSameAs(lookupError);
     verify(failing, never()).createUser(any());
+  }
+
+  @Test
+  void bootstrapLeavesAnAdminThatAnotherServerCreatedAfterTheLookup() {
+    // The users table is shared by the tests: start and end without an admin.
+    deleteAdmin();
+    try {
+      // Another server creates the admin between this server's lookup and its create.
+      UserRepository racing = spy(userRepository);
+      doAnswer(
+              invocation -> {
+                userRepository.createUser(
+                    CreateUser.builder().email("admin").name("Admin").build());
+                throw new BaseException(ErrorCode.NOT_FOUND, "User not found: admin");
+              })
+          .doCallRealMethod()
+          .when(racing)
+          .getUserByEmail("admin");
+      UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+
+      bootstrap(racing, UUID.randomUUID()).initializeAdmin(authorizer);
+
+      assertThat(userRepository.getUserByEmail("admin").getName()).isEqualTo("Admin");
+      // The server that created the admin grants it OWNER.
+      verifyNoInteractions(authorizer);
+    } finally {
+      deleteAdmin();
+    }
+  }
+
+  /** Removes the admin row; deleting a user through the repository only disables it. */
+  private static void deleteAdmin() {
+    sessionFactory.inTransaction(
+        session ->
+            session
+                .createNativeMutationQuery("DELETE FROM uc_users WHERE email = 'admin'")
+                .executeUpdate());
   }
 
   /** The metastore is a mock; only its ID is read. */
