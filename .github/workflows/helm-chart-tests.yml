@@ -593,7 +593,7 @@ jobs:
             printf '%s' "${token%.*}" > "$dir/signed"
             printf '%s' "${token##*.}" | b64url_decode > "$dir/signature"
             openssl dgst -sha512 -verify "$dir/public.pem" -signature "$dir/signature" "$dir/signed"
-            cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal"'
+            cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal" and .type == "SERVICE" and has("exp")'
           done <<'CASES'
           - pkcs8.der
           - pkcs8.pem
