@@ -8,6 +8,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -76,6 +79,8 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.SdkHttpResponse;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -539,12 +544,30 @@ public class FileOperationsTest {
     NormalizedURL path = NormalizedURL.from("s3://my-bucket/tables/" + UUID.randomUUID());
 
     String prefix = path + "/";
+    S3Client s3Client = mock(S3Client.class, CALLS_REAL_METHODS);
+    doReturn(DeleteObjectsResponse.builder().build())
+        .when(s3Client)
+        .deleteObjects(any(DeleteObjectsRequest.class));
+    DeleteObjectsRequest expectedDelete =
+        DeleteObjectsRequest.builder()
+            .bucket("my-bucket")
+            .delete(
+                d -> d.objects(o -> o.key(prefix.substring("s3://my-bucket/".length()) + "data")))
+            .build();
     try (MockedConstruction<S3FileIO> s3Files =
         mockConstruction(
             S3FileIO.class,
-            (s3, context) ->
-                when(s3.listPrefix(prefix))
-                    .thenReturn(List.of(new FileInfo(prefix + "data", 1, 1))))) {
+            (s3, context) -> {
+              doAnswer(
+                      invocation -> {
+                        when(s3.properties()).thenReturn(invocation.getArgument(0));
+                        return null;
+                      })
+                  .when(s3)
+                  .initialize(any());
+              when(s3.client(prefix)).thenReturn(s3Client);
+              when(s3.listPrefix(prefix)).thenReturn(List.of(new FileInfo(prefix + "data", 1, 1)));
+            })) {
       for (int attempt = 0; attempt < 2; attempt++) {
         Map<String, String> expectedConfig;
         try (SupportsPrefixOperations fileIO =
@@ -565,7 +588,8 @@ public class FileOperationsTest {
             .initialize(
                 argThat(config -> config.entrySet().containsAll(expectedConfig.entrySet())));
         verify(s3).listPrefix(prefix);
-        verify(s3).deleteFiles(List.of(prefix + "data"));
+        verify(s3Client, times(attempt + 1)).deleteObjects(expectedDelete);
+        verify(s3, never()).deleteFiles(any());
         verify(s3, never()).deleteFile(any(String.class));
         verify(s3).close();
       }
