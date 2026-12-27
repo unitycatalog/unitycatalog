@@ -23,6 +23,16 @@ The CLI tool allows users to interact with a Unity Catalog server to create and 
     `--max_results` limits the total number of results across those pages, and `0` means no limit, the same as leaving it out.
     `--page_token` starts the listing at the page that a `next_page_token` from the REST API points to.
 
+!!! note "Errors"
+
+    When a command fails, the CLI prints the reason to standard error:
+
+    ```console
+    Error: Table not found: unity.default.missing (TABLE_NOT_FOUND)
+    ```
+
+    If you run the CLI from the Unity Catalog directory, the stack trace is in `etc/logs/cli.log`. Each command overwrites that file.
+
 ## Credential Management CLI Usage
 
 You can use the Unity Catalog CLI to manage Credentials within your system. The `bin/uc` script

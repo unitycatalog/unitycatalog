@@ -115,8 +115,11 @@ public class PythonInvoker {
       Thread.currentThread().interrupt();
       throw new ApiException("Interrupted while invoking Python script");
     } catch (Exception e) {
-      e.printStackTrace();
-      throw new ApiException("Error invoking Python script: " + e.getMessage());
+      throw new ApiException(
+          "Error invoking Python script: " + e.getMessage(),
+          e,
+          /* code= */ 0,
+          /* responseHeaders= */ null);
     }
   }
 

@@ -237,6 +237,15 @@ public class PythonInvokerTest {
         .hasMessage("Invalid non-finite double argument for parameter 'a': " + argument);
   }
 
+  @Test
+  public void testUnexpectedErrorKeepsItsCause() {
+    assertThatThrownBy(
+            () -> PythonInvoker.invokePython(intFunction("return a"), PYTHON_ENGINE, "one"))
+        .isInstanceOf(ApiException.class)
+        .hasMessage("Error invoking Python script: For input string: \"one\"")
+        .hasCauseInstanceOf(NumberFormatException.class);
+  }
+
   private static FunctionInfo intFunction(String body) {
     return function(body, ColumnTypeName.INT);
   }

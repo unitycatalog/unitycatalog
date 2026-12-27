@@ -100,22 +100,22 @@ json="{\"name\":\"$name\",\"id\":\"1\"}"
 case "$operation" in
   list)
     if [ "$STUB_MODE" = unreachable ]; then
-      echo 'Exception in thread "main" java.net.ConnectException: Connection refused'
+      echo 'Error: Cannot connect to http://unitycatalog:8080. Is the server running?'
       exit 1
     fi ;;
   get)
     case "$STUB_MODE" in
       exists | exists-write-help) echo "$json" ;;
       credential-exists)
-        if [ "$entity" = credential ]; then echo "$json"; else echo '404 - {"error_code":"NOT_FOUND"}'; exit 1; fi ;;
-      error) echo '503 - {"error_code":"UNAVAILABLE"}'; exit 1 ;;
+        if [ "$entity" = credential ]; then echo "$json"; else echo 'Error: Not found (NOT_FOUND)'; exit 1; fi ;;
+      error) echo 'Error: Unavailable (UNAVAILABLE)'; exit 1 ;;
       get-help) echo "$help" ;;
-      *) echo '404 - {"error_code":"NOT_FOUND"}'; exit 1 ;;
+      *) echo 'Error: Not found (NOT_FOUND)'; exit 1 ;;
     esac ;;
   *)
     case "$STUB_MODE" in
       write-help | exists-write-help) echo "$help" ;;
-      write-error) echo '400 - {"error_code":"INVALID_ARGUMENT"}'; exit 1 ;;
+      write-error) echo 'Error: Invalid argument (INVALID_ARGUMENT)'; exit 1 ;;
       location-write-help) if [ "$entity" = external_location ]; then echo "$help"; else echo "$json"; fi ;;
       *) echo "$json" ;;
     esac ;;
@@ -188,7 +188,7 @@ unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
 # A first start that stopped after registering the credential.
 check credential-exists 0 "credential update,external_location create,"
 check unreachable 1 ""
-printed "a timeout prints the last attempt's error" "java.net.ConnectException: Connection refused"
+printed "a timeout prints the last attempt's error" "Cannot connect to http://unitycatalog:8080"
 check error 1 ""
 check get-help 1 ""
 check write-help 1 "credential create,"

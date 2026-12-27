@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.cli.utils.Oauth2CliExchange;
@@ -60,7 +61,7 @@ public class AuthCli {
       login.put("identityToken", identityToken);
       return doExchange(apiClient, login);
     } catch (IOException e) {
-      throw new ApiException(e);
+      throw new CliException("Cannot log in with the identity provider", e);
     }
   }
 
@@ -95,7 +96,11 @@ public class AuthCli {
       HttpResponse<String> response =
           apiClient.getHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
       if (response.statusCode() != HTTP_OK) {
-        throw new ApiException("Error authenticating - " + response.body());
+        throw new ApiException(
+            response.statusCode(),
+            "Error authenticating - " + response.body(),
+            response.headers(),
+            response.body());
       } else {
         Map<String, String> responseMap =
             objectMapper.readValue(response.body(), new TypeReference<Map<String, String>>() {});
