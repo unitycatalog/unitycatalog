@@ -251,6 +251,35 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
+  public void testTokenExchangeRejectsInternalTokenWithoutTypeOrExpiry() {
+    // The auth decorator rejects an internal token with no type, or an ACCESS token with no
+    // expiry. Token exchange accepts internal tokens too, so it must not trade them for a new one.
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String untyped =
+        JWT.create()
+            .withSubject(ENABLED_USER_EMAIL)
+            .withIssuer(INTERNAL)
+            .withAudience(TEST_AUDIENCE)
+            .withIssuedAt(new Date())
+            .withExpiresAt(Date.from(Instant.now().plus(Duration.ofHours(1))))
+            .withJWTId(UUID.randomUUID().toString())
+            .sign(securityContext.getAlgorithm());
+    String accessWithoutExpiry =
+        JWT.create()
+            .withSubject(ENABLED_USER_EMAIL)
+            .withIssuer(INTERNAL)
+            .withAudience(TEST_AUDIENCE)
+            .withIssuedAt(new Date())
+            .withJWTId(UUID.randomUUID().toString())
+            .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
+            .sign(securityContext.getAlgorithm());
+    assertThat(exchangeToken(untyped).status()).as("untyped").isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(exchangeToken(accessWithoutExpiry).status())
+        .as("access without expiry")
+        .isEqualTo(HttpStatus.UNAUTHORIZED);
+  }
+
+  @Test
   public void testTokenVerificationFailureLeavesOutLibraryDetails() throws IOException {
     createEnabledUser(ENABLED_USER_EMAIL);
     String expired =
@@ -642,7 +671,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     }
     assertThat(appender.messages).doesNotContain("Request failed");
     assertThat(jwksAppender.messages).anyMatch(m -> m.startsWith("No usable signing key"));
-    assertThat(jwksAppender.levels).allMatch(level -> level.isLessSpecificThan(Level.INFO));
+    assertThat(jwksAppender.levels).allMatch(level -> level.isLessSpecificThan(Level.DEBUG));
   }
 
   /** A token signed with the server's key for the enabled user; null leaves the claim out. */
