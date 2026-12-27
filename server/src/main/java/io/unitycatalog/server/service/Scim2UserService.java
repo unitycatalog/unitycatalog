@@ -220,7 +220,7 @@ public class Scim2UserService implements ScimService {
             () ->
                 new Scim2RuntimeException(
                     new NotImplementedException(
-                        "PATCH supports only a replace operation without a path.")));
+                        "PATCH supports only replacing active without a path.")));
   }
 
   private HttpResponse handleUserUpdate(String id, PatchOperation operation) {
