@@ -221,6 +221,7 @@ The server does not enable cross-origin access.
 
 `POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
 A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
+A server-signed token without a known `type`, or a token other than `SERVICE` without an expiry, is rejected the same way (see [Upgrading](#upgrading)).
 The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
 Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
 
@@ -298,7 +299,7 @@ where you run `bin/uc auth login`; the server does not read it. The file still w
 
 Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
 working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
-those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+those tokens fail with 401. Some older tokens fail even with the same key (see the token changes below). This setting requires a private key with CRT fields. If the existing key lacks CRT
 fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
 the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
 [Configuration](configuration.md#configuration)).
@@ -321,6 +322,17 @@ error; set `server.token-signing-private-key-file` to an operator-provided key i
 
 Other changes to the server's own tokens:
 
+- A token the server signed must have a known `type` claim (`SERVICE`, `ACCESS` or `SCIM`), and a token other than `SERVICE` must have an
+  expiry (`exp`). Otherwise the request gets 401 `Access token has a missing or unknown type` or an expiry error.
+  The same check applies on `POST /auth/tokens` when `internal` is one of the allowed issuers. Keeping the signing
+  key does not make such a token work again: `ACCESS` tokens without an expiry from UC v0.5.1 and earlier, and the
+  tokens the Helm `create-users` job minted without a type in chart versions through v0.8.0, are rejected. Mint
+  them again: sign in or exchange the identity provider token again, run `bin/uc-admin-token` for an admin token,
+  or run the `create-users` job of this chart version again. `SERVICE` tokens do not need an expiry.
+- An identity provider token whose signing key id is not in the issuer's key set, on token exchange, gets 401
+  `Unknown signing key`. An issuer whose key set cannot be fetched, is not JSON, is empty, or has no `keys` array
+  still gets 500, including for the next 6 seconds, when key fetches are rate limited. The server's own tokens are
+  checked with the server's key and ignore the key id.
 - A token signed with a different key always gets 401. Before, one with a key ID the server did not know got 500,
   which clients such as the Spark connector retried.
 - The server's own tokens must be signed with RS512. Before, RS256 and RS384 tokens signed with the server's key were
