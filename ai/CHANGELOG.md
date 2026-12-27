@@ -96,7 +96,6 @@
 - Share execution namespace when loading Python callables by @greglum in #2582
 - Keep parameter defaults in get_function_as_callable and get_function_source by @maharanay22 in #2546
 - List colliding keys in sorted order in the LlamaIndex extract_properties error by @maharanay22 in #2621
-- Remove the unused langchain-community dependency from unitycatalog-langchain by @hannonpi1228 in #1947
 
 ## Unity Catalog AI 0.4.0
 
