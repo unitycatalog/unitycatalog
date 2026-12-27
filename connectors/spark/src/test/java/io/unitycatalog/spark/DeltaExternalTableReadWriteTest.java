@@ -5,6 +5,7 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.client.model.TableInfo;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
@@ -91,17 +92,17 @@ public class DeltaExternalTableReadWriteTest extends ExternalTableReadWriteTest 
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     File dir = new File(new File(dataDir, folder), "ext");
     String table = CATALOG_NAME + "." + SCHEMA_NAME + ".ext_t";
-    sql(
-        "CREATE TABLE %s (i INT, s STRING) USING delta LOCATION '%s'",
-        table, "s3://test-bucket0" + dir.getCanonicalPath());
+    String location = "s3://test-bucket0" + dir.getCanonicalPath();
+    sql("CREATE TABLE %s (i INT, s STRING) USING delta LOCATION '%s'", table, location);
     sql("INSERT INTO %s VALUES (1, 'a')", table);
     sql("INSERT INTO %s VALUES (2, 'b')", table);
     assertThat(sql("SELECT i FROM %s ORDER BY i", table))
         .extracting(row -> row.getInt(0))
         .containsExactly(1, 2);
-    assertStoredLocationIsWrittenDirectory(
-        tableOperations.getTable(table).getStorageLocation(), dataDir.toPath());
-    assertThat(new File(dir, "_delta_log")).isDirectory();
+    TableInfo info = tableOperations.getTable(table);
+    assertStoredLocationIsWrittenDirectory(info, dataDir.toPath());
+    // The folder is stored as the user wrote it, with a space or a % kept literally.
+    assertThat(info.getStorageLocation()).isEqualTo(location);
   }
 
   /**

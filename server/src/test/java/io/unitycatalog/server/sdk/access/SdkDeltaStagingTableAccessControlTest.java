@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.function.Executable;
 
 /**
@@ -59,11 +60,10 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
 
   @Override
   protected FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception {
+      ServerConfig config, String catalog, String schema, StagingHandle staging, String name)
+      throws Exception {
     DeltaLoadTableResponse resp =
-        deltaTablesApi(config)
-            .createTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, buildCreateRequest(staging, name));
+        deltaTablesApi(config).createTable(catalog, schema, buildCreateRequest(staging, name));
     return new FinalizedTable(
         resp.getMetadata().getTableUuid().toString(), resp.getMetadata().getLocation());
   }
@@ -109,7 +109,8 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
         key -> properties.put(key, ENGINE_GENERATED_PLACEHOLDER));
     return new DeltaCreateTableRequest()
         .name(name)
-        .location(staging.location())
+        // The staging location is a Hadoop path; a client passes the table location as a URI.
+        .location(new Path(staging.location()).toUri().toString())
         .tableType(DeltaTableType.MANAGED)
         .protocol(
             new DeltaProtocol()

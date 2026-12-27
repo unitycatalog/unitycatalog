@@ -45,6 +45,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.StorageLimits;
@@ -54,6 +55,7 @@ import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -77,6 +79,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -86,6 +89,8 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.rest.Endpoint;
+import org.apache.iceberg.rest.HTTPRequest;
+import org.apache.iceberg.rest.ImmutableHTTPRequest;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
@@ -142,6 +147,7 @@ public class IcebergRestCatalogServiceTest {
   private final MetadataService metadataService = mock();
   private final SchemaRepository schemaRepository = mock();
   private final StagingTableRepository stagingTableRepository = mock();
+  private final ExternalLocationUtils externalLocationUtils = mock();
   private final FileOperations fileOperations = mock();
   private final AtomicReference<String> metadataPointer = new AtomicReference<>();
   private final Set<String> inMemoryFiles = ConcurrentHashMap.newKeySet();
@@ -157,6 +163,7 @@ public class IcebergRestCatalogServiceTest {
     when(repositories.getSchemaRepository()).thenReturn(schemaRepository);
     when(repositories.getStagingTableRepository()).thenReturn(stagingTableRepository);
     when(repositories.getTableRepository()).thenReturn(tableRepository);
+    when(repositories.getExternalLocationUtils()).thenReturn(externalLocationUtils);
     when(repositories.getSessionFactory()).thenReturn(mock(SessionFactory.class));
     service =
         new IcebergRestCatalogService(
@@ -1146,6 +1153,128 @@ public class IcebergRestCatalogServiceTest {
     } finally {
       server.stop().join();
     }
+  }
+
+  @Test
+  public void stagedCreateOfAnExternalTableHandsOutARefreshEndpointThatRenews() {
+    String location = "s3://bucket/ext/my%20dir/tbl";
+    String normalizedLocation = NormalizedURL.from(location).toString();
+    when(tableConfigService.getTableConfig(any(), any(), any()))
+        .thenAnswer(
+            invocation ->
+                Map.of(
+                    S3FileIOProperties.ACCESS_KEY_ID,
+                    "AKIA",
+                    "client.refresh-credentials-endpoint",
+                    invocation.getArgument(2)));
+    String endpoint =
+        service
+            .createTable(
+                "cat",
+                "ns",
+                CreateTableRequest.builder()
+                    .withName("tbl")
+                    .withSchema(SCHEMA)
+                    .withLocation(location)
+                    .stageCreate()
+                    .build())
+            .config()
+            .get("client.refresh-credentials-endpoint");
+
+    Server server =
+        Server.builder()
+            .http(0)
+            .annotatedService()
+            .pathPrefix("/iceberg")
+            .responseConverters(new JacksonResponseConverterFunction(IcebergObjectMapper.mapper()))
+            .exceptionHandlers(service.exceptionHandler())
+            .build(service)
+            .build();
+    server.start().join();
+    try {
+      URI requestUri =
+          ImmutableHTTPRequest.builder()
+              .baseUri(URI.create("http://127.0.0.1:" + server.activeLocalPort() + "/iceberg"))
+              .method(HTTPRequest.HTTPMethod.GET)
+              .path(endpoint)
+              .build()
+              .requestUri();
+      AggregatedHttpResponse refresh = WebClient.of().get(requestUri.toString()).aggregate().join();
+
+      assertThat(refresh.status()).isEqualTo(HttpStatus.OK);
+      assertThat(LoadCredentialsResponseParser.fromJson(refresh.contentUtf8()).credentials())
+          .singleElement()
+          .satisfies(
+              credential -> {
+                assertThat(credential.prefix()).isEqualTo(normalizedLocation);
+                assertThat(credential.config())
+                    .containsEntry("client.refresh-credentials-endpoint", endpoint);
+              });
+      verify(tableRepository, times(2))
+          .validateExternalTableLocation(
+              "cat", "ns", "tbl", NormalizedURL.from(location), DataSourceFormat.ICEBERG);
+      verify(tableConfigService, times(2))
+          .getTableConfig(NormalizedURL.from(location), READ_WRITE, endpoint);
+      verify(externalLocationUtils, times(2)).validatePathAccess(NormalizedURL.from(location));
+    } finally {
+      server.stop().join();
+    }
+  }
+
+  @Test
+  public void loadExternalStagedTableCredentialsRejectsDisabledIcebergTables() {
+    doThrow(
+            new BaseException(
+                ErrorCode.INVALID_ARGUMENT, "Iceberg table writes are currently disabled."))
+        .when(serverProperties)
+        .checkIcebergTableEnabled();
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(
+                () ->
+                    service.loadExternalStagedTableCredentials(
+                        "cat", "ns", "tbl", TABLE_LOCATION)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    verifyNoInteractions(tableRepository, tableConfigService, externalLocationUtils);
+  }
+
+  @Test
+  public void loadExternalStagedTableCredentialsRejectsALocationWithoutASlash() {
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(
+                () ->
+                    service.loadExternalStagedTableCredentials("cat", "ns", "tbl", "my_ext_loc")));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo(BadRequestException.class.getSimpleName());
+    assertThat(error.message()).isEqualTo("Invalid storage location: my_ext_loc");
+    verify(tableRepository, never())
+        .validateExternalTableLocation(any(), any(), any(), any(), any());
+    verifyNoInteractions(tableConfigService, externalLocationUtils);
+  }
+
+  @Test
+  public void loadExternalStagedTableCredentialsRejectsAnAlreadyCommittedTable() {
+    doThrow(new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: ns.tbl"))
+        .when(tableRepository)
+        .validateExternalTableLocation(
+            "cat", "ns", "tbl", NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(
+                () ->
+                    service.loadExternalStagedTableCredentials(
+                        "cat", "ns", "tbl", TABLE_LOCATION)));
+
+    assertThat(error.code()).isEqualTo(409);
+    assertThat(error.type()).isEqualTo(AlreadyExistsException.class.getSimpleName());
+    verifyNoInteractions(tableConfigService);
+    verify(externalLocationUtils, never()).validatePathAccess(any());
   }
 
   @Test

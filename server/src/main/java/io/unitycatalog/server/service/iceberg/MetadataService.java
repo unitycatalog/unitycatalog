@@ -308,7 +308,7 @@ public class MetadataService {
     if (scheme != UriScheme.FILE) {
       location.validateNewCloudStoragePath();
       ValidationUtils.checkArgument(
-          !location.toUri().getRawPath().contains("%"),
+          !location.getStoragePath().contains("%"),
           "Iceberg registration paths must not contain percent escapes: %s",
           path);
       ValidationUtils.checkArgument(

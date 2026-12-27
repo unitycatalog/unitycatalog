@@ -219,6 +219,14 @@ public class ServerPropertiesTest {
         "Invalid storage path",
         "storage-root.models");
 
+    // Invalid - a cloud location without a bucket
+    testInvalidProperty(
+        Property.TABLE_STORAGE_ROOT,
+        "s3://",
+        "Invalid storage path",
+        "storage-root.tables",
+        "no bucket or container");
+
     // Invalid - '?' in a cloud location
     testInvalidProperty(
         Property.TABLE_STORAGE_ROOT,

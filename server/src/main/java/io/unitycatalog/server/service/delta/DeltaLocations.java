@@ -29,6 +29,23 @@ public final class DeltaLocations {
     }
   }
 
+  /**
+   * Decodes the location of a create-table request. A local {@code file:} location is compared in
+   * its ASCII URI form, the form stored for a local root given as a plain path, so a client that
+   * writes a non-ASCII character such as é unescaped still finds its staging table.
+   */
+  public static NormalizedURL fromDeltaCreate(String location) {
+    try {
+      URI uri = new URI(location);
+      if ("file".equalsIgnoreCase(uri.getScheme())) {
+        return fromDelta(uri.toASCIIString());
+      }
+    } catch (URISyntaxException e) {
+      // Not a URI; fromDelta reports it or reads it as a plain path.
+    }
+    return fromDelta(location);
+  }
+
   /** Encodes a non-null stored location for a Delta client. */
   public static String toDelta(String location) {
     return NormalizedURL.from(location).toUri().toString();
@@ -58,7 +75,7 @@ public final class DeltaLocations {
       // A value without '/' is an external location name; leave it as it is.
       return location == null || !location.contains("/")
           ? location
-          : fromDelta(location).toString();
+          : fromDeltaCreate(location).toString();
     }
   }
 }

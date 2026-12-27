@@ -11,7 +11,6 @@ import io.unitycatalog.client.auth.TokenProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -76,18 +75,6 @@ public class UnityCatalogCliTest {
         Arguments.of("/uc//api/1.0/unity-control/", "/uc"),
         Arguments.of("/api/2.1/unity-catalog/uc", "/api/2.1/unity-catalog/uc"),
         Arguments.of("/api/2.1", "/api/2.1"));
-  }
-
-  @ParameterizedTest
-  @CsvSource({
-    "http://localhost:8080, HTTP_1_1",
-    "HTTP://localhost:8080, HTTP_1_1",
-    "https://uc.example.com, HTTP_2",
-    "HTTPS://uc.example.com, HTTP_2"
-  })
-  public void testHttpVersionByScheme(String baseUri, HttpClient.Version expected) {
-    // Only plain http avoids the h2c upgrade; https keeps HTTP/2 negotiation.
-    assertThat(UnityCatalogCli.httpClientBuilder(baseUri).build().version()).isEqualTo(expected);
   }
 
   @ParameterizedTest

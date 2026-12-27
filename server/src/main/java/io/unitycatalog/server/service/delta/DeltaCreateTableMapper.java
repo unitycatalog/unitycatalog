@@ -91,7 +91,7 @@ public final class DeltaCreateTableMapper {
     DeltaUniformUtils.validateConsistency(req.getProperties(), req.getUniform() != null);
     Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields =
         DeltaUniformUtils.getUniformFields(req.getUniform());
-    NormalizedURL location = DeltaLocations.fromDelta(req.getLocation());
+    NormalizedURL location = DeltaLocations.fromDeltaCreate(req.getLocation());
     DeltaUniformUtils.validateCreate(uniformFields, location);
 
     List<ColumnInfo> columns = ColumnUtils.toColumnInfos(req.getColumns().getFields());
