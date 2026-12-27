@@ -507,9 +507,7 @@ public class DeltaCommitRepository {
    * #handleNormalCommit} (prior commits + commit info present). A backfill-only request against an
    * empty commit log is rejected here directly with a caller-aware message.
    *
-   * <p>An add-commit at a taken version is settled before this runs, through {@link
-   * #readNewestCommitsOrThrowIfTaken}, on both the {@link #postCommit} path and the Delta update
-   * path ({@link TableRepository#updateTableForDelta}).
+   * <p>Taken add-commits are settled first by {@link #readNewestCommitsOrThrowIfTaken}.
    */
   private void postCommitCore(
       Session session,
@@ -659,9 +657,8 @@ public class DeltaCommitRepository {
    *     deltaCommitOpt}, the helper runs both in one read of the commit log.
    * @param newestCommits the commit log head that {@link #readNewestCommitsOrThrowIfTaken} read
    *     earlier in this transaction for the same commit, which also ran the managed-table and
-   *     commit-info checks. Must be present with an {@code add-commit}: reading the commit log here
-   *     does not settle a taken version. When empty, for a backfill-only request, the managed-table
-   *     check runs and the log is read here.
+   *     commit-info checks. Required for {@code add-commit}; when empty (backfill-only), the
+   *     managed-table check runs and the log is read here.
    * @param filesChecked true on the retry, after the published files for this request were HEADed
    */
   void applyCommitAndBackfillInSession(
@@ -678,6 +675,10 @@ public class DeltaCommitRepository {
     if (uniformFields.isPresent() && commitInfoOpt.isEmpty()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, UNIFORM_WITHOUT_COMMIT_MESSAGE);
     }
+    if (commitInfoOpt.isPresent() && newestCommits.isEmpty()) {
+      throw new BaseException(
+          ErrorCode.INTERNAL, "The commit version must be checked before applying an add-commit.");
+    }
     if (newestCommits.isEmpty()) {
       serverProperties.checkManagedTableEnabled();
     }
@@ -687,10 +688,6 @@ public class DeltaCommitRepository {
                 uf.metadataLocation(),
                 NormalizedURL.from(dao.getUrl()),
                 DeltaUniformUtils.FieldNames.DELTA_REST));
-    if (newestCommits.isEmpty()) {
-      // Same per-field commit-info check as the UC REST validateCommit path.
-      commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
-    }
     postCommitCore(
         session,
         dao.getId(),
@@ -744,8 +741,6 @@ public class DeltaCommitRepository {
     DeltaCommitInfo commitInfo = Objects.requireNonNull(commit.getCommitInfo());
     long lastCommitVersion = lastCommitDAO.getCommitVersion();
     long newCommitVersion = commitInfo.getVersion();
-    // Both callers settle a taken version before this runs. One that got here would be rejected
-    // as not the next version, not answered as a replay or a conflict.
     if (newCommitVersion != lastCommitVersion + 1) {
       throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
@@ -1262,8 +1257,8 @@ public class DeltaCommitRepository {
    *
    * <p>The caller must hold the table lock (see {@link RepositoryUtils#lockTableForCommit}).
    *
-   * @return the newest commits read for the check, so the commit path in the same transaction can
-   *     reuse them instead of reading the commit log again.
+   * @return the newest commits read for the check, so {@link #applyCommitAndBackfillInSession} in
+   *     the same transaction can reuse them instead of reading the commit log again.
    */
   List<DeltaCommitDAO> readNewestCommitsOrThrowIfTaken(
       Session session, TableInfoDAO dao, DeltaCommitInfo commitInfo) {
@@ -1460,8 +1455,8 @@ public class DeltaCommitRepository {
 
   /**
    * Validates the 5 required fields of a commit-info block (version, timestamp, file name, file
-   * size, file modification timestamp). Shared by {@link #validateCommit} (UC REST) and {@link
-   * #applyCommitAndBackfillInSession} (Delta update path, via {@code toUcCommitInfo} first).
+   * size, file modification timestamp). Shared by {@link #validateCommit} and {@link
+   * #readNewestCommitsOrThrowIfTaken}.
    */
   private static void validateCommitInfo(DeltaCommitInfo commitInfo) {
     ValidationUtils.checkArgument(
@@ -1537,10 +1532,6 @@ public class DeltaCommitRepository {
    *   <li>UniForm subpath: when {@code uniformFields} is present, its {@code metadata-location}
    *       must be a subpath of the table's storage root.
    * </ul>
-   *
-   * <p>A later commit cannot change the outcome of these checks, so they are safe to run on a
-   * replay. {@link #validateUniformMetadataPresence} may read the table's current properties, so it
-   * runs after the version is settled.
    *
    * <p>{@code uniformFields} is the already-validated, already-normalized output of {@link
    * DeltaUniformUtils#getUniformFields(DeltaCommit)}; this method only does the table-aware checks.

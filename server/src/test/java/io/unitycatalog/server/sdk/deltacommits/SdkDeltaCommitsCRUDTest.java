@@ -1871,6 +1871,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         "uniform.iceberg.converted_delta_timestamp must be an ISO 8601 UTC instant from year 1000"
             + " to 9999, such as 2025-01-04T03:13:11.423Z, but was '2025-01-04T03:13:11.423'.");
 
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+
     // The location is checked before a taken version is settled, so version 1 gets the same answer.
     deltaCommitsApi.commit(
         createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
