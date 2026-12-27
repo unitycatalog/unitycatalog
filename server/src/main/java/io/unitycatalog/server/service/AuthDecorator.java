@@ -425,7 +425,15 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid access token.");
   }
 
-  private static JwtTokenType validateTypeAndExpiry(DecodedJWT jwt) {
+  /**
+   * Rejects a token this server issued that has no known type, or a token other than a SERVICE
+   * token with no expiry. Token exchange applies the same rule to internal subject tokens.
+   *
+   * @param jwt a token whose signature has already been verified
+   * @return the token's type
+   * @throws AuthorizationException with {@code UNAUTHENTICATED} if the type or expiry is not valid
+   */
+  static JwtTokenType validateTypeAndExpiry(DecodedJWT jwt) {
     JwtTokenType type =
         EnumUtils.getEnum(JwtTokenType.class, jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString());
     if (type == null) {
