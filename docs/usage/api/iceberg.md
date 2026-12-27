@@ -269,9 +269,9 @@ is still needed.
 
 After the table registration is removed, temporary path access can use an external location that covers the
 folder. Reads require `READ_FILES`; read/write access requires both `READ_FILES` and `WRITE_FILES`. The external
-location's `OWNER` can perform either operation. While the table is registered, access to its folder and files
-is authorized against the table and its parent catalog and schema. Access to a path above the table's folder,
-such as the external location root, is refused. The unregister response does not contain storage credentials.
+location's `OWNER` can perform either operation. While the table is registered, temporary path credentials are
+refused for its folder, its files and any path above the folder, whoever asks; use the table's credentials
+instead. The unregister response does not contain storage credentials.
 
 A retry after a successful unregister returns HTTP 404 and does not recover the metadata from the first response.
 This also applies if the successful response was lost. The `dropTable` operation and its storage cleanup behavior
