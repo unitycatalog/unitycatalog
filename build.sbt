@@ -345,8 +345,9 @@ lazy val pythonClient = (project in file("clients/python"))
               inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "all.yaml").getAbsolutePath,
               packageName = s"$artifactNamePrefix.client",
               additionalProperties = commonProps,
-              // Overrides python/asyncio/rest.mustache with the v7.11.0 version (see its header for when to
-              // remove it) and python/api_client.mustache so the shared ApiClient also resolves Delta models.
+              // Overrides python/asyncio/rest.mustache with the v7.11.0 version plus GET request bodies (see its
+              // header for when to remove it) and python/api_client.mustache so the shared ApiClient also
+              // resolves Delta models.
               templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
             )
           )
