@@ -212,6 +212,7 @@ public class CatalogRepository {
                 session);
           }
           lockCatalog(session, catalogInfoDAO, name);
+          // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
           Map<String, Object> changes = new HashMap<>();
           if (updateCatalog.getOwner() != null) {
             changes.put(
