@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
 import com.linecorp.armeria.client.WebClient;
@@ -35,6 +34,8 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.net.ServerSocket;
 import java.util.Properties;
+import org.apache.iceberg.rest.responses.ErrorResponse;
+import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -175,9 +176,9 @@ public class ArmeriaServerBuilderTest {
       AggregatedHttpResponse iceberg =
           client.get("/api/iceberg/v1/catalogs/c/namespaces/s/views").aggregate().join();
       assertThat(iceberg.status()).isEqualTo(HttpStatus.NOT_FOUND);
-      JsonNode error = new ObjectMapper().readTree(iceberg.contentUtf8()).path("error");
-      assertThat(error.path("type").asText()).isEqualTo("NotFoundException");
-      assertThat(error.path("code").asInt()).isEqualTo(404);
+      ErrorResponse error = ErrorResponseParser.fromJson(iceberg.contentUtf8());
+      assertThat(error.type()).isEqualTo("NotFoundException");
+      assertThat(error.code()).isEqualTo(404);
     } finally {
       server.stop().join();
     }
