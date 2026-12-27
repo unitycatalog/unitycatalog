@@ -18,19 +18,28 @@ import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
 import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateExternalLocation;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -38,13 +47,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ExternalLocationRepositoryTest {
   @TempDatabase private TestDatabase testDatabase;
@@ -139,6 +152,64 @@ class ExternalLocationRepositoryTest {
     }
   }
 
+  /**
+   * A table drop that commits between the two queries of the in-use check, for live tables and for
+   * pending cleanups, still keeps the location: the cleanup needs its credential.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"delete", "update"})
+  void tableDropDuringTheInUseCheckKeepsTheLocation(String change) {
+    UUID tableId = seedRegisteredTable("s3://other/path");
+    Set<String> queried = new HashSet<>();
+    AtomicBoolean dropped = new AtomicBoolean();
+    // Drops the table before the second of the two queries, whichever order they run in.
+    StatementInspector dropBetweenQueries =
+        sql -> {
+          for (String table : List.of("uc_tables", "uc_storage_cleanup_tasks")) {
+            if (sql.contains(table)) {
+              queried.add(table);
+            }
+          }
+          if (queried.size() == 2 && dropped.compareAndSet(false, true)) {
+            repositories.getTableRepository().deleteTable("catalog", "schema", "registered");
+          }
+          return sql;
+        };
+    SessionFactory sessionFactory = spy(testDatabase.sessionFactory());
+    doAnswer(
+            invocation ->
+                testDatabase
+                    .sessionFactory()
+                    .withOptions()
+                    .statementInspector(dropBetweenQueries)
+                    .openSession())
+        .when(sessionFactory)
+        .openSession();
+    ExternalLocationRepository locations =
+        new ExternalLocationRepository(repositories, sessionFactory);
+
+    assertThatThrownBy(
+            () -> {
+              if (change.equals("delete")) {
+                locations.deleteExternalLocation("other", /* force= */ false);
+              } else {
+                updateUrl(locations, "other", "s3://other/moved");
+              }
+            })
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("overlaps pending storage cleanup")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+
+    assertThat(dropped).isTrue();
+    assertThat(repositories.getExternalLocationRepository().getExternalLocation("other").getUrl())
+        .isEqualTo("s3://other/path");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(session.find(TableInfoDAO.class, tableId)).isNull();
+      assertThat(session.find(StorageCleanupTaskDAO.class, tableId)).isNotNull();
+    }
+  }
+
   @Test
   void urlChangesFailWithoutAMetastore() {
     try (Session session = testDatabase.sessionFactory().openSession()) {
@@ -229,6 +300,46 @@ class ExternalLocationRepositoryTest {
                 .getExternalLocations())
         .extracting(ExternalLocationInfo::getName, ExternalLocationInfo::getUrl)
         .containsExactly(tuple("other", "s3://other/path"));
+  }
+
+  /**
+   * Stores a registered table under {@code storageRoot}. Its catalog and schema have no storage
+   * there, so the table alone keeps the location in use.
+   */
+  private UUID seedRegisteredTable(String storageRoot) {
+    UUID catalogId = UUID.randomUUID();
+    UUID schemaId = UUID.randomUUID();
+    UUID tableId = UUID.randomUUID();
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> {
+              session.persist(
+                  CatalogInfoDAO.builder()
+                      .id(catalogId)
+                      .name("catalog")
+                      .createdAt(new Date())
+                      .build());
+              session.persist(
+                  SchemaInfoDAO.builder()
+                      .id(schemaId)
+                      .catalogId(catalogId)
+                      .name("schema")
+                      .createdAt(new Date())
+                      .build());
+              session.persist(
+                  TableInfoDAO.builder()
+                      .id(tableId)
+                      .schemaId(schemaId)
+                      .name("registered")
+                      .type(TableType.MANAGED.getValue())
+                      .dataSourceFormat(DataSourceFormat.ICEBERG.getValue())
+                      .url(storageRoot + "/table")
+                      .registrationStorageRoot(storageRoot)
+                      .createdAt(new Date())
+                      .build());
+            });
+    return tableId;
   }
 
   /** An external location repository whose row lock waits time out after {@code millis}. */
