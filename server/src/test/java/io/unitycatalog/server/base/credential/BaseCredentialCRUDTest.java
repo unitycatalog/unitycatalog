@@ -597,12 +597,15 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   public void renameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(createCredential("edit_race").getId());
 
-    runBlockedByHeldWrite(
-        held -> TestDatabase.setColumn(held, CredentialDAO.class, id, "comment", "held comment"),
-        () ->
-            credentialOperations.updateCredential(
-                "edit_race", new UpdateCredentialRequest().newName("edited")));
+    CredentialInfo renameReply =
+        runBlockedByHeldWrite(
+            held ->
+                TestDatabase.setColumn(held, CredentialDAO.class, id, "comment", "held comment"),
+            () ->
+                credentialOperations.updateCredential(
+                    "edit_race", new UpdateCredentialRequest().newName("edited")));
 
+    assertThat(renameReply.getComment()).isEqualTo("held comment");
     CredentialInfo renamed = credentialOperations.getCredential("edited");
     assertThat(renamed.getId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo("held comment");
