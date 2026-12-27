@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.sharing;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
+import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -41,10 +42,12 @@ import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
@@ -73,10 +76,14 @@ public class UnityCatalogCatalogConnectorTest {
   private static final UUID CATALOG_ID = UUID.randomUUID();
   private static final UUID SCHEMA_ID = UUID.randomUUID();
   private static final UUID TABLE_ID = UUID.randomUUID();
+  private static final Asset FILES = new Asset(AssetType.VOLUME, "main.sales.files");
+  private static final String FILES_LOCATION = "s3://bucket/files";
+  private static final UUID VOLUME_ID = UUID.randomUUID();
   private static final Instant EXPIRATION = Instant.ofEpochMilli(1_800_000_000_000L);
 
   private final UserRepository users = mock(UserRepository.class);
   private final TableRepository tables = mock(TableRepository.class);
+  private final VolumeRepository volumes = mock(VolumeRepository.class);
   private final MetastoreRepository metastore = mock(MetastoreRepository.class);
   private final KeyMapper keyMapper = mock(KeyMapper.class);
   private final UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
@@ -90,6 +97,7 @@ public class UnityCatalogCatalogConnectorTest {
     Repositories repositories = mock(Repositories.class);
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getTableRepository()).thenReturn(tables);
+    when(repositories.getVolumeRepository()).thenReturn(volumes);
     when(repositories.getMetastoreRepository()).thenReturn(metastore);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
@@ -183,8 +191,11 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @ParameterizedTest
-  @EnumSource(value = AssetType.class, mode = EnumSource.Mode.EXCLUDE, names = "TABLE")
-  public void onlyTablesAreShareable(AssetType type) {
+  @EnumSource(
+      value = AssetType.class,
+      mode = EnumSource.Mode.EXCLUDE,
+      names = {"TABLE", "VOLUME"})
+  public void onlyTablesAndVolumesAreShareable(AssetType type) {
     assertThatThrownBy(
             () ->
                 connector.resolveAsset(
@@ -229,6 +240,65 @@ public class UnityCatalogCatalogConnectorTest {
                 connector.getStorageCredentials(read(TABLE_ID.toString(), ORDERS_LOCATION), auth()))
         .isExactlyInstanceOf(AssetNotFoundException.class);
     verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  @Test
+  public void volumeTheUserMayReadResolves() {
+    filesVolume(/* mayRead= */ true);
+    ResolvedAsset resolved = connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth());
+    assertThat(resolved.type()).isEqualTo(AssetType.VOLUME);
+    assertThat(resolved.fullName()).isEqualTo(FILES.fullName());
+    assertThat(resolved.catalogAssetId()).isEqualTo(VOLUME_ID.toString());
+    assertThat(resolved.location().storageLocation()).isEqualTo(FILES_LOCATION);
+    assertThat(resolved.additionalProperties()).isNull();
+  }
+
+  @Test
+  public void volumeTheUserMayNotReadIsDenied() {
+    filesVolume(/* mayRead= */ false);
+    assertThatThrownBy(() -> connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth()))
+        .isInstanceOf(AssetAccessDeniedException.class);
+    assertRefused(
+        readVolume(VOLUME_ID.toString(), FILES_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ErrorCode.class,
+      names = {"NOT_FOUND", "CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND"})
+  public void missingVolumeOrParentIsAssetNotFound(ErrorCode errorCode) {
+    when(volumes.getVolume(FILES.fullName())).thenThrow(new BaseException(errorCode, "not found"));
+    assertThatThrownBy(() -> connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+    assertRefused(readVolume(VOLUME_ID.toString(), FILES_LOCATION), AssetNotFoundException.class);
+  }
+
+  @Test
+  public void volumeCredentialsAreReadOnlyForItsOwnLocation() {
+    filesVolume(/* mayRead= */ true);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    StorageCredentials vended =
+        connector
+            .getStorageCredentials(readVolume(VOLUME_ID.toString(), FILES_LOCATION), auth())
+            .get(0);
+    assertThat(vended.provider()).isEqualTo(CloudProvider.AWS);
+    assertThat(vended.prefix()).isEqualTo(FILES_LOCATION);
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(FILES_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+  }
+
+  @Test
+  public void volumeCredentialsForAStaleIdOrAnotherLocationAreRefused() {
+    filesVolume(/* mayRead= */ true);
+    assertRefused(
+        readVolume(UUID.randomUUID().toString(), FILES_LOCATION), AssetNotFoundException.class);
+    assertRefused(
+        readVolume(VOLUME_ID.toString(), "s3://bucket/elsewhere"), CatalogException.class);
+    // A stale id is missing also when the volume that took the name can't be read.
+    filesVolume(/* mayRead= */ false);
+    assertRefused(
+        readVolume(UUID.randomUUID().toString(), FILES_LOCATION), AssetNotFoundException.class);
   }
 
   @Test
@@ -553,6 +623,41 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(() -> connector.getStorageCredentials(request, auth()))
         .isInstanceOf(failure);
     verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  private static CredentialRequest readVolume(String catalogAssetId, String location) {
+    return new CredentialRequest(
+        AssetType.VOLUME, FILES.fullName(), catalogAssetId, location, StorageOperation.READ, null);
+  }
+
+  /** Files is a volume in a catalog and schema the user may use. */
+  private void filesVolume(boolean mayRead) {
+    when(users.getUser(USER_ID))
+        .thenReturn(
+            new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.ENABLED));
+    when(volumes.getVolume(FILES.fullName()))
+        .thenReturn(
+            new VolumeInfo()
+                .volumeId(VOLUME_ID.toString())
+                .catalogName("main")
+                .schemaName("sales")
+                .name("files")
+                .storageLocation(FILES_LOCATION));
+    when(keyMapper.mapResourceKeys(Map.of(VOLUME, VOLUME_ID.toString())))
+        .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, VOLUME, VOLUME_ID));
+    when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
+    when(regions.getAwsRegion("bucket")).thenReturn("us-east-1");
+    // The exact privileges of VEND_VOLUME_CREDENTIAL for a READ_VOLUME, so a weakened check fails
+    // here.
+    when(authorizer.authorizeAny(
+            PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))
+        .thenReturn(true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, SCHEMA, SCHEMA_ID, Privileges.OWNER, Privileges.USE_SCHEMA))
+        .thenReturn(true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, VOLUME, VOLUME_ID, Privileges.OWNER, Privileges.READ_VOLUME))
+        .thenReturn(mayRead);
   }
 
   /** Orders is a Delta table in a catalog and schema the user may use. */
