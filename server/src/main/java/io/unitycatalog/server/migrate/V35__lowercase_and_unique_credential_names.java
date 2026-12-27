@@ -6,8 +6,8 @@ package io.unitycatalog.server.migrate;
  * plain indexes on the name columns stay. One key per step: a step that stopped partway on a
  * database without transactional DDL (H2, MySQL) is then one the rerun can finish.
  */
-public final class V34__lowercase_and_unique_credential_names extends UniqueKeyMigration {
-  public V34__lowercase_and_unique_credential_names() {
+public final class V35__lowercase_and_unique_credential_names extends UniqueKeyMigration {
+  public V35__lowercase_and_unique_credential_names() {
     super(ObjectNameKeys.credentials());
   }
 }

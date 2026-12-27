@@ -17,6 +17,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.BatchSize;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.SQLRestriction;
 
@@ -93,12 +94,17 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "specific_name")
   private String specificName;
 
+  // Batch both parameter collections at the listFunctions page cap. The 100 is a literal on
+  // purpose: PagedListingHelper.DEFAULT_PAGE_SIZE is not a compile-time constant. A higher cap
+  // would only mean more than one query per collection for a page.
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 0")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> inputParams;
 
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 1")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> returnParams;

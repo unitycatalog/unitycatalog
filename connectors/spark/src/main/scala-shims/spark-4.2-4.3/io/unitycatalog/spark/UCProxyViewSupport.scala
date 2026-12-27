@@ -1,6 +1,7 @@
 package io.unitycatalog.spark
 
 import java.util
+import java.util.Locale
 
 import scala.collection.JavaConverters._
 
@@ -384,10 +385,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     new UCDependencyList().dependencies(ucDeps)
   }
 
-  /** The table names a UC dependency list names, ignoring order. */
+  /**
+   * The table names a UC dependency list names, ignoring order and case. The server stores names
+   * lower-case, while Spark derives them in the case the query was written in.
+   */
   private def dependencyNames(deps: UCDependencyList): Set[String] =
     Option(deps).flatMap(d => Option(d.getDependencies)).map(_.asScala.toSet).getOrElse(Set.empty)
-      .flatMap(dep => Option(dep.getTable).map(_.getTableFullName))
+      .flatMap(dep => Option(dep.getTable).map(_.getTableFullName.toLowerCase(Locale.ROOT)))
 
   /** Builds a wire-format UC `DependencyList` from derived `catalog.schema.table` names. */
   private def ucDependencyListFromNames(fullNames: Seq[String]): UCDependencyList = {

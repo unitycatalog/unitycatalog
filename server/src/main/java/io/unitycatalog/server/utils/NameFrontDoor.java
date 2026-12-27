@@ -166,6 +166,11 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
     String key = method + " " + template(pattern);
     List<String> params = pathParamNames(pattern);
     SpecEntry spec = specEntries.get(key);
+    if (spec == null && method.equals("HEAD")) {
+      // Armeria serves a HEAD request through the route of the same path that answers GET, so it
+      // carries the same names. An operation the spec declares for HEAD keeps its own entry.
+      spec = specEntries.get("GET " + template(pattern));
+    }
     if (spec != null) {
       Set<String> pathParams = new HashSet<>();
       spec.pathPositions().stream()

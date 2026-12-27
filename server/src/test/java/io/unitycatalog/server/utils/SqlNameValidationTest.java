@@ -55,6 +55,21 @@ public class SqlNameValidationTest {
                 + " underscores (_), hyphens (-) and at signs (@)");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"a b@x.com", "a\u00A0b@x.com", "a\u2028b@x.com", "a\u3000b@x.com"})
+  public void validateEmailRejectsUnicodeWhitespace(String email) {
+    assertThatThrownBy(() -> ValidationUtils.validateEmail(email))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"alice@example.com", "admin", "josé@x.com"})
+  public void validateEmailAcceptsAnEmailWithoutWhitespace(String email) {
+    ValidationUtils.validateEmail(email);
+  }
+
   @Test
   public void splitFullNameReturnsTheParts() {
     assertThat(ValidationUtils.splitFullName("a.b.c", 3, "Invalid name"))

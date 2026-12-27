@@ -43,7 +43,7 @@ os_java_step_glob="$java_steps_dir/V*__opensharing_*.java"
 # A SQL step's declaration of the unique keys it adds, a file per step: merged ones can't change.
 unique_keys_dirs=(
   server/src/main/resources/db/unique-keys server/src/main/resources/db/unique-keys-opensharing)
-# The helpers whose generated SQL is part of the steps that use them.
+# The helpers whose generated SQL or lower-casing is part of the steps that use them.
 java_helpers=(
   "$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java"
   "$java_steps_dir/ObjectNameKeys.java")

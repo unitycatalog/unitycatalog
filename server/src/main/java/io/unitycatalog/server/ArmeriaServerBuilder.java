@@ -306,9 +306,13 @@ public class ArmeriaServerBuilder {
    * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
    * without query string, headers, or body. Not attached to the observability virtual host so
    * health probes and metrics scrapes add no noise. Register after the security decorators so
-   * rejected requests are logged too.
+   * rejected requests are logged too. It also installs the name front door when the security
+   * decorators have not, so that with authorization off the front door sits inside the request log
+   * and the metrics, which are registered after this, and its early rejections are logged and
+   * counted.
    */
   ArmeriaServerBuilder withRequestLogging() {
+    installFrontDoor();
     apiVirtualHost.decorator(
         (delegate, ctx, req) -> {
           REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx));
@@ -491,7 +495,7 @@ public class ArmeriaServerBuilder {
 
   /** Builds the Armeria {@link Server}. */
   Server build() {
-    // Without security decorators the front door still runs, so names are lowercased either way.
+    // withRequestLogging has installed the front door; this covers a server built without it.
     installFrontDoor();
     return armeriaServerBuilder.build();
   }

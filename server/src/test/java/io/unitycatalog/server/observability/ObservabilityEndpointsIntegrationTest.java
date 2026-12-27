@@ -81,6 +81,26 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
         1.0);
   }
 
+  @Test
+  public void frontDoorRejectionIsRecordedWithoutAuthorization() throws Exception {
+    HttpResponse<String> response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/catalogs",
+            "{\"name\":\"Bar\"}",
+            "application/json; charset=utf-16");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(response.body()).contains("Request bodies must be UTF-8 JSON.");
+    TestUtils.assertHttpRequestMetric(
+        serverConfig,
+        observabilityServerConfig,
+        "io.unitycatalog.server.service.CatalogService",
+        "createCatalog",
+        400,
+        1.0);
+  }
+
   private void assertHealthAndPortIsolation() throws Exception {
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);

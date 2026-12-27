@@ -24,6 +24,7 @@ import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -854,7 +855,8 @@ public class ModelRepository {
 
         // Check the creator here so the check and status update use the same stored version.
         if (serverProperties.isAuthorizationEnabled()
-            && (callerId == null || !callerId.equals(origModelVersionInfoDAO.getCreatedBy()))) {
+            && (callerId == null
+                || !callerId.equals(Names.lower(origModelVersionInfoDAO.getCreatedBy())))) {
           throw new BaseException(
               ErrorCode.PERMISSION_DENIED, "Only model version creator can finalize model version");
         }
