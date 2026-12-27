@@ -137,13 +137,40 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     String adminLocation = "admin_location";
     assertCreateSuccess(adminApi, adminLocation);
 
-    // UserA cannot create (has metastore permission but no credential permission)
+    // UserA lacks permission on the named credential.
     String userALocation = "userA_location";
     assertCreateFailure(userAApi, userALocation);
+
+    // For admin and UserA, validation rejects a missing credential_name after authorization.
+    for (ExternalLocationsApi api : List.of(adminApi, userAApi)) {
+      assertApiException(
+          () ->
+              api.createExternalLocation(
+                  new CreateExternalLocation().name("no_cred_loc").url("s3://test-bucket/path")),
+          ErrorCode.INVALID_ARGUMENT,
+          "credential_name is required.");
+    }
+
+    // Resource-key resolution returns NOT_FOUND for an unknown credential.
+    assertApiException(
+        () ->
+            userAApi.createExternalLocation(
+                createRequest(userALocation).credentialName("unknown_credential")),
+        ErrorCode.NOT_FOUND,
+        "unknown_credential");
 
     // UserB cannot create (has credential permission but no permission on metastore)
     String userBLocation = "userB_location";
     assertCreateFailure(userBApi, userBLocation);
+
+    // Without metastore permission, omitting credential_name still yields PERMISSION_DENIED.
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRawJsonPost(
+            createTestUserServerConfig(USER_B_EMAIL),
+            "/api/2.1/unity-catalog/external-locations",
+            "{\"name\":\"e\",\"url\":\"s3://test-bucket/path\"}",
+            "application/json"),
+        ErrorCode.PERMISSION_DENIED);
 
     // UserC can create (has permission on both metastore and credential).
     String userCLocation = "userC_location";

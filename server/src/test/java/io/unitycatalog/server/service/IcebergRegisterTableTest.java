@@ -658,7 +658,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
       assertIcebergApiException(
           () -> client.registerTable(CATALOG, NAMESPACE, request("properties", file.toString())),
           400,
-          "property keys");
+          "Property keys cannot be longer than 255 characters");
       assertThat(client.listTables(CATALOG, NAMESPACE).identifiers()).isEmpty();
     }
     assertThat(Files.readAllBytes(file)).isEqualTo(original);

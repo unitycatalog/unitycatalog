@@ -2,8 +2,11 @@ package io.unitycatalog.server.auth;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.opensharing.Transactions;
 import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.recipient.RecipientStore;
 import io.opensharing.share.ShareEntity;
+import io.opensharing.share.ShareStore;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -22,7 +25,9 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.JsonUtils;
+import jakarta.persistence.EntityManager;
 import java.util.UUID;
+import java.util.function.Function;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 
@@ -121,15 +126,19 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
-      // TODO: Read shares and recipients through OpenSharing's ShareStore and RecipientStore, so
-      // OpenSharing owns every query on its tables, once the stores can look one up by id. The
-      // stores in 0.1.1 look up only by name.
+      // Read through OpenSharing's stores, so OpenSharing owns every query on its tables.
       case SHARE -> {
-        ShareEntity share = required(session, ShareEntity.class, id);
+        ShareEntity share =
+            new ShareStore(inSession(session))
+                .findById(id)
+                .orElseThrow(() -> unresolved(ShareEntity.class, id));
         yield withParents(describe(type, share.getId(), share.getName()));
       }
       case RECIPIENT -> {
-        RecipientEntity recipient = required(session, RecipientEntity.class, id);
+        RecipientEntity recipient =
+            new RecipientStore(inSession(session))
+                .findById(id)
+                .orElseThrow(() -> unresolved(RecipientEntity.class, id));
         yield withParents(describe(type, recipient.getId(), recipient.getName()));
       }
     };
@@ -195,10 +204,28 @@ class OpaInputBuilder {
   private <T> T required(Session session, Class<T> type, UUID id) {
     T value = session.get(type, id);
     if (value == null) {
-      throw new BaseException(
-          ErrorCode.NOT_FOUND,
-          "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
+      throw unresolved(type, id);
     }
     return value;
+  }
+
+  private static BaseException unresolved(Class<?> type, UUID id) {
+    return new BaseException(
+        ErrorCode.NOT_FOUND,
+        "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
+  }
+
+  /**
+   * Runs OpenSharing's store reads in {@code session}, the transaction the input is built in, which
+   * OpenSharing's {@link Transactions} lets a host do: one connection, and the share or recipient
+   * read with the rest of the input.
+   */
+  private static Transactions inSession(Session session) {
+    return new Transactions() {
+      @Override
+      public <T> T inTransaction(boolean readOnly, Function<EntityManager, T> work) {
+        return work.apply(session);
+      }
+    };
   }
 }

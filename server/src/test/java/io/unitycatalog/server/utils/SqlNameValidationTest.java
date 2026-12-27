@@ -8,6 +8,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SqlNameValidationTest {
 
@@ -24,6 +25,28 @@ public class SqlNameValidationTest {
     char ctrlC = 3; // ASCII value for Control-C
     assertThatThrownBy(() -> ValidationUtils.validateSqlObjectName("test" + ctrlC))
         .isInstanceOf(BaseException.class);
+    // The message names the rejected value and the allowed characters, also for a character that
+    // is not a period, space, slash or control character.
+    assertThatThrownBy(() -> ValidationUtils.validateSqlObjectName("test#1"))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "Invalid name 'test#1': a name can contain only ASCII letters, digits,"
+                + " underscores (_), hyphens (-) and at signs (@)");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a b@x.com", "a\u00A0b@x.com", "a\u2028b@x.com", "a\u3000b@x.com"})
+  public void validateEmailRejectsUnicodeWhitespace(String email) {
+    assertThatThrownBy(() -> ValidationUtils.validateEmail(email))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"alice@example.com", "admin", "josé@x.com"})
+  public void validateEmailAcceptsAnEmailWithoutWhitespace(String email) {
+    ValidationUtils.validateEmail(email);
   }
 
   @Test

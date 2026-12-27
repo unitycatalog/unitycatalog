@@ -297,7 +297,9 @@ paths:
         '409':
           description:
             Conflict - CommitVersionConflictException or UpdateRequirementConflictException.
-            The client should reload the table and retry.
+            An UpdateRequirementConflictException is also returned when a UniForm
+            base-converted-delta-version does not match the table's current converted Delta
+            version. The client should reload the table and retry.
           content:
             application/json:
               schema:
@@ -1302,7 +1304,7 @@ components:
             base-converted-delta-version:
               type: integer
               format: int64
-              description: Delta version used as the base for incremental conversion
+              description: Delta version used as the base for incremental conversion. Must equal the table's current converted-delta-version, or the update is rejected with UpdateRequirementConflictException (409). Rejected at table creation.
       required:
         - iceberg
 
@@ -1604,7 +1606,7 @@ components:
         - 'NoSuchTableException: (404) The specified table or staging table does not exist.'
         - 'AlreadyExistsException: (409) A resource with the same name already exists.'
         - 'CommitVersionConflictException: (409) Commit rejected due to a concurrent conflicting commit. The client should rebuild the snapshot and retry.'
-        - 'UpdateRequirementConflictException: (409) An assert-etag or assert-table-uuid requirement was not met. The client should reload the table and retry.'
+        - 'UpdateRequirementConflictException: (409) An assert-etag or assert-table-uuid requirement was not met, or a UniForm base-converted-delta-version does not match the table''s current converted Delta version. The client should reload the table and retry.'
         - 'ResourceExhaustedException: (429) The maximum number of unbackfilled commits has been reached. The client should backfill pending commits before retrying.'
         - 'TooManyRequestsException: (429) Too many requests. The client may retry after a delay.'
         - 'CommitStateUnknownException: (500) Commit outcome unknown (e.g., network failure after the server received the request). The client should check the table state before retrying.'

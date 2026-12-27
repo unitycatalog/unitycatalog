@@ -14,6 +14,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -505,18 +506,23 @@ public class ServerProperties {
   // Load properties from a configuration file
   private void readPropertiesFromFile(String propertiesFile) {
     Path path = Paths.get(propertiesFile);
-    if (path.toFile().exists()) {
-      try (InputStream input = Files.newInputStream(path)) {
-        properties.load(input);
-        // Remove empty values. In server.properties these lines are for demonstration purpose.
-        properties
-            .entrySet()
-            .removeIf(
-                entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
-        LOGGER.debug("Server properties loaded successfully: {}", path);
-      } catch (IOException ex) {
-        LOGGER.error("Exception during loading properties", ex);
-      }
+    // Open the file directly instead of checking File.exists() first: exists() also returns false
+    // when the file cannot be looked up at all, for example without permission on a parent folder,
+    // and only a file that is really missing may fall back to the defaults.
+    try (InputStream input = Files.newInputStream(path)) {
+      properties.load(input);
+      // Remove empty values. In server.properties these lines are for demonstration purpose.
+      properties
+          .entrySet()
+          .removeIf(
+              entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
+      LOGGER.debug("Server properties loaded successfully: {}", path);
+    } catch (NoSuchFileException ex) {
+      LOGGER.debug("Server properties file {} not found; using the defaults", path);
+    } catch (IOException ex) {
+      // The defaults would start the server with authorization disabled.
+      throw new IllegalStateException(
+          "Cannot read the server properties file " + path.toAbsolutePath() + ": " + ex, ex);
     }
   }
 
@@ -719,6 +725,17 @@ public class ServerProperties {
   private String getOverride(String key) {
     String value = System.getProperty(key);
     return value != null ? value : getEnv(key);
+  }
+
+  /**
+   * The folder that holds the server-kept signing keys: the one named by the environment-only
+   * {@code UC_SERVER_CONFIGURATION_FOLDER} variable, otherwise {@code etc/conf}. The server and
+   * {@code bin/uc-admin-token} both use it, so they read the same keys. It lives here, not on
+   * {@code UnityCatalogServer}, because loading that class reconfigures logging.
+   */
+  public Path configurationFolder() {
+    String folder = getEnv("server.configuration-folder");
+    return folder == null || folder.isBlank() ? Path.of("etc", "conf") : Path.of(folder);
   }
 
   /**

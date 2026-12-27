@@ -31,7 +31,7 @@ public final class AdminTokenCommand {
     try {
       ServerProperties serverProperties =
           new ServerProperties(UnityCatalogServer.SERVER_PROPERTIES_FILE);
-      run(serverProperties, UnityCatalogServer.configurationFolder(serverProperties), System.out);
+      run(serverProperties, serverProperties.configurationFolder(), System.out);
     } catch (Exception e) {
       // One line, not a stack trace: a missing key, or one this user cannot read.
       System.err.println(

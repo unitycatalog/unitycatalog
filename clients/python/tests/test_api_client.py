@@ -361,29 +361,13 @@ def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
 
 
 def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
-        monkeypatch, tmp_path):
+        monkeypatch, uc_server):
     # Another server answers on the port once the port check is past, while our child never starts
     # serving. The session's uc_server plays that other server. The fixture only polls its own
-    # observability port, so it must not report ready on that server's answer.
-    real_popen = subprocess.Popen
-    child = "import time\ntime.sleep(60)\n"
-    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
-    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
-    monkeypatch.setattr(
-        conftest.subprocess, "Popen",
-        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
-    fixture = inspect.unwrap(conftest.uc_server)
-    with pytest.raises(Exception, match="took too long"):
-        next(fixture(etc_conf_before_server={}))
-
-
-def test_nested_uc_server_fixture_keeps_the_session_server_log(monkeypatch, uc_server):
-    # The session server's JVM writes to its log while a nested fixture run starts and fails; the
-    # nested run must not truncate that log.
+    # observability port, so it must not report ready on that server's answer, and the failed
+    # nested run must leave the session server's log in place.
     log_path = uc_server / "server_log.txt"
-    marker = "session-server-log-marker\n"
-    with open(log_path, "a") as f:
-        f.write(marker)
+    size_before = log_path.stat().st_size
     child = "import time\ntime.sleep(60)\n"
     real_popen = subprocess.Popen
     monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
@@ -395,5 +379,4 @@ def test_nested_uc_server_fixture_keeps_the_session_server_log(monkeypatch, uc_s
     with pytest.raises(Exception, match="took too long"):
         next(fixture(etc_conf_before_server={}))
 
-    with open(log_path) as f:
-        assert marker in f.read()
+    assert log_path.stat().st_size >= size_before
