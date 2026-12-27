@@ -185,7 +185,10 @@ jobs:
             sleep 2
           done
           curl -sf http://localhost:8080/api/2.1/unity-catalog/catalogs | grep -qF '"name":"unity"' \
-            || { docker logs server; echo "::error::The server did not list the sample catalog"; exit 1; }
+            || { docker logs server
+                 # The server logs to a file, so docker logs may show only the startup banner.
+                 docker cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
+                 echo "::error::The server did not list the sample catalog"; exit 1; }
           for _ in $(seq 90); do
             curl -sf http://localhost:3000/ | grep -qF 'id="root"' && break
             sleep 2

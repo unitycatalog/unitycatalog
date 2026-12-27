@@ -10,8 +10,10 @@ RELEASING = Path(__file__).resolve().parent.parent / "RELEASING.md"
 
 # Stands in for `gh`. `gh run view ... -q <query>` applies the query to a run described by $GH_WORKFLOW, $GH_EVENT and
 # $GH_CONCLUSION. `gh run download ... --dir <dir>` fails when $GH_DOWNLOAD_FAILS is set, and otherwise lays out two
-# archives built from commit $GH_COMMIT in <dir>, corrupting those listed in $GH_CORRUPT.
+# archives built from commit $GH_COMMIT in <dir>, corrupting those listed in $GH_CORRUPT. Every call is logged to
+# $GH_LOG as its subcommand and run id.
 GH_STUB = """#!/bin/sh
+echo "$2 $3" >> "$GH_LOG"
 if [ "$2" = view ]; then
   while [ $# -gt 0 ]; do [ "$1" = -q ] && query=$2; shift; done
   printf '{"workflowName":"%s","event":"%s","conclusion":"%s"}' "$GH_WORKFLOW" "$GH_EVENT" "$GH_CONCLUSION" | jq -r "$query"
@@ -81,10 +83,13 @@ class ReleaseImagesTest(unittest.TestCase):
                     (old / f"{image}.oci.tar.sha256").write_text(digest)
             log = Path(tmp, "skopeo.log")
             log.touch()
+            gh_log = Path(tmp, "gh.log")
+            gh_log.touch()
             env = dict(
                 os.environ,
                 PATH=f"{bin_dir}:{os.environ['PATH']}",
                 SKOPEO_LOG=str(log),
+                GH_LOG=str(gh_log),
                 GH_WORKFLOW=workflow,
                 GH_EVENT=event,
                 GH_CONCLUSION=conclusion,
@@ -93,6 +98,7 @@ class ReleaseImagesTest(unittest.TestCase):
                 GH_DOWNLOAD_FAILS="1" if download_fails else "",
             )
             result = subprocess.run(["bash", "-c", block], cwd=work, env=env, capture_output=True, text=True)
+            self.gh_calls = gh_log.read_text().splitlines()
             return result, log.read_text()
 
     def test_passing_run_of_the_tag_is_published(self):
@@ -103,6 +109,14 @@ class ReleaseImagesTest(unittest.TestCase):
         for call, image in zip(calls, ("unitycatalog", "unitycatalog-ui")):
             self.assertRegex(call, rf"^copy --all --preserve-digests oci-archive:\S*/{image}-oci/{image}\.oci\.tar ")
             self.assertTrue(call.endswith(f"docker://docker.io/unitycatalog/{image}:vX.Y.Z"), call)
+
+    def test_run_checked_is_the_run_downloaded(self):
+        text = RELEASING.read_text()
+        block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "skopeo copy" in b)
+        self.assertEqual(1, block.count("<run-id>"))
+        result, _ = self.publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["view 123", "download 123"], self.gh_calls)
 
     def test_checksum_failure_prevents_publishing_archive(self):
         result, published = self.publish(corrupt="unitycatalog")
@@ -158,6 +172,11 @@ class ReleaseImagesTest(unittest.TestCase):
             names = subprocess.run(["tar", "tzf", str(archive)], check=True, capture_output=True, text=True).stdout
         self.assertIn("unitycatalog-chart/templates/tests/test-connection.yaml", names)
         self.assertNotIn("unitycatalog-chart/tests/test_releasing.py", names)
+
+    def test_release_runbook_runs_after_pinned_helm_setup(self):
+        root = Path(__file__).resolve().parent.parent.parent
+        workflow = (root / ".github/workflows/helm-chart-tests.yml").read_text()
+        self.assertLess(workflow.index("name: Set up Helm"), workflow.index("name: Test the release runbook"))
 
 
 if __name__ == "__main__":

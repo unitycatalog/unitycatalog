@@ -42,10 +42,11 @@ directory, so archives from an earlier release are never reused.
 ```sh
 (
   set -e
+  run_id=<run-id>
   dir=$(mktemp -d)
-  [ "$(gh run view <run-id> --repo unitycatalog/unitycatalog --json workflowName,event,conclusion \
+  [ "$(gh run view "$run_id" --repo unitycatalog/unitycatalog --json workflowName,event,conclusion \
     -q '.workflowName + " " + .event + " " + .conclusion')" = "Release images workflow_dispatch success" ]
-  gh run download <run-id> --repo unitycatalog/unitycatalog --dir "$dir"
+  gh run download "$run_id" --repo unitycatalog/unitycatalog --dir "$dir"
   want=$(git rev-parse 'vX.Y.Z^{commit}')
   for image in unitycatalog unitycatalog-ui; do
     [ "$(cat "$dir/$image-oci/$image.commit")" = "$want" ]
