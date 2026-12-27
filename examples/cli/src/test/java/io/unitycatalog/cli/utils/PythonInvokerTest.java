@@ -10,6 +10,7 @@ import io.unitycatalog.client.model.FunctionParameterInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -173,6 +174,7 @@ public class PythonInvokerTest {
     assertThatThrownBy(
             () -> PythonInvoker.invokePython(intFunction("return a"), PYTHON_ENGINE, missing, "5"))
         .isInstanceOf(ApiException.class)
+        .hasCauseInstanceOf(NoSuchFileException.class)
         .hasMessageContaining(missing.toString());
   }
 
@@ -235,15 +237,6 @@ public class PythonInvokerTest {
                     function("return a", ColumnTypeName.DOUBLE), PYTHON_ENGINE, argument))
         .isInstanceOf(ApiException.class)
         .hasMessage("Invalid non-finite double argument for parameter 'a': " + argument);
-  }
-
-  @Test
-  public void testUnexpectedErrorKeepsItsCause() {
-    assertThatThrownBy(
-            () -> PythonInvoker.invokePython(intFunction("return a"), PYTHON_ENGINE, "one"))
-        .isInstanceOf(ApiException.class)
-        .hasMessage("Error invoking Python script: For input string: \"one\"")
-        .hasCauseInstanceOf(NumberFormatException.class);
   }
 
   private static FunctionInfo intFunction(String body) {

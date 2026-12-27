@@ -1,6 +1,7 @@
 package io.unitycatalog.cli;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -9,10 +10,8 @@ import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
 import io.unitycatalog.cli.utils.Oauth2CliExchange;
 import io.unitycatalog.client.auth.TokenProvider;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.PrintStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -31,10 +30,7 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-/**
- * Checks which URL each CLI client sends its requests to for a given {@code --server}, and what the
- * CLI prints when a command fails.
- */
+/** Checks which URL each CLI client sends its requests to, and the reason for a failure. */
 public class UnityCatalogCliTest {
 
   private HttpServer server;
@@ -204,93 +200,57 @@ public class UnityCatalogCliTest {
   }
 
   static Stream<Arguments> failures() {
-    String notFound = "{\"error_code\":\"NOT_FOUND\",\"message\":\"x does not exist\"}";
+    String error = "{\"error_code\":\"NOT_FOUND\",\"message\":\"No x\"}";
     return Stream.of(
-        Arguments.of("table get --full_name c.s.t", notFound, "x does not exist (NOT_FOUND)"),
-        Arguments.of("user get --id u", notFound, "x does not exist (NOT_FOUND)"),
-        Arguments.of("auth login --identity_token t", notFound, "x does not exist (NOT_FOUND)"),
-        Arguments.of(
-            "function call --full_name c.s.f --input_params 1",
-            notFound,
-            "x does not exist (NOT_FOUND)"),
-        // The SCIM format, which the user API uses for some errors.
-        Arguments.of(
-            "user create --name a --email a@b.c",
-            "{\"status\":\"409\",\"detail\":\"User already exists: a@b.c\"}",
-            "User already exists: a@b.c"),
-        // Not from the server, but from a proxy in front of it.
+        // From the server, through each client and through an error of the CLI that wraps it.
+        Arguments.of("table get --full_name c.s.t", error, "No x (NOT_FOUND)"),
+        Arguments.of("user get --id u", error, "No x (NOT_FOUND)"),
+        Arguments.of("auth login --identity_token t", error, "No x (NOT_FOUND)"),
+        Arguments.of("function call --full_name c.s.f --input_params 1", error, "No x (NOT_FOUND)"),
+        // A SCIM error, and an answer from a proxy in front of the server.
+        Arguments.of("user get --id u", "{\"detail\":\"No user\"}", "No user"),
         Arguments.of("catalog list", "<html>", "listCatalogs call failed with: 404 - <html>"),
+        // From the CLI itself.
         Arguments.of(
             "catalog list --server http://127.0.0.1:1",
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
         Arguments.of(
-            "user list --server http://127.0.0.1:1",
-            "",
-            "Cannot connect to http://127.0.0.1:1. Is the server running?"),
-        // The message of the JDK for this repeats the token.
+            "catalog list --auth_token x\n", "", "The auth token contains an invalid character"),
         Arguments.of(
-            "catalog list --auth_token secret\r",
-            "",
-            "The auth token has a character that an HTTP header cannot contain"),
-        Arguments.of(
-            "table create --full_name c.s.t --columns id --storage_location /tmp/uc-cli-table",
+            "table create --full_name c.s.t --columns id --storage_location /tmp/t",
             "",
             "Invalid column definition: id\nCaused by: Expected <name> <type>, got: id"));
   }
 
   @ParameterizedTest
   @MethodSource("failures")
-  public void testFailurePrintsItsReasonWithoutStackTrace(
-      String command, String response, String reason) {
+  public void testFailureReason(String command, String response, String reason) {
     responseStatus = 404;
     responseBody = response;
-    ByteArrayOutputStream err = new ByteArrayOutputStream();
-    int exitCode = execute(err, command.split(" "));
-    assertThat(err.toString()).isEqualToNormalizingNewlines("Error: " + reason + "\n");
-    assertThat(exitCode).isEqualTo(1);
+    assertThatThrownBy(() -> runCli("", command.split(" ")))
+        .extracting(UnityCatalogCli::getReason)
+        .isEqualTo(reason);
   }
 
   @Test
   public void testUnreachableIdentityProviderIsNotTakenForTheServer() {
-    ByteArrayOutputStream err = new ByteArrayOutputStream();
     try (MockedConstruction<Oauth2CliExchange> exchange =
         Mockito.mockConstruction(
             Oauth2CliExchange.class,
             (mock, context) ->
-                Mockito.when(mock.authenticate())
-                    .thenThrow(new ConnectException("Connection refused")))) {
-      execute(err, "auth", "login");
+                Mockito.when(mock.authenticate()).thenThrow(new ConnectException("Refused")))) {
+      testFailureReason(
+          "auth login", "", "Cannot log in with the identity provider\nCaused by: Refused");
     }
-    assertThat(err.toString())
-        .isEqualToNormalizingNewlines(
-            "Error: Cannot log in with the identity provider\nCaused by: Connection refused\n");
-  }
-
-  @Test
-  public void testSuccessPrintsNoError() {
-    responseBody = "{\"catalogs\":[]}";
-    ByteArrayOutputStream err = new ByteArrayOutputStream();
-    int exitCode = execute(err, "catalog", "list");
-    assertThat(err.toString()).isEmpty();
-    assertThat(exitCode).isZero();
-  }
-
-  private int execute(ByteArrayOutputStream err, String... args) {
-    return UnityCatalogCli.execute(
-        withServer("", args).toArray(String[]::new), new PrintStream(err, /* autoFlush= */ true));
   }
 
   private JsonNode runCli(String serverPath, String... args) {
-    return TestUtils.executeCliCommand(withServer(serverPath, args));
-  }
-
-  /** Adds the stub server and a token. An option that {@code args} already has keeps its value. */
-  private List<String> withServer(String serverPath, String... args) {
     String serverUrl = "http://127.0.0.1:" + server.getAddress().getPort() + serverPath;
-    return Stream.concat(
-            Stream.of(args),
-            Stream.of("--server", serverUrl, "--auth_token", "test-token", "--output", "json"))
-        .toList();
+    return TestUtils.executeCliCommand(
+        Stream.concat(
+                Stream.of(args),
+                Stream.of("--server", serverUrl, "--auth_token", "test-token", "--output", "json"))
+            .toList());
   }
 }

@@ -25,13 +25,7 @@ The CLI tool allows users to interact with a Unity Catalog server to create and 
 
 !!! note "Errors"
 
-    When a command fails, the CLI prints the reason to standard error:
-
-    ```console
-    Error: Table not found: unity.default.missing (TABLE_NOT_FOUND)
-    ```
-
-    If you run the CLI from the Unity Catalog directory, the stack trace is in `etc/logs/cli.log`. Each command overwrites that file.
+    When a command fails, the CLI prints the reason to standard error and writes the stack trace to `etc/logs/cli.log`.
 
 ## Credential Management CLI Usage
 

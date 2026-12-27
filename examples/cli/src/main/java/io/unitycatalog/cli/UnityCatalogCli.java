@@ -3,16 +3,15 @@ package io.unitycatalog.cli;
 import static io.unitycatalog.cli.utils.CliUtils.commonOptions;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.google.common.base.Throwables;
 import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.internal.ApiClientUtils;
-import java.io.PrintStream;
 import java.net.ConnectException;
 import java.net.URI;
-import java.net.http.HttpRequest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -46,26 +45,13 @@ public class UnityCatalogCli {
   private static final Logger LOGGER = LoggerFactory.getLogger(UnityCatalogCli.class);
 
   public static void main(String[] args) {
-    int exitCode = execute(args, System.err);
-    if (exitCode != 0) {
-      System.exit(exitCode);
-    }
-  }
-
-  /**
-   * Runs a command and returns the exit code for it. When the command fails, prints the reason to
-   * {@code err} and logs the stack trace.
-   */
-  static int execute(String[] args, PrintStream err) {
     try {
       run(args);
-      return 0;
     } catch (RuntimeException e) {
-      // At info level, because Log4j prints errors to stdout when it finds no configuration, as in
-      // any working directory without etc/conf/cli.log4j2.properties.
+      // At info level, because Log4j prints errors to stdout when it finds no configuration.
       LOGGER.info("The command failed", e);
-      err.println("Error: " + getReason(e));
-      return 1;
+      System.err.println("Error: " + getReason(e));
+      System.exit(1);
     }
   }
 
@@ -155,6 +141,11 @@ public class UnityCatalogCli {
         return;
       }
 
+      if (!loadProperty(CliUtils.AUTH_TOKEN, cmd).chars().allMatch(c -> c >= ' ' && c <= '~')) {
+        // The JDK would reject it with an error that repeats the token.
+        throw new CliException("The auth token contains an invalid character");
+      }
+
       // Build API client based on the options provided
       ApiClient apiClient = getApiClient(cmd);
 
@@ -220,51 +211,33 @@ public class UnityCatalogCli {
               + e.getMessage());
       CliUtils.printHelp();
     } catch (ApiException | io.unitycatalog.control.ApiException e) {
-      if (e.getCause() instanceof ConnectException) {
-        throw new CliException(
-            "Cannot connect to " + getBaseUri(cmd, "") + ". Is the server running?", e);
-      }
-      throw new RuntimeException(e);
+      throw new CliException(
+          e.getCause() instanceof ConnectException
+              ? "Cannot connect to " + getBaseUri(cmd, "") + ". Is the server running?"
+              : e.getMessage(),
+          e);
     }
   }
 
-  /** Returns the message of a failure, followed by that of its root cause if it adds anything. */
-  private static String getReason(Throwable failure) {
-    // Skip wrappers that only repeat their cause, such as new RuntimeException(e).
-    while (failure.getCause() != null
-        && failure.getCause().toString().equals(failure.getMessage())) {
-      failure = failure.getCause();
-    }
-    Throwable rootCause = failure;
-    while (rootCause.getCause() != null) {
-      rootCause = rootCause.getCause();
-    }
-    String message = Objects.requireNonNullElse(getMessage(failure), failure.toString());
-    String rootMessage = Objects.requireNonNullElse(getMessage(rootCause), "");
-    return message.contains(rootMessage) ? message : message + "\nCaused by: " + rootMessage;
-  }
-
-  /**
-   * Returns the message of {@code e}, or the server's own message if {@code e} has its response.
-   */
-  private static String getMessage(Throwable e) {
+  /** Returns the server's own message if it sent an error, or else the CLI's and its cause. */
+  static String getReason(Throwable failure) {
+    Throwable rootCause = Throwables.getRootCause(failure);
     String response = null;
-    if (e instanceof ApiException apiException) {
-      response = apiException.getResponseBody();
-    } else if (e instanceof io.unitycatalog.control.ApiException apiException) {
-      response = apiException.getResponseBody();
-    }
-    if (response == null) {
-      return e.getMessage();
+    if (rootCause instanceof ApiException e) {
+      response = e.getResponseBody();
+    } else if (rootCause instanceof io.unitycatalog.control.ApiException e) {
+      response = e.getResponseBody();
     }
     try {
-      JSONObject error = new JSONObject(response);
+      JSONObject error = new JSONObject(Objects.requireNonNullElse(response, ""));
       // A SCIM error has its message in "detail", and no error code.
       return error.has("detail")
           ? error.getString("detail")
           : error.getString("message") + " (" + error.getString("error_code") + ")";
     } catch (JSONException notFromTheServer) {
-      return e.getMessage();
+      String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());
+      String cause = Objects.requireNonNullElse(rootCause.getMessage(), "");
+      return message.contains(cause) ? message : message + "\nCaused by: " + cause;
     }
   }
 
@@ -339,7 +312,10 @@ public class UnityCatalogCli {
     apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      apiClient.setRequestInterceptor(request -> setAuthToken(request, customAuthToken));
+      apiClient.setRequestInterceptor(
+          request -> {
+            request.header("Authorization", "Bearer " + customAuthToken);
+          });
     }
     return apiClient;
   }
@@ -351,18 +327,12 @@ public class UnityCatalogCli {
     controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      controlClient.setRequestInterceptor(request -> setAuthToken(request, customAuthToken));
+      controlClient.setRequestInterceptor(
+          request -> {
+            request.header("Authorization", "Bearer " + customAuthToken);
+          });
     }
     return controlClient;
-  }
-
-  private static void setAuthToken(HttpRequest.Builder request, String authToken) {
-    try {
-      request.header("Authorization", "Bearer " + authToken);
-    } catch (IllegalArgumentException e) {
-      // Without the cause, whose message contains the token.
-      throw new CliException("The auth token has a character that an HTTP header cannot contain");
-    }
   }
 
   /**
