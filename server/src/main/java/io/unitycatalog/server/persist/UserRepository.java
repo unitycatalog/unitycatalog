@@ -233,14 +233,26 @@ public class UserRepository {
         /* readOnly= */ false);
   }
 
-  /** Users are addressed by id alone, so the id is the whole key. */
+  /**
+   * Locks the user row and writes the {@code changes} the locked row does not already hold. Users
+   * are addressed by id alone, so the id is the whole key. A change that equals the locked value is
+   * left out, so a request that waited for a write of the same values issues no update that changes
+   * no column.
+   */
   private void lockAndUpdate(
       Session session, UserDAO userDAO, String id, Map<String, Object> changes) {
     Supplier<BaseException> notFound =
         () -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-    RepositoryUtils.lockByKey(
-        session, UserDAO.class, userDAO.getId(), Map.of(), "user " + id, notFound);
-    RepositoryUtils.updateByKey(session, userDAO, Map.of(), changes, notFound);
+    UserDAO locked =
+        RepositoryUtils.lockByKey(
+            session, UserDAO.class, userDAO.getId(), Map.of(), "user " + id, notFound);
+    Map<String, Object> remaining = new HashMap<>(changes);
+    remaining.remove("name", locked.getName());
+    remaining.remove("state", locked.getState());
+    remaining.remove("externalId", locked.getExternalId());
+    if (!remaining.isEmpty()) {
+      RepositoryUtils.updateByKey(session, locked, Map.of(), remaining, notFound);
+    }
   }
 
   public UUID findPrincipalId() {

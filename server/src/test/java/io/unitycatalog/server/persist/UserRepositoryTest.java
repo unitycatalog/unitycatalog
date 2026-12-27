@@ -19,15 +19,17 @@ import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.hibernate.cfg.AvailableSettings;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -173,22 +175,94 @@ class UserRepositoryTest {
     assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
   }
 
+  /**
+   * An update that waits for a held write of the same values returns the user as the write left it.
+   */
+  @Test
+  void updateUserReturnsCurrentRowAfterWaitingForSameValues() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("same-values@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+
+    User returned =
+        testDatabase.runBlockedByHeldWrite(
+            held -> {
+              TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
+              TestDatabase.setColumn(
+                  held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
+              TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "held-external");
+            },
+            () ->
+                userRepository.updateUser(
+                    user.getId(),
+                    UpdateUser.builder()
+                        .name("Same")
+                        .active(false)
+                        .externalId("held-external")
+                        .build()));
+
+    User stored = userRepository.getUser(user.getId());
+    assertThat(stored.getName()).isEqualTo("Same");
+    assertThat(stored.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(stored.getExternalId()).isEqualTo("held-external");
+    assertThat(returned.getName()).isEqualTo("Same");
+    assertThat(returned.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(returned.getExternalId()).isEqualTo("held-external");
+  }
+
+  /** An update that waited for a held write of the same values issues no UPDATE of its own. */
+  @Test
+  void updateUserSkipsUpdateAfterWaitingForSameValues() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("same-values-skip@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+    AtomicInteger updates = new AtomicInteger();
+    Properties counting = testDatabase.hibernateProperties();
+    counting.put(
+        AvailableSettings.STATEMENT_INSPECTOR,
+        (StatementInspector)
+            sql -> {
+              if (sql.toLowerCase().startsWith("update uc_users")) {
+                updates.incrementAndGet();
+              }
+              return sql;
+            });
+    SessionFactory countingFactory =
+        testDatabase.openHibernateConfigurator(counting).getSessionFactory();
+    try {
+      UserRepository countingRepository = new UserRepository(null, countingFactory);
+
+      testDatabase.runBlockedByHeldWrite(
+          held -> {
+            TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
+            TestDatabase.setColumn(
+                held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
+            TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "skip-external");
+          },
+          () ->
+              countingRepository.updateUser(
+                  user.getId(),
+                  UpdateUser.builder()
+                      .name("Same")
+                      .active(false)
+                      .externalId("skip-external")
+                      .build()));
+    } finally {
+      countingFactory.close();
+    }
+
+    assertThat(updates.get()).isZero();
+  }
+
   /** An update that cannot get the user row lock in time is UNAVAILABLE and writes nothing. */
   @Test
   void updateUserLockTimeoutIsUnavailable() {
     var user =
         userRepository.createUser(
             CreateUser.builder().name("Before").email("lock-timeout@example.com").build());
-    Properties impatient = testDatabase.hibernateProperties();
-    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
-    impatient.setProperty(
-        "hibernate.connection.url",
-        testDatabase.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=50";
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-            });
+    Properties impatient = testDatabase.hibernatePropertiesWithLockTimeout(50);
     UserRepository impatientRepository =
         new UserRepository(
             null, testDatabase.openHibernateConfigurator(impatient).getSessionFactory());
