@@ -41,6 +41,20 @@ inputs:
 runs:
   using: composite
   steps:
+    # The test steps below run only for the two modes, so any other value would pass without a test.
+    - name: Validate test mode
+      shell: bash
+      env:
+        VALIDATION_MODE: ${{ inputs.validation-mode }}
+      run: |
+        case "$VALIDATION_MODE" in
+          spark-tests|server-tests) ;;
+          *)
+            echo "::error::Unknown validation-mode '$VALIDATION_MODE'; use spark-tests or server-tests"
+            exit 1
+            ;;
+        esac
+
     # Prepare the environment: JDK, and for source-built Spark restore/build/cache the
     # Spark Maven artifacts (exports SPARK_COMMIT / SPARK_ARTIFACT_VERSION for later steps).
     - name: Prepare Spark environment
@@ -161,4 +175,6 @@ runs:
           target/test-logs/
           **/target/test-reports/TEST-*.xml
         if-no-files-found: error
-        retention-days: 3
+        # GitHub allows rerunning a failed job for 30 days; tests-complete needs the artifacts of the
+        # shards that did not rerun until then.
+        retention-days: 30

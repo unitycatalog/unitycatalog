@@ -3,6 +3,7 @@
 run every project of the root aggregate but the Spark connector."""
 
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,8 +70,38 @@ def check_shard_projects() -> None:
         f"but spark: missing {sorted(expected - sharded)}, extra {sorted(sharded - expected)}")
 
 
+def check_late_partial_rerun() -> None:
+    """GitHub allows a rerun of a failed job for 30 days; the shards that did not rerun keep their
+    artifacts only for the retention days of the upload, and the check needs every shard's."""
+    upload = re.search(r"name: test-shard-.*?retention-days: (\d+)", ACTION.read_text(), re.S)
+    retention_days = int(upload.group(1))
+    rerun_days_after_the_run = 30
+    expired = retention_days < rerun_days_after_the_run
+
+    def setup(root: Path) -> None:
+        # Shard 1 passed in the first attempt; only shard 2 was rerun.
+        two_shards(root)
+        if expired:
+            shutil.rmtree(root / "test-shard-MYSQL_8-1")
+    expect(setup, 0, "")
+
+
+def check_validation_mode() -> None:
+    """The action's first step accepts the two modes its test steps run for and fails any other
+    value, which would otherwise skip every test step and pass."""
+    step = re.search(r"- name: Validate test mode\n.*?run: \|\n(.*?)\n\n", ACTION.read_text(), re.S)
+    script = "\n".join(line[8:] for line in step.group(1).splitlines())
+    for mode, code in (("spark-tests", 0), ("server-tests", 0), ("all-tests", 1), ("", 1)):
+        result = subprocess.run(["bash", "-c", script], env={"VALIDATION_MODE": mode},
+                                capture_output=True, text=True)
+        assert result.returncode == code and (code == 0 or f"Unknown validation-mode '{mode}'" in
+                                              result.stdout), (mode, result.returncode, result.stdout)
+
+
 def main() -> None:
     check_shard_projects()
+    check_validation_mode()
+    check_late_partial_rerun()
     expect(two_shards, 0, "")
     expect(lambda root: two_shards(root, second_mine=[], second_reports={}), 1,
            "io.uc.BTest ran in no shard")
