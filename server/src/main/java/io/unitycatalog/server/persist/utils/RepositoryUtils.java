@@ -211,7 +211,12 @@ public class RepositoryUtils {
 
   /**
    * Sets the {@code set} attributes (and no others) on the {@code locked} row, identified by its id
-   * and {@code key}, then refreshes {@code locked}. Attribute names must be code constants.
+   * and {@code key}, then refreshes {@code locked}. Attribute names must be code constants. A value
+   * may be null.
+   *
+   * <p>A write names the row it locked by id and key, as {@link #lockByKey} does, so it fails
+   * closed if the row changed. Under the lock, setters on a {@code @DynamicUpdate} entity would
+   * write the same columns, so this is a convention and not needed for correctness.
    *
    * @throws BaseException {@code notFound} if no row matches
    */
