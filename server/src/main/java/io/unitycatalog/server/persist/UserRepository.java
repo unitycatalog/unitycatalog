@@ -8,9 +8,13 @@ import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -32,11 +36,14 @@ public class UserRepository {
   }
 
   public User createUser(CreateUser createUser) {
+    // Lower-casing can lengthen an address (the dotted capital I becomes two characters).
+    String email = Names.lower(createUser.getEmail());
+    ValidationUtils.validateEmailLength(email);
     User user =
         new User()
             .id(UUID.randomUUID().toString())
             .name(createUser.getName())
-            .email(createUser.getEmail())
+            .email(email)
             .externalId(createUser.getExternalId())
             .state(
                 Boolean.FALSE.equals(createUser.getActive())
@@ -58,6 +65,17 @@ public class UserRepository {
                 "User already exists with external id: " + user.getExternalId());
           }
           session.persist(UserDAO.from(user));
+          // Check-then-insert lets two requests pass the checks together; the keys decide the race.
+          UniqueViolations.flushOrAlreadyExists(
+              session,
+              Map.of(
+                  "uc_users_email_key",
+                  new UniqueViolations.Conflict(
+                      ErrorCode.ALREADY_EXISTS, "User already exists: " + user.getEmail()),
+                  "uc_users_external_id_key",
+                  new UniqueViolations.Conflict(
+                      ErrorCode.ALREADY_EXISTS,
+                      "User already exists with external id: " + user.getExternalId())));
           return user;
         },
         "Failed to create user",
@@ -157,9 +175,10 @@ public class UserRepository {
         /* readOnly= */ true);
   }
 
+  /** Emails are stored lower-case, so whatever case the caller has finds the user. */
   public UserDAO getUserByEmail(Session session, String email) {
     Query<UserDAO> query = session.createQuery("FROM UserDAO WHERE email = :email", UserDAO.class);
-    query.setParameter("email", email);
+    query.setParameter("email", Names.lower(email));
     query.setMaxResults(1);
     return query.uniqueResult();
   }
