@@ -17,6 +17,7 @@ import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
@@ -133,10 +134,14 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   public void renameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("edit_race")).getId());
 
-    runBlockedByHeldWrite(
-        held -> setColumn(held, CatalogInfoDAO.class, id, "comment", "held comment"),
-        () -> catalogOperations.updateCatalog("edit_race", new UpdateCatalog().newName("edited")));
+    CatalogInfo response =
+        runBlockedByHeldWrite(
+            held -> setColumn(held, CatalogInfoDAO.class, id, "comment", "held comment"),
+            () ->
+                catalogOperations.updateCatalog(
+                    "edit_race", new UpdateCatalog().newName("edited")));
 
+    assertThat(response.getComment()).isEqualTo("held comment");
     CatalogInfo renamed = catalogOperations.getCatalog("edited");
     assertThat(renamed.getId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo("held comment");
@@ -174,6 +179,12 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
    * READ a locking read that finds no rows gap-locks the whole (shared) empty range, so two such
    * transactions on different property-less catalogs each wait for the other's gap lock on their
    * insert and one is a deadlock victim. The held side stands in for the other transaction.
+   *
+   * <p>The test can only go red on MySQL, and only if the update both goes back to REPEATABLE READ
+   * and reads the properties with a locking read: a plain read takes no locks, and a locking read
+   * at READ COMMITTED takes no gap locks. Reverting only the isolation level is caught by {@link
+   * #propertiesUpdateReplacesConcurrentlyCommittedProperties}. On H2 and PostgreSQL, which have no
+   * gap locks, this test only checks that the update completes.
    */
   @Test
   public void propertiesUpdatesOfPropertylessCatalogsDoNotDeadlock() throws Exception {
@@ -195,9 +206,16 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
                   catalogOperations.updateCatalog(
                       "gap_b", new UpdateCatalog().properties(Map.of("k", "v"))));
       // On MySQL the update now waits for the held side's gap lock; elsewhere it just finishes.
+      boolean waited = false;
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-      while (!testDatabase.hasLockWaiter() && !update.isDone() && System.nanoTime() < deadline) {
-        Thread.sleep(100);
+      while (!waited && !update.isDone() && System.nanoTime() < deadline) {
+        waited = testDatabase.hasLockWaiter();
+        if (!waited) {
+          Thread.sleep(100);
+        }
+      }
+      if (SupportedDatabase.selected() == SupportedDatabase.MYSQL_8) {
+        assertThat(waited).as("the update waits for the held side's gap lock").isTrue();
       }
       PropertyDAO.from(Map.of("k", "v"), first, Constants.CATALOG).forEach(held::persist);
       held.flush();
@@ -208,10 +226,6 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     } finally {
       executor.shutdownNow();
     }
-  }
-
-  private static CreateCatalog newCatalog(String name) {
-    return new CreateCatalog().name(name).comment(COMMENT);
   }
 
   /** An update that waits for a concurrent rename of the catalog misses it and changes nothing. */
@@ -249,5 +263,9 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
             CATALOG_NAME, new UpdateCatalog().newName(CATALOG_NAME).comment(CATALOG_NEW_COMMENT));
     assertThat(updated.getName()).isEqualTo(CATALOG_NAME);
     assertThat(updated.getComment()).isEqualTo(CATALOG_NEW_COMMENT);
+  }
+
+  private static CreateCatalog newCatalog(String name) {
+    return new CreateCatalog().name(name).comment(COMMENT);
   }
 }
