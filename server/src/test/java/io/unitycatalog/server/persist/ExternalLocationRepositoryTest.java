@@ -48,11 +48,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.UnaryOperator;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
-import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -163,7 +163,7 @@ class ExternalLocationRepositoryTest {
     Set<String> queried = new HashSet<>();
     AtomicBoolean dropped = new AtomicBoolean();
     // Drops the table before the second of the two queries, whichever order they run in.
-    StatementInspector dropBetweenQueries =
+    UnaryOperator<String> dropBetweenQueries =
         sql -> {
           for (String table : List.of("uc_tables", "uc_storage_cleanup_tasks")) {
             if (sql.contains(table)) {
