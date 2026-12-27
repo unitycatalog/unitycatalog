@@ -340,12 +340,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Rejects a namespace comment the schema's comment column cannot store. The comment is written to
-   * that column rather than as a property, so the property checks do not cover it. The length is
-   * counted in UTF-16 code units, as H2 counts it, which no database exceeds. The limits are the
-   * same on every database; a schema comment set through the UC REST API is not checked here, so
-   * there H2 keeps a NUL character, PostgreSQL fails on one with a server error, and MySQL keeps a
-   * longer comment (see docs/usage/api/iceberg.md).
+   * Applies the Iceberg API's limits on a namespace comment: no NUL character, and at most {@link
+   * SchemaInfoDAO#MAX_COMMENT_LENGTH} UTF-16 code units. The comment is written to the schema's
+   * comment column rather than as a property, so the property checks do not cover it. These are
+   * limits of this API, not of what each database can store: a schema comment set through the UC
+   * REST API is not checked here, so there H2 keeps a NUL character, PostgreSQL fails on one with a
+   * server error, and MySQL keeps a longer comment (see docs/usage/api/iceberg.md).
    */
   private static void validateNamespaceComment(String comment) {
     if (comment == null) {
@@ -356,8 +356,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     }
     if (comment.length() > SchemaInfoDAO.MAX_COMMENT_LENGTH) {
       throw new BadRequestException(
-          "Namespace comment cannot be longer than %s characters, counting an emoji or another"
-              + " character outside the Basic Multilingual Plane as two",
+          "Namespace comment cannot be longer than %s UTF-16 code units",
           SchemaInfoDAO.MAX_COMMENT_LENGTH);
     }
   }

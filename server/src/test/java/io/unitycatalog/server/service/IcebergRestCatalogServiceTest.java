@@ -251,9 +251,7 @@ public class IcebergRestCatalogServiceTest {
   }
 
   private static Stream<Arguments> unstorableNamespaceComments() {
-    String tooLong =
-        "Namespace comment cannot be longer than 65536 characters, counting an emoji or another"
-            + " character outside the Basic Multilingual Plane as two";
+    String tooLong = "Namespace comment cannot be longer than 65536 UTF-16 code units";
     return Stream.of(
         Arguments.of("a\0b", "Namespace comment cannot contain the NUL character (\\u0000)"),
         Arguments.of("x".repeat(65537), tooLong),
