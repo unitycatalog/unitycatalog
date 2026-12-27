@@ -121,6 +121,19 @@ def test_executor_disallowed_modules_returns_full_module_names(monkeypatch):
     assert "os" in modules
 
 
+def test_executor_disallowed_modules_default_round_trip(monkeypatch):
+    from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
+    from unitycatalog.ai.core.executor.common import DISALLOWED_MODULES
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", "[]")
+    EXECUTOR_DISALLOWED_MODULES.remove()
+    default = EXECUTOR_DISALLOWED_MODULES.get()
+
+    EXECUTOR_DISALLOWED_MODULES.set(default)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == default
+    assert set(default) == DISALLOWED_MODULES
+
+
 def test_set_and_remove(monkeypatch):
     var = _EnvironmentVariable("TEST_ENV", int, 0, "Test set and remove operations.")
     assert var.get() == 0
