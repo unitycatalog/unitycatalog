@@ -13,7 +13,17 @@ import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
+import java.util.Set;
 import lombok.SneakyThrows;
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
+import org.apache.spark.sql.connector.catalog.Column;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.Table;
+import org.apache.spark.sql.connector.catalog.TableCapability;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.catalog.TableChange;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -257,6 +267,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
       String query = "SELECT id FROM " + table;
       sql("USE %s.default", SPARK_CATALOG);
       sql("CREATE VIEW %s AS %s", VIEW_FULL_NAME, query);
+      assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies()).isEmpty();
       assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
           .extracting(row -> row.getInt(0))
           .containsExactly(1);
@@ -273,6 +284,213 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     } finally {
       sql("DROP TABLE IF EXISTS %s", sessionTable);
     }
+  }
+
+  /**
+   * {@code spark_catalog} was a UC catalog when the view was created and is Spark's own one when a
+   * property changes: the stored lineage stays, also after a source table is dropped.
+   */
+  @Test
+  public void testAlterViewPropertiesKeepsLineageWhenSparkCatalogIsNoLongerUC() {
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + ".uc_src";
+    final String sparkCatalogTable = SPARK_CATALOG + "." + SCHEMA_NAME + ".sc_src";
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    for (String table : List.of(ucTable, sparkCatalogTable)) {
+      sql(
+          "CREATE TABLE %s (id INT) USING delta LOCATION '%s'",
+          table, testDirectoryRoot.resolve(table).toUri());
+    }
+    sql(
+        "CREATE VIEW %s AS SELECT id FROM %s JOIN %s USING (id)",
+        VIEW_FULL_NAME, ucTable, sparkCatalogTable);
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    assertThat(before.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactlyInAnyOrder(ucTable, sparkCatalogTable);
+
+    session.stop();
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = '1')", VIEW_FULL_NAME);
+    TableInfo after = getServerTable(VIEW_FULL_NAME);
+    assertThat(after.getProperties()).containsEntry("k", "1");
+    assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+
+    sql("DROP TABLE %s", ucTable);
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = '2')", VIEW_FULL_NAME);
+    after = getServerTable(VIEW_FULL_NAME);
+    assertThat(after.getProperties()).containsEntry("k", "2");
+    assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+  }
+
+  /**
+   * With a non-UC catalog current, Spark reads {@code nest.s.t} as its nested namespace {@code
+   * nest.s}. That relation is left out, and the UC table of the same query is kept.
+   */
+  @Test
+  public void testCreateViewOverNestedNamespaceOfNonUCCatalogKeepsUCDependencies() {
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + ".uc_src";
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    session.conf().set("spark.sql.catalog.ext", NestedNamespaceCatalog.class.getName());
+    sql("CREATE TABLE %s (id INT) USING delta", ucTable);
+    sql("USE ext");
+
+    sql("CREATE VIEW %s AS SELECT id FROM nest.s.t JOIN %s USING (id)", VIEW_FULL_NAME, ucTable);
+
+    assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly(ucTable);
+  }
+
+  /** A read-only catalog with the one table {@code nest.s.t (id INT)}. */
+  public static class NestedNamespaceCatalog implements TableCatalog {
+    private String name;
+
+    @Override
+    public void initialize(String name, CaseInsensitiveStringMap options) {
+      this.name = name;
+    }
+
+    @Override
+    public String name() {
+      return name;
+    }
+
+    @Override
+    public Identifier[] listTables(String[] namespace) {
+      return new Identifier[0];
+    }
+
+    @Override
+    public Table loadTable(Identifier ident) throws NoSuchTableException {
+      if (!ident.equals(Identifier.of(new String[] {"nest", "s"}, "t"))) {
+        throw new NoSuchTableException(ident);
+      }
+      return new Table() {
+        @Override
+        public String name() {
+          return ident.toString();
+        }
+
+        @Override
+        public Column[] columns() {
+          return new Column[] {Column.create("id", DataTypes.IntegerType)};
+        }
+
+        @Override
+        public Set<TableCapability> capabilities() {
+          return Set.of(TableCapability.BATCH_READ);
+        }
+      };
+    }
+
+    @Override
+    public Table alterTable(Identifier ident, TableChange... changes) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean dropTable(Identifier ident) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void renameTable(Identifier oldIdent, Identifier newIdent) {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  /**
+   * Spark supplies the tables a metric view reads, with those of its session catalog, which the
+   * server does not know. Only the UC table is stored, and a property-only change keeps it.
+   */
+  @Test
+  public void testCreateMetricViewOverMixedSourcesKeepsOnlyUCDependencies() {
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + ".uc_src";
+    final String sessionTable = SPARK_CATALOG + ".default.metric_src";
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE TABLE %s (id INT) USING delta", ucTable);
+    sql(
+        "CREATE TABLE %s (id INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("metric_src").toUri());
+    try {
+      sql(
+          "CREATE VIEW %s WITH METRICS LANGUAGE YAML AS $$\n"
+              + "version: \"0.1\"\n"
+              + "source: SELECT id FROM %s JOIN %s USING (id)\n"
+              + "dimensions:\n"
+              + "  - name: id\n"
+              + "    expr: id\n"
+              + "measures:\n"
+              + "  - name: cnt\n"
+              + "    expr: count(1)\n"
+              + "$$",
+          VIEW_FULL_NAME, ucTable, sessionTable);
+      TableInfo before = getServerTable(VIEW_FULL_NAME);
+      assertThat(before.getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly(ucTable);
+
+      sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+      TableInfo after = getServerTable(VIEW_FULL_NAME);
+      assertThat(after.getProperties()).containsEntry("k", "v");
+      assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
+  }
+
+  /**
+   * A view created through REST has no saved creation context, so its query is resolved in its own
+   * schema. A property-only change keeps its empty lineage; the same text under another schema
+   * reads another table, which is then recorded.
+   */
+  @Test
+  @SneakyThrows
+  public void testReplaceRestCreatedViewUnderAnotherSchemaRecordsDependencies() {
+    final String otherSchema = "rest_ctx";
+    final String otherTable = CATALOG_NAME + "." + otherSchema + ".rest_src";
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE SCHEMA %s.%s", CATALOG_NAME, otherSchema);
+    sql("CREATE TABLE %s.%s.rest_src (id INT) USING delta", CATALOG_NAME, SCHEMA_NAME);
+    sql("CREATE TABLE %s (id INT) USING delta", otherTable);
+    // The property change saves a creation context, so the replace needs a view without one.
+    final String propertyView = CATALOG_NAME + "." + SCHEMA_NAME + ".rest_property_view";
+    for (String name : List.of(VIEW_NAME, "rest_property_view")) {
+      tableOperations.createTable(
+          new CreateTable()
+              .name(name)
+              .catalogName(CATALOG_NAME)
+              .schemaName(SCHEMA_NAME)
+              .tableType(TableType.VIEW)
+              .viewDefinition("SELECT id FROM rest_src")
+              .columns(List.of(idColumn())));
+    }
+
+    TableInfo beforeProperty = getServerTable(propertyView);
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", propertyView);
+    TableInfo afterProperty = getServerTable(propertyView);
+    assertThat(afterProperty.getProperties()).containsEntry("k", "v");
+    assertThat(afterProperty.getViewDependencies()).isEqualTo(beforeProperty.getViewDependencies());
+
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    sql("USE %s.%s", CATALOG_NAME, otherSchema);
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM rest_src", VIEW_FULL_NAME);
+    TableInfo replaced = getServerTable(VIEW_FULL_NAME);
+    assertSameIdentity(before, replaced);
+    assertThat(replaced.getViewDefinition()).isEqualTo(before.getViewDefinition());
+    assertThat(replaced.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly(otherTable);
+  }
+
+  private static ColumnInfo idColumn() {
+    return new ColumnInfo()
+        .name("id")
+        .typeName(ColumnTypeName.INT)
+        .typeText("int")
+        .typeJson("{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+        .nullable(true)
+        .position(0);
   }
 
   /**

@@ -899,6 +899,112 @@ public class UCViewProxySuite {
   }
 
   /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` in a session where `spark_catalog` is Spark's own catalog,
+   * though it was a UC one when the view was created: the list derived now lacks its table, so the
+   * stored lineage stays.
+   */
+  @Test
+  public void testPropertyChangeKeepsStoredLineageWhenACatalogIsNoLongerUC() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      String query = "SELECT * FROM t JOIN spark_catalog.s.u USING (id)";
+      assertThat(deriveDependencies(query, CATALOG_NAME, SCHEMA_NAME))
+          .containsExactly("test_catalog.test_schema.t");
+      TableInfo existing =
+          plainViewRow()
+              .viewDefinition(query)
+              .viewDependencies(
+                  tableDependencies("test_catalog.test_schema.t", "spark_catalog.s.u"))
+              .properties(creationContext(CATALOG_NAME, SCHEMA_NAME));
+
+      UpdateTable update = replace(existing, plainViewBuilder().withQueryText(query).build());
+
+      assertThat(update.getViewDefinition()).isNull();
+      assertThat(update.getViewDependencies()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * A view created through REST has no saved creation context, so its query is resolved in its own
+   * catalog and schema: the same text under another schema names other tables, and a property-only
+   * change keeps the (empty) stored lineage.
+   */
+  @Test
+  public void testReplaceViewWithoutCreationContextComparesWithItsOwnSchema() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      TableInfo existing =
+          plainViewRow().viewDefinition("SELECT * FROM t").viewDependencies(null).properties(null);
+
+      View sameSchema = plainViewBuilder().withQueryText("SELECT * FROM t").build();
+      assertThat(replace(existing, sameSchema).getViewDependencies()).isNull();
+
+      View otherSchema =
+          plainViewBuilder()
+              .withQueryText("SELECT * FROM t")
+              .withCurrentNamespace(new String[] {"other"})
+              .build();
+      assertThat(replace(existing, otherSchema).getViewDependencies())
+          .isEqualTo(tableDependencies("test_catalog.other.t"));
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * Spark supplies every table a metric view reads, so those the server does not know are left out
+   * when the definition is saved. The stored list that Spark 4.3 passes back on a property-only
+   * change is not filtered, even if one of its catalogs is not a UC one in this session.
+   */
+  @Test
+  public void testMetricViewKeepsOnlyDependenciesOnTheViewsServer() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      String[] uc = {CATALOG_NAME, SCHEMA_NAME, "events"};
+      String[] session = {"spark_catalog", "default", "metric_src"};
+      DependencyList onlyUc = tableDependencies("test_catalog.test_schema.events");
+
+      View mixed = metricViewDependingOn(uc, session);
+      TableInfo oldDefinition = metricViewRow().viewDefinition("version: \"0.0\"");
+      assertThat(replace(oldDefinition, mixed).getViewDependencies()).isEqualTo(onlyUc);
+
+      // The same replace again changes nothing.
+      UpdateTable again = replace(metricViewRow().viewDependencies(onlyUc), mixed);
+      assertThat(again.getViewDefinition()).isNull();
+      assertThat(again.getViewDependencies()).isNull();
+
+      DependencyList both =
+          tableDependencies("test_catalog.test_schema.events", "spark_catalog.default.metric_src");
+      UpdateTable passedBack = replace(metricViewRow().viewDependencies(both), mixed);
+      assertThat(passedBack.getViewDefinition()).isNull();
+      assertThat(passedBack.getViewDependencies()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /** Replaces the view stored as {@code existing} and returns the update the proxy sends. */
+  private UpdateTable replace(TableInfo existing, View view) throws Exception {
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    stubGetTable(existing.getName(), existing);
+    when(mockTablesApi.updateTable(
+            eq("test_catalog.test_schema." + existing.getName()), any(UpdateTable.class)))
+        .thenReturn(existing);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, existing.getName()), view);
+    return captureUpdate(existing.getName());
+  }
+
+  private static DependencyList tableDependencies(String... fullNames) {
+    return new DependencyList()
+        .dependencies(
+            Arrays.stream(fullNames)
+                .map(name -> new Dependency().table(new TableDependency().tableFullName(name)))
+                .toList());
+  }
+
+  /**
    * Only tables of UC catalogs on the view's own server are dependencies: the server knows no UC
    * catalog of another server, nor Spark's session catalog. Leaving out one such name keeps the
    * rest of the list. A name that cannot be loaded as a catalog makes the lineage unknown instead,
@@ -964,6 +1070,10 @@ public class UCViewProxySuite {
 
   /** A metric view with {@link #metricViewRow()}'s definition that depends on {@code table}. */
   private static View metricViewDependingOn(String table) {
+    return metricViewDependingOn(new String[] {CATALOG_NAME, SCHEMA_NAME, table});
+  }
+
+  private static View metricViewDependingOn(String[]... tables) {
     return new View.Builder()
         .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
         .withProperties(Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
@@ -972,10 +1082,9 @@ public class UCViewProxySuite {
         .withCurrentNamespace(NAMESPACE)
         .withViewDependencies(
             org.apache.spark.sql.connector.catalog.DependencyList.of(
-                new org.apache.spark.sql.connector.catalog.Dependency[] {
-                  org.apache.spark.sql.connector.catalog.Dependency.table(
-                      new String[] {CATALOG_NAME, SCHEMA_NAME, table})
-                }))
+                Arrays.stream(tables)
+                    .map(org.apache.spark.sql.connector.catalog.Dependency::table)
+                    .toArray(org.apache.spark.sql.connector.catalog.Dependency[]::new)))
         .build();
   }
 

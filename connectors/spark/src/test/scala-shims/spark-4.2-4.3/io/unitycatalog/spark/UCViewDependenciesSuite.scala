@@ -3,20 +3,24 @@ package io.unitycatalog.spark
 import java.net.URI
 
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.connector.catalog.CatalogPlugin
+import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, CatalogPlugin}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 
 class UCViewDependenciesSuite {
 
-  private def deps(sql: String): Seq[String] =
+  /** The session's catalogs and whether each is a UC one; `ext` has nested namespaces. */
+  private val catalogs =
+    Map("main" -> true, "other" -> true, "spark_catalog" -> false, "ext" -> false)
+
+  private def deps(sql: String, currentCatalog: String = "main"): Seq[String] =
     UCViewDependencies.collectTableDependencies(
       CatalystSqlParser.parsePlan(sql),
-      "main",
+      currentCatalog,
       Seq("default"),
       caseSensitive = false,
-      isUCCatalog = Set("main", "other"))
+      isUCCatalog = catalogs.get)
 
   @Test
   def qualifiesUnqualifiedNameWithCatalogAndNamespace(): Unit =
@@ -82,12 +86,21 @@ class UCViewDependenciesSuite {
   def dropsUnqualifiedNamesUnderANonUCCurrentCatalog(): Unit =
     assertEquals(
       Seq.empty,
-      UCViewDependencies.collectTableDependencies(
-        CatalystSqlParser.parsePlan("SELECT * FROM b"),
-        "spark_catalog",
-        Seq("default"),
-        caseSensitive = false,
-        isUCCatalog = Set("main")))
+      deps("SELECT * FROM b", currentCatalog = "spark_catalog"))
+
+  @Test
+  def dropsNestedNamespaceOfANonUCCurrentCatalogAndKeepsUCTables(): Unit =
+    // `nest` is no catalog, so Spark reads `ext.nest.s.t`.
+    assertEquals(
+      Seq("main.s.a"),
+      deps("SELECT * FROM nest.s.t JOIN main.s.a USING (id)", currentCatalog = "ext"))
+
+  @Test
+  def threePartNameOfAnUnknownCatalogUnderAUCCatalogIsNotDropped(): Unit =
+    // UC has no nested namespaces, so `missing` can only be a catalog the session lacks.
+    assertThrows(
+      classOf[IllegalArgumentException],
+      () => deps("SELECT * FROM a JOIN missing.s.b"))
 
   @Test
   def doesNotLeakCteAliasAsDependency(): Unit =
@@ -118,21 +131,35 @@ class UCViewDependenciesSuite {
   private val server = URI.create("https://uc.example/")
 
   @Test
+  def nameThatIsNoCatalogIsReportedAsSuch(): Unit =
+    assertEquals(
+      None,
+      UCViewDependencies.isUCCatalogOnServer(
+        name =>
+          throw new CatalogNotFoundException(
+            "CATALOG_NOT_FOUND",
+            Map("catalogName" -> name, "config" -> s"spark.sql.catalog.$name")),
+        "missing",
+        server))
+
+  @Test
   def catalogThatFailsToLoadIsNotTreatedAsNonUC(): Unit = {
-    // A catalog the session cannot load may still be a UC catalog of the view's server, so the
-    // failure must not quietly drop its tables from the lineage.
+    // A catalog that is configured but fails to load may still be a UC catalog of the view's server,
+    // so the failure must not quietly drop its tables from the lineage.
     assertThrows(
       classOf[IllegalArgumentException],
       () =>
         UCViewDependencies.isUCCatalogOnServer(
-          _ => throw new IllegalArgumentException("catalog not configured"),
-          "missing",
+          _ => throw new IllegalArgumentException("catalog fails to load"),
+          "broken",
           server))
   }
 
   @Test
   def catalogOfAnotherKindIsNotUC(): Unit =
-    assertFalse(UCViewDependencies.isUCCatalogOnServer(_ => new OtherCatalog, "other", server))
+    assertEquals(
+      Some(false),
+      UCViewDependencies.isUCCatalogOnServer(_ => new OtherCatalog, "other", server))
 
   @Test
   def dependenciesAreUnknownWhenACatalogFailsToLoad(): Unit =
