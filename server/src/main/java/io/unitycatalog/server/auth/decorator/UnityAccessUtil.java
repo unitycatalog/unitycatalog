@@ -60,7 +60,16 @@ public class UnityAccessUtil {
 
     CreateUser createUser = CreateUser.builder().email("admin").name("Admin").build();
 
-    User adminUser = userRepository.createUser(createUser);
+    User adminUser;
+    try {
+      adminUser = userRepository.createUser(createUser);
+    } catch (BaseException e) {
+      // Another server created the admin after the lookup; that server grants OWNER.
+      if (e.getErrorCode() == ErrorCode.ALREADY_EXISTS) {
+        return;
+      }
+      throw e;
+    }
 
     authorizer.grantAuthorization(
         UUID.fromString(adminUser.getId()), metastoreRepository.getMetastoreId(), Privileges.OWNER);
