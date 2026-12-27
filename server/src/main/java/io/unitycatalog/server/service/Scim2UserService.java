@@ -4,10 +4,13 @@ import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.utils.Scim2Utils.asUserResource;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import com.fasterxml.jackson.databind.node.ValueNode;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.server.annotation.Delete;
 import com.linecorp.armeria.server.annotation.Get;
+import com.linecorp.armeria.server.annotation.HttpResult;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
@@ -20,6 +23,7 @@ import com.unboundid.scim2.common.exceptions.ResourceConflictException;
 import com.unboundid.scim2.common.exceptions.ScimException;
 import com.unboundid.scim2.common.exceptions.ServerErrorException;
 import com.unboundid.scim2.common.filters.Filter;
+import com.unboundid.scim2.common.filters.FilterType;
 import com.unboundid.scim2.common.messages.ListResponse;
 import com.unboundid.scim2.common.messages.PatchOpType;
 import com.unboundid.scim2.common.messages.PatchOperation;
@@ -44,8 +48,10 @@ import io.unitycatalog.server.persist.UserRepository.UserPage;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.Scim2Utils;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
@@ -96,8 +102,8 @@ public class Scim2UserService implements ScimService {
       Stream.of(ACTIVE, DISPLAY_NAME, EXTERNAL_ID, GIVEN_NAME, FAMILY_NAME)
           .collect(Collectors.toMap(a -> a.toLowerCase(Locale.ROOT), a -> a));
   private static final String CORE_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
-  // The uc_users.name column is varchar(255).
-  private static final int MAX_NAME_LENGTH = 255;
+  // The uc_users.name and uc_users.external_id columns are varchar(255).
+  private static final int MAX_LENGTH = 255;
   private final UserRepository userRepository;
   private final UnityCatalogAuthorizer authorizer;
   private final MetastoreRepository metastoreRepository;
@@ -234,9 +240,10 @@ public class Scim2UserService implements ScimService {
   }
 
   @Patch("/{id}")
+  @Produces("application/scim+json")
   @AuthorizeExpression("#authorize(#principal, #metastore, OWNER)")
   @AuthorizeResourceKey(METASTORE)
-  public HttpResponse patchUser(@Param("id") String id, PatchRequest patchRequest) {
+  public HttpResult<UserResource> patchUser(@Param("id") String id, PatchRequest patchRequest) {
     // Only a replace of a supported attribute is accepted. Any other operation, path or attribute
     // is refused as a whole, so no part of the request is applied.
     List<PatchOperation> operations = patchRequest.getOperations();
@@ -244,7 +251,7 @@ public class Scim2UserService implements ScimService {
         operations.stream().map(Scim2UserService::changes).toList();
     if (changes.isEmpty() || changes.contains(null)) {
       // TODO(#2205): throw the SCIM NotImplementedException so the 501 carries a SCIM Error body.
-      return HttpResponse.of(HttpStatus.NOT_IMPLEMENTED);
+      return HttpResult.of(HttpStatus.NOT_IMPLEMENTED);
     }
     // Every value is validated before anything is applied; the last operation wins.
     List<Map<String, Object>> parsed = changes.stream().map(this::parse).toList();
@@ -252,6 +259,9 @@ public class Scim2UserService implements ScimService {
     parsed.forEach(latest::putAll);
     Boolean active = (Boolean) latest.get(ACTIVE);
     String externalId = (String) latest.get(EXTERNAL_ID);
+    if (externalId != null) {
+      checkLength("An external id", externalId);
+    }
     UserResource nameParts = new UserResource().setDisplayName((String) latest.get(DISPLAY_NAME));
     nameParts.setName(
         new Name()
@@ -274,9 +284,11 @@ public class Scim2UserService implements ScimService {
     if (Boolean.FALSE.equals(active)) {
       checkNotMetastoreOwner(userRepository.getUser(id));
     }
-    userRepository.updateUser(
-        id, UpdateUser.builder().name(name).active(active).externalId(externalId).build());
-    return HttpResponse.of(HttpStatus.OK);
+    return HttpResult.of(
+        asUserResource(
+            userRepository.updateUser(
+                id,
+                UpdateUser.builder().name(name).active(active).externalId(externalId).build())));
   }
 
   /** The primary email, else the work email, else the first one. */
@@ -311,14 +323,18 @@ public class Scim2UserService implements ScimService {
         .map(Scim2UserService::checkNameLength);
   }
 
-  /** A longer name is refused as a bad request, not a 500. */
   private static String checkNameLength(String name) {
-    if (name.length() > MAX_NAME_LENGTH) {
+    return checkLength("A user name", name);
+  }
+
+  /** A longer value is refused as a bad request, not a 500 from the database column. */
+  private static String checkLength(String subject, String value) {
+    if (value.length() > MAX_LENGTH) {
       throw new Scim2RuntimeException(
           BadRequestException.invalidValue(
-              "A user name can have at most " + MAX_NAME_LENGTH + " characters."));
+              subject + " can have at most " + MAX_LENGTH + " characters."));
     }
-    return name;
+    return value;
   }
 
   private static boolean isNotBlank(String value) {
@@ -431,7 +447,7 @@ public class Scim2UserService implements ScimService {
 
   private Filter parseFilter(String filter) {
     try {
-      return Parser.parseFilter(inlineSubAttribute(filter));
+      return lowercaseEmails(Parser.parseFilter(inlineSubAttribute(filter)), /* inEmails= */ false);
     } catch (BadRequestException e) {
       throw new Scim2RuntimeException(e);
     }
@@ -444,6 +460,77 @@ public class Scim2UserService implements ScimService {
    */
   private static String inlineSubAttribute(String filter) {
     return SUB_ATTRIBUTE_FILTER.matcher(filter).replaceFirst("$1[($2) and $3 $4 $5]$6");
+  }
+
+  /**
+   * Drops the core User schema URN from a filter path. The evaluator matches resource attributes by
+   * their plain name, so {@code urn:...:User:userName} must read as {@code userName}.
+   */
+  private static Path unqualified(Path path) {
+    if (path == null || !CORE_USER_SCHEMA.equalsIgnoreCase(path.getSchemaUrn())) {
+      return path;
+    }
+    Path plain = Path.root();
+    for (Path.Element element : path) {
+      plain = plain.attribute(element.getAttribute(), element.getValueFilter());
+    }
+    return plain;
+  }
+
+  /**
+   * Returns the lower-case attribute name of a filter path, such as {@code emails.value}, whether
+   * or not the path carries a schema URN.
+   */
+  private static String lowerAttributeName(Path path) {
+    List<String> names = new ArrayList<>();
+    for (Path.Element element : path) {
+      names.add(Names.lower(element.getAttribute()));
+    }
+    return String.join(".", names);
+  }
+
+  /**
+   * Lower-cases what a filter compares an email with ({@code userName}, {@code emails.value}, or
+   * {@code value} inside {@code emails[...]}), since emails are stored lower-case.
+   */
+  private static Filter lowercaseEmails(Filter filter, boolean inEmails) {
+    if (filter.isCombiningFilter()) {
+      List<Filter> parts =
+          filter.getCombinedFilters().stream().map(f -> lowercaseEmails(f, inEmails)).toList();
+      return filter.getFilterType() == FilterType.AND ? Filter.and(parts) : Filter.or(parts);
+    }
+    if (filter.isNotFilter()) {
+      return Filter.not(lowercaseEmails(filter.getInvertedFilter(), inEmails));
+    }
+    Path path = unqualified(filter.getAttributePath());
+    if (filter.isComplexValueFilter()) {
+      boolean isEmails = "emails".equals(lowerAttributeName(path));
+      return Filter.hasComplexValue(path, lowercaseEmails(filter.getValueFilter(), isEmails));
+    }
+    String attribute = lowerAttributeName(path);
+    boolean isEmail =
+        "username".equals(attribute)
+            || "emails.value".equals(attribute)
+            || (inEmails && "value".equals(attribute));
+    if (!isEmail
+        || !filter.isComparisonFilter()
+        || filter.getComparisonValue() == null
+        || !filter.getComparisonValue().isTextual()) {
+      return filter;
+    }
+    ValueNode value = TextNode.valueOf(Names.lower(filter.getComparisonValue().textValue()));
+    return switch (filter.getFilterType()) {
+      case EQUAL -> Filter.eq(path, value);
+      case NOT_EQUAL -> Filter.ne(path, value);
+      case CONTAINS -> Filter.co(path, value);
+      case STARTS_WITH -> Filter.sw(path, value);
+      case ENDS_WITH -> Filter.ew(path, value);
+      case GREATER_THAN -> Filter.gt(path, value);
+      case GREATER_OR_EQUAL -> Filter.ge(path, value);
+      case LESS_THAN -> Filter.lt(path, value);
+      case LESS_OR_EQUAL -> Filter.le(path, value);
+      default -> filter;
+    };
   }
 
   private boolean match(FilterEvaluator filterEvaluator, Filter userFilter, UserResource user) {

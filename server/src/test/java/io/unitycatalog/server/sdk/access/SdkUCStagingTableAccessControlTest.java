@@ -1,5 +1,7 @@
 package io.unitycatalog.server.sdk.access;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.model.ColumnInfo;
@@ -8,16 +10,22 @@ import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.GenerateTemporaryTableCredential;
+import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 /**
@@ -88,5 +96,34 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
             new GenerateTemporaryTableCredential()
                 .tableId(tableId)
                 .operation(TableOperation.READ_WRITE));
+  }
+
+  @Test
+  public void creatorWithMixedCaseStoredEmailCanCommitStagingTable() throws Exception {
+    // A staging table created before emails were lower-cased keeps its stored mixed-case creator.
+    String email = "user_a@example.com";
+    createTestUser(email, "User A");
+    grantPermissions(email, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(
+        email,
+        SecurableType.SCHEMA,
+        TestUtils.SCHEMA_FULL_NAME,
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+    ServerConfig config = createTestUserServerConfig(email);
+    StagingHandle staging =
+        createStaging(config, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session
+              .get(StagingTableDAO.class, UUID.fromString(staging.id()))
+              .setCreatedBy("User_A@Example.com");
+          return null;
+        },
+        "Failed to set test staging table creator",
+        /* readOnly= */ false);
+    FinalizedTable finalized = finalizeManagedTable(config, staging, TestUtils.TABLE_NAME);
+    assertThat(finalized.tableId()).isEqualTo(staging.id());
   }
 }

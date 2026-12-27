@@ -205,10 +205,30 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
   @Test
   @SneakyThrows
+  public void testSuccessfulPatchReturnsTheUpdatedScimUser() {
+    HttpResponse<String> response =
+        patchOtherUser("{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"Renamed\"}");
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.headers().firstValue("content-type").orElse(""))
+        .startsWith("application/scim+json");
+    assertThat(MAPPER.readTree(response.body()).path("displayName").asText()).isEqualTo("Renamed");
+  }
+
+  @Test
+  @SneakyThrows
   public void testPostAndPutStoreTheEmailAndNameTheUserIsKnownBy() {
     assertPostPicksTheEmailTheUserIsStoredUnder();
     assertPostDerivesTheNameFromTheRequestOrTheEmail();
     assertPutStoresTheNameInOrderOfPrecedence();
+  }
+
+  @Test
+  @SneakyThrows
+  public void testOverlongExternalIdIsScimBadRequest() {
+    HttpResponse<String> patched =
+        patchOtherUser(
+            "{\"op\":\"replace\",\"path\":\"externalId\",\"value\":\"" + "e".repeat(256) + "\"}");
+    assertScimBadRequest(patched, "An external id can have at most 255 characters.");
   }
 
   @SneakyThrows
@@ -468,11 +488,13 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
             .get(0)
             .get("id")
             .asText();
-    TestUtils.sendRaw(
-        adminConfig,
-        "PUT",
-        SCIM_USERS_PATH + "/" + holderId,
-        Optional.of("{\"id\":\"" + holderId + "\",\"externalId\":\"held\"}"));
+    HttpResponse<String> hold =
+        TestUtils.sendRaw(
+            adminConfig,
+            "PUT",
+            SCIM_USERS_PATH + "/" + holderId,
+            Optional.of("{\"id\":\"" + holderId + "\",\"externalId\":\"held\"}"));
+    assertThat(hold.statusCode()).as(hold.body()).isEqualTo(200);
     HttpResponse<String> put =
         TestUtils.sendRaw(
             adminConfig,
@@ -484,8 +506,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
             String.format(op, "replace", "displayName", "Dup")
                 + ","
                 + String.format(op, "replace", "externalId", "held"));
-    assertThat(put.statusCode()).isGreaterThanOrEqualTo(400);
-    assertThat(patched.statusCode()).isEqualTo(put.statusCode());
+    assertThat(put.statusCode()).as(put.body()).isEqualTo(409);
+    assertThat(patched.statusCode()).as(patched.body()).isEqualTo(409);
     UserResource user = usersApi.getUser(otherUser.getId());
     assertThat(user.getDisplayName()).isEqualTo(name);
     assertThat(user.getExternalId()).isEqualTo(externalId);
