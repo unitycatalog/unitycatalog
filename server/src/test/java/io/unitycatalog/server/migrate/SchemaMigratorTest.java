@@ -344,10 +344,15 @@ public class SchemaMigratorTest {
     List<String> sent = new CopyOnWriteArrayList<>();
     SchemaMigrator migrator = new SchemaMigrator(sending(sent));
     List<String> steps = migrator.steps();
-    SchemaSnapshot latest = migrator.expected(migrator.latestVersion());
     sent.clear();
 
+    // Two versions not looked up yet, with different effect schemas: each has its own entry.
+    SchemaSnapshot first = migrator.expected(steps.get(0));
+    SchemaSnapshot latest = migrator.expected(migrator.latestVersion());
+    assertThat(first).isNotEqualTo(latest);
+
     assertThat(migrator.steps()).isEqualTo(steps);
+    assertThat(migrator.expected(steps.get(0))).isSameAs(first);
     assertThat(migrator.expected(migrator.latestVersion())).isSameAs(latest);
     assertThat(sent).isEmpty();
   }

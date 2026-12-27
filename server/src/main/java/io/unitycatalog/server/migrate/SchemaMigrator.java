@@ -1651,9 +1651,7 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /** This build's steps after the recorded version. */
   private List<String> pendingSteps() {
-    MigrationInfoService info = flyway().load().info();
-    String recorded =
-        tableNamesLowerCase().contains(track.historyTable()) ? recordedVersion(info) : null;
+    String recorded = recordedVersion();
     return steps().stream()
         .filter(
             step ->
