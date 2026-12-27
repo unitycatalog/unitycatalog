@@ -19,6 +19,8 @@ import io.delta.kernel.defaults.internal.data.vector.DefaultIntVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultMapVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultStructVector;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
+import io.delta.kernel.exceptions.UnknownConfigurationException;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.MapType;
@@ -261,6 +263,62 @@ public class DeltaKernelUtilsTest {
         .containsEntry("io.unitycatalog.tableId", customTableId)
         .containsEntry("custom.prop", "custom-value")
         .containsEntry("delta.enableRowTracking", "true");
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableWritesUserProperties(@TempDir Path tempDir) {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    Map<String, String> properties = Map.of("delta.appendOnly", "true", "custom.prop", "value");
+    createExternalTable(tablePath, properties);
+
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
+    assertThat(Table.forPath(engine, tablePath).getLatestSnapshot(engine).getTableProperties())
+        .containsAllEntriesOf(properties);
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(@TempDir Path tempDir)
+      throws IOException {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    // Kernel does not know the first property, and the others are for managed tables (Kernel
+    // matches a feature name in any case), so a table cannot be created with any of them.
+    Map<String, Class<? extends Exception>> rejected =
+        Map.of(
+            "delta.unknownToKernel", UnknownConfigurationException.class,
+            "io.unitycatalog.tableId", CliException.class,
+            "delta.feature.catalogManaged", CliException.class,
+            "delta.feature.catalogmanaged", CliException.class);
+    rejected.forEach(
+        (key, cause) -> {
+          assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+              .hasCauseInstanceOf(cause)
+              .hasStackTraceContaining(key);
+          assertThat(tempDir.resolve("external")).doesNotExist();
+        });
+
+    // A table that is already there is only registered, whatever the properties.
+    createExternalTable(tablePath, null);
+    Path log = tempDir.resolve("external").resolve("_delta_log");
+    Path commit = log.resolve("00000000000000000000.json");
+    String commitBefore = Files.readString(commit);
+    for (String key : rejected.keySet()) {
+      assertThatThrownBy(() -> createExternalTable(tablePath, Map.of(key, "supported")))
+          .hasCauseInstanceOf(TableAlreadyExistsException.class);
+    }
+    // The log of the table that is already there is left as it was.
+    assertThat(commit).hasContent(commitBefore);
+    assertThat(log).isDirectoryNotContaining("glob:**/*1.json");
+  }
+
+  private static void createExternalTable(String tablePath, Map<String, String> properties) {
+    DeltaKernelUtils.createDeltaTable(
+        tablePath,
+        List.of(new ColumnInfo().name("id").typeName(ColumnTypeName.INT)),
+        null,
+        /* tableId= */ null,
+        null,
+        null,
+        properties);
   }
 
   @Test
