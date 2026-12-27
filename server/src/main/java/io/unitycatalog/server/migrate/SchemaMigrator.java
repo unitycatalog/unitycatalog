@@ -64,6 +64,9 @@ import org.slf4j.LoggerFactory;
  * the track's tables against the steps' effect files ({@code schema-effects/<database>} for Unity
  * Catalog's) before each step and at the end. Each {@link #upgradeSchema()} holds a {@link RunLock}
  * from classifying the database to the last step: on H2, one that holds within this process.
+ *
+ * <p>An instance is not thread-safe: use it from one thread. It caches the steps and their effect
+ * schemas without synchronization, and the run lock does not cover every method.
  */
 public final class SchemaMigrator implements AutoCloseable {
 
