@@ -331,6 +331,14 @@ public final class NormalizedURL {
     if (cloudUri != null) {
       rejectControlCharacters(inputPath);
       rejectQueryOrFragment(inputPath);
+      // Hadoop reads "s3://" as scheme s3 with path "/" and no authority, the same as "s3:///".
+      // Only the bare scheme is rejected here; a root such as "s3:///" is left to the storage
+      // location checks, which refuse a cloud location with no bucket.
+      if (cloudUri.getAuthority() == null
+          && inputPath.length() == cloudUri.getScheme().length() + "://".length()) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT, "Cloud storage location has no bucket or container");
+      }
       String root = cloudUri.getScheme() + "://" + Objects.toString(cloudUri.getAuthority(), "");
       if (cloudUri.getAuthority() != null) {
         try {
@@ -370,8 +378,7 @@ public final class NormalizedURL {
   private static void rejectQueryOrFragment(String location) {
     if (location.indexOf('?') >= 0 || location.indexOf('#') >= 0) {
       throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          "Cloud storage location cannot contain '?' or '#': " + location);
+          ErrorCode.INVALID_ARGUMENT, "Cloud storage location cannot contain '?' or '#'");
     }
   }
 

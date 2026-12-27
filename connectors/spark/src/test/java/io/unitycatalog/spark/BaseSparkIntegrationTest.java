@@ -10,12 +10,16 @@ import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
 import io.unitycatalog.client.api.ExternalLocationsApi;
+import io.unitycatalog.client.delta.api.DeltaTemporaryCredentialsApi;
+import io.unitycatalog.client.delta.model.DeltaCredentialOperation;
+import io.unitycatalog.client.delta.model.DeltaStorageCredentialConfig;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -33,16 +37,18 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import io.unitycatalog.spark.utils.OptionsUtil;
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.AfterEach;
@@ -480,13 +486,19 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
 
   /**
    * Checks that UC's stored location for a Delta table names the directory the client actually
-   * wrote (the only directory under {@code searchRoot} holding a {@code _delta_log}), and on S3
-   * that the credential scope UC builds from it covers that directory. A fake bucket location
-   * {@code s3://<bucket>/<abs path>} stands for the local {@code /<abs path>} (see {@link FakeS3});
-   * a {@code file:} location is a URI.
+   * wrote. On real S3-compatible storage the credentials UC issues for the table must list that
+   * directory's {@code _delta_log}. On emulated S3 the only directory under {@code searchRoot}
+   * holding a {@code _delta_log} must be the stored one, and the credential scope UC builds from it
+   * must cover it. A fake bucket location {@code s3://<bucket>/<abs path>} stands for the local
+   * {@code /<abs path>} (see {@link FakeS3}); a {@code file:} location is a URI.
    */
-  protected static void assertStoredLocationIsWrittenDirectory(String stored, Path searchRoot)
-      throws IOException {
+  protected void assertStoredLocationIsWrittenDirectory(TableInfo table, Path searchRoot)
+      throws Exception {
+    String stored = table.getStorageLocation();
+    if (onRealS3Storage() && stored.startsWith("s3:")) {
+      assertDeltaLogListedWithIssuedCredentials(table);
+      return;
+    }
     Path written;
     try (Stream<Path> paths = Files.walk(searchRoot)) {
       List<Path> logs = paths.filter(p -> p.endsWith("_delta_log")).collect(Collectors.toList());
@@ -514,5 +526,58 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
         .contains(bucket.replace("s3://", "arn:aws:s3:::") + written + "/*");
     softly.assertThat(stored).as("stored location").isEqualTo(bucket + written);
     softly.assertAll();
+  }
+
+  /**
+   * Lists the {@code _delta_log} of the table's stored location through S3A with the table
+   * credentials UC issues (the storage's own keys when UC vends none), so the scope UC grants must
+   * cover the directory Delta wrote. The path is read literally, as Hadoop does.
+   */
+  private void assertDeltaLogListedWithIssuedCredentials(TableInfo table) throws Exception {
+    TestStorage storage = s3Storage().get();
+    String accessKey = storage.accessKeyId();
+    String secretKey = storage.secretAccessKey();
+    String sessionToken = null;
+    if (storage.vendsKeys()) {
+      // The Delta endpoint, since a managed table's UC credential endpoint can be turned off.
+      DeltaStorageCredentialConfig issued =
+          new DeltaTemporaryCredentialsApi(createApiClient(serverConfig))
+                  .getTableCredentials(
+                      DeltaCredentialOperation.READ,
+                      table.getCatalogName(),
+                      table.getSchemaName(),
+                      table.getName())
+                  .getStorageCredentials()
+                  .stream()
+                  .max(Comparator.comparingInt(c -> c.getPrefix().length()))
+                  .orElseThrow()
+                  .getConfig();
+      accessKey = issued.getS3AccessKeyId();
+      secretKey = issued.getS3SecretAccessKey();
+      sessionToken = issued.getS3SessionToken();
+    }
+    Configuration conf = new Configuration(false);
+    conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+    conf.set("fs.s3a.endpoint", storage.s3Endpoint());
+    conf.set("fs.s3a.endpoint.region", "us-east-1");
+    conf.set("fs.s3a.path.style.access", "true");
+    conf.set("fs.s3a.access.key", accessKey);
+    conf.set("fs.s3a.secret.key", secretKey);
+    if (sessionToken != null) {
+      conf.set("fs.s3a.session.token", sessionToken);
+      conf.set(
+          "fs.s3a.aws.credentials.provider",
+          "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
+    } else {
+      conf.set(
+          "fs.s3a.aws.credentials.provider",
+          "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
+    }
+    org.apache.hadoop.fs.Path root = new org.apache.hadoop.fs.Path(table.getStorageLocation());
+    try (FileSystem fs = FileSystem.newInstance(root.toUri(), conf)) {
+      assertThat(fs.listStatus(new org.apache.hadoop.fs.Path(root, "_delta_log")))
+          .as("_delta_log under stored location %s", table.getStorageLocation())
+          .isNotEmpty();
+    }
   }
 }

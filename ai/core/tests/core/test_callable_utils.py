@@ -1701,6 +1701,14 @@ $$;
         (b"\x01", "X'01'"),
         (b"\x01\x02", "X'0102'"),
         (b"\xff\xfe", "X'fffe'"),
+        (decimal.Decimal("1.2345E+19"), "12345000000000000000"),
+        (decimal.Decimal("12345678901234567890").normalize(), "12345678901234567890"),
+        (decimal.Decimal("-1E+3"), "-1000"),
+        (decimal.Decimal("1E-18"), "0.000000000000000001"),
+        (decimal.Decimal("1.2300"), "1.2300"),
+        (decimal.Decimal("-0"), "-0"),
+        (1.5, "1.5"),
+        (True, "True"),
     ],
 )
 def test_format_default_value(default, expected):
@@ -1934,6 +1942,26 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+def test_decimal_default_is_written_as_plain_sql_literal():
+    def func_with_decimal_default(
+        x: decimal.Decimal = decimal.Decimal("12345678901234567890").normalize(),  # noqa: B008
+    ) -> decimal.Decimal:
+        """
+        A function with a decimal default.
+
+        Args:
+            x: Decimal parameter.
+
+        Returns:
+            decimal.Decimal: The input value.
+        """
+        return x
+
+    sql_body = generate_sql_function_body(func_with_decimal_default, "test_catalog", "test_schema")
+
+    assert "x DECIMAL(38, 18) DEFAULT 12345678901234567890 COMMENT" in sql_body
 
 
 @pytest.mark.parametrize(

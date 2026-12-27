@@ -512,6 +512,18 @@ public class MetadataServiceTest {
   }
 
   @Test
+  public void registrationMetadataLocationAcceptsSpacesButRejectsPercent() {
+    String spaced = "s3://bucket/a b/metadata/00000-x.metadata.json";
+    assertThat(MetadataService.registrationMetadataLocation(spaced).toString()).isEqualTo(spaced);
+
+    assertThatThrownBy(
+            () ->
+                MetadataService.registrationMetadataLocation(
+                    "s3://bucket/a%b/metadata/00000-x.metadata.json"))
+        .hasMessageContaining("must not contain percent escapes");
+  }
+
+  @Test
   public void toIcebergMetadataLocationStripsFileSchemeButKeepsObjectStoreUris() {
     // Local files are handed to Iceberg as filesystem paths (no scheme), so SimpleLocalFileIO's
     // java.nio-based reads/writes resolve them.
