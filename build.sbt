@@ -1094,14 +1094,15 @@ lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
 
 // Every project's tests on H2 and the database projects' tests on PostgreSQL and MySQL, in one sbt.
 // They run at the same time only with TEST_PARALLELISM set, as dev/run-tests.py does. The plain
-// test runs on H2 whatever UC_TEST_DATABASE the shell has.
+// test runs on H2 whatever UC_TEST_DATABASE the shell has, and from the root project whichever
+// project the session has selected.
 addCommandAlias(
   "testAllDatabases",
   ("""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "H2") ; """ +
-    ("test" +: (for {
+    ("root/Test/test" +: (for {
       (testConfig, _) <- databaseTestConfigs
       project <- Seq("server", "cli", "spark")
-    } yield s"$project/${testConfig.name}:test")).mkString("all ", " ", "")))
+    } yield s"$project/${testConfig.id}/test")).mkString("all ", " ", "")))
 
 // Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
 // every database. PostgreSQL and MySQL need Docker.

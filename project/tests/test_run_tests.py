@@ -233,28 +233,130 @@ def check_concurrency_limit() -> None:
         assert rule in output, f"{rule!r} missing from:\n{output}"
 
 
+# The sbt projects that testAllDatabases repeats on PostgreSQL and MySQL, and their directories.
+PROJECTS_ON_ALL_DATABASES = {"server": "server", "cli": "examples/cli", "spark": "connectors/spark"}
+# sbt configuration id, UC_TEST_DATABASE and report directory of each leg of testAllDatabases.
+ALL_DATABASES_LEGS = [("Test", "H2", "test-reports"),
+                      ("Postgres18Test", "POSTGRES_18", "postgres18-test-reports"),
+                      ("MySQL8Test", "MYSQL_8", "mysql8-test-reports")]
+
+
+def all_databases_alias(sbt, env=None) -> tuple:
+    """Returns the setup commands and the tasks of the testAllDatabases alias."""
+    result = subprocess.run(sbt + ["alias"], cwd=UC_ROOT, env=env, capture_output=True, text=True,
+                            check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, f"{sbt + ['alias']!r} exited with {result.returncode}\n{output}"
+    match = re.search(r"^\s*testAllDatabases = (.*)$", result.stdout, re.MULTILINE)
+    assert match, f"testAllDatabases missing from:\n{output}"
+    alias = match.group(1)
+    assert " all " in f" {alias}", f"testAllDatabases has no `all` command: {alias}"
+    setup, tasks = (" " + alias).split(" all ", 1)
+    return setup.strip(" ;"), tasks.split()
+
+
 def check_all_databases_h2_leg() -> None:
-    # testAllDatabases starts with the plain `test`, which must run on H2 whatever UC_TEST_DATABASE
-    # the caller exported (the fork's environment is the caller's plus the leg's forkOptions), while
-    # its PostgreSQL and MySQL legs keep their own database even after the alias's own
-    # `set every Test / envVars`.
+    # testAllDatabases runs every project's tests on H2, from the root project, and the database
+    # projects' tests on PostgreSQL and MySQL, each writing to its own report directory. The plain
+    # test must run on H2 whatever UC_TEST_DATABASE the caller exported (the fork's environment is
+    # the caller's plus the leg's forkOptions), while the PostgreSQL and MySQL legs keep their own
+    # database even after the alias's own `set every Test / envVars`. The fork options are read in
+    # each leg's own scope, which `<project>/<Config>/<key>` names and `<project>/<Config>:<key>`
+    # may not.
     sbt = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"]
     env = {**os.environ, "UC_TEST_DATABASE": "MYSQL_8"}
-    aliases = subprocess.run(sbt + ["alias"], cwd=UC_ROOT, env=env, capture_output=True, text=True,
-                             check=False).stdout
-    alias = re.search(r"^\s*testAllDatabases = (.*)$", aliases, re.MULTILINE).group(1)
-    setup = alias[:alias.index("all test ")].strip(" ;")
-    legs = ["Test", "postgres18", "mysql8"]
-    command = sbt + ([setup] if setup else []) + [f"show server/{leg}:forkOptions" for leg in legs]
+    setup, tasks = all_databases_alias(sbt, env)
+    expected_tasks = ["root/Test/test"] + [
+        f"{project}/{config}/test" for config, _, _ in ALL_DATABASES_LEGS[1:]
+        for project in PROJECTS_ON_ALL_DATABASES]
+    assert tasks == expected_tasks, f"tasks of testAllDatabases: {tasks}, expected {expected_tasks}"
+
+    keys = ("forkOptions", "testReportsDirectory")
+    shows = [f"show {project}/{config}/{key}" for project in PROJECTS_ON_ALL_DATABASES
+             for config, _, _ in ALL_DATABASES_LEGS for key in keys]
+    command = sbt + ([setup] if setup else []) + shows
     result = subprocess.run(command, cwd=UC_ROOT, env=env, capture_output=True, text=True,
                             check=False)
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
     forks = re.findall(r"^\[info\] ForkOptions\(.*$", output, re.MULTILINE)
     databases = [(re.search(r"UC_TEST_DATABASE -> (\w+)", fork) or [None, ""])[1] for fork in forks]
-    assert databases == ["H2", "POSTGRES_18", "MYSQL_8"], (
-        f"fork environment of the Test, postgres18 and mysql8 legs of testAllDatabases: "
-        f"{databases}\n{output}")
+    expected_databases = [database for _ in PROJECTS_ON_ALL_DATABASES
+                          for _, database, _ in ALL_DATABASES_LEGS]
+    assert databases == expected_databases, (
+        f"fork environment of the Test, Postgres18Test and MySQL8Test legs of testAllDatabases "
+        f"for server, cli and spark: {databases}\n{output}")
+    directories = re.findall(r"^\[info\] (/\S+)$", output, re.MULTILINE)
+    expected_directories = [str(UC_ROOT / base / "target" / directory)
+                            for base in PROJECTS_ON_ALL_DATABASES.values()
+                            for _, _, directory in ALL_DATABASES_LEGS]
+    assert directories == expected_directories, (
+        f"report directories of the Test, Postgres18Test and MySQL8Test legs for server, cli and "
+        f"spark: {directories}\n{output}")
+
+
+def check_all_databases_alias_failure() -> None:
+    # When the `alias` sbt call fails, the check must show sbt's own output, not an AttributeError.
+    with tempfile.TemporaryDirectory() as tmp:
+        launcher = Path(tmp) / "build" / "sbt"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\necho 'sbt-failure-marker' >&2\nexit 1\n")
+        launcher.chmod(0o755)
+        saved = globals()["UC_ROOT"]
+        globals()["UC_ROOT"] = Path(tmp)
+        try:
+            check_all_databases_h2_leg()
+        except AssertionError as e:
+            assert "sbt-failure-marker" in str(e), f"sbt output missing from: {e}"
+        except Exception as e:
+            raise AssertionError(f"expected an assertion with sbt's output, got {e!r}") from e
+        else:
+            raise AssertionError("check_all_databases_h2_leg passed although sbt failed")
+        finally:
+            globals()["UC_ROOT"] = saved
+
+
+def check_all_databases_guard_reads_test_scope() -> None:
+    # The guard above must notice a wrong environment in the Test leg's own fork options. Set only
+    # `server / Test / envVars` to MYSQL_8 (the project-level envVars stay H2) between the alias's
+    # setup and the guard's `show` commands, and run the real guard: it has to fail.
+    real_run = subprocess.run
+
+    def run_with_test_scope_override(command, *args, **kwargs):
+        first_show = next((i for i, a in enumerate(command) if a.startswith("show server/")), None)
+        if first_show is not None:
+            override = 'set server / Test / envVars := Map("UC_TEST_DATABASE" -> "MYSQL_8")'
+            command = command[:first_show] + [override] + command[first_show:]
+        return real_run(command, *args, **kwargs)
+
+    subprocess.run = run_with_test_scope_override
+    try:
+        check_all_databases_h2_leg()
+    except AssertionError as e:
+        assert "fork environment" in str(e), f"the guard failed for another reason: {e}"
+        return
+    finally:
+        subprocess.run = real_run
+    raise AssertionError("the testAllDatabases guard passed although server / Test / envVars is "
+                         "MYSQL_8: it does not read the Test leg's own fork options")
+
+
+def check_all_databases_h2_leg_every_project() -> None:
+    # The H2 leg of testAllDatabases must run every project's tests, also in a session that has
+    # selected one project (a bare `test` then runs only that project's). The tests are replaced by
+    # a marker, and the database legs are left out.
+    sbt = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"]
+    _, tasks = all_databases_alias(sbt)
+    h2_tasks = [t for t in tasks if "postgres18" not in t.lower() and "mysql8" not in t.lower()]
+    stub = 'set every Test / test := { println("H2_RAN") }'
+    command = sbt + ["project server", stub, "all " + " ".join(h2_tasks)]
+    result = subprocess.run(command, cwd=UC_ROOT, capture_output=True, text=True, check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
+    ran = len(re.findall(r"^H2_RAN$", output, re.MULTILINE))
+    assert ran > 1, (
+        f"after `project server` the H2 leg of testAllDatabases ({h2_tasks}) ran the tests of "
+        f"{ran} project, not of every project\n{output}")
 
 
 def check_parallel_run() -> None:
@@ -305,6 +407,9 @@ def main() -> None:
     check_stop_process_group(run_tests, interrupt=True)
     check_concurrency_limit()
     check_all_databases_h2_leg()
+    check_all_databases_alias_failure()
+    check_all_databases_guard_reads_test_scope()
+    check_all_databases_h2_leg_every_project()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 
