@@ -197,8 +197,9 @@ public class AuthService implements RegisteredService {
       // This endpoint is not behind the auth decorator, so check revocation here. Otherwise, when
       // the issuer allowlist includes the internal issuer, a logged-out access token could be
       // exchanged for a fresh one. Only this server's tokens carry the UUID jti it records; an
-      // external token's jti is not checked.
+      // external token's jti is not checked. The same goes for the type and expiry rule.
       if (INTERNAL.equals(issuer)) {
+        AuthDecorator.validateTypeAndExpiry(decodedJWT);
         if (tokenRevocationRepository.isRevoked(AuthDecorator.parseJti(decodedJWT))) {
           throw new OAuthInvalidRequestException(
               ErrorCode.UNAUTHENTICATED, "Token has been revoked");

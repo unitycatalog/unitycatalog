@@ -177,6 +177,30 @@ class JwksOperationsTest {
     assertThat(jwksRequests).hasValue(2);
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "<html>login</html>",
+        "{\"keys\":[]}",
+        "{\"keys\":[{}]}",
+        "{\"keys\":[{\"kid\":\"key-1\"}]}",
+        "{\"keys\":[1]}"
+      })
+  void verifierForIssuerAndKey_keepsBrokenKeySetsInternalDuringCooldown(String brokenKeySet) {
+    respondWithDiscovery(issuer + "/jwks");
+    jwksStatus = 200;
+    jwksBody = brokenKeySet;
+
+    for (int lookup = 1; lookup <= 2; lookup++) {
+      OAuthInvalidRequestException e =
+          catchThrowableOfType(
+              OAuthInvalidRequestException.class,
+              () -> jwksOperations.verifierForIssuerAndKey(issuer, "key-1", "RS256"));
+      assertThat(e.getErrorCode()).as("lookup " + lookup).isEqualTo(ErrorCode.INTERNAL);
+    }
+    assertThat(jwksRequests).hasValue(1);
+  }
+
   @Test
   void loadJwkProvider_reportsUrlWhenDiscoveryDocumentIsNotJson() {
     respondWith(200, "text/html", "<html>login</html>");

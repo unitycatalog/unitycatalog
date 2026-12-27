@@ -13,6 +13,7 @@ import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTVerifier;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -33,6 +34,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import lombok.SneakyThrows;
@@ -134,7 +136,8 @@ public class JwksOperations {
             String.format("Could not get signing key '%s' for issuer %s", keyId, issuer),
             e);
       }
-      // No key has the caller's key id, or the key set was empty or had no usable key.
+      // The fetch checked the key set, so the key set has no key with the caller's key id, or a
+      // refresh that could have published it is rate limited.
       LOGGER.debug("No usable signing key '{}' for issuer '{}'", keyId, issuer, e);
       throw new OAuthInvalidRequestException(ErrorCode.UNAUTHENTICATED, "Unknown signing key", e);
     }
@@ -317,9 +320,37 @@ public class JwksOperations {
       if (!keys.status().isSuccess()) {
         throw new IOException("Could not get signing keys: HTTP " + keys.status());
       }
-      return new JwksHttpResponse(keys.contentUtf8());
+      String body = keys.contentUtf8();
+      requireNonEmptyKeySet(body);
+      return new JwksHttpResponse(body);
     } catch (CompletionException e) {
       throw new IOException("Could not get signing keys", e);
+    }
+  }
+
+  /**
+   * Checks that the body is a JSON object with a non-empty {@code keys} array, and that jwks-rsa
+   * can convert every entry. Only such a key set can show that a key id is unknown (401); any other
+   * body is a failed fetch (500), including during the refresh cooldown that follows.
+   */
+  private static void requireNonEmptyKeySet(String body) throws IOException {
+    JsonNode keys;
+    try {
+      keys = mapper.readTree(body).path("keys");
+    } catch (JsonProcessingException e) {
+      // The exception message quotes the body, so keep it out.
+      throw new IOException("Could not get signing keys: the response is not JSON");
+    }
+    if (!keys.isArray() || keys.isEmpty()) {
+      throw new IOException("Could not get signing keys: the response has no keys");
+    }
+    for (JsonNode key : keys) {
+      // jwks-rsa rejects the whole key set when one entry is not an object with a "kty".
+      try {
+        Jwk.fromValues(mapper.convertValue(key, new TypeReference<Map<String, Object>>() {}));
+      } catch (IllegalArgumentException e) {
+        throw new IOException("Could not get signing keys: the response has an invalid key");
+      }
     }
   }
 
