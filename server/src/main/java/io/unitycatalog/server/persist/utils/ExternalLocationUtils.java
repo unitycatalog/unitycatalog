@@ -895,13 +895,15 @@ public class ExternalLocationUtils {
   /**
    * Validates that a URL does not overlap with any managed storage locations.
    *
-   * <p>This performs two checks:
+   * <p>This performs three checks:
    *
    * <ol>
    *   <li>The URL does not contain the {@code __unitystorage} prefix (same or under managed
    *       storage)
    *   <li>The URL is not a parent directory that would contain managed storage locations (above
    *       managed storage)
+   *   <li>On S3 and GCS, the URL is not a different spelling of a path that overlaps managed
+   *       storage
    * </ol>
    *
    * <p>{@link #validateExternalStorageAvailable} calls this when an external table or volume claims
@@ -914,6 +916,44 @@ public class ExternalLocationUtils {
   private static void validateNotOverlapWithManagedStorage(Session session, NormalizedURL url) {
     validateNotSameOrUnderManagedStoragePrefix(url);
     validateNotAboveManagedStorage(session, url);
+    if (hasManagedObjectKeyAlias(session, url)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Input path '" + url + "' overlaps with managed storage.");
+    }
+  }
+
+  /**
+   * Refuses client credentials for a stored location that reaches managed storage through a
+   * different spelling. {@link #validateExternalStorageAvailable} refuses such a location for a new
+   * external table or volume; this covers the ones stored before it did. A location that is in
+   * managed storage as written was allocated by the server, so it is not checked.
+   *
+   * @param url the location to vend a credential for
+   * @throws BaseException with PERMISSION_DENIED if the location overlaps managed storage
+   */
+  public void validateNoManagedStorageAlias(NormalizedURL url) {
+    if (url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)) {
+      return;
+    }
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          if (hasManagedObjectKeyAlias(session, url)) {
+            throw new BaseException(
+                ErrorCode.PERMISSION_DENIED,
+                "Input path '" + url + "' overlaps with managed storage.");
+          }
+          return null;
+        },
+        "Failed to check managed storage",
+        /* readOnly= */ true);
+  }
+
+  /** Whether an S3 or GCS URL overlaps managed storage that is stored in a different spelling. */
+  private static boolean hasManagedObjectKeyAlias(Session session, NormalizedURL url) {
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    return (scheme == UriScheme.S3 || scheme == UriScheme.GS)
+        && hasStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true);
   }
 
   /**
@@ -1259,6 +1299,9 @@ public class ExternalLocationUtils {
     if (prefixes.isEmpty()) {
       return false;
     }
+    // Client credentials for external tables and volumes run this check too, so skip parsing the
+    // stored locations that cannot be aliases.
+    boolean isPlainPath = isPlainObjectLocation(path.toString());
     for (DaoClassInfo type : types) {
       String filter = type.filterCondition.isEmpty() ? "" : type.filterCondition + " AND ";
       String field = type.urlFieldName;
@@ -1282,12 +1325,23 @@ public class ExternalLocationUtils {
             "prefix" + i, prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%");
       }
       try (Stream<String> locations = query.getResultStream()) {
-        if (locations.anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
+        if (locations
+            .filter(stored -> !isPlainPath || !isPlainObjectLocation(stored))
+            .anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
           return true;
         }
       }
     }
     return false;
+  }
+
+  /**
+   * Whether an S3 or GCS location has no escape, query or fragment, so its key is the path as
+   * written. Two such locations overlap only as written, which the SQL overlap checks handle.
+   */
+  private static boolean isPlainObjectLocation(String location) {
+    return (location.startsWith("s3://") || location.startsWith("gs://"))
+        && CharMatcher.anyOf("%?#").matchesNoneOf(location);
   }
 
   private static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {

@@ -4,8 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -13,6 +15,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
@@ -26,9 +29,15 @@ import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
+import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.CredentialUse;
+import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,6 +48,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -952,6 +962,131 @@ public class ExternalLocationUtilsTest {
           .as(path)
           .doesNotThrowAnyException();
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void externalStorageCannotReachManagedStorageThroughAnotherSpelling(String bucket) {
+    String external = bucket + "/external";
+    String managed = external + "/a/%2E%2E/b/__unitystorage/catalogs/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    // The keys of these catalogs are under external/a/ and external/d/.
+    for (String location :
+        List.of(managed, external + "/%64/%2E%2E/e/__unitystorage/catalogs/" + UUID.randomUUID())) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+    CloudCredentialVendor cloudVendor = mock();
+    when(cloudVendor.vendCredential(any())).thenAnswer(call -> new TemporaryCredentials());
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            cloudVendor, externalLocationUtils, mock(ServerProperties.class));
+
+    List<String> overlapping = List.of("/%61", "/%61/%2E%2E", "/%61%2F", "/d");
+    List<String> disjoint = List.of("/%61b", "/ab", "/c", "/c%20d");
+    // A new external table or volume cannot claim the catalogs' keys.
+    session.beginTransaction();
+    for (String path : overlapping) {
+      NormalizedURL url = NormalizedURL.from(external + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.INVALID_ARGUMENT,
+          () -> ExternalLocationUtils.validateExternalStorageAvailable(session, url));
+    }
+    for (String path : disjoint) {
+      ExternalLocationUtils.validateExternalStorageAvailable(
+          session, NormalizedURL.from(external + path));
+    }
+    session.getTransaction().commit();
+
+    // One that is already stored gets no client credential for them.
+    for (String path : overlapping) {
+      NormalizedURL url = NormalizedURL.from(external + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> vendor.vendCredential(url, CredentialContext.READ_ONLY, CredentialUse.CLIENT));
+    }
+    verifyNoInteractions(cloudVendor);
+    for (String path : disjoint) {
+      vendor.vendCredential(
+          NormalizedURL.from(external + path), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    }
+    // Managed tables and the server's own requests are not affected.
+    vendor.vendCredential(
+        NormalizedURL.from(managed + "/tables/" + UUID.randomUUID()),
+        CredentialContext.READ_ONLY,
+        CredentialUse.CLIENT);
+    vendor.vendCredential(
+        NormalizedURL.from(external + "/%61"), CredentialContext.READ_ONLY, CredentialUse.SERVER);
+  }
+
+  private static void assertManagedStorageOverlap(
+      NormalizedURL url, ErrorCode errorCode, ThrowingCallable call) {
+    assertThatThrownBy(call)
+        .as(url.toString())
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(errorCode))
+        .hasMessage("Input path '" + url + "' overlaps with managed storage.");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void registrationRejectsPlainPathAboveLiteralKeysOfStoredAlias(String bucket) {
+    // The table's keys are under warehouse/a/, while its decoded path collapses to warehouse/b.
+    String root = bucket + "/warehouse";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .url(root + "/%61/%2E%2E/b")
+            .build());
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    assertThatThrownBy(
+            () ->
+                ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/a"),
+                    Optional.empty(),
+                    Optional.empty()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("storage alias");
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/ab"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
   }
 
   @ParameterizedTest
