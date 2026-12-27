@@ -129,14 +129,18 @@ class UnityAccessEvaluatorTest {
     UUID denied = UUID.randomUUID();
     UUID table = UUID.randomUUID();
     var resources = Map.of(TABLE, table);
-    String expression = "#authorize(#principal, #table, SELECT)";
+    String expression =
+        "#authorize(#principal, #table, SELECT) && #authorize(#principal, #table, MODIFY)";
     CyclicBarrier checks = new CyclicBarrier(2);
+    when(authorizer.refreshAuthorizations(anyLong())).thenReturn(false);
     when(authorizer.authorize(any(), eq(TABLE), eq(table), eq(SELECT)))
         .thenAnswer(
             call -> {
               checks.await(10, TimeUnit.SECONDS);
-              return allowed.equals(call.getArgument(0));
+              return true;
             });
+    when(authorizer.authorize(any(), eq(TABLE), eq(table), eq(MODIFY)))
+        .thenAnswer(call -> allowed.equals(call.getArgument(0)));
     UnityAccessEvaluator evaluator = new UnityAccessEvaluator(authorizer, true);
     var pool = Executors.newFixedThreadPool(2);
     try {
