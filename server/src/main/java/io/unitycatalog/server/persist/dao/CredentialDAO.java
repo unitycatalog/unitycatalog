@@ -20,6 +20,7 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
+import io.unitycatalog.server.utils.PureResourceNames;
 import io.unitycatalog.server.utils.ValidationUtils;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -229,10 +230,11 @@ public class CredentialDAO extends IdentifiableDAO {
   }
 
   /**
-   * Validates an {@code aws_iam_role} credential and stores it, replacing the stored credential.
-   * The role's trust policy names the external ID, so it stays the same while the role does and is
-   * new for a new role. A stored role without an external ID, as earlier releases could store, gets
-   * a new one.
+   * Stores an {@code aws_iam_role} credential, replacing the stored credential. The role's trust
+   * policy names the external ID, so it stays the same while the role does and is new for a new
+   * role. A stored role without an external ID, as earlier releases could store, gets a new one. A
+   * stored role that cannot be read fails the update instead of being replaced, since its external
+   * ID, which a trust policy may name, would be lost.
    *
    * @param awsIamRole the credential to store
    */
@@ -277,10 +279,14 @@ public class CredentialDAO extends IdentifiableDAO {
         "s3_compatible_access_key.secret_access_key is required.");
     // role_arn turns STS on, and sts_endpoint only says where it is.
     // Sent unchanged as AssumeRole's RoleArn.
+    String roleArn = accessKey.getRoleArn();
     ValidationUtils.checkArgument(
-        accessKey.getRoleArn() == null || accessKey.getRoleArn().startsWith("arn:"),
-        "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
-            + " arn:aws:iam:::role/uc-tables.");
+        roleArn == null
+            || roleArn.startsWith("arn:")
+            || PureResourceNames.s3ResourcePrefix(roleArn).isPresent(),
+        "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume, such as"
+            + " arn:aws:iam:::role/uc-tables or"
+            + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables.");
     ValidationUtils.checkArgument(
         accessKey.getStsEndpoint() == null || accessKey.getRoleArn() != null,
         "s3_compatible_access_key.sts_endpoint is allowed only with role_arn.");

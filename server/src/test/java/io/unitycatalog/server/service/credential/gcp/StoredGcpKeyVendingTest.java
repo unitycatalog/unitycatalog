@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.credential.gcp;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.AccessToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
@@ -14,13 +15,15 @@ import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.TemporaryCredentials;
+import io.unitycatalog.client.model.UpdateCredentialRequest;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
-import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
@@ -28,6 +31,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,10 +75,12 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
             CredentialSecretStore.from(serverProperties),
             key -> context -> echo(key, context));
     cloudCredentialVendor =
-        new CloudCredentialVendor(
+        new CachingCloudCredentialVendor(
             new AwsCredentialVendor(serverProperties),
             new AzureCredentialVendor(serverProperties),
-            gcp);
+            gcp,
+            serverProperties,
+            UnityCatalogMetrics.noop());
   }
 
   /** A token that says which key it was made for, with what permissions, for which paths. */
@@ -124,13 +130,18 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testPathUnderLocationIsVendedFromTheStoredKey() throws ApiException {
+  public void testPathUnderLocationIsVendedFromTheStoredKey() throws Exception {
     String path = LOCATION + "/table";
     TemporaryCredentials read = vend(path, PathOperation.PATH_READ);
     // The generator was asked for the stored key, for reading, for the requested path.
     assertThat(read.getGcpOauthToken().getOauthToken())
         .isEqualTo(EMAIL + " " + PRIVATE_KEY_ID + " [SELECT] [" + path + "]");
     assertThat(read.getExpirationTime()).isGreaterThan(System.currentTimeMillis());
+
+    // A second read hits the cache rather than calling the generator again.
+    assertThat(vend(path, PathOperation.PATH_READ).getGcpOauthToken().getOauthToken())
+        .isEqualTo(read.getGcpOauthToken().getOauthToken());
+    assertThat(keysSeen).hasSize(1);
 
     // Writing asks the generator for the write privilege.
     assertThat(vend(path, PathOperation.PATH_READ_WRITE).getGcpOauthToken().getOauthToken())
@@ -145,6 +156,31 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
               assertThat(key.getPrivateKeyId()).isEqualTo(PRIVATE_KEY_ID);
               assertThat(key.getPrivateKey()).isEqualTo(privateKey);
             });
+
+    // Keep the public fields identical so only the encrypted private key changes.
+    String replacement = TestUtils.generatePkcs8PrivateKeyPem();
+    var update =
+        new UpdateCredentialRequest()
+            .gcpServiceAccountKey(
+                new io.unitycatalog.client.model.GcpServiceAccountKeyRequest()
+                    .email(EMAIL)
+                    .privateKeyId(PRIVATE_KEY_ID)
+                    .privateKey(replacement));
+    var response =
+        TestUtils.sendRaw(
+            serverConfig,
+            "PATCH",
+            "/api/2.1/unity-catalog/credentials/" + CREDENTIAL_NAME,
+            Optional.of(new ObjectMapper().writeValueAsString(update)));
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).contains(PRIVATE_KEY_ID).doesNotContain("\"private_key\"", "BEGIN");
+
+    // Replacing only the private key bypasses the cache and vends from the new key.
+    assertThat(vend(path, PathOperation.PATH_READ).getGcpOauthToken().getOauthToken())
+        .isEqualTo(EMAIL + " " + PRIVATE_KEY_ID + " [SELECT] [" + path + "]");
+    assertThat(keysSeen)
+        .extracting(GcpServiceAccountKeyRequest::getPrivateKey)
+        .containsExactly(privateKey, privateKey, replacement);
   }
 
   /**

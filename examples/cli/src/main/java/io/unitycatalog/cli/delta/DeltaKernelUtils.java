@@ -13,14 +13,12 @@ import io.delta.kernel.internal.SnapshotImpl;
 // Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
 import io.delta.kernel.internal.types.DataTypeJsonSerDe;
 import io.delta.kernel.transaction.CreateTableTransactionBuilder;
-import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
-import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
@@ -124,9 +122,28 @@ public class DeltaKernelUtils {
       } else {
         // External table: write Delta log directly to storage, no UC commit coordination needed.
         // commit() throws on failure, so no explicit version check is needed.
-        commitResult =
+        CreateTableTransactionBuilder txBuilder =
             TableManager.buildCreateTableTransaction(
-                    toKernelPath(tablePath), tableSchema, ENGINE_INFO)
+                toKernelPath(tablePath), tableSchema, ENGINE_INFO);
+        if (userProperties != null) {
+          // withTableProperties rejects a delta.* key Kernel does not know, and build() is what
+          // looks for a table at the path. Build once without the properties and discard the
+          // result, so that a table already there is reported first: table create only registers
+          // it, and it may use delta.* properties Kernel does not know.
+          txBuilder.build(engine);
+          // These mark a catalog-managed table, which an external table never is.
+          for (String key : userProperties.keySet()) {
+            // Kernel matches a feature name in any case.
+            if (key.equalsIgnoreCase(UCCatalogManagedClient.UC_TABLE_ID_KEY)
+                || key.equalsIgnoreCase("delta.feature.catalogManaged")) {
+              throw new CliException("Property '" + key + "' cannot be set on an external table");
+            }
+          }
+          // Engines read properties such as delta.appendOnly from the Delta log, not Unity Catalog.
+          txBuilder.withTableProperties(userProperties);
+        }
+        commitResult =
+            txBuilder
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(
@@ -474,7 +491,7 @@ public class DeltaKernelUtils {
       for (Row row : rowData) {
         Object[] rowValues =
             IntStream.range(0, schema.length)
-                .mapToObj(colOrdinal -> getCellValue(row, readSchema, colOrdinal))
+                .mapToObj(colOrdinal -> getCellValue(row, colOrdinal))
                 .toArray();
         at.addRow(rowValues);
         at.addRule();
@@ -487,16 +504,11 @@ public class DeltaKernelUtils {
 
   /**
    * The value of a column as an {@link AsciiTable} cell. AsciiTable takes a null cell as a column
-   * span, so a null array, map or struct is shown as {@code null}.
+   * span, so a null value of any type is shown as {@code null}.
    */
-  private static String getCellValue(Row row, StructType readSchema, int colOrdinal) {
+  private static String getCellValue(Row row, int colOrdinal) {
     String value = DeltaKernelReadUtils.getValue(row, colOrdinal);
-    DataType type = readSchema.at(colOrdinal).getDataType();
-    if (value == null
-        && (type instanceof ArrayType || type instanceof MapType || type instanceof StructType)) {
-      return "null";
-    }
-    return value;
+    return value == null ? "null" : value;
   }
 
   // TODO : INTERVAL, CHAR and NULL, ARRAY, MAP, STRUCT
