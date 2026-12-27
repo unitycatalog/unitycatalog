@@ -567,6 +567,29 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     }
   }
 
+  /**
+   * A managed table staged under a local catalog root with a non-ASCII folder must be created at
+   * the staging location the server returned.
+   */
+  @Test
+  public void managedStagingRoundTripsNonAsciiLocalRoot() throws Exception {
+    java.nio.file.Path root = java.nio.file.Files.createTempDirectory("uc-cafe").resolve("café");
+    java.nio.file.Files.createDirectories(root);
+    String catalog = "local_cafe_catalog";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog).storageRoot(root.toString()));
+    schemaOperations.createSchema(
+        new CreateSchema().name(TestUtils.SCHEMA_NAME2).catalogName(catalog));
+
+    DeltaStagingTableResponse staging =
+        deltaTablesApi.createStagingTable(
+            catalog, TestUtils.SCHEMA_NAME2, new DeltaCreateStagingTableRequest().name("tbl_cafe"));
+
+    DeltaLoadTableResponse created =
+        deltaTablesApi.createTable(
+            catalog, TestUtils.SCHEMA_NAME2, managedTableRequest("tbl_cafe", staging));
+    assertThat(created.getMetadata().getTableUuid()).isEqualTo(staging.getTableId());
+  }
+
   /** Creates a catalog + schema whose staging tables resolve under s3://test-bucket0/. */
   @SneakyThrows
   private void createS3Catalog() {

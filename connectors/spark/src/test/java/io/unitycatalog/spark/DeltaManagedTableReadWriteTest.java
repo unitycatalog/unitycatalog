@@ -589,9 +589,11 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     assertThat(sql("SELECT i FROM %s ORDER BY i", table))
         .extracting(row -> row.getInt(0))
         .containsExactly(1, 2);
-    String stored = tableOperations.getTable(table).getStorageLocation();
-    assertStoredLocationIsWrittenDirectory(stored, testDirectoryRoot);
-    assertThat(Path.of(storedLocalPath(stored))).startsWith(root);
+    TableInfo info = tableOperations.getTable(table);
+    String stored = info.getStorageLocation();
+    assertStoredLocationIsWrittenDirectory(info, testDirectoryRoot);
+    // By name: on real S3 storage the folder does not exist on the local disk.
+    assertThat(storedLocalPath(stored)).startsWith(root + "/");
   }
 
   private static String storedLocalPath(String stored) {

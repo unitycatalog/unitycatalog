@@ -196,12 +196,12 @@ public class NormalizedURLTest {
     // Cloud locations keep their escapes, since an object key may contain a literal '%'.
     assertNormalizedURL("s3://bucket/a%2Fb", "s3://bucket/a%2Fb");
     assertNormalizedURL("gs://bucket/%2e%2e/x", "gs://bucket/%2e%2e/x");
-    assertRejected("s3://bucket/t?x");
-    assertRejected("gs://bucket/t#x");
-    assertRejected("s3://bucket#x/data");
-    assertRejected("abfss://container@account.dfs.core.windows.net/t?x");
-    assertRejected("s3:bucket/t?x");
-    assertRejected("gs:bucket/t#x");
+    assertRejectedWithoutLocation("s3://bucket/t?x");
+    assertRejectedWithoutLocation("gs://bucket/t#x");
+    assertRejectedWithoutLocation("s3://bucket#x/data");
+    assertRejectedWithoutLocation("abfss://container@account.dfs.core.windows.net/t?x");
+    assertRejectedWithoutLocation("s3:bucket/t?x");
+    assertRejectedWithoutLocation("gs:bucket/t#x");
     assertRejected("s3://bad bucket/x");
   }
 
@@ -217,6 +217,36 @@ public class NormalizedURLTest {
           .extracting(e -> ((BaseException) e).getErrorCode())
           .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket/private?sig=SECRET", "gs://bucket/private#SECRET"})
+  void cloudRejectionDoesNotExposeLocation(String location) {
+    // A stored row is normalized before the list filter hides it, so the message must not echo it.
+    assertThatThrownBy(() -> NormalizedURL.normalize(location))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    assertThatThrownBy(() -> NormalizedURL.normalize(location))
+        .hasMessageNotContaining("SECRET")
+        .hasMessageNotContaining("bucket/private");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://", "gs://", "abfss://", "abfs://"})
+  public void testCloudLocationWithoutAuthorityIsRejected(String location) {
+    assertThatThrownBy(() -> NormalizedURL.from(location))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+  }
+
+  private void assertRejectedWithoutLocation(String url) {
+    assertThatThrownBy(() -> NormalizedURL.from(url))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Cloud storage location cannot contain '?' or '#'")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   private void assertRejected(String url) {

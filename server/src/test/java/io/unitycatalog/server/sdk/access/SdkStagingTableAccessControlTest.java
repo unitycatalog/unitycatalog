@@ -2,7 +2,9 @@ package io.unitycatalog.server.sdk.access;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
@@ -12,9 +14,12 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.TestUtils;
+import java.nio.file.Files;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Access control tests for staging tables that require authorization to be enabled.
@@ -43,9 +48,20 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   protected abstract StagingHandle createStaging(
       ServerConfig config, String catalog, String schema, String name) throws Exception;
 
-  /** Surface-specific {@code createTable} RPC that finalizes a managed table from a staging. */
+  /**
+   * Surface-specific {@code createTable} RPC that finalizes a managed table from a staging, in the
+   * given catalog and schema.
+   */
   protected abstract FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception;
+      ServerConfig config, String catalog, String schema, StagingHandle staging, String name)
+      throws Exception;
+
+  /** Finalizes a managed table in {@link TestUtils#CATALOG_NAME}.{@link TestUtils#SCHEMA_NAME}. */
+  protected final FinalizedTable finalizeManagedTable(
+      ServerConfig config, StagingHandle staging, String name) throws Exception {
+    return finalizeManagedTable(
+        config, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, staging, name);
+  }
 
   /**
    * Surface-specific temporary-credentials RPC for the table identified by {@code tableId} (which
@@ -218,6 +234,47 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // Either subclass's surface must exhibit the fail-closed 403; we don't pin which one wins for
     // an owner-with-regular-UUID call here.
     assertDeniedInSurfaceFormat(() -> fetchTempCreds(userBConfig, finalized.tableId()));
+  }
+
+  /**
+   * A staging location under a root whose folder has a space or a percent sequence round-trips for
+   * its owner, and another user is still denied.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"root with space", "root%20escape"})
+  public void testStagingRoundTripAndDenialForNonPlainRoots(String folder) throws Exception {
+    String ownerEmail = "owner@example.com";
+    String otherEmail = "other@example.com";
+    createTestUser(ownerEmail, "Owner");
+    createTestUser(otherEmail, "Other");
+    String catalog = "plain_root_catalog";
+    String schema = "plain_root_schema";
+    java.nio.file.Path root = Files.createDirectories(testDirectoryRoot.resolve(folder));
+    createExternalLocationWithCredential("root_cred", "root_location", root.toUri().toString());
+    new CatalogsApi(TestUtils.createApiClient(adminConfig))
+        .createCatalog(new CreateCatalog().name(catalog).storageRoot(root.toUri().toString()));
+    new SchemasApi(TestUtils.createApiClient(adminConfig))
+        .createSchema(new CreateSchema().name(schema).catalogName(catalog));
+    for (String email : List.of(ownerEmail, otherEmail)) {
+      grantPermissions(email, SecurableType.CATALOG, catalog, Privileges.USE_CATALOG);
+      grantPermissions(
+          email,
+          SecurableType.SCHEMA,
+          catalog + "." + schema,
+          Privileges.USE_SCHEMA,
+          Privileges.CREATE_TABLE);
+    }
+    ServerConfig ownerConfig = createTestUserServerConfig(ownerEmail);
+    ServerConfig otherConfig = createTestUserServerConfig(otherEmail);
+
+    StagingHandle staging = createStaging(ownerConfig, catalog, schema, "tbl");
+    fetchTempCreds(ownerConfig, staging.id());
+    assertDeniedInSurfaceFormat(() -> fetchTempCreds(otherConfig, staging.id()));
+    assertDeniedInSurfaceFormat(
+        () -> finalizeManagedTable(otherConfig, catalog, schema, staging, "tbl"),
+        "User attempts to create table on a staging location without ownership");
+    assertThat(finalizeManagedTable(ownerConfig, catalog, schema, staging, "tbl").tableId())
+        .isEqualTo(staging.id());
   }
 
   /**
