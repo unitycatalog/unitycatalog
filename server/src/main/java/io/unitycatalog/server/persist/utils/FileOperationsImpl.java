@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.apache.iceberg.aws.AwsClientProperties;
+import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.azure.adlsv2.ADLSFileIO;
@@ -126,7 +127,15 @@ public class FileOperationsImpl implements FileOperations {
       NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline) {
     return switch (UriScheme.fromURI(rootPath.toUri())) {
       case FILE, NULL -> new SimpleLocalFileIO(Paths.get(rootPath.toUri()), deadline);
-      case S3, GS -> {
+      case S3 -> {
+        // Not a ResolvingFileIO: deleting objects by their exact keys needs the S3FileIO's client.
+        S3FileIO fileIO = new S3FileIO();
+        fileIO.initialize(
+            serverFileIOConfig(
+                rootPath, CredentialContext.READ_WRITE, CredentialUse.cleanup(resourceId)));
+        yield new InterruptiblePrefixOperations(fileIO, rootPath + "/", deadline);
+      }
+      case GS -> {
         ResolvingFileIO fileIO = new ResolvingFileIO();
         fileIO.initialize(
             serverFileIOConfig(
