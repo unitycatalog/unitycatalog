@@ -956,7 +956,7 @@ extraEnv:
         name: my-aws-secret
         key: secretKey
   - name: JAVA_TOOL_OPTIONS
-    value: -Djavax.net.ssl.trustStore=/etc/truststore/cacerts
+    value: -XX:MaxRAMPercentage=75
 ```
 
 The server reads a server property from the variable named `UC_` plus the property in upper

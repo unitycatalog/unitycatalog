@@ -72,9 +72,6 @@ server:
       passwordSecretKey: password
 ```
 
-To pass the server another environment variable, such as a property the chart has no value for, use
-`server.deployment.extraEnv` and `server.deployment.extraEnvFrom`.
-
 With authentication on (`auth.enabled: true`), PostgreSQL also needs `server.authorization.policy-refresh: "true"` under
 `server.config.extraProperties`. Replicas share the database, so a grant or revoke made through one server must reach
 the others. See
@@ -236,3 +233,6 @@ Run `helm show readme oci://registry-1.docker.io/unitycatalog/unitycatalog-chart
 of the version you install, and `helm show values` with the same arguments for every value. They cover
 authentication (`auth.*`), cloud storage credentials, and resources. See [Auth](auth.md) for how
 authentication works.
+
+To pass the server another environment variable, such as a property the chart has no value for, use
+`server.deployment.extraEnv` and `server.deployment.extraEnvFrom`.

@@ -163,7 +163,7 @@ server.deployment.extraEnv, in one env list, since a second env key would replac
 Takes a dict:
 - root: the chart's root context.
 - envTemplates: the names of the templates that render the chart's entries for this container, in order.
-The render fails when an extraEnv entry sets a name the chart sets or an earlier entry set, or a property name whose
+The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an earlier entry set, or a property name whose
 UC_ variable the chart sets: the server reads the variable named as the property before the UC_ one.
 The keys of an extraEnvFrom source are not known at render time, so they are not checked.
 */}}
@@ -179,8 +179,11 @@ The keys of an extraEnvFrom source are not known at render time, so they are not
 {{- $chartNames = append $chartNames .name }}
 {{- end }}
 {{- $names := $chartNames }}
-{{- if not (kindIs "slice" (default list $deployment.extraEnv)) }}
-{{- fail "server.deployment.extraEnv must be a list of env entries" }}
+{{- range $field := list "extraEnv" "extraEnvFrom" }}
+{{- $entries := index $deployment $field }}
+{{- if not (or (kindIs "invalid" $entries) (kindIs "slice" $entries)) }}
+{{- fail (printf "server.deployment.%s must be a list" $field) }}
+{{- end }}
 {{- end }}
 {{- range $deployment.extraEnv }}
 {{- if not (kindIs "map" .) }}

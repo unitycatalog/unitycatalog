@@ -467,6 +467,15 @@ jobs:
           default-values.yaml|[{value: x}]|each server.deployment.extraEnv entry needs a name
           default-values.yaml|{a: {name: FOO, value: x}}|server.deployment.extraEnv must be a list
           EOF
+          # extraEnvFrom must be a list too: a map or a string would render as envFrom that Kubernetes rejects.
+          for from in '{secretRef: {name: ci-env}}' foo; do
+            printf 'server:\n  deployment:\n    extraEnvFrom: %s\n' "$from" > "$env_file"
+            if err="$(helm template uc helm -f "$env_file" 2>&1)"; then
+              echo "::error::server.deployment.extraEnvFrom accepted $from"; exit 1
+            fi
+            grep -qF 'server.deployment.extraEnvFrom must be a list' <<<"$err" ||
+              { echo "::error::extraEnvFrom $from failed without the list message: $err"; exit 1; }
+          done
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
