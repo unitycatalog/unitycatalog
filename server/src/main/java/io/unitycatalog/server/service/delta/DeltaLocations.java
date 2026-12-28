@@ -60,7 +60,15 @@ public final class DeltaLocations {
   }
 
   private static boolean isCloud(NormalizedURL url) {
-    return switch (UriScheme.fromURI(url.toUri())) {
+    URI uri;
+    try {
+      uri = url.toUri();
+    } catch (IllegalArgumentException e) {
+      // A root such as s3:/// reduces to the bare scheme, which has no URI form.
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Cloud storage location has no bucket or container");
+    }
+    return switch (UriScheme.fromURI(uri)) {
       case S3, GS, ABFS, ABFSS -> true;
       case FILE, NULL -> false;
     };
