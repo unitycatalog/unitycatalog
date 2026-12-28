@@ -206,16 +206,14 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
                   catalogOperations.updateCatalog(
                       "gap_b", new UpdateCatalog().properties(Map.of("k", "v"))));
       // On MySQL the update now waits for the held side's gap lock; elsewhere it just finishes.
-      boolean waited = false;
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-      while (!waited && !update.isDone() && System.nanoTime() < deadline) {
-        waited = testDatabase.hasLockWaiter();
-        if (!waited) {
-          Thread.sleep(100);
-        }
+      testDatabase.awaitLockWaitOrDone(update);
+      if (update.isDone()) {
+        update.get();
       }
       if (SupportedDatabase.selected() == SupportedDatabase.MYSQL_8) {
-        assertThat(waited).as("the update waits for the held side's gap lock").isTrue();
+        assertThat(testDatabase.hasLockWaiter())
+            .as("the update waits for the held side's gap lock")
+            .isTrue();
       }
       PropertyDAO.from(Map.of("k", "v"), first, Constants.CATALOG).forEach(held::persist);
       held.flush();
