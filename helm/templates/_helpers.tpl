@@ -163,9 +163,10 @@ server.deployment.extraEnv, in one env list, since a second env key would replac
 Takes a dict:
 - root: the chart's root context.
 - envTemplates: the names of the templates that render the chart's entries for this container, in order.
-The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an earlier entry set, or a property name whose
-UC_ variable the chart sets: the server reads the variable named as the property before the UC_ one.
-The keys of an extraEnvFrom source are not known at render time, so they are not checked.
+The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an
+earlier entry set, or a property name whose UC_ variable the chart sets: the server reads the variable named as the
+property before the UC_ one. The keys of an extraEnvFrom source are not known at render time, so they are not checked.
+Callers strip only the leading line break: trailing ones can belong to a multi-line value.
 */}}
 {{- define "unitycatalog.server.containerEnv" -}}
 {{- $deployment := .root.Values.server.deployment }}
@@ -190,6 +191,9 @@ The keys of an extraEnvFrom source are not known at render time, so they are not
 {{- fail "each server.deployment.extraEnv entry must be a map with a name and a value or valueFrom" }}
 {{- end }}
 {{- $name := required "each server.deployment.extraEnv entry needs a name" .name }}
+{{- if not (kindIs "string" $name) }}
+{{- fail (printf "server.deployment.extraEnv has the name %v, which must be a string: quote it" $name) }}
+{{- end }}
 {{- if has $name $chartNames }}
 {{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" $name) }}
 {{- end }}

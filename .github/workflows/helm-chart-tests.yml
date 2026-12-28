@@ -445,6 +445,14 @@ jobs:
           out="$(helm template uc helm --set 'server.deployment.extraEnv[0].name=aws.secretKey' \
             --set 'server.deployment.extraEnv[0].value=x' --show-only templates/server/deployment.yaml)"
           [ "$(grep -c -- '- name: aws.secretKey$' <<<"$out")" -eq 2 ]
+          # The line breaks that end a multi-line value are kept, whether or not envFrom follows it.
+          for opts in env both; do
+            args=(--set-json 'server.deployment.extraEnv=[{"name":"MULTI","value":"first\nsecond\n\n"}]')
+            if [ "$opts" = both ]; then args+=("${from_args[@]}"); fi
+            out="$(helm template uc helm "${args[@]}" --show-only templates/server/deployment.yaml)"
+            [ "$(yq -o=json --indent 0 '[.spec.template.spec | (.initContainers[], .containers[]) | .env[]
+              | select(.name == "MULTI") | .value]' <<<"$out")" = '["first\nsecond\n\n","first\nsecond\n\n"]' ]
+          done
           # An entry cannot set a variable the chart sets, a property name the server reads in place of one, or a name
           # twice, and must be a map with a name in a list. UC_S3_ACCESSKEY_0 and s3.accessKey.0 clash only in the
           # server container. Each line: a values file under helm/ci, the extraEnv list, then | and a fragment of the
@@ -465,6 +473,7 @@ jobs:
           default-values.yaml|[{name: FOO, value: x}, {name: FOO, value: y}]|extraEnv sets FOO more than once
           default-values.yaml|[FOO]|each server.deployment.extraEnv entry must be a map
           default-values.yaml|[{value: x}]|each server.deployment.extraEnv entry needs a name
+          default-values.yaml|[{name: 123, value: x}]|extraEnv has the name 123, which must be a string
           default-values.yaml|{a: {name: FOO, value: x}}|server.deployment.extraEnv must be a list
           EOF
           # extraEnvFrom must be a list too: a map or a string would render as envFrom that Kubernetes rejects.
