@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
 import { DeploymentUnitOutlined } from '@ant-design/icons';
@@ -16,10 +16,10 @@ import ModelActionsDropdown from '../components/models/ModelActionsDropdown';
 import { useNotification } from '../utils/NotificationContext';
 import { EditModelDescriptionModal } from '../components/modals/EditModelDescriptionModal';
 import DescriptionBox from '../components/DescriptionBox';
-import { routePath } from '../utils/routes';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function ModelDetails() {
-  const { catalog, schema, model } = useParams();
+  const { catalog, schema, model } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!model) throw new Error('Model name is required');

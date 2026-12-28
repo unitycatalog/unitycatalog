@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import FunctionSidebar from '../components/functions/FunctionSidebar';
 import { useGetFunction } from '../hooks/functions';
@@ -7,10 +7,10 @@ import { Flex, Typography } from 'antd';
 import { FunctionOutlined } from '@ant-design/icons';
 import CodeBox from '../components/CodeBox';
 import FunctionActionsDropdown from '../components/functions/FunctionActionsDropdown';
-import { routePath } from '../utils/routes';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function FunctionDetails() {
-  const { catalog, schema, ucFunction } = useParams();
+  const { catalog, schema, ucFunction } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!ucFunction) throw new Error('Function name is required');

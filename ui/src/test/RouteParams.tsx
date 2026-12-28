@@ -1,6 +1,6 @@
-import { useParams } from 'react-router-dom';
+import { useNameParams } from '../utils/routes';
 
-/** Renders the params the router read from the current path, for tests. */
+/** Renders the names read from the current path, for tests. */
 export default function RouteParams() {
-  return <pre data-testid="params">{JSON.stringify(useParams())}</pre>;
+  return <pre data-testid="params">{JSON.stringify(useNameParams())}</pre>;
 }

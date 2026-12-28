@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
 import { useGetCatalog, useUpdateCatalog } from '../hooks/catalog';
@@ -11,9 +11,10 @@ import CreateSchemaAction from '../components/schemas/CreateSchemaAction';
 import CatalogActionDropdown from '../components/catalogs/CatalogActionDropdown';
 import { EditCatalogDescriptionModal } from '../components/modals/EditCatalogDescriptionModal';
 import { useNotification } from '../utils/NotificationContext';
+import { useNameParams } from '../utils/routes';
 
 export default function CatalogDetails() {
-  const { catalog } = useParams();
+  const { catalog } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
 
   const { data } = useGetCatalog({ name: catalog });

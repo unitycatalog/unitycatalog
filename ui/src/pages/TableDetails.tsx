@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { useGetTable } from '../hooks/tables';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
@@ -7,10 +7,10 @@ import ColumnsList from '../components/tables/ColumnsList';
 import TableSidebar from '../components/tables/TablesSidebar';
 import { TableOutlined } from '@ant-design/icons';
 import TableActionsDropdown from '../components/tables/TableActionsDropdown';
-import { routePath } from '../utils/routes';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function TableDetails() {
-  const { catalog, schema, table } = useParams();
+  const { catalog, schema, table } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!table) throw new Error('Table name is required');

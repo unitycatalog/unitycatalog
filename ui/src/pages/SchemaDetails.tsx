@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Radio, Typography } from 'antd';
 import DescriptionBox from '../components/DescriptionBox';
@@ -14,7 +14,7 @@ import SchemaActionsDropdown from '../components/schemas/SchemaActionDropdown';
 import { EditSchemaDescriptionModal } from '../components/modals/EditSchemaDescriptionModal';
 import { useNotification } from '../utils/NotificationContext';
 import ModelsList from '../components/models/ModelsList';
-import { routePath } from '../utils/routes';
+import { routePath, useNameParams } from '../utils/routes';
 
 export enum SchemaTabs {
   Tables = 'Tables',
@@ -31,7 +31,7 @@ const SCHEMA_TABS_MAP = {
 };
 
 export default function SchemaDetails() {
-  const { catalog, schema } = useParams();
+  const { catalog, schema } = useNameParams();
   const location = useLocation();
   const [activeTab, setActiveTab] = useState(
     location?.state ? location.state.tab : SchemaTabs.Tables,
