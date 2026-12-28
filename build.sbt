@@ -1068,28 +1068,28 @@ lazy val databaseTestConfigs = Seq(Postgres18Test -> "POSTGRES_18", MySQL8Test -
 
 lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
   case (testConfig, database) =>
-    // Defined here, forkOptions reads this configuration's envVars; delegated, it reads Test's.
-    // Its working directory is Test's, which a project may override (cli runs from the repo root).
-    // The database goes into the fork's environment here and not into envVars, so that
-    // `set every Test / envVars` (testOnDatabase, testAllDatabases) cannot override it.
-    inConfig(testConfig)(Defaults.testTasks :+ (forkOptions := Defaults.forkOptionsTask.value
-      .withWorkingDirectory((Test / forkOptions).value.workingDirectory)
-      .withEnvVars(envVars.value + ("UC_TEST_DATABASE" -> database)))) ++
+    // Test's fork options (working directory, JVM options and any other override a project makes,
+    // such as cli running from the repo root) are the base. The database goes into the fork's
+    // environment here and not into envVars, so that `set every Test / envVars` (testOnDatabase,
+    // testAllDatabases) cannot override it.
+    inConfig(testConfig)(Defaults.testTasks :+ (forkOptions := {
+      val base = (Test / forkOptions).value
+      base.withEnvVars(base.envVars + ("UC_TEST_DATABASE" -> database))
+    })) ++
       Seq(
         // Test's suites come from sbt-jupiter-interface; sbt's discovery finds no JUnit 5 tests.
         testConfig / definedTests := (Test / definedTests).value,
-        // Test's report listener writes target/test-reports/<suite>.xml, as does the H2 run of the
-        // same suite.
-        testConfig / testReportsDirectory := target.value / s"${testConfig.name}-test-reports",
-        testConfig / testListeners := (Test / testListeners).value.map {
-          case _: JUnitXmlTestsListener =>
-            new JUnitXmlTestsListener(
-              (testConfig / testReportsDirectory).value,
-              sbt.internal.SysProp.legacyTestReport,
-              streams.value.log)
-          case other => other
-        },
-      ) ++ TestParallelization.settingsFor(testConfig)
+        // Test's JUnit XML listener would write this configuration's reports into
+        // target/test-reports, where the H2 run of the same suite writes its own.
+        testConfig / testListeners :=
+          (Test / testListeners).value.filterNot(_.isInstanceOf[JUnitXmlTestsListener]),
+      ) ++
+      // Adds a JUnit XML listener that writes to this configuration's testReportsDirectory, which
+      // the default would name target/<config>-reports.
+      inConfig(testConfig)(
+        JUnitXmlReportPlugin.autoImport.testReportSettings :+
+          (testReportsDirectory := target.value / s"${testConfig.name}-test-reports")) ++
+      TestParallelization.settingsFor(testConfig)
 }
 
 // Every project's tests on H2 and the database projects' tests on PostgreSQL and MySQL, in one sbt.
