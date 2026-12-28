@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
+import com.linecorp.armeria.common.Flags;
 import com.linecorp.armeria.common.Http1HeaderNaming;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
@@ -128,6 +129,7 @@ public class ArmeriaServerBuilder {
   // Body mappers and response converters, created once and reused across registrations. Only the
   // body mapper and the (optional) response converter vary by protocol; see bodyConverter for how
   // the request converter is chosen.
+  private static final int MAX_REQUEST_LINE_LENGTH = 16 * 1024;
   private final ObjectMapper ucMapper;
   private final JacksonResponseConverterFunction scimResponseConverter;
   private final ObjectMapper icebergMapper;
@@ -157,6 +159,14 @@ public class ArmeriaServerBuilder {
             // received, so a header they look up by its traditional spelling -- "ETag" for a
             // conditional loadTable -- is invisible to them unless we write it that way.
             .http1HeaderNaming(Http1HeaderNaming.traditional())
+            // A full name has up to three 255-character parts, which URL-encode to up to 2,295
+            // bytes each (9 bytes per 3-byte character), more than Netty's 4,096-byte request line
+            // and 8,192-byte HTTP/2 header list (which holds the path) allow. A larger limit set
+            // through Armeria's flags is kept.
+            .http1MaxInitialLineLength(
+                Math.max(Flags.defaultHttp1MaxInitialLineLength(), MAX_REQUEST_LINE_LENGTH))
+            .http2MaxHeaderListSize(
+                Math.max(Flags.defaultHttp2MaxHeaderListSize(), MAX_REQUEST_LINE_LENGTH + 8192L))
             // One HTTP/2 connection is pinned to one event loop. JDBC runs on this pool instead.
             // UnityCatalogServer owns it so stop/start can reuse it; only close shuts it down.
             // A 1ms quiet period lets an idle server stop immediately. The timeout is
