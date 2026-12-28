@@ -55,7 +55,15 @@ class KnowledgeTokenizerTest {
     String conjoining = "\u1112\u119E\u11AB글"; // ᄒᆞᆫ글
     assertEquals(List.of(conjoining), KnowledgeTokenizer.tokens(conjoining));
     assertEquals(List.of(conjoining), KnowledgeTokenizer.queryTokens(conjoining));
-    // U+318D is always a separator, so this spelling of the same word is split.
+    // U+318D is always a separator. NFKC alone would turn this spelling into the word above.
+    String mixed = "\u1112\u318D\u11AB글"; // ᄒㆍᆫ글
+    assertEquals(
+        List.of("\u1112", "\u11AB글"), // ᄒ, ᆫ글
+        KnowledgeTokenizer.tokens(mixed));
+    assertEquals(
+        List.of("\u1112", "\u11AB글"), // ᄒ, ᆫ글
+        KnowledgeTokenizer.queryTokens(mixed));
+    // This one never matched it: NFKC turns the last letter into an initial U+1102, not U+11AB.
     assertEquals(
         List.of("\u1112", "\u1102글"), // ᄒ, ᄂ글
         KnowledgeTokenizer.tokens("\u314E\u318D\u3134글")); // ㅎㆍㄴ글
