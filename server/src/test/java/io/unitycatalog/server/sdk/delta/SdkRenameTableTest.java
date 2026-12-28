@@ -22,9 +22,12 @@ import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -146,6 +149,27 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         .isEqualTo(originalTable.getMetadata().getUpdatedTime());
     assertThat(afterNoOp.getMetadata().getEtag()).isEqualTo(originalTable.getMetadata().getEtag());
 
+    // Plant an old updated time and a different updater, so the rename must overwrite both.
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction transaction = session.beginTransaction();
+      TestDatabase.setColumn(
+          session,
+          TableInfoDAO.class,
+          originalTable.getMetadata().getTableUuid(),
+          "updatedAt",
+          new Date(1_000L));
+      TestDatabase.setColumn(
+          session,
+          TableInfoDAO.class,
+          originalTable.getMetadata().getTableUuid(),
+          "updatedBy",
+          "planted@example.com");
+      transaction.commit();
+    }
+    DeltaLoadTableResponse planted =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, source);
+    assertThat(planted.getMetadata().getUpdatedTime()).isEqualTo(1_000L);
+
     // A successful rename preserves table state and removes the old name.
     ApiResponse<Void> renameResponse =
         deltaTablesApi.renameTableWithHttpInfo(
@@ -158,6 +182,16 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
     DeltaLoadTableResponse renamedTable =
         deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, unusedTarget);
     assertTableStateUnchanged(afterNoOp, renamedTable);
+    // The rename stamps a new updated time (and so a new etag) and the caller as updater.
+    assertThat(renamedTable.getMetadata().getUpdatedTime()).isGreaterThan(1_000L);
+    assertThat(renamedTable.getMetadata().getEtag()).isNotEqualTo(planted.getMetadata().getEtag());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(
+              session
+                  .get(TableInfoDAO.class, originalTable.getMetadata().getTableUuid())
+                  .getUpdatedBy())
+          .isNotEqualTo("planted@example.com");
+    }
 
     TestUtils.assertDeltaApiException(
         () -> deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, source),
@@ -169,6 +203,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
   @Test
   public void renameLosingToADropIsNotFound() throws Exception {
     Handle table = createDeltaManaged("renameLoserSource", Map.of());
+    AtomicBoolean waited = new AtomicBoolean();
 
     TestUtils.assertDeltaApiException(
         () ->
@@ -181,6 +216,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                       .setParameter("id", table.tableId())
                       .executeUpdate();
                 },
+                () -> waited.set(true),
                 () -> {
                   deltaTablesApi.renameTable(
                       TestUtils.CATALOG_NAME,
@@ -191,12 +227,19 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                 }),
         DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
         "Table not found");
+    assertThat(waited).isTrue();
   }
 
-  /** A rename that waits while another rename of the same table commits gets 404. */
+  /**
+   * A rename that waits while another rename of the same table commits gets 404. The held write
+   * renames the table without taking the schema lock, so the waiting rename passes the name lookup
+   * and blocks on the table-row lock; the id-and-old-name predicate must then match nothing. A real
+   * concurrent rename blocks on the schema lock first and gets 404 from the name lookup.
+   */
   @Test
   public void renameLosingToARenameIsNotFound() throws Exception {
     Handle table = createDeltaManaged("renameWinnerSource", Map.of());
+    AtomicBoolean waited = new AtomicBoolean();
 
     TestUtils.assertDeltaApiException(
         () ->
@@ -204,6 +247,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                 held ->
                     TestDatabase.setColumn(
                         held, TableInfoDAO.class, table.tableId(), "name", "renameWinnerTarget"),
+                () -> waited.set(true),
                 () -> {
                   deltaTablesApi.renameTable(
                       TestUtils.CATALOG_NAME,
@@ -214,6 +258,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                 }),
         DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
         "Table not found");
+    assertThat(waited).isTrue();
 
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       assertThat(session.get(TableInfoDAO.class, table.tableId()).getName())
@@ -253,6 +298,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
   public void renameSeesTargetCommittedWhileWaitingForSourceLock() throws Exception {
     Handle source = createDeltaManaged("renameRaceSource", Map.of());
     Handle other = createDeltaManaged("renameRaceOther", Map.of());
+    AtomicBoolean waited = new AtomicBoolean();
 
     TestUtils.assertDeltaApiException(
         () ->
@@ -267,6 +313,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                   TestDatabase.setColumn(
                       held, TableInfoDAO.class, other.tableId(), "name", "renameRaceTarget");
                 },
+                () -> waited.set(true),
                 () -> {
                   deltaTablesApi.renameTable(
                       TestUtils.CATALOG_NAME,
@@ -277,6 +324,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                 }),
         DeltaErrorType.ALREADY_EXISTS_EXCEPTION,
         "already exists");
+    assertThat(waited).isTrue();
   }
 
   private static void assertTableStateUnchanged(
