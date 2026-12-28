@@ -2383,18 +2383,14 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             Map.entry("location", storageRoot),
             Map.entry("comment", "notes"),
             Map.entry("purpose", "demo"));
-    updated = updateNamespace(propertiesPath, "{\"removals\": [\"purpose\"]}");
-    assertThat(updated.removed()).containsExactly("purpose");
-    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
-        .isEqualTo("notes");
 
     // A comment over the Iceberg API's limits is a 400 on create and on update. The create leaves
-    // no namespace, and the update applies nothing, not even the other property sent with it. The
-    // length counts UTF-16 code units, and each of these emoji is two.
+    // no namespace, and the update applies nothing: the property sent with it keeps its old value.
+    // The length counts UTF-16 code units, and each of these emoji is two.
     String longestEmojiComment = Character.toString(0x1F600).repeat(32768);
     Map<String, String> beforeComment = namespaceProperties("located");
     for (String comment : List.of("a\0b", "x".repeat(65537), longestEmojiComment + "x")) {
-      Map<String, String> properties = Map.of("comment", comment, "purpose", "demo");
+      Map<String, String> properties = Map.of("comment", comment, "purpose", "changed");
       assertErrorType(
           postJson(
               TEST_BASE_PREFIX + "/namespaces",
@@ -2418,6 +2414,10 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
           .isEqualTo("notes");
     }
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"purpose\"]}");
+    assertThat(updated.removed()).containsExactly("purpose");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isEqualTo("notes");
 
     // The location cannot be changed or removed, and a patch that tries changes nothing.
     Map<String, String> before = namespaceProperties("located");
