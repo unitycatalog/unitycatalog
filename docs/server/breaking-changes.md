@@ -229,7 +229,8 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 **Object names accept a narrower set of characters.**
 
 - New names may contain only ASCII letters, digits, underscores, hyphens, and `@`. Update clients that create
-  objects with other characters.
+  objects with other characters. Later releases accept more characters; see the current
+  [naming rules](../usage/api/index.md#naming-rules).
 
 ## 0.1.0
 
