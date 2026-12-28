@@ -219,11 +219,12 @@ The server does not enable cross-origin access.
 
 #### Logout
 
-`POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
+`POST /auth/logout` revokes the server's own access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
 A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
 A server-signed token without a known `type`, or a token other than `SERVICE` without an expiry, is rejected the same way (see [Upgrading](#upgrading)).
 The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
 Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
+In [external mode](#external-authentication-mode) logout does not revoke an identity provider's access token: it only clears the cookie, and the token keeps working until it expires or SCIM disables its user.
 
 #### Multiple Identity Providers
 
@@ -407,9 +408,9 @@ server.authentication.idp.okta.subject-claim=OKTA
   are pinned to the token's `iss`: the first call of a user that is not pinned, or is pinned to another issuer, gets
   403 `User <email> isn't pinned to issuer <iss>`, so the same email in another tenant can't take the user. Pin a user
   before its first call, as the admin or as the identity provider's SCIM token, with the `issuer` attribute of the SCIM
-  extension `urn:unitycatalog:scim:schemas:extension:2.0:User`: in the body of a `POST` or `PUT` to
-  `/scim2/Users`, or with a `PATCH` operation on the path `urn:unitycatalog:scim:schemas:extension:2.0:User:issuer`
-  (a `remove` clears it), or with `bin/uc user create --issuer <iss>` and `bin/uc user update --id <id> --issuer <iss>`.
+  extension `urn:unitycatalog:scim:schemas:extension:2.0:User`: in the body of a `POST` to `/scim2/Users` or a `PUT`
+  to `/scim2/Users/{id}` (the body's `id` must equal `{id}`), or with a `PATCH` operation on `/scim2/Users/{id}` with
+  the path `urn:unitycatalog:scim:schemas:extension:2.0:User:issuer` (a `remove` clears it), or with `bin/uc user create --issuer <iss>` and `bin/uc user update --id <id> --issuer <iss>`.
   The admin may pin any issuer; a SCIM token may pin only its own users, and only to an issuer that its block matches
   (else 400). A pin can't be changed or cleared once the user is linked (else 400; sending the same issuer is accepted), and a `GET` returns it. A block with an exact
   issuer links a user that is not pinned, or is pinned to that issuer. `audience` must be one of the token's
@@ -444,8 +445,9 @@ claim from `subject-claim` counts, so a later email change in the identity provi
   with the value `user.email` to the access tokens of your custom authorization server. For a machine, add one to its
   application's tokens. A token without one is refused with 401 `Access token has no email claim` unless the next rule
   links it.
-- A machine's token with no `email` links the enabled, unlinked user whose SCIM `externalId` equals the claim named
-  by `subject-claim` (the token's id, not its `azp`, so a person's token never links a machine). Set the machine's
+- A token with no `email`, a person's or a machine's, links the enabled, unlinked user whose SCIM `externalId` equals
+  the claim named by `subject-claim` (the token's id, not its `azp`). Machine tokens are the usual case, since they
+  rarely carry an email; a person's token with no email links the same way when its id matches. Set the machine's
   `externalId` to `cid` with `OKTA` (the client id), to the service-account user's id with `SUB` on Keycloak (its
   token's `sub`), and to the service principal's object id with `ENTRA`. The same rules apply as for an email link:
   never `admin`, an IdP principal or a disabled user, and only once.
