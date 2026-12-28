@@ -11,12 +11,15 @@ import io.unitycatalog.client.delta.api.DeltaConfigurationApi;
 import io.unitycatalog.client.delta.model.DeltaCatalogConfig;
 import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.model.CreateCatalog;
+import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
+import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.utils.TestUtils;
 import java.lang.reflect.Method;
+import java.net.http.HttpResponse;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -88,6 +91,34 @@ public class SdkDeltaConfigTest extends BaseServerTest {
         () -> configApi.getConfig("nonexistent", "1.0"),
         DeltaErrorType.NO_SUCH_CATALOG_EXCEPTION,
         "nonexistent");
+  }
+
+  @Test
+  public void testEndpointsEncodeTheCatalogName() throws Exception {
+    // "a%41" decodes to "aA", so an unencoded endpoint would lead to the other catalog
+    SdkSchemaOperations schemas = new SdkSchemaOperations(TestUtils.createApiClient(serverConfig));
+    for (String catalog : List.of("a%41", "aA")) {
+      catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    }
+    schemas.createSchema(new CreateSchema().name("s").catalogName("a%41"));
+
+    // Only "a%41" has the schema, so the error tells which catalog the endpoint reached
+    assertThat(getMissingTable("a%41").body()).contains("NoSuchTableException");
+    assertThat(getMissingTable("aA").body()).contains("NoSuchSchemaException");
+  }
+
+  /** Follows the load-table endpoint that the config of {@code catalog} advertises. */
+  private HttpResponse<String> getMissingTable(String catalog) throws Exception {
+    String endpoint =
+        configApi.getConfig(catalog, "1.0").getEndpoints().stream()
+            .filter(e -> e.startsWith("GET ") && e.endsWith("/tables/{table}"))
+            .findFirst()
+            .orElseThrow();
+    String path = endpoint.substring("GET ".length());
+    return TestUtils.sendRawGet(
+        serverConfig,
+        "/api/2.1/unity-catalog/delta"
+            + path.replace("{schema}", "s").replace("{table}", "missing"));
   }
 
   /** The {@code "METHOD /v1/..."} signatures a handler method is routed on. */

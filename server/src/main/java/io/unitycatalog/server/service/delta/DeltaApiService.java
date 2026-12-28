@@ -51,6 +51,8 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -123,9 +125,10 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
     // For now, we only have 1.0 as the first protocol version. Input protocolVersions is ignored.
     // Replace {catalog} placeholder in endpoint templates with the actual catalog name.
     // The static ENDPOINTS list uses {catalog} as a template placeholder;
-    // clients expect the resolved catalog name in the config response.
+    // clients expect the resolved catalog name in the config response, encoded as a path segment.
+    String encodedCatalog = URLEncoder.encode(catalog, StandardCharsets.UTF_8);
     List<String> resolvedEndpoints =
-        ENDPOINTS.stream().map(e -> e.replace("{catalog}", catalog)).toList();
+        ENDPOINTS.stream().map(e -> e.replace("{catalog}", encodedCatalog)).toList();
     return new DeltaCatalogConfig().endpoints(resolvedEndpoints).protocolVersion("1.0");
   }
 
