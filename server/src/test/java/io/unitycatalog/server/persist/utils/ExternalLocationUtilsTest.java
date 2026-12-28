@@ -1133,6 +1133,35 @@ public class ExternalLocationUtilsTest {
     }
   }
 
+  /**
+   * Azure resolves dot segments, unlike S3 and GCS, and local paths are not checked for aliases.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "abfs://container@account.dfs.core.windows.net,a/%2E%2E/b,%61",
+    "abfss://container@account.dfs.core.windows.net,a/%2E%2E/b,%61",
+    "file:///tmp,%61,a"
+  })
+  public void literalKeysOfManagedStorageAreNotComparedOnAzureOrLocalPaths(
+      String root, String storageRoot, String path) {
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(
+                root + "/external/" + storageRoot + "/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(root + "/external/" + path);
+
+    session.beginTransaction();
+    ExternalLocationUtils.validateExternalStorageAvailable(session, url);
+    session.getTransaction().commit();
+    assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
+  }
+
   /** The alias check shares the transaction of the lookup, and reads only possible aliases. */
   @ParameterizedTest
   @ValueSource(
