@@ -13,7 +13,6 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
-import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
@@ -176,12 +175,14 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   public void renameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
 
-    runBlockedByHeldWrite(
-        held -> setColumn(held, SchemaInfoDAO.class, id, "comment", "held comment"),
-        () ->
-            schemaOperations.updateSchema(
-                TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().newName("renamed_schema")));
+    SchemaInfo response =
+        runBlockedByHeldWrite(
+            held -> setColumn(held, SchemaInfoDAO.class, id, "comment", "held comment"),
+            () ->
+                schemaOperations.updateSchema(
+                    TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().newName("renamed_schema")));
 
+    assertThat(response.getComment()).isEqualTo("held comment");
     SchemaInfo renamed = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".renamed_schema");
     assertThat(renamed.getSchemaId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo("held comment");
@@ -192,19 +193,6 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   public void renameRacingAParentCatalogRenameSucceeds() throws Exception {
     UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
     UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
-    String owner = "race-owner@example.com";
-    testDatabase
-        .sessionFactory()
-        .inTransaction(
-            session ->
-                session.persist(
-                    UserDAO.builder()
-                        .id(UUID.randomUUID())
-                        .name(owner)
-                        .email(owner)
-                        .state("ENABLED")
-                        .createdAt(new Date())
-                        .build()));
 
     SchemaInfo updated =
         runBlockedByHeldWrite(
@@ -214,10 +202,47 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
             },
             () ->
                 schemaOperations.updateSchema(
-                    TestUtils.SCHEMA_FULL_NAME,
-                    new UpdateSchema().newName("renamed_schema").owner(owner)));
+                    TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().newName("renamed_schema")));
 
     assertThat(updated.getCatalogName()).isEqualTo("renamed_catalog");
+    assertThat(updated.getFullName()).isEqualTo("renamed_catalog.renamed_schema");
+    assertThat(schemaOperations.getSchema("renamed_catalog.renamed_schema").getSchemaId())
+        .isEqualTo(schemaId.toString());
+  }
+
+  /**
+   * A schema rename that waits behind a parent catalog rename checks its own catalog, not the new
+   * catalog that now has the old catalog's name.
+   */
+  @Test
+  public void renameRacingAnotherCatalogTakingTheOldNameSucceeds() throws Exception {
+    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
+
+    SchemaInfo updated =
+        runBlockedByHeldWrite(
+            held -> {
+              setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_catalog");
+              setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+              UUID otherCatalogId = UUID.randomUUID();
+              held.persist(
+                  CatalogInfoDAO.builder()
+                      .id(otherCatalogId)
+                      .name(TestUtils.CATALOG_NAME)
+                      .createdAt(new Date())
+                      .build());
+              held.persist(
+                  SchemaInfoDAO.builder()
+                      .id(UUID.randomUUID())
+                      .name("renamed_schema")
+                      .catalogId(otherCatalogId)
+                      .createdAt(new Date())
+                      .build());
+            },
+            () ->
+                schemaOperations.updateSchema(
+                    TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().newName("renamed_schema")));
+
     assertThat(updated.getFullName()).isEqualTo("renamed_catalog.renamed_schema");
     assertThat(schemaOperations.getSchema("renamed_catalog.renamed_schema").getSchemaId())
         .isEqualTo(schemaId.toString());
@@ -261,6 +286,46 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     SchemaInfo renamed = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".renamed_schema");
     assertThat(renamed.getSchemaId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo(comment);
+  }
+
+  /** A properties update that waits for a concurrent drop misses the schema and leaves no rows. */
+  @Test
+  public void propertiesUpdateRacingADropIsNotFound() throws Exception {
+    UUID id = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+    schemaOperations.updateSchema(
+        TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().properties(Map.of("a", "1")));
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  held.createMutationQuery("delete from PropertyDAO p where p.entityId = :id")
+                      .setParameter("id", id)
+                      .executeUpdate();
+                  held.createMutationQuery("delete from SchemaInfoDAO s where s.id = :id")
+                      .setParameter("id", id)
+                      .executeUpdate();
+                },
+                () ->
+                    schemaOperations.updateSchema(
+                        TestUtils.SCHEMA_FULL_NAME,
+                        new UpdateSchema().properties(Map.of("c", "3")))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countRows("SchemaInfoDAO s where s.id = :id", id)).isZero();
+    assertThat(countRows("PropertyDAO p where p.entityId = :id", id)).isZero();
+  }
+
+  private long countRows(String fromAndWhere, UUID id) {
+    return testDatabase
+        .sessionFactory()
+        .fromSession(
+            session ->
+                session
+                    .createSelectionQuery("select count(*) from " + fromAndWhere, Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult());
   }
 
   /**
