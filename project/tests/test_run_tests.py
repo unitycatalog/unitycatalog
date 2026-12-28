@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -88,22 +89,32 @@ def check_durations_file(run_tests) -> None:
 
 
 def check_per_database_durations(run_tests) -> None:
-    # One suite reported by H2, PostgreSQL and MySQL keeps one duration per database.
+    # One suite reported by H2, PostgreSQL and MySQL keeps one duration per database, in a project
+    # one level deep (server) and in one two levels deep (connectors/spark), and a failure names its
+    # database.
     saved_root, saved_file = run_tests.ROOT, run_tests.DURATIONS_FILE
+    failure = '<testcase name="t()"><failure message="boom">at c.D.t(D.java:3)</failure></testcase>'
     with tempfile.TemporaryDirectory() as tmp:
-        for reports, seconds in (("test-reports", 1), ("postgres18-test-reports", 5),
-                                 ("mysql8-test-reports", 9)):
-            report = Path(tmp) / "server" / "target" / reports / "TEST-a.B.xml"
-            report.parent.mkdir(parents=True)
-            report.write_text(f'<testsuite name="a.B" time="{seconds}" tests="1"/>')
+        for project, suite in (("server", "a.B"), ("connectors/spark", "c.D")):
+            for reports, seconds in (("test-reports", 1), ("postgres18-test-reports", 5),
+                                     ("mysql8-test-reports", 9)):
+                cases = failure if suite == "c.D" and reports == "mysql8-test-reports" else ""
+                report = Path(tmp) / project / "target" / reports / f"TEST-{suite}.xml"
+                report.parent.mkdir(parents=True)
+                report.write_text(
+                    f'<testsuite name="{suite}" time="{seconds}" tests="1">{cases}</testsuite>')
         durations = Path(tmp) / "test-durations.csv"
         run_tests.ROOT, run_tests.DURATIONS_FILE = tmp, str(durations)
         try:
-            run_tests.update_durations(run_tests.collect_reports(0))
+            results = run_tests.collect_reports(0)
+            run_tests.update_durations(results)
         finally:
             run_tests.ROOT, run_tests.DURATIONS_FILE = saved_root, saved_file
         assert sorted(durations.read_text().splitlines()) == [
-            "[mysql8] a.B,9.0", "[postgres18] a.B,5.0", "a.B,1.0"], durations.read_text()
+            "[mysql8] a.B,9.0", "[mysql8] c.D,9.0", "[postgres18] a.B,5.0", "[postgres18] c.D,5.0",
+            "a.B,1.0", "c.D,1.0"], durations.read_text()
+        failures = [f for _, _, _, failed in results for f in failed]
+        assert failures == ["[mysql8] c.D#t(): boom (at c.D.t(D.java:3))"], failures
 
 
 def check_cgroup_memory(run_tests) -> None:
@@ -241,18 +252,28 @@ ALL_DATABASES_LEGS = [("Test", "H2", "test-reports"),
                       ("MySQL8Test", "MYSQL_8", "mysql8-test-reports")]
 
 
-def all_databases_alias(sbt, env=None) -> tuple:
-    """Returns the setup commands and the tasks of the testAllDatabases alias."""
-    result = subprocess.run(sbt + ["alias"], cwd=UC_ROOT, env=env, capture_output=True, text=True,
-                            check=False)
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, f"{sbt + ['alias']!r} exited with {result.returncode}\n{output}"
-    match = re.search(r"^\s*testAllDatabases = (.*)$", result.stdout, re.MULTILINE)
-    assert match, f"testAllDatabases missing from:\n{output}"
-    alias = match.group(1)
-    assert " all " in f" {alias}", f"testAllDatabases has no `all` command: {alias}"
-    setup, tasks = (" " + alias).split(" all ", 1)
-    return setup.strip(" ;"), tasks.split()
+ALIASES = {}
+
+
+def all_databases_alias(sbt) -> tuple:
+    """Returns the setup commands and the tasks of the testAllDatabases alias.
+
+    The alias does not depend on the environment, so one sbt launch serves every check.
+    """
+    key = tuple(sbt)
+    if key not in ALIASES:
+        result = subprocess.run(sbt + ["alias"], cwd=UC_ROOT, capture_output=True, text=True,
+                                check=False)
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, (
+            f"{sbt + ['alias']!r} exited with {result.returncode}\n{output}")
+        match = re.search(r"^\s*testAllDatabases = (.*)$", result.stdout, re.MULTILINE)
+        assert match, f"testAllDatabases missing from:\n{output}"
+        alias = match.group(1)
+        assert " all " in f" {alias}", f"testAllDatabases has no `all` command: {alias}"
+        setup, tasks = (" " + alias).split(" all ", 1)
+        ALIASES[key] = setup.strip(" ;"), tasks.split()
+    return ALIASES[key]
 
 
 def check_all_databases_h2_leg() -> None:
@@ -265,7 +286,7 @@ def check_all_databases_h2_leg() -> None:
     # may not.
     sbt = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"]
     env = {**os.environ, "UC_TEST_DATABASE": "MYSQL_8"}
-    setup, tasks = all_databases_alias(sbt, env)
+    setup, tasks = all_databases_alias(sbt)
     expected_tasks = ["root/Test/test"] + [
         f"{project}/{config}/test" for config, _, _ in ALL_DATABASES_LEGS[1:]
         for project in PROJECTS_ON_ALL_DATABASES]
@@ -286,6 +307,15 @@ def check_all_databases_h2_leg() -> None:
     assert databases == expected_databases, (
         f"fork environment of the Test, Postgres18Test and MySQL8Test legs of testAllDatabases "
         f"for server, cli and spark: {databases}\n{output}")
+    # cli's tests read files relative to the repository root, so each of its legs keeps the working
+    # directory cli's Test sets (the fork options hold it right after the empty JVM options).
+    working_directories = [(re.search(r"Vector\(\), (Some\([^)]*\)|None), Vector", fork) or
+                            [None, ""])[1] for fork in forks]
+    legs = len(ALL_DATABASES_LEGS)
+    first = list(PROJECTS_ON_ALL_DATABASES).index("cli") * legs
+    assert working_directories[first:first + legs] == [f"Some({UC_ROOT})"] * legs, (
+        f"working directories of the Test, Postgres18Test and MySQL8Test legs of cli: "
+        f"{working_directories[first:first + legs]}\n{output}")
     directories = re.findall(r"^\[info\] (/\S+)$", output, re.MULTILINE)
     expected_directories = [str(UC_ROOT / base / "target" / directory)
                             for base in PROJECTS_ON_ALL_DATABASES.values()
@@ -359,6 +389,24 @@ def check_all_databases_h2_leg_every_project() -> None:
         f"{ran} project, not of every project\n{output}")
 
 
+def check_database_legs_run_tests() -> None:
+    # Each leg runs the suites it takes from Test and writes its reports to its own directory. The
+    # suite needs no Docker, so the PostgreSQL and MySQL legs run it without a container.
+    suite = "io.unitycatalog.server.utils.NormalizedURLTest"
+    started = time.time()
+    command = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"] + [
+        f"server/{config}/testOnly {suite}" for config, _, _ in ALL_DATABASES_LEGS]
+    result = subprocess.run(command, cwd=UC_ROOT, capture_output=True, text=True, check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
+    for _, _, directory in ALL_DATABASES_LEGS:
+        report = UC_ROOT / "server" / "target" / directory / f"TEST-{suite}.xml"
+        assert report.is_file() and report.stat().st_mtime >= started - 1, (
+            f"no report of this run at {report}\n{output}")
+        tests = int(ElementTree.parse(report).getroot().get("tests", 0))
+        assert tests > 0, f"{report} holds no test\n{output}"
+
+
 def check_parallel_run() -> None:
     # `clean` checks that the log and durations survive it: the seeded row is not a client suite, so
     # only a kept durations file still has it. An sbt heap below build/sbt's default -Xms of 1000m
@@ -410,6 +458,7 @@ def main() -> None:
     check_all_databases_alias_failure()
     check_all_databases_guard_reads_test_scope()
     check_all_databases_h2_leg_every_project()
+    check_database_legs_run_tests()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 
