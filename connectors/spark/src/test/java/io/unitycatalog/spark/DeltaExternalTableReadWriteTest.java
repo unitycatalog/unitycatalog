@@ -73,6 +73,33 @@ public class DeltaExternalTableReadWriteTest extends ExternalTableReadWriteTest 
         .containsExactly(RowFactory.create(1, 2, "x"));
   }
 
+  /**
+   * A name with ':', such as `team:blue`, is not a valid Hadoop path, so neither CREATE TABLE nor
+   * CTAS takes it for a path table.
+   */
+  @Test
+  public void testTableNameWithColon() {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    for (boolean ctas : List.of(false, true)) {
+      TableSetupOptions options =
+          new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName("`team:blue`");
+      String fullTableName = options.fullTableName();
+      String location =
+          getLocation(
+              new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName("team" + ctas));
+      if (ctas) {
+        sql(
+            "CREATE TABLE %s USING DELTA LOCATION '%s' AS SELECT 1 AS i, 'a' AS s",
+            fullTableName, location);
+      } else {
+        sql("CREATE TABLE %s (i INT, s STRING) USING DELTA LOCATION '%s'", fullTableName, location);
+        sql("INSERT INTO %s VALUES (1, 'a')", fullTableName);
+      }
+      assertThat(sql("SELECT * FROM %s", fullTableName)).containsExactly(RowFactory.create(1, "a"));
+      sql("DROP TABLE %s", fullTableName);
+    }
+  }
+
   @Override
   protected String tableFormat() {
     return "DELTA";
