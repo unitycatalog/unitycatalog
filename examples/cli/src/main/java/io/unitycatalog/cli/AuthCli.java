@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.NoSuchFileException;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.commons.cli.CommandLine;
@@ -60,6 +61,9 @@ public class AuthCli {
       Map<String, String> login = new HashMap<>();
       login.put("identityToken", identityToken);
       return doExchange(apiClient, login);
+    } catch (NoSuchFileException e) {
+      throw new CliException(
+          "Cannot find " + e.getFile() + ". Run the command from the Unity Catalog directory.", e);
     } catch (IOException e) {
       throw new CliException("Cannot log in with the identity provider", e);
     }

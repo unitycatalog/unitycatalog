@@ -15,6 +15,7 @@ import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -22,10 +23,12 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -216,6 +219,10 @@ public class UnityCatalogCliTest {
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
         Arguments.of(
+            "function call --full_name c.s.f --input_params 1 --server http://127.0.0.1:1",
+            "",
+            "Cannot connect to http://127.0.0.1:1. Is the server running?"),
+        Arguments.of(
             "catalog list --auth_token x\n", "", "The auth token contains an invalid character"),
         Arguments.of(
             "table create --full_name c.s.t --columns id --storage_location /tmp/t",
@@ -231,6 +238,56 @@ public class UnityCatalogCliTest {
     assertThatThrownBy(() -> runCli("", command.split(" ")))
         .extracting(UnityCatalogCli::getReason)
         .isEqualTo(reason);
+  }
+
+  @Test
+  public void testFailureReasonOfPythonInvocation() {
+    responseBody =
+        """
+        {"name":"f","input_params":{"parameters":[{"name":"a","type_name":"INT","position":0}]}}
+        """;
+    assertThatThrownBy(
+            () -> runCli("", "function", "call", "--full_name", "c.s.f", "--input_params", "x"))
+        .extracting(UnityCatalogCli::getReason)
+        .isEqualTo(
+            "Failed to execute function c.s.f: Error invoking Python script: For input string:"
+                + " \"x\"");
+  }
+
+  @Test
+  public void testFailureReasonWithoutMessage() {
+    assertThat(UnityCatalogCli.getReason(new IllegalStateException()))
+        .isEqualTo("java.lang.IllegalStateException");
+  }
+
+  /** Runs {@code main} in a child JVM, because it exits, and outside the Unity Catalog folder. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testMainFailure(boolean isDebug, @TempDir Path dir) throws Exception {
+    Path out = dir.resolve("out");
+    Path err = dir.resolve("err");
+    // In a coverage run, the child adds to the file of this JVM instead of writing its own.
+    String coverageFile = System.getProperty("jacoco-agent.destfile", "jacoco.exec");
+    ProcessBuilder cli =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Djacoco-agent.destfile=" + Path.of(coverageFile).toAbsolutePath(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                UnityCatalogCli.class.getName(),
+                "auth",
+                "login")
+            .directory(dir.toFile())
+            .redirectOutput(out.toFile())
+            .redirectError(err.toFile());
+    cli.environment().compute("UC_DEBUG", (name, value) -> isDebug ? "1" : null);
+
+    assertThat(cli.start().waitFor()).isEqualTo(1);
+    assertThat(out).isEmptyFile();
+    assertThat(err)
+        .content()
+        .contains("Error: Cannot find etc/conf/server.properties. Run the command from the Unity")
+        .matches(text -> text.contains("\tat io.unitycatalog.cli.AuthCli.login(") == isDebug);
   }
 
   @Test

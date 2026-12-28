@@ -100,22 +100,22 @@ json="{\"name\":\"$name\",\"id\":\"1\"}"
 case "$operation" in
   list)
     if [ "$STUB_MODE" = unreachable ]; then
-      echo 'Error: Cannot connect to http://unitycatalog:8080. Is the server running?'
+      echo 'Error: Cannot connect to http://unitycatalog:8080. Is the server running?' >&2
       exit 1
     fi ;;
   get)
     case "$STUB_MODE" in
       exists | exists-write-help) echo "$json" ;;
       credential-exists)
-        if [ "$entity" = credential ]; then echo "$json"; else echo 'Error: Not found (NOT_FOUND)'; exit 1; fi ;;
-      error) echo 'Error: Unavailable (UNAVAILABLE)'; exit 1 ;;
+        if [ "$entity" = credential ]; then echo "$json"; else echo 'Error: Not found (NOT_FOUND)' >&2; exit 1; fi ;;
+      error) echo 'Error: Unavailable (UNAVAILABLE)' >&2; exit 1 ;;
       get-help) echo "$help" ;;
-      *) echo 'Error: Not found (NOT_FOUND)'; exit 1 ;;
+      *) echo 'Error: Not found (NOT_FOUND)' >&2; exit 1 ;;
     esac ;;
   *)
     case "$STUB_MODE" in
       write-help | exists-write-help) echo "$help" ;;
-      write-error) echo 'Error: Invalid argument (INVALID_ARGUMENT)'; exit 1 ;;
+      write-error) echo 'Error: Invalid argument (INVALID_ARGUMENT)' >&2; exit 1 ;;
       location-write-help) if [ "$entity" = external_location ]; then echo "$help"; else echo "$json"; fi ;;
       *) echo "$json" ;;
     esac ;;

@@ -26,8 +26,6 @@ import org.apache.commons.cli.ParseException;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.json.JSONException;
 import org.json.JSONObject;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public class UnityCatalogCli {
   private static final String UC_BASE_PATH = "/api/2.1/unity-catalog";
@@ -41,16 +39,14 @@ public class UnityCatalogCli {
     Configurator.initialize(null, "etc/conf/cli.log4j2.properties");
   }
 
-  // Below the static block, which has to configure Log4j first.
-  private static final Logger LOGGER = LoggerFactory.getLogger(UnityCatalogCli.class);
-
   public static void main(String[] args) {
     try {
       run(args);
     } catch (RuntimeException e) {
-      // At info level, because Log4j prints errors to stdout when it finds no configuration.
-      LOGGER.info("The command failed", e);
       System.err.println("Error: " + getReason(e));
+      if (System.getenv("UC_DEBUG") != null) {
+        e.printStackTrace();
+      }
       System.exit(1);
     }
   }
@@ -212,7 +208,7 @@ public class UnityCatalogCli {
       CliUtils.printHelp();
     } catch (ApiException | io.unitycatalog.control.ApiException e) {
       throw new CliException(
-          e.getCause() instanceof ConnectException
+          Throwables.getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)
               ? "Cannot connect to " + getBaseUri(cmd, "") + ". Is the server running?"
               : e.getMessage(),
           e);

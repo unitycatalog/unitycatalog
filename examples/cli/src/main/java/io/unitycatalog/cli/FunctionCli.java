@@ -23,6 +23,7 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.FunctionsApi;
 import io.unitycatalog.client.model.CreateFunction;
 import io.unitycatalog.client.model.CreateFunctionRequest;
+import io.unitycatalog.client.model.FunctionInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
 import io.unitycatalog.client.model.ListFunctionsResponse;
 import java.util.Arrays;
@@ -121,9 +122,10 @@ public class FunctionCli {
       throws ApiException {
     String args = json.getString(CliParams.INPUT_PARAMS.getServerParam());
     String functionFullName = json.getString(CliParams.FULL_NAME.getServerParam());
+    FunctionInfo function = functionsApi.getFunction(functionFullName, /* includeBrowse= */ false);
     try {
       return PythonInvoker.invokePython(
-          functionsApi.getFunction(functionFullName, /* includeBrowse= */ false),
+          function,
           "etc/data/function/python_engine.py",
           Arrays.stream(args.split(",")).map(String::trim).toArray(String[]::new));
     } catch (Exception e) {

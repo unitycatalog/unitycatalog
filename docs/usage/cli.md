@@ -25,7 +25,7 @@ The CLI tool allows users to interact with a Unity Catalog server to create and 
 
 !!! note "Errors"
 
-    When a command fails, the CLI prints the reason to standard error and writes the stack trace to `etc/logs/cli.log`.
+    When a command fails, the CLI prints the reason to standard error. To see the stack trace too, set `UC_DEBUG`, for example `UC_DEBUG=1 bin/uc catalog list`.
 
 ## Credential Management CLI Usage
 
