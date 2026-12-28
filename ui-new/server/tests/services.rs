@@ -153,6 +153,48 @@ async fn validation_rejects_invalid_catalog_name_before_upstream() {
 }
 
 #[tokio::test]
+async fn validation_matches_the_uc_name_rule() {
+    // (name, encoded upstream path segment or None when rejected)
+    let cases = [
+        ("issue$components", Some("issue%24components")),
+        ("team:blue", Some("team%3Ablue")),
+        ("Größe", Some("Gr%C3%B6%C3%9Fe")),
+        ("bad name", None),
+        ("bad/name", None),
+        ("bad\tname", None),
+    ];
+    for (name, segment) in cases {
+        let uc = MockServer::start().await;
+        if let Some(segment) = segment {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/2.1/unity-catalog/catalogs/{segment}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": name})),
+                )
+                .expect(1)
+                .mount(&uc)
+                .await;
+        }
+        let response = build_app(uc.uri())
+            .oneshot(rpc_request(
+                "CatalogService",
+                "GetCatalog",
+                serde_json::json!({"catalog": {"name": name}}),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let json = body_json(response).await;
+        if segment.is_some() {
+            assert_eq!(status, StatusCode::OK, "{name}: {json}");
+        } else {
+            assert_eq!(json["code"], "invalid_argument", "{name}: {json}");
+        }
+        uc.verify().await;
+    }
+}
+
+#[tokio::test]
 async fn validation_rejects_external_volume_without_storage() {
     let uc = MockServer::start().await;
     let response = build_app(uc.uri())

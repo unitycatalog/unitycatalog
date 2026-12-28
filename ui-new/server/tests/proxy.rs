@@ -73,6 +73,30 @@ async fn call_forwards_get_and_maps_status_ok() {
 }
 
 #[tokio::test]
+async fn call_reencodes_the_checked_permissions_name() {
+    let uc = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/2.1/unity-catalog/permissions/table/main%2Edefault%2Eissue%24components",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(1)
+        .mount(&uc)
+        .await;
+
+    let resp = build_app(uc.uri())
+        .oneshot(call_request(serde_json::json!({
+            "method": "GET",
+            "path": "/api/2.1/unity-catalog/permissions/table/main.default.issue%24components"
+        })))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["httpStatus"], 200);
+}
+
+#[tokio::test]
 async fn call_maps_non_2xx_to_ok_false() {
     let uc = MockServer::start().await;
     Mock::given(method("GET"))
@@ -392,6 +416,26 @@ async fn call_allows_only_listed_auth_scim_and_permission_reads() {
             "GET",
             "/api/2.1/unity-catalog/permissions/registered_model/main.default.model",
             true,
+        ),
+        (
+            "GET",
+            "/api/2.1/unity-catalog/permissions/table/main.default.issue$components",
+            true,
+        ),
+        (
+            "GET",
+            "/api/2.1/unity-catalog/permissions/catalog/team%3Ablue",
+            true,
+        ),
+        (
+            "GET",
+            "/api/2.1/unity-catalog/permissions/catalog/bad%20name",
+            false,
+        ),
+        (
+            "GET",
+            "/api/2.1/unity-catalog/permissions/schema/main..default",
+            false,
         ),
         ("POST", "/api/1.0/unity-control/scim2/Me", false),
         ("GET", "/api/1.0/unity-control/scim2/Me?attributes=x", false),

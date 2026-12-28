@@ -10,7 +10,8 @@ import "buf/validate/validate.proto";
 // apply them as `(buf.validate.field).string.(securable_name) = true`.
 extend buf.validate.StringRules {
   // securable_name matches ValidationUtils.validateSqlObjectName: 1 to 255
-  // letters, digits, '_', '-', or '@', in any position.
+  // characters, none of them a period, space, forward slash, or ASCII control
+  // character.
   optional bool securable_name = 50001 [
     (buf.validate.predefined).cel = {
       id: "securable_name.length"
@@ -19,8 +20,8 @@ extend buf.validate.StringRules {
     },
     (buf.validate.predefined).cel = {
       id: "securable_name.characters"
-      message: "must contain only letters, digits, '_', '-', or '@'"
-      expression: "!rule || this.matches('^[A-Za-z0-9_@-]*$')"
+      message: "must not contain a period, space, forward slash (/), or control characters"
+      expression: "!rule || !this.matches('[. /\\\\x00-\\\\x1F\\\\x7F]')"
     }
   ];
 
