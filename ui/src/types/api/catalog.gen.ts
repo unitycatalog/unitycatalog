@@ -965,12 +965,13 @@ export interface components {
      */
     ColumnTypeName: ColumnTypeName;
     ColumnInfo: {
-      /** @description Name of Column. */
+      /** @description Name of Column. Required when creating or updating a table. */
       name?: string;
-      /** @description Full data type specification as SQL/catalogString text. */
+      /** @description Full data type specification as SQL/catalogString text. Required when creating or updating a table. */
       type_text?: string;
-      /** @description Full data type specification, JSON-serialized. */
+      /** @description Full data type specification, JSON-serialized. Required when creating or updating a table. */
       type_json?: string;
+      /** @description Name of type (INT, STRUCT, MAP, etc.). Required when creating or updating a table. */
       type_name?: components['schemas']['ColumnTypeName'];
       /**
        * Format: int32
@@ -986,7 +987,7 @@ export interface components {
       type_interval_type?: string;
       /**
        * Format: int32
-       * @description Ordinal position of column (starting at position 0).
+       * @description Ordinal position of column (starting at position 0). Required when creating or updating a table.
        */
       position?: number;
       /** @description User-provided free-form text description. */
