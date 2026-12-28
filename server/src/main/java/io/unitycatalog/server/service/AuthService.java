@@ -281,6 +281,8 @@ public class AuthService implements RegisteredService {
     // already verified this token and stored the decoded form on the request context. Only ACCESS
     // tokens represent a login session; the server's SERVICE token (the admin bootstrap credential
     // in token.txt) is not a session and is shared across callers, so logout leaves it untouched.
+    // An identity provider's token in external mode carries no such type, so it is not revoked:
+    // it works until it expires or SCIM disables its user, and the call still answers 200.
     DecodedJWT decodedJWT = ctx.attr(AuthDecorator.DECODED_JWT_ATTR);
     if (decodedJWT != null
         && JwtTokenType.ACCESS

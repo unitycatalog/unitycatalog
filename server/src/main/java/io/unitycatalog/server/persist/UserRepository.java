@@ -8,6 +8,7 @@ import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.model.UserLink;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.IdentityUtils;
 import java.time.Instant;
@@ -194,7 +195,10 @@ public class UserRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
+          // Lock the row: the merge below writes every column, so a link or reactivation that
+          // another transaction commits after an unlocked read would be overwritten.
+          UserDAO userDAO =
+              RepositoryUtils.getForUpdate(session, UserDAO.class, UUID.fromString(id));
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
           }
@@ -255,7 +259,13 @@ public class UserRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserByEmail(session, email);
+          UserDAO found = getUserByEmail(session, email);
+          // Lock the row: the merge below writes every column, so a link or reactivation that
+          // another transaction commits after an unlocked read would be overwritten.
+          UserDAO userDAO =
+              found == null
+                  ? null
+                  : RepositoryUtils.getForUpdate(session, UserDAO.class, found.getId());
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + email);
           }
@@ -657,7 +667,8 @@ public class UserRepository {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
+          UserDAO userDAO =
+              RepositoryUtils.getForUpdate(session, UserDAO.class, UUID.fromString(id));
           if (userDAO != null) {
             userDAO.setState(User.StateEnum.DISABLED.toString());
             session.merge(userDAO);

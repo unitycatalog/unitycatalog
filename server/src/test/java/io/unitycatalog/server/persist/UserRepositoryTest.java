@@ -18,6 +18,7 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
@@ -888,6 +889,46 @@ class UserRepositoryTest {
     assertThat(userRepository.listUsers(0, 1000, u -> "second@example.com".equals(u.getEmail())))
         .isEmpty();
     assertThat(userRepository.findLinkedUser(link, null).getEmail()).isEqualTo("first@example.com");
+  }
+
+  @Test
+  void updateUserKeepsALinkCommittedAfterItsRead() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Raced").email("raced@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+    UserLink link = new UserLink(ISSUER, "sub", "raced-link");
+
+    testDatabase.runBlockedByHeldWrite(
+        held -> {
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkIssuer", link.issuer());
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkClaim", link.claim());
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkValue", link.value());
+        },
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().name("R2").build()));
+
+    assertThat(userRepository.getUser(user.getId()).getName()).isEqualTo("R2");
+    assertThat(userRepository.findLinkedUser(link, null)).isNotNull();
+  }
+
+  @Test
+  void setIdpNameKeepsALinkCommittedAfterItsRead() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Raced").email("raced-idp@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+    UserLink link = new UserLink(ISSUER, "sub", "raced-idp-link");
+
+    testDatabase.runBlockedByHeldWrite(
+        held -> {
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkIssuer", link.issuer());
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkClaim", link.claim());
+          TestDatabase.setColumn(held, UserDAO.class, id, "linkValue", link.value());
+        },
+        () -> userRepository.setIdpName("raced-idp@example.com", "okta"));
+
+    assertThat(userRepository.getUser(user.getId()).getIdpName()).isEqualTo("okta");
+    assertThat(userRepository.findLinkedUser(link, null)).isNotNull();
   }
 
   private static void assertSetIdpNameRefused(String email, ErrorCode code, String message) {
