@@ -23,7 +23,7 @@ If a comment is purely cosmetic and the code is fine, either label it `nit:` or 
 - Use soft directives: "can we consolidate these?", "please add class docs explaining the purpose".
 - Share the reasoning, not just the verdict: name the future scenario you are worried about.
 - Concede gracefully when the author gives a good reason, and invite pushback on your own comments.
-- Keep wording on security-sensitive behavior neutral and factual: describe the mechanism and the contract (which shapes are recognized, what is returned), not a threat scenario. The same goes for test names and test data; identifiers and the API's own object names are fine.
+- Keep review comments on security-sensitive behavior neutral and factual, as "Coding conventions" in `AGENTS.md` asks of comments and test names: describe the mechanism and what should change, not a threat scenario.
 - Call out genuine simplifications and good catches, not only problems.
 - Reserve emphasis for foundational issues; do not treat every comment as urgent.
 - Tag the right owner when something is outside your knowledge, and defer rather than block when you lack context.
@@ -70,7 +70,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Boundary/off-by-one**: "test 1.7.1 and 1.7.2; often there's an off-by-1."
 - **CI cost is finite**: consolidate tests; don't re-test behavior owned by an upstream library rather than your own code.
 - **Server-starting test classes**: check every new test method against "Testing conventions" in `AGENTS.md` (server tests pay a server start per method), and do not ask to split a long scenario method.
-- **A regression test must fail against the base branch**: it earns its place only if it fails on the production code before the fix, for the stated reason; a test that also passes on main is not a regression test.
+- **A regression test must fail against the base branch** (see "Testing conventions" in `AGENTS.md`): when in doubt, run the PR's tests on the base branch's production code; a test that also passes there is not a regression test.
 - **Scope coverage asks to the diff**: one test per changed field or branch is enough; do not ask to test unrelated fields or every `Option` branch of a small mapping fix unless a missing combination hides a real bug.
 - **Do not ask for tests that assert log output** (a warning, a message, log silence) unless the log line is a documented contract; test the behavior, not the logging.
 - **A new test class that duplicates existing coverage is itself a finding**: first look for existing classes that cover the same surface (same table types, same catalog path) and extend one of them.
@@ -85,7 +85,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - A comment that **can't go stale** is fine; one that **will drift** is not.
 - **Document non-obvious API and security behaviors** and their implications (for example, a wildcard JWT issuer lets an unauthenticated caller pick which host the server fetches JWKS from).
 - **Examples must be complete and runnable end-to-end**: don't omit a setup step the reader can't guess ("the page never shows how to create the events source table, and the obvious guess fails").
-- **Write user documentation assuming authorization is enabled**: it is the intended production posture, and rules written for the disabled mode describe a temporary configuration. State privilege requirements plainly; at most a one-line note about the disabled mode.
+- **User documentation assumes authorization is enabled** (see "Coding conventions" in `AGENTS.md`): flag a page whose rules only hold in the disabled mode.
 - **Review a documentation or CHANGELOG entry as a whole** in the round you comment on it: raise every inaccurate sentence at once rather than one sentence per round.
 
 ### Error handling and failure behavior
@@ -96,7 +96,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Preserve the **root cause** (pass the original exception as the cause).
 - Correct **response codes** (no 500 for client errors; no `table_does_not_exist` unless certain).
 - **Match API errors on the structured error code, not a substring of the message**, and render each in the right dialect (UC REST vs Delta/Iceberg). Prefer **centralized error codes** for stability "independent of code structure."
-- **Judge an error code by what callers do with the HTTP status**, not by the message alone: clients branch on the status (connectors treat some 4xx answers as "not applicable" and take another path, and SDK retry handlers and Iceberg clients retry 5xx), so a changed status changes client behavior. Prefer common, widely understood status codes over technically precise but rare ones.
+- **Judge an error code by what callers do with the HTTP status**, not by the message alone: clients branch on the status (the Spark connector treats some 4xx answers as "not applicable" and takes another path, and the Java client's retry handler retries 5xx), so a changed status changes client behavior. Prefer common, widely understood status codes over technically precise but rare ones.
 - **When suggesting an error mapping, check every failure of that call** that can return the same status, and match on the structured code: a status-only mapping misreports one failure as another.
 - **Keep log levels honest** so real failures stay findable: an expected-absent case (a catalog/schema/table missing in a test) belongs at DEBUG, not "a large number of stack traces ... which makes it noisy."
 
@@ -174,8 +174,8 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 ### Domain-specific guards (Delta, Iceberg, Unity Catalog)
 - **Authorization is the highest-stakes guard**: a new or changed endpoint carries the right `@AuthorizeExpression` (narrowest privilege, create-checks-parent / mutate-checks-self), a disabled or default path fails closed and never widens access, and auth-sensitive changes (token endpoints, auth exclusions) go to whoever owns server auth. Document what each privilege and enum value means, not just its name.
 - **A check needed for correctness with authorization on runs in both modes**: do not ask to gate it behind the authorization flag; one rule is simpler than branching, and the auth-off behavior change rides along.
-- **Authorization caches hold no per-request values**: a cache scoped to one request (see `UnityAccessEvaluator.Batch`) dies with it; anything that outlives a request may hold only data derived from annotations or configuration. A new cache in the authorization path needs a test that fails when per-request state is shared between requests.
-- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope. A workflow that builds release images may build and test them (against an in-job registry, or as run artifacts), but no step pushes or publishes an image.
+- **Authorization caches hold no per-request values** (see "Authorization idiom" in `AGENTS.md`): check what outlives a request, and that the PR's test fails when per-request state is shared.
+- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope. A step that pushes or publishes a release image is a finding (see "Build, test, format, generate" in `AGENTS.md`).
 - **Protocol/spec is critical-path**: minimize regression risk, cross-check the RFC, annotate required fields,
   check API verbs (POST vs GET) and singular/plural; a distributed-protocol spec must state precedence and actor roles (which party drives each step).
 - **Cover both managed and external table paths**, and don't assume optional dependencies are present (UC-Spark need not always have Delta on the classpath; test the absent-dependency path).
@@ -193,7 +193,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **On a re-review**: disposition prior findings first (addressed as suggested / addressed differently / not addressed / author pushed back), read the whole diff since the reviewed sha, and re-scan the whole touched area for redundancy the revision introduced: a test or helper added to satisfy earlier feedback can subsume an older one, and a newer test that strictly covers an older one is a consolidation ask, not "keep both".
 - **Re-justify carried-over findings when the design changes** and drop the ones it moots.
 - **A suggestion is code**: give it as a GitHub suggestion block that replaces exactly the lines shown (check the anchor by printing the file at the commit), containing code you ran. Before suggesting a change to a public API's behavior, check released tags for documented usage that the change would break; when the code is already correct for released callers, fix the doc instead.
-- **After a review finds a change reasonable and safe to execute**, approve a fork PR's pending workflow runs; CI may not start until someone does, and a diff that touches workflows, build code, or anything that reads credentials stays a human decision.
+- **A fork PR's workflow runs wait for a maintainer** (see "Build, test, format, generate" in `AGENTS.md`): approve them once the review finds the change reasonable and safe to execute, and look closely first when the diff touches workflows, build code, or scripts.
 
 ---
 
@@ -211,7 +211,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 
 1. Filter first. Decide what is worth a comment, and skip cosmetic noise. Aim for few, high-value comments.
 2. Walk the diff in priority order: tests, then docs, error handling, naming, single-source-of-truth, abstraction and coupling, flags, scope, simplicity and readability, and finally back-compat and domain guards. In this repository, authorization deserves attention early despite its position in the list.
-3. For each finding: phrase it as a concise question or soft directive; label it only if it is a nit or a blocker; explain the "why" through a future-maintainer or future-version scenario when you push on structure; and offer to defer with a tracked follow-up when it is not blocking. Praise genuine simplifications, concede when the author has a good reason, and tag owners for things outside your competence.
+3. For each finding: check it first against "Verifying findings (before you raise them)"; phrase it as a concise question or soft directive; label it only if it is a nit or a blocker; explain the "why" through a future-maintainer or future-version scenario when you push on structure; and offer to defer with a tracked follow-up when it is not blocking. Praise genuine simplifications, concede when the author has a good reason, and tag owners for things outside your competence.
 
 ## Anti-patterns (do NOT do these)
 
@@ -222,5 +222,5 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Don't demand perfection on internal/throwaway infra code**: weigh cost/benefit ("not too worried about making
   this bulletproof, it's internal infra").
 - **Don't block where you lack context**: defer, ask, or tag the owner.
-- **Don't make asks the project has declined**: do not ask an author to add a release-notes line (the release manager writes them per release; calling out a behavior change in the description is fine), to turn the generic authorization 403 into a specific error (it stays a generic 403 by design), to update the CLI docs for a server-side behavior change (the CLI documents the client, not server validation), or to regenerate `ui/src/types/api/catalog.gen.ts` unless a CI job checks it (mention at most as a follow-up, and check whether the file is already stale on main first).
+- **Don't ask for work outside the change**: a release-notes line (a behavior change is called out in the PR description instead), a specific error in place of the generic authorization 403, or CLI docs for a change that does not alter how a command is used or what it prints.
 - **Do not anchor a finding on the wrong line**: an inline comment goes on the exact line it concerns; a top-level comment is for PR-wide points.
