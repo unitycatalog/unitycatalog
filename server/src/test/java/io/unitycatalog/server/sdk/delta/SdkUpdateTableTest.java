@@ -287,15 +287,40 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
           "requires last-commit-timestamp-ms");
 
-      // Happy path on EXTERNAL.
-      DeltaLoadTableResponse r =
-          updateTable(
-              external,
-              new DeltaUpdateSnapshotVersionUpdate()
-                  .lastCommitVersion(42L)
-                  .lastCommitTimestampMs(1700000000001L));
+      DeltaUpdateSnapshotVersionUpdate snapshot =
+          new DeltaUpdateSnapshotVersionUpdate()
+              .lastCommitVersion(42L)
+              .lastCommitTimestampMs(1700000000001L);
+      DeltaLoadTableResponse r = updateTable(external, snapshot);
       assertThat(r.getMetadata().getLastCommitVersion()).isEqualTo(42L);
       assertThat(r.getMetadata().getLastCommitTimestampMs()).isEqualTo(1700000000001L);
+
+      // A delayed writer can have the current etag but still report an older snapshot.
+      Handle current = external.withEtag(r.getMetadata().getEtag());
+      DeltaUpdateSnapshotVersionUpdate older =
+          new DeltaUpdateSnapshotVersionUpdate()
+              .lastCommitVersion(7L)
+              .lastCommitTimestampMs(1700000000000L);
+      DeltaSetPropertiesUpdate staleProperties =
+          new DeltaSetPropertiesUpdate().updates(Map.of("k", "old"));
+      // Removing the version in the same request must not bypass the check.
+      DeltaRemovePropertiesUpdate removeVersion =
+          new DeltaRemovePropertiesUpdate().removals(List.of(TableProperties.LAST_UPDATE_VERSION));
+      for (DeltaUpdateTableRequest request :
+          List.of(
+              requestWith(current.tableId(), Optional.of(current.etag()), staleProperties, older),
+              requestWith(current.tableId(), removeVersion, older))) {
+        TestUtils.assertDeltaApiException(
+            () -> updateTable(current.name(), request),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "last-commit-version 7 is lower than the stored version 42");
+      }
+      assertThat(
+              deltaTablesApi.loadTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, external.name()))
+          .isEqualTo(r);
+      assertThat(updateTable(current, snapshot).getMetadata().getLastCommitVersion())
+          .isEqualTo(42L);
 
       // MANAGED rejection.
       Handle managed = createDeltaManaged("tbl_snapshot_managed", Map.of());
