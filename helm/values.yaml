@@ -63,6 +63,7 @@ storage:
 
 auth:
   # -- (bool) Enable OAuth authentication
+  # @raw
   #
   # The server then always runs with authorization on. If `server.config.override` is set, the
   # final `server.properties` must still set `server.authorization=enable`, in the override or in
