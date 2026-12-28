@@ -404,12 +404,15 @@ jobs:
           done
           # server.db.extraProperties follow the chart's hibernate properties, with whole numbers as integers.
           extra_file="$(mktemp)"
-          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.hikari.minimumIdle: 2\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n' > "$extra_file"
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.hikari.minimumIdle: 2\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n      hibernate.hikari.maximumPoolSize: 5\n      hibernate.hikari.poolName: uc-ci-pool\n      hibernate.hikari.autoCommit: false\n' > "$extra_file"
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             out="$(helm template uc helm $values -f "$extra_file" --show-only templates/server/configmap.yaml)"
             grep -qE '^ *hibernate\.hikari\.maxLifetime=1800000$' <<<"$out"
             grep -qE '^ *hibernate\.hikari\.minimumIdle=2$' <<<"$out"
             grep -qE '^ *hibernate\.hikari\.dataSource\.cachePrepStmts=true$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.maximumPoolSize=5$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.poolName=uc-ci-pool$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.autoCommit=false$' <<<"$out"
             [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
           done
           # The connection properties come from the database's values, and the file is read with Properties.load.
@@ -931,8 +934,13 @@ jobs:
             --set server.deployment.obsPort=8090 \
             --set server.deployment.enableReadinessProbe=true \
             --set ui.enabled=true \
+            --set 'server.db.extraProperties.hibernate\.hikari\.maximumPoolSize=5' \
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
+          # The server applies server.db.extraProperties to its pool: without the setting the pool has 20.
+          kubectl exec --namespace uc deployment/uc-unitycatalog-server -c server -- wget -q -O - http://localhost:8090/metrics \
+            | grep -E '^hikaricp_connections_max\{.*\} 5(\.0)?$' > /dev/null \
+            || { echo "::error::The server did not apply hibernate.hikari.maximumPoolSize"; exit 1; }
           if [ "$DB" = postgresql ]; then
             # The server read the key, which it checks at startup.
             kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
