@@ -869,26 +869,17 @@ public class OwnershipRepositoryTest {
 
   @ParameterizedTest
   @EnumSource(OwnedSecurable.class)
-  void transferWritesOwnerAndPolicy(OwnedSecurable securable) {
-    UUID id = securable.create(sessionFactory, resourceId);
-    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
-
-    securable.update(repositories, sessionFactory, SECOND_OWNER, "changed");
-    assertTransferred(securable, id, secondId, SECOND_OWNER, "changed");
-
-    securable.update(repositories, sessionFactory, THIRD_OWNER, /* comment= */ null);
-    assertTransferred(securable, id, thirdId, THIRD_OWNER, "changed");
-  }
-
-  @ParameterizedTest
-  @EnumSource(OwnedSecurable.class)
   void transferWritesOwnerWhenTheLockReadCannotFlush(OwnedSecurable securable) {
     UUID id = securable.create(sessionFactory, resourceId);
     authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
 
-    securable.update(repositories, commitFlushSessionFactory(), SECOND_OWNER, "changed");
+    SessionFactory commitFlush = commitFlushSessionFactory();
 
+    securable.update(repositories, commitFlush, SECOND_OWNER, "changed");
     assertTransferred(securable, id, secondId, SECOND_OWNER, "changed");
+
+    securable.update(repositories, commitFlush, THIRD_OWNER, /* comment= */ null);
+    assertTransferred(securable, id, thirdId, THIRD_OWNER, "changed");
   }
 
   @Test
