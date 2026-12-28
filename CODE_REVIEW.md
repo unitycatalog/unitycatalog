@@ -69,9 +69,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Black-box against prod constants**: define expected strings in the test so a prod string change breaks it.
 - **Boundary/off-by-one**: "test 1.7.1 and 1.7.2; often there's an off-by-1."
 - **CI cost is finite**: consolidate tests; don't re-test behavior owned by an upstream library rather than your own code.
-- **Consolidate server tests**: a class whose setup starts a server (`BaseServerTest`, `BaseCRUDTest`, Spark integration bases) pays that setup per test method. Fold a new test into an existing method that already creates what it needs (rename or re-scope the existing test if needed) instead of adding a method, and do not ask to split a long scenario method: the consolidation is deliberate cost saving, not bloat.
-- **No parameterized sources in server tests**: `@CsvSource` (and `@ValueSource`/`@MethodSource`) restarts the whole server per row in such classes. Ask for one method that walks a list of input/expected pairs against a single server instead. Plain unit tests that start no server may parameterize freely.
-- **Pure logic gets plain unit tests**: parsing, formatting, and validation cases sitting on a server-backed base class are a finding; move them to a plain JUnit test.
+- **Server-starting test classes**: check every new test method against "Testing conventions" in `AGENTS.md` (server tests pay a server start per method), and do not ask to split a long scenario method.
 - **A regression test must fail against the base branch**: it earns its place only if it fails on the production code before the fix, for the stated reason; a test that also passes on main is not a regression test.
 - **Scope coverage asks to the diff**: one test per changed field or branch is enough; do not ask to test unrelated fields or every `Option` branch of a small mapping fix unless a missing combination hides a real bug.
 - **Do not ask for tests that assert log output** (a warning, a message, log silence) unless the log line is a documented contract; test the behavior, not the logging.
@@ -116,7 +114,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Demand a **forcing function** (a test/build check that fails) when two things can diverge silently.
 - Centralize policy in one class; don't scatter conf-key checks.
 - **The OpenAPI spec (`api/all.yaml`) is the source of truth**: regenerate with `build/sbt generate`, never hand-edit generated code, and change the generator templates rather than the output. Verify non-generated clients against the spec, since generated clients follow automatically.
-- **The spec holds only the API contract**: what a client author must know and can rely on (inputs, outputs, error codes and statuses, limits, semantics). Do not add implementation detail to the spec (internal ordering, handling of legacy rows, defensive branches); a code comment or Javadoc is the place for it. Once written there, it reads as a promise. Requirements on managed Delta tables (for example a required `delta.feature.catalogManaged`) belong in `spec/protocols/ManagedDeltaTablesSpec.md`, not in the OpenAPI schema descriptions, even when the server newly enforces them.
+- **The spec holds only the API contract** (see "Spec-first: generated code" in `AGENTS.md`): flag implementation detail a PR adds to the spec, and do not ask an author to add more of it. Once written there, it reads as a promise.
 - **One source of truth for config**: don't override values in one file with values from another (`server.properties` vs `hibernate.properties`).
 
 ### Abstraction, coupling, and responsibility placement
@@ -146,7 +144,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **A refactor carries zero behavior change**: when the label is not obviously true, verify it by running the affected test packages on the base and the head and comparing.
 - **Settle scope and design before line-level review on a feature PR**: state the expected outcome in the first review (what the feature serves, what it must not do, the API surface) and confirm it with the author; design choices are feedback, not blockers, and an unresolved design goes to an issue (see `CONTRIBUTING.md`) rather than more review rounds.
 - **On a stacked PR, read the later stack PRs before raising a finding**: if a later PR in the stack addresses or formalizes it, drop the finding or reword it as an interim-behavior note.
-- **The PR description must match the final diff**: it becomes the squash commit message, so a stale description propagates into history.
+- **The PR description must match the final diff** (see "Contribution workflow" in `AGENTS.md`); re-check it after each revision.
 - **`[Component]` PR title prefix** (`[Server]`, `[Spark]`, `[Python]`, `[Docs]`, ...) naming the primary area. **DCO sign-off** (`Signed-off-by:`, real name) is expected but not a hard blocker: don't block a PR only for a missing sign-off, since a maintainer can add or override it.
 - **Coordinate the UC and Delta PRs** and land them in the right order when a change spans both projects.
 
@@ -181,10 +179,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Protocol/spec is critical-path**: minimize regression risk, cross-check the RFC, annotate required fields,
   check API verbs (POST vs GET) and singular/plural; a distributed-protocol spec must state precedence and actor roles (which party drives each step).
 - **Cover both managed and external table paths**, and don't assume optional dependencies are present (UC-Spark need not always have Delta on the classpath; test the absent-dependency path).
-- **Never infer anything about a committed table from its staging table row**: a committed staging row stays behind with the table's ID and location, so its presence or absence means nothing once the table exists (see `StagingTableRepository`). Read the table's type and its own state instead.
-- **Temporary path credentials never reach managed table storage**: `ExternalLocationUtils.validatePathAccess` refuses a path at, under, or above a managed table for every caller.
-- **The catalog-managed Delta contract is for managed tables only**: the required features (including `delta.feature.catalogManaged`) and the `io.unitycatalog.tableId` property identify catalog-managed tables (`UcManagedDeltaContract`); they are not set or required on external tables.
-- **The two commit surfaces store differently**: `POST /delta/preview/commits` replaces all table properties with exactly what the client sends, while the UC Delta API applies intent-based `set-properties` / `remove-properties` actions. Code that assumes one behaves like the other is a finding.
+- **Hold changes to "Table and storage semantics" in `AGENTS.md`** (staging table rows, temporary path credentials, the catalog-managed Delta contract, the two commit surfaces): code that contradicts one of those rules is a finding.
 - **A new endpoint handles its inputs the way existing endpoints do**: location normalization, credential scoping, overlap checks, and error mapping are shared; if they need fixing, fix them for all callers in a separate PR instead of changing them inside a feature PR.
 - Don't trust convenient verification shortcuts ("describe table can hide issues by filling details from the delta log").
 

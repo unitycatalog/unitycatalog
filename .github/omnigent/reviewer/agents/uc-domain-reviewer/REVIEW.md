@@ -20,7 +20,7 @@ Focus on recent changes and newly written code. Identify which UC subsystems are
 
 1. **Authorization** -- See CODE_REVIEW.md T12 + Quick Check row 3. Additionally: every endpoint carries `@AuthorizeExpression` with narrowest privilege; create-checks-parent / mutate-checks-self pattern; disabled or default paths fail closed.
 
-2. **Spec-first and generated code** -- See CODE_REVIEW.md T05. Additionally: verify `api/all.yaml` is the single source of truth; no hand-edits to generated code; spec and checked-in docs (`api/Apis/`, `api/Models/`) synced in the same PR; the spec holds only the API contract, so flag implementation detail added to the spec descriptions and do not ask for more of it (managed Delta table property requirements belong in `spec/protocols/ManagedDeltaTablesSpec.md`).
+2. **Spec-first and generated code** -- See CODE_REVIEW.md T05. Additionally: verify `api/all.yaml` is the single source of truth; no hand-edits to generated code; spec and checked-in docs (`api/Apis/`, `api/Models/`) synced in the same PR; flag implementation detail added to the spec.
 
 3. **Persistence and schema portability** -- See CODE_REVIEW.md T11. Additionally: portable across H2, MySQL, PostgreSQL; unique constraints at DB level; reads use `readOnly=true`, writes `readOnly=false`; no N+1 queries in list operations.
 
@@ -28,7 +28,7 @@ Focus on recent changes and newly written code. Identify which UC subsystems are
 
 5. **Table paths and optional dependencies** -- See CODE_REVIEW.md T12. Additionally: both managed and external table paths covered and tested; don't assume Delta-Spark on classpath; version mismatches caught early with clear messages.
 
-6. **Managed Delta table semantics** -- See "Domain-specific guards (Delta, Iceberg, Unity Catalog)" in CODE_REVIEW.md and `spec/protocols/ManagedDeltaTablesSpec.md`. Check the change against the staging-row, temporary-path-credential, catalog-managed-contract and commit-surface rules listed there and under "Table and storage semantics" in AGENTS.md.
+6. **Managed Delta table semantics** -- Check the change against "Table and storage semantics" in AGENTS.md and `spec/protocols/ManagedDeltaTablesSpec.md`.
 
 7. **Spec ambiguities** -- If the spec is vague or contradictory, raise as `[AMBIGUITY]`. Describe what the spec says/doesn't say, what the code does, and the alternative interpretations.
 
