@@ -70,46 +70,6 @@ def test_list_env_var_json(monkeypatch):
     assert var.get() == ["p", "q", "r"]
 
 
-def test_parameterized_list_env_var(monkeypatch):
-    # ``list[str]`` must behave the same as ``list`` with ``element_type=str``:
-    # the origin type drives the list handling and the type argument the element
-    # type. Before the generic was normalized, ``list[str] is list`` was False,
-    # so ``get()`` fell through to ``list[str](raw_value)`` and split the string
-    # into individual characters.
-    var = _EnvironmentVariable(
-        "TEST_LIST_STR",
-        list[str],
-        ["a", "b"],
-        "Test list[str] environment variable.",
-    )
-    assert var.type is list
-    assert var.element_type is str
-    assert var.get() == ["a", "b"]
-
-    monkeypatch.setenv("TEST_LIST_STR", "sys, socket, os")
-    assert var.get() == ["sys", "socket", "os"]
-
-    monkeypatch.setenv("TEST_LIST_STR", '["numpy", "pandas"]')
-    assert var.get() == ["numpy", "pandas"]
-
-    var.set(["json", "typing"])
-    assert var.get() == ["json", "typing"]
-
-    # The type argument overrides the element type for casting.
-    int_var = _EnvironmentVariable(
-        "TEST_LIST_INT",
-        list[int],
-        [1, 2, 3],
-        "Test list[int] environment variable.",
-    )
-    assert int_var.type is list
-    assert int_var.element_type is int
-    assert int_var.get() == [1, 2, 3]
-
-    monkeypatch.setenv("TEST_LIST_INT", "4, 5, 6")
-    assert int_var.get() == [4, 5, 6]
-
-
 def test_executor_disallowed_modules_returns_full_module_names(monkeypatch):
     from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
 

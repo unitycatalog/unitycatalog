@@ -24,7 +24,7 @@ EXECUTOR_TIMEOUT = _EnvironmentVariable(
 
 EXECUTOR_DISALLOWED_MODULES = _EnvironmentVariable(
     "EXECUTOR_DISALLOWED_MODULES",
-    list[str],
+    list,
     sorted(DISALLOWED_MODULES),
     "List of disallowed modules for the executor sandbox execution mode.",
 )
