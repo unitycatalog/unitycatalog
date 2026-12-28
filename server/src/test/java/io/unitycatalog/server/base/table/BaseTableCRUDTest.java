@@ -9,6 +9,7 @@ import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateSchema;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -18,6 +19,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Abstract base class that provides some test cases for table CRUD operations in Unity Catalog.
@@ -59,9 +62,16 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
     testTableAfterSchemaUpdateAndDeletion();
   }
 
-  @Test
-  public void testTableNameWithSpecialCharacters() throws IOException, ApiException {
-    String tableName = "issue$components";
+  @ParameterizedTest
+  @ValueSource(strings = {"issue$components", "issue#1", "a?b", "a%41"})
+  public void testTableNameWithSpecialCharacters(String tableName)
+      throws IOException, ApiException {
+    // A table whose name is what "a%41" would decode to, which a lookup must not return
+    createTestingTable(
+        "aA",
+        TableType.EXTERNAL,
+        Optional.of(Files.createTempDirectory(testDirectoryRoot, "table").toString()),
+        tableOperations);
     String tableFullName = TestUtils.SCHEMA_FULL_NAME + "." + tableName;
     TableInfo createdTable =
         createTestingTable(
@@ -71,13 +81,14 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
             tableOperations);
     assertThat(createdTable.getName()).isEqualTo(tableName);
 
-    // The full name is a path parameter, so the '$' has to survive URL encoding
+    // The full name is a path parameter, so each character has to survive URL encoding
     TableInfo retrievedTable = tableOperations.getTable(tableFullName);
     assertThat(retrievedTable.getTableId()).isEqualTo(createdTable.getTableId());
     assertThat(retrievedTable.getName()).isEqualTo(tableName);
 
     tableOperations.deleteTable(tableFullName);
-    assertThatThrownBy(() -> tableOperations.getTable(tableFullName)).isInstanceOf(Exception.class);
+    TestUtils.assertApiException(
+        () -> tableOperations.getTable(tableFullName), ErrorCode.TABLE_NOT_FOUND, tableName);
   }
 
   private void verifyTableInfo(TableInfo retrievedTable, TableInfo expectedTable) {
