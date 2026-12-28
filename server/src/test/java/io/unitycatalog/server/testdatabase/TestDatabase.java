@@ -8,6 +8,8 @@ import io.unitycatalog.server.migrate.SchemaMigrator;
 import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -28,6 +30,8 @@ import javax.sql.DataSource;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.testcontainers.containers.Container.ExecResult;
+import org.testcontainers.containers.JdbcDatabaseContainer;
 
 /**
  * One test's database on the selected backend. {@link #close()} closes every configurator opened
@@ -40,21 +44,65 @@ public final class TestDatabase implements AutoCloseable {
   private final String user;
   private final String password;
   private final Runnable release;
+  private final JdbcDatabaseContainer<?> container;
   private final List<HibernateConfigurator> openedConfigurators = new ArrayList<>();
   private HibernateConfigurator defaultConfigurator;
   private HibernateConfigurator openSharingConfigurator;
   private HikariDataSource dataSource;
 
-  TestDatabase(String driver, String url, String user, String password, Runnable release) {
+  TestDatabase(
+      String driver,
+      String url,
+      String user,
+      String password,
+      Runnable release,
+      JdbcDatabaseContainer<?> container) {
     this.driver = driver;
     this.url = url;
     this.user = user;
     this.password = password;
     this.release = release;
+    this.container = container;
   }
 
   public String jdbcUrl() {
     return url;
+  }
+
+  /**
+   * The username used to connect to this database.
+   *
+   * @return the database username
+   */
+  public String username() {
+    return user;
+  }
+
+  /**
+   * Runs {@code command} in the database container and returns its output.
+   *
+   * @param command the command and its arguments
+   * @return standard output followed by standard error
+   */
+  public String execInContainer(String... command) {
+    if (container == null) {
+      throw new IllegalStateException("This database does not run in a container");
+    }
+    String commandLine = String.join(" ", command);
+    try {
+      ExecResult result = container.execInContainer(StandardCharsets.UTF_8, command);
+      String output = result.getStdout() + result.getStderr();
+      if (result.getExitCode() != 0) {
+        throw new IllegalStateException(
+            commandLine + " failed with exit code " + result.getExitCode() + ": " + output);
+      }
+      return output;
+    } catch (IOException e) {
+      throw new IllegalStateException("Could not run " + commandLine, e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted running " + commandLine, e);
+    }
   }
 
   /** A small connection pool on this database, closed by {@link #close()}. */

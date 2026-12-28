@@ -98,6 +98,27 @@ public class SchemaSnapshotTest {
   }
 
   @Test
+  void normalizesOnlyThePostgresRestoredVarcharArrayCheck() {
+    String original =
+        "(((value)::text = ANY ((ARRAY['alpha'::character varying, "
+            + "'be''ta'::character varying])::text[])))";
+    String restored =
+        "(((value)::text = ANY (ARRAY[('alpha'::character varying)::text, "
+            + "('be''ta'::character varying)::text])))";
+    assertThat(SchemaSnapshot.normalizePostgresCheck(restored)).isEqualTo(original);
+    assertThat(SchemaSnapshot.normalizePostgresCheck(original)).isEqualTo(original);
+    for (String changed :
+        List.of(
+            restored.replace("'alpha'", "'other'"),
+            restored.replace("value", "other_column"),
+            restored.replace(" = ANY ", " <> ALL "),
+            restored.replace("character varying", "text"),
+            restored.replace(", ('be''ta'::character varying)::text", ""))) {
+      assertThat(SchemaSnapshot.normalizePostgresCheck(changed)).isNotEqualTo(original);
+    }
+  }
+
+  @Test
   void appliesAnEffectFileWithNoChanges() {
     // The effect file of a step that changes nothing the snapshot shows holds one empty line.
     SchemaSnapshot schema = SchemaSnapshot.of(before.dataSource());

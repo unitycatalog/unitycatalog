@@ -51,7 +51,7 @@ public final class TestDatabases {
       throw new UncheckedIOException(e);
     }
     String url = "jdbc:h2:file:" + directory.resolve("db");
-    return new TestDatabase("org.h2.Driver", url, "sa", "", () -> delete(directory));
+    return new TestDatabase("org.h2.Driver", url, "sa", "", () -> delete(directory), null);
   }
 
   private static void delete(Path directory) {
@@ -65,7 +65,8 @@ public final class TestDatabases {
   private static TestDatabase h2(String name) {
     String url = "jdbc:h2:mem:" + name + ";DB_CLOSE_DELAY=-1";
     // DB_CLOSE_DELAY=-1 keeps an in-memory database until SHUTDOWN, so release it explicitly.
-    TestDatabase database = new TestDatabase("org.h2.Driver", url, "sa", "", () -> shutdown(url));
+    TestDatabase database =
+        new TestDatabase("org.h2.Driver", url, "sa", "", () -> shutdown(url), null);
     try {
       runSteps(database);
     } catch (Throwable t) {

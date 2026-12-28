@@ -104,7 +104,12 @@ abstract class TemplateDatabases {
 
   private TestDatabase testDatabase(String name, Runnable release) {
     return new TestDatabase(
-        driver(), jdbcUrl(name), container.getUsername(), container.getPassword(), release);
+        driver(),
+        jdbcUrl(name),
+        container.getUsername(),
+        container.getPassword(),
+        release,
+        container);
   }
 
   final void execute(String sql) {
