@@ -931,21 +931,33 @@ def test_long_traceback_keeps_the_exception_line_when_notes_follow_it():
     assert result.endswith("\nValueError: the real cause")
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception groups are new in Python 3.11")
-def test_long_traceback_keeps_the_exception_group_line():
-    # `traceback` writes a group's own line before its sub-exceptions, so a long traceback
-    # keeps only the last ones at its end. It shows the first 15 sub-exceptions.
-    src = (
-        "def f():\n"
-        "    errors = [ValueError(f'error {i}: ' + 'x' * 6000) for i in range(20)]\n"
-        "    raise ExceptionGroup('the real cause', errors)\n"
-    )
-    succeeded, result = run_in_sandbox_subprocess(src, {})
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("raise ValueError('x' * 90_000 + 'end')", "..." + "x" * 79_993 + "end\n"),
+        # `traceback` writes a group's own line before its sub-exceptions.
+        pytest.param(
+            "raise ExceptionGroup('one', [ValueError('x' * 90_000)])",
+            f"...{'x' * 79_917}\n    +{'-' * 36}\nExceptionGroup: one (1 sub-exception)",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="requires Python 3.11"),
+        ),
+    ],
+    ids=["plain exception", "one-member group"],
+)
+def test_long_traceback_text(body, expected):
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
     assert not succeeded
-    assert len(result) <= 80_000
-    assert result.startswith("...")
-    assert "ValueError: error 14: " in result
-    assert result.endswith("\nExceptionGroup: the real cause (20 sub-exceptions)")
+    assert result == expected
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires Python 3.11")
+def test_long_group_message_keeps_the_last_sub_exception_type():
+    body = "raise ExceptionGroup('g' * 50_000, [ValueError('the child ' + 'x' * 50_000)])"
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
+    assert not succeeded
+    assert len(result) == 80_000
+    assert "| ValueError: the child xxx" in result
+    assert result.endswith("-\nExceptionGroup: " + "g" * 984)
 
 
 def test_cyclic_result_is_reported_as_an_error():

@@ -141,6 +141,11 @@ _SUCCESS_HEADER = b'{"success": true}\n'
 _MAX_ERROR_CHARS = 80_000
 _MAX_ERROR_RECORD_BYTES = 1024 * 1024
 
+# The most characters of an exception group's own line that are added to the end of a shortened
+# error. The rest is left for the last sub-exception, so a long group message can't push out its
+# type.
+_MAX_GROUP_LINE_CHARS = 1_000
+
 # The longest module or class name an error message repeats from the result.
 _MAX_NAME_CHARS_IN_MESSAGE = 100
 
@@ -449,11 +454,10 @@ def write_error(result_path, error=None):
     if error is None:
         error = traceback.format_exc()
         handled = sys.exc_info()[1]
-        if len(error) > {_MAX_ERROR_CHARS} and (
-            getattr(handled, "__notes__", None)
-            or (sys.version_info >= (3, 11) and isinstance(handled, BaseExceptionGroup))
-        ):
-            line = exception_line(handled)[:{_MAX_ERROR_CHARS // 2}]
+        is_group = sys.version_info >= (3, 11) and isinstance(handled, BaseExceptionGroup)
+        if len(error) > {_MAX_ERROR_CHARS} and (is_group or getattr(handled, "__notes__", None)):
+            max_line_chars = {_MAX_GROUP_LINE_CHARS} if is_group else {_MAX_ERROR_CHARS // 2}
+            line = exception_line(handled)[:max_line_chars]
             tail = error.rstrip("\\n")[-({_MAX_ERROR_CHARS - 4} - len(line)):]
             error = "..." + tail + "\\n" + line
     if len(error) > {_MAX_ERROR_CHARS}:
