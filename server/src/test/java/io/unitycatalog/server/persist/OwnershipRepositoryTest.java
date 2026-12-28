@@ -891,6 +891,57 @@ public class OwnershipRepositoryTest {
     assertTransferred(securable, id, secondId, SECOND_OWNER, "changed");
   }
 
+  @Test
+  void schemaOwnerAndRenameCommitTogether() {
+    UUID id = OwnedSecurable.SCHEMA.create(sessionFactory, resourceId);
+    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
+
+    new SchemaRepository(repositories, sessionFactory)
+        .updateSchema(
+            CATALOG + ".owned", new UpdateSchema().owner(SECOND_OWNER).newName("renamed"));
+
+    assertTransferred(OwnedSecurable.SCHEMA, id, secondId, SECOND_OWNER, "original");
+    assertThat(storedSchemaName(id)).isEqualTo("renamed");
+  }
+
+  @Test
+  void rejectedSchemaRenameRollsBackTheOwnerGrant() {
+    UUID id = OwnedSecurable.SCHEMA.create(sessionFactory, resourceId);
+    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
+    sessionFactory.inTransaction(
+        session ->
+            session.persist(
+                SchemaInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("taken")
+                    .catalogId(resourceId)
+                    .owner(FIRST_OWNER)
+                    .createdAt(new Date())
+                    .build()));
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(
+            () ->
+                new SchemaRepository(repositories, sessionFactory)
+                    .updateSchema(
+                        CATALOG + ".owned",
+                        new UpdateSchema().owner(SECOND_OWNER).newName("taken")))
+        .extracting(BaseException::getErrorCode)
+        .isEqualTo(ErrorCode.SCHEMA_ALREADY_EXISTS);
+
+    assertTransferred(OwnedSecurable.SCHEMA, id, firstId, FIRST_OWNER, "original");
+    assertThat(storedSchemaName(id)).isEqualTo("owned");
+  }
+
+  private String storedSchemaName(UUID id) {
+    return sessionFactory.fromSession(
+        session ->
+            session
+                .createSelectionQuery("select name from SchemaInfoDAO where id = :id", String.class)
+                .setParameter("id", id)
+                .getSingleResult());
+  }
+
   /**
    * A session factory on the test database whose sessions flush only at commit, so a query does not
    * flush pending changes first: a lock read then refreshes the row without them, and only what the
