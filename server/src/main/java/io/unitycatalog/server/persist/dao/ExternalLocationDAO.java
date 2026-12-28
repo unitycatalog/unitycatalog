@@ -37,7 +37,7 @@ public class ExternalLocationDAO extends IdentifiableDAO {
   @Column(name = "url", length = MAX_EXTERNAL_LOCATION_URL_LENGTH, nullable = false)
   private String url;
 
-  @Column(name = "comment")
+  @Column(name = "comment", length = 65536)
   private String comment;
 
   @Column(name = "owner")
