@@ -316,7 +316,7 @@ def check_all_databases_h2_leg() -> None:
     assert working_directories[first:first + legs] == [f"Some({UC_ROOT})"] * legs, (
         f"working directories of the Test, Postgres18Test and MySQL8Test legs of cli: "
         f"{working_directories[first:first + legs]}\n{output}")
-    directories = re.findall(r"^\[info\] (/\S+)$", output, re.MULTILINE)
+    directories = re.findall(r"^\[info\] (/.*?)\s*$", output, re.MULTILINE)
     expected_directories = [str(UC_ROOT / base / "target" / directory)
                             for base in PROJECTS_ON_ALL_DATABASES.values()
                             for _, _, directory in ALL_DATABASES_LEGS]
@@ -342,6 +342,35 @@ def check_all_databases_alias_failure() -> None:
             raise AssertionError(f"expected an assertion with sbt's output, got {e!r}") from e
         else:
             raise AssertionError("check_all_databases_h2_leg passed although sbt failed")
+        finally:
+            globals()["UC_ROOT"] = saved
+
+
+def check_all_databases_guard_checkout_with_spaces() -> None:
+    # sbt prints a report directory as `[info] <path>`, and a checkout path may hold a space, so the
+    # guard must still accept the correct output of a launcher run from such a checkout.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "uc checkout"
+        launcher = root / "build" / "sbt"
+        launcher.parent.mkdir(parents=True)
+        tasks = ["root/Test/test"] + [f"{project}/{config}/test"
+                                      for config, _, _ in ALL_DATABASES_LEGS[1:]
+                                      for project in PROJECTS_ON_ALL_DATABASES]
+        cases = [f"alias) echo '  testAllDatabases = all {' '.join(tasks)}';;"]
+        for project, base in PROJECTS_ON_ALL_DATABASES.items():
+            for config, database, directory in ALL_DATABASES_LEGS:
+                cases.append(f'"show {project}/{config}/forkOptions") echo "[info] ForkOptions('
+                             f'None, None, Map(UC_TEST_DATABASE -> {database}), Vector(), '
+                             f'Some({root}), Vector(), false)";;')
+                cases.append(f'"show {project}/{config}/testReportsDirectory") '
+                             f'echo "[info] {root}/{base}/target/{directory}";;')
+        launcher.write_text('#!/bin/sh\nfor a in "$@"; do case "$a" in\n' + "\n".join(cases) +
+                            "\nesac; done\n")
+        launcher.chmod(0o755)
+        saved = globals()["UC_ROOT"]
+        globals()["UC_ROOT"] = root
+        try:
+            check_all_databases_h2_leg()
         finally:
             globals()["UC_ROOT"] = saved
 
@@ -456,6 +485,7 @@ def main() -> None:
     check_concurrency_limit()
     check_all_databases_h2_leg()
     check_all_databases_alias_failure()
+    check_all_databases_guard_checkout_with_spaces()
     check_all_databases_guard_reads_test_scope()
     check_all_databases_h2_leg_every_project()
     check_database_legs_run_tests()
