@@ -33,6 +33,7 @@ import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -230,6 +231,30 @@ class ExternalLocationRepositoryTest {
           .isEqualTo(ErrorCode.INTERNAL);
     }
     assertThat(locations.getExternalLocation("other").getUrl()).isEqualTo("s3://other/path");
+  }
+
+  @Test
+  void longCommentsAreStored() {
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThat(
+              locations
+                  .addExternalLocation(
+                      new CreateExternalLocation()
+                          .name("commented")
+                          .url("s3://bucket/commented")
+                          .credentialName("role")
+                          .comment(TestUtils.LONG_COMMENT))
+                  .getComment())
+          .isEqualTo(TestUtils.LONG_COMMENT);
+      locations.updateExternalLocation(
+          "other", new UpdateExternalLocation().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
+    }
+    assertThat(locations.getExternalLocation("commented").getComment())
+        .isEqualTo(TestUtils.LONG_COMMENT);
+    assertThat(locations.getExternalLocation("other").getComment())
+        .isEqualTo(TestUtils.MULTI_BYTE_LONG_COMMENT);
   }
 
   /**
