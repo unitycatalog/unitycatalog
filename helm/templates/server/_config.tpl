@@ -139,6 +139,18 @@ org.hibernate.type.descriptor.sql.BasicBinder=TRACE
 {{- $isHikariTarget := and (hasPrefix "hibernate.hikari." $key) (has $hikariProp (list "jdbcurl" "username" "password" "driverclassname" "datasourceclassname" "schema" "catalog")) }}
 {{- $dataSourceProp := lower (trimPrefix "hibernate.hikari.dataSource." $key) }}
 {{- $isDataSourceTarget := and (hasPrefix "hibernate.hikari.dataSource." $key) (has $dataSourceProp (list "url" "host" "port" "dbname" "user" "password" "servername" "portnumber" "databasename" "pghost" "pgport" "pgdbname" "currentschema" "options" "schema")) }}
+{{- /*
+  hikariConfig looks up maximumPoolSize, minimumIdle and autoCommit in exact case and sets its default when
+  they are missing, so it would replace a value given as MaximumPoolSize. Its fallback for the pool size,
+  hibernate.connection.pool_size, falls under the prefix check below.
+*/}}
+{{- if eq $key "hibernate.connection.pool_size" }}
+{{- fail "server.db.extraProperties: set the pool size with hibernate.hikari.maximumPoolSize, not hibernate.connection.pool_size" }}
+{{- end }}
+{{- $poolProps := dict "maximumpoolsize" "maximumPoolSize" "minimumidle" "minimumIdle" "autocommit" "autoCommit" }}
+{{- if and (hasPrefix "hibernate.hikari." $key) (hasKey $poolProps $hikariProp) (ne $key (printf "hibernate.hikari.%s" (get $poolProps $hikariProp))) }}
+{{- fail (printf "server.db.extraProperties: write %q as \"hibernate.hikari.%s\": the server reads that name only in this case" $key (get $poolProps $hikariProp)) }}
+{{- end }}
 {{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) $isHikariTarget $isDataSourceTarget (has $key (list "hibernate.default_catalog" "hibernate.default_schema")) }}
 {{- fail (printf "server.db.extraProperties: %q would change the database connection the chart sets: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
 {{- end }}

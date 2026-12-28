@@ -404,10 +404,11 @@ jobs:
           done
           # server.db.extraProperties follow the chart's hibernate properties, with whole numbers as integers.
           extra_file="$(mktemp)"
-          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n' > "$extra_file"
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.hikari.minimumIdle: 2\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n' > "$extra_file"
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             out="$(helm template uc helm $values -f "$extra_file" --show-only templates/server/configmap.yaml)"
             grep -qE '^ *hibernate\.hikari\.maxLifetime=1800000$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.minimumIdle=2$' <<<"$out"
             grep -qE '^ *hibernate\.hikari\.dataSource\.cachePrepStmts=true$' <<<"$out"
             [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
           done
@@ -461,6 +462,10 @@ jobs:
           "hibernate.hikari.dataSource.currentSchema": x|"hibernate.hikari.dataSource.currentSchema" would change the database connection
           "hibernate.hikari.dataSource.options": "-c search_path=x"|"hibernate.hikari.dataSource.options" would change the database connection
           "hibernate.hikari.dataSource.Schema": x|"hibernate.hikari.dataSource.Schema" would change the database connection
+          "hibernate.connection.pool_size": 5|set the pool size with hibernate.hikari.maximumPoolSize
+          "hibernate.hikari.MaximumPoolSize": 5|write "hibernate.hikari.MaximumPoolSize" as "hibernate.hikari.maximumPoolSize"
+          "hibernate.hikari.MinimumIdle": 2|write "hibernate.hikari.MinimumIdle" as "hibernate.hikari.minimumIdle"
+          "hibernate.hikari.AUTOCOMMIT": true|write "hibernate.hikari.AUTOCOMMIT" as "hibernate.hikari.autoCommit"
           "key": null|the value of "key" must be a string, number or boolean
           "key": {a: b}|the value of "key" must be a string, number or boolean
           "key": [a]|the value of "key" must be a string, number or boolean

@@ -404,7 +404,9 @@ server:
     # that pick the host, port, database, schema or user (such as `currentSchema` and `options`),
     # fail the render. For PostgreSQL, set the schema with `postgresqlConfig.extraParams`
     # (`currentSchema`). Other `hibernate.hikari.dataSource.*` properties and `connectionInitSql`
-    # reach the JDBC driver as given. Setting this together with `overrideConfig` fails the render.
+    # reach the JDBC driver as given. Set the pool size with `hibernate.hikari.maximumPoolSize`, not
+    # `hibernate.connection.pool_size`, and write `maximumPoolSize`, `minimumIdle` and `autoCommit` in
+    # that case, the only one the server reads. Setting this together with `overrideConfig` fails the render.
     #
     # Names and values must be printable ASCII without `$` or a backslash; a name cannot contain
     # whitespace, `=` or `:`, or start with `#` or `!`, and a value cannot start with a space.
