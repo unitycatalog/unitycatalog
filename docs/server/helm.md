@@ -80,7 +80,8 @@ same database, and a rolling update runs old and new pods together. See
 
 The refresh can slow down some requests. Before a server returns 403 or leaves items out of a list, it checks the
 database for new grants, at most once per second by default. Such a request, including a list that returns 200, can
-wait up to about a second, plus the time of the query. To tune this, set these properties under
+wait up to about a second, plus the time of the query. These waits occupy request workers. If all workers are busy,
+unrelated requests can also queue and wait longer. To tune this, set these properties under
 `server.config.extraProperties`:
 
 - `server.authorization.policy-refresh-min-probe-interval` (default `PT1S`): the minimum time between these checks. A
