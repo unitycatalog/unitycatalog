@@ -19,8 +19,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Abstract base class that provides some test cases for table CRUD operations in Unity Catalog.
@@ -62,33 +60,36 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
     testTableAfterSchemaUpdateAndDeletion();
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"issue$components", "issue#1", "a?b", "a%41"})
-  public void testTableNameWithSpecialCharacters(String tableName)
-      throws IOException, ApiException {
-    // A table whose name is what "a%41" would decode to, which a lookup must not return
-    createTestingTable(
-        "aA",
+  @Test
+  public void testTableNameWithSpecialCharacters() throws IOException, ApiException {
+    // "a%41" decodes to "aA", so a lookup or delete that decodes twice would hit this table
+    String decodedFullName = TestUtils.SCHEMA_FULL_NAME + ".aA";
+    TableInfo decodedTable = createExternalTable("aA");
+
+    for (String tableName : List.of("issue$components", "issue#1", "a?b", "a;b", "a%41")) {
+      String tableFullName = TestUtils.SCHEMA_FULL_NAME + "." + tableName;
+      TableInfo createdTable = createExternalTable(tableName);
+      assertThat(createdTable.getName()).isEqualTo(tableName);
+
+      // The full name is a path parameter, so each character has to survive URL encoding
+      TableInfo retrievedTable = tableOperations.getTable(tableFullName);
+      assertThat(retrievedTable.getTableId()).isEqualTo(createdTable.getTableId());
+      assertThat(retrievedTable.getName()).isEqualTo(tableName);
+
+      tableOperations.deleteTable(tableFullName);
+      TestUtils.assertApiException(
+          () -> tableOperations.getTable(tableFullName), ErrorCode.TABLE_NOT_FOUND, tableName);
+      assertThat(tableOperations.getTable(decodedFullName).getTableId())
+          .isEqualTo(decodedTable.getTableId());
+    }
+  }
+
+  protected TableInfo createExternalTable(String name) throws IOException, ApiException {
+    return createTestingTable(
+        name,
         TableType.EXTERNAL,
         Optional.of(Files.createTempDirectory(testDirectoryRoot, "table").toString()),
         tableOperations);
-    String tableFullName = TestUtils.SCHEMA_FULL_NAME + "." + tableName;
-    TableInfo createdTable =
-        createTestingTable(
-            tableName,
-            TableType.EXTERNAL,
-            Optional.of(Files.createTempDirectory(testDirectoryRoot, "table").toString()),
-            tableOperations);
-    assertThat(createdTable.getName()).isEqualTo(tableName);
-
-    // The full name is a path parameter, so each character has to survive URL encoding
-    TableInfo retrievedTable = tableOperations.getTable(tableFullName);
-    assertThat(retrievedTable.getTableId()).isEqualTo(createdTable.getTableId());
-    assertThat(retrievedTable.getName()).isEqualTo(tableName);
-
-    tableOperations.deleteTable(tableFullName);
-    TestUtils.assertApiException(
-        () -> tableOperations.getTable(tableFullName), ErrorCode.TABLE_NOT_FOUND, tableName);
   }
 
   private void verifyTableInfo(TableInfo retrievedTable, TableInfo expectedTable) {
