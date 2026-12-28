@@ -75,6 +75,25 @@ def check_sbt_errors_shown(run_tests) -> None:
     assert "[error] Not a valid key: tset" in out.getvalue(), out.getvalue()
 
 
+def check_sbt_errors_plain_under_ci() -> None:
+    # GitHub Actions sets CI=true, which turns sbt's colors on even into a pipe. The script and the
+    # action match plain `[error]` lines, so a failing sbt task must leave some in the log.
+    command = [sys.executable, str(SCRIPT), "-p", "1", "--sbt-heap", "2g", "noSuchTaskXyz"]
+    result = subprocess.run(command, cwd=UC_ROOT, env={**os.environ, "CI": "true"},
+                            capture_output=True, text=True, check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, f"{command!r} exited with {result.returncode}\n{output}"
+    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
+    plain = [line for line in log.read_text(errors="replace").splitlines()
+             if line.startswith("[error]")]
+    assert plain, f"no plain [error] line in {log}; the script printed:\n{output}"
+
+
+def check_streamed_source_path_with_spaces(run_tests) -> None:
+    line = "[error] /tmp/uc review/server/Foo.java:12:1: cannot find symbol\n"
+    assert run_tests.STREAMED.match(line), f"not streamed: {line!r}"
+
+
 def check_durations_file(run_tests) -> None:
     saved = run_tests.DURATIONS_FILE
     with tempfile.TemporaryDirectory() as tmp:
@@ -241,7 +260,7 @@ def check_parallel_run() -> None:
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
 
-    log = Path(re.search(r"Full log: (\S+)", output).group(1))
+    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
     assert log.is_file(), f"the log is missing after the run: {log}"
     log_text = log.read_text()
     assert re.search(r"unitycatalog-client: \d+ suites in 2 test JVMs", log_text), (
@@ -262,12 +281,14 @@ def main() -> None:
     check_failure_description(run_tests)
     check_failure_summary(run_tests)
     check_sbt_errors_shown(run_tests)
+    check_streamed_source_path_with_spaces(run_tests)
     check_durations_file(run_tests)
     check_cgroup_memory(run_tests)
     check_conf_stamps(run_tests)
     check_stop_process_group(run_tests)
     check_stop_process_group(run_tests, interrupt=True)
     check_concurrency_limit()
+    check_sbt_errors_plain_under_ci()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 

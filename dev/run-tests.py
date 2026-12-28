@@ -58,7 +58,7 @@ CGROUP_MEMORY = {
 # sbt's own result lines; forked JVM stderr is also logged as [error], so match narrowly.
 STREAMED = re.compile(
     r"^\[success\]|^\[error\] (Test .* failed|Failed|Error|\(\S+ / |Total|Compilation failed"
-    r"|/\S+\.(java|scala):\d+)")
+    r"|/.+\.(java|scala):\d+)")
 
 
 def positive_int(value):
@@ -209,7 +209,9 @@ def run_sbt(args, log_path):
         TEST_DURATIONS_FILE=DURATIONS_FILE)
     # build/sbt passes its own -Xms1000m first, so set -Xms too: a smaller -Xmx alone fails.
     heap = [f"-J-Xms{args.sbt_heap}", f"-J-Xmx{args.sbt_heap}"]
-    cmd = [os.path.join(ROOT, "build", "sbt")] + heap + args.commands
+    # No colors: with CI=true sbt writes ANSI codes even into a pipe, which break every match
+    # on a line starting with "[error]".
+    cmd = [os.path.join(ROOT, "build", "sbt"), "-no-colors"] + heap + args.commands
     print(f"Running {' '.join(cmd[1:])} with {args.parallelism} test JVMs")
     print(f"Full log: {log_path}")
 
