@@ -58,9 +58,9 @@ jobs:
       - name: Check how numbers, strings and booleans render
         run: |
           # Helm reads a number in a values file as a float: a whole number renders as an integer, not as 1.8e+06.
-          # Other numbers, a string and a boolean render as they are, as does a number above 2^53, which has lost digits.
+          # Other numbers, a string and a boolean render as they are, as does a number of magnitude 2^53 or more, which may have lost digits.
           values="$(mktemp)"
-          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n      x.huge: 1000000000000000100\n' >"$values"
+          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n      x.huge: 1000000000000000100\n      x.posInside: 9007199254740991\n      x.negInside: -9007199254740991\n      x.posEdge: 9007199254740992\n      x.negEdge: -9007199254740992\n' >"$values"
           out="$(helm template uc helm -f "$values" --show-only templates/server/configmap.yaml)"
           grep -qE '^ *x\.int=1800000$' <<<"$out"
           grep -qE '^ *x\.neg=-1800000$' <<<"$out"
@@ -69,6 +69,10 @@ jobs:
           grep -qE '^ *x\.string=abc$' <<<"$out"
           grep -qE '^ *x\.bool=true$' <<<"$out"
           grep -qE '^ *x\.huge=1\.0000000000000001e\+18$' <<<"$out"
+          grep -qE '^ *x\.posInside=9007199254740991$' <<<"$out"
+          grep -qE '^ *x\.negInside=-9007199254740991$' <<<"$out"
+          grep -qE '^ *x\.posEdge=9\.007199254740992e\+15$' <<<"$out"
+          grep -qE '^ *x\.negEdge=-9\.007199254740992e\+15$' <<<"$out"
 
   helm-chart:
     name: Lint and install the Helm chart (${{ matrix.db }})
