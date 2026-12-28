@@ -24,6 +24,9 @@ jest.mock('../hooks/tables', () => ({ useListTables: () => mockNoData }));
 jest.mock('../hooks/volumes', () => ({ useListVolumes: () => mockNoData }));
 jest.mock('../hooks/functions', () => ({ useListFunctions: () => mockNoData }));
 jest.mock('../hooks/models', () => ({ useListModels: () => mockNoData }));
+// SchemaDetails pulls in modals that import antd's ES module build, which jest
+// under react-scripts cannot parse. The browser only reads its tab names.
+jest.mock('../pages/SchemaDetails', () => ({ SchemaTabs: {} }));
 
 it('opens a catalog and schema whose names contain a colon', () => {
   render(

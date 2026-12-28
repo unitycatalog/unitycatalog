@@ -16,6 +16,7 @@ const mockTables = {
         catalog_name: 'team:blue',
         schema_name: 'a%41',
         name: 'issue#1',
+        created_at: 0,
       },
     ],
   },
