@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import pickle
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1281,10 +1282,10 @@ def _pickled_decimal(text: str) -> bytes:
     return b"\x8c\x07decimal\x8c\x07Decimal\x93\x8c" + bytes([len(data)]) + data + b"\x85R"
 
 
-# 100000 distinct ints, and 100000 distinct Decimals, that all have the hash 1: the multiples of
+# 200000 distinct ints, and 200000 distinct Decimals, that all have the hash 1: the multiples of
 # `sys.hash_info.modulus` plus one. Inserting them into one dict or set compares each with all the
-# keys before it, about 5 billion comparisons.
-_EQUAL_HASH_INTS = [k * sys.hash_info.modulus + 1 for k in range(1, 100_001)]
+# keys before it, about 20 billion comparisons.
+_EQUAL_HASH_INTS = [k * sys.hash_info.modulus + 1 for k in range(1, 200_001)]
 _EQUAL_HASH_KEYS = {
     "int": b"".join(_pickled_long(n) for n in _EQUAL_HASH_INTS),
     "Decimal": b"".join(_pickled_decimal(str(n)) for n in _EQUAL_HASH_INTS),
@@ -1294,6 +1295,20 @@ _EQUAL_HASH_KEYS = {
 _LONG_INT = (1 << (8 * 1024 * 1024)) // sys.hash_info.modulus * sys.hash_info.modulus + 1
 _LONG_INT_DATA = _LONG_INT.to_bytes(_LONG_INT.bit_length() // 8 + 1, "little", signed=True)
 _PICKLED_LONG_INT = b"\x8b" + len(_LONG_INT_DATA).to_bytes(4, "little") + _LONG_INT_DATA
+
+
+def _pickled_probe_chain(length: int, updates: int) -> bytes:
+    """
+    A dict of `length` small ints, each with a hash of its own, then `updates` updates of the key
+    0. A dict of 2**20 slots looks for the key 0 in the slots 0, 1, 6, 31 and so on, 5 * i + 1
+    after i, and the ints take these slots first, so each update passes all of them.
+    """
+    slot, chain = 0, [2**20]
+    for _ in range(length - 1):
+        slot = (slot * 5 + 1) % 2**20
+        chain.append(slot)
+    ints = b"".join(b"J" + n.to_bytes(4, "little") + b"N" for n in chain)
+    return b"}(" + ints + b"K\x00N" * updates + b"u"
 
 
 def _read_result_in_child_process(result_path: Path) -> str:
@@ -1307,11 +1322,28 @@ def _read_result_in_child_process(result_path: Path) -> str:
         [sys.executable, "-c", reader, str(result_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=90,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     return proc.stdout.strip()
+
+
+_NO_JSON_FORM_ERROR = (
+    "The function's result can't be sent as JSON: the result holds a {} of type {}; a result may "
+    "hold only "
+    "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+    "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, with "
+    "dict keys of these types"
+)
+_SLOW_KEYS_ERROR = (
+    "The function's result can't be loaded: inserting the keys of its dicts takes more than "
+    "10 seconds"
+)
+_LONG_INT_AND_DECIMAL_KEYS_ERROR = (
+    "The function's result can't be loaded: the result holds an int key of more than 4096 bits "
+    "and a Decimal key in one dict"
+)
 
 
 @pytest.mark.parametrize(
@@ -1319,51 +1351,42 @@ def _read_result_in_child_process(result_path: Path) -> str:
     [
         (
             b"}(" + b"".join(_pickled_long(n) + b"N" for n in _EQUAL_HASH_INTS) + b"u",
-            "the result holds more than 16 keys of one dict with the same hash",
+            _SLOW_KEYS_ERROR,
         ),
         (
             b"}(" + _EQUAL_HASH_KEYS["Decimal"].replace(b"\x85R", b"\x85RN") + b"u",
-            "the result holds more than 16 keys of one dict with the same hash",
+            _SLOW_KEYS_ERROR,
         ),
+        (_pickled_probe_chain(600_000, 2_000_000), _SLOW_KEYS_ERROR),
         (
             b"\x8f(" + _EQUAL_HASH_KEYS["int"] + b"\x90",
-            "the result holds a value of type set; a result may hold only "
-            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
-            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
-            "with dict keys of these types",
+            _NO_JSON_FORM_ERROR.format("value", "set"),
         ),
         (
             b"(" + _EQUAL_HASH_KEYS["int"] + b"\x91",
-            "the result holds a value of type frozenset; a result may hold only "
-            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
-            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
-            "with dict keys of these types",
+            _NO_JSON_FORM_ERROR.format("value", "frozenset"),
         ),
         (
             # Tuples (0, n) hash differently for each n, but a tuple is never a valid key.
             b"}("
             + b"".join(b"K\x00" + _pickled_long(n) + b"\x86N" for n in _EQUAL_HASH_INTS)
             + b"u",
-            "the result holds a dict key of type tuple; a result may hold only "
-            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
-            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
-            "with dict keys of these types",
+            _NO_JSON_FORM_ERROR.format("dict key", "tuple"),
         ),
         (
             b"}(" + _pickled_decimal("1") + b"N" + _PICKLED_LONG_INT + b"Nu",
-            "the result holds an int key of more than 256 bits and a Decimal key of one dict with "
-            "the same hash",
+            _LONG_INT_AND_DECIMAL_KEYS_ERROR,
         ),
         (
             # The other order, added one at a time.
             b"}" + _PICKLED_LONG_INT + b"Ns" + _pickled_decimal("1") + b"Ns",
-            "the result holds an int key of more than 256 bits and a Decimal key of one dict with "
-            "the same hash",
+            _LONG_INT_AND_DECIMAL_KEYS_ERROR,
         ),
     ],
     ids=[
         "dict of ints",
         "dict of Decimals",
+        "probe chain",
         "set",
         "frozenset",
         "dict of tuples",
@@ -1371,17 +1394,14 @@ def _read_result_in_child_process(result_path: Path) -> str:
         "long int and Decimal",
     ],
 )
-def test_result_with_many_equal_hash_keys_is_an_error_without_being_loaded(
+def test_result_with_keys_that_are_slow_to_insert_is_an_error_without_being_loaded(
     tmp_path, pickled_value, error
 ):
     # The function can write the result file itself. Loading these values would take the calling
     # process minutes or hours, outside the execution timeout, so the scan refuses them first.
     result_path = tmp_path / "result"
     result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
-    expected = (
-        {"success": False, "error": f"The function's result can't be sent as JSON: {error}"},
-        None,
-    )
+    expected = ({"success": False, "error": error}, None)
     assert _read_result_in_child_process(result_path) == repr(expected)
 
 
@@ -1416,7 +1436,7 @@ def test_value_that_only_the_scan_fails_to_build_is_an_error(tmp_path, monkeypat
         f.write(b'{"success": true}\n')
         pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
         pickler.fast = True
-        pickler.dump([datetime.date(2000, 1, 1), {n: None for n in _EQUAL_HASH_INTS[:17]}])
+        pickler.dump([datetime.date(2000, 1, 1), datetime.date(2000, 1, 2)])
     assert _read_result(str(result_path), 100) == (None, "UnpicklingError: MemoryError: ")
     assert len(built) == 1
 
@@ -1424,10 +1444,13 @@ def test_value_that_only_the_scan_fails_to_build_is_an_error(tmp_path, monkeypat
 @pytest.mark.parametrize(
     "value",
     [
-        # Distinct keys that share a hash, a few of each, as a real result might hold.
+        # Distinct keys that share a hash, as a real result might hold.
         {-1: "a", -2: "b", 0.5: "c", 2**60: "d"},
-        {n: n for n in _EQUAL_HASH_INTS[:16]},
-        {Decimal(n): n for n in _EQUAL_HASH_INTS[:16]},
+        {n: n for n in _EQUAL_HASH_INTS[:1000]},
+        {Decimal(n): n for n in _EQUAL_HASH_INTS[:1000]},
+        # Powers of two repeat their hashes every 61 exponents.
+        {2**n: n for n in range(1100)},
+        {2.0**n: n for n in range(-1000, 1000)},
         {1.5: 1, Decimal("2.5"): 2, datetime.timedelta(days=1): 3, 2**100: 4},
         # An int key with the hash of a Decimal key, and a longer one with a hash of its own.
         {Decimal(1): 1, 2**61: 2, 2**1000: 3},
@@ -1439,14 +1462,16 @@ def test_value_that_only_the_scan_fails_to_build_is_an_error(tmp_path, monkeypat
     ],
     ids=[
         "small collisions",
-        "16 ints",
-        "16 Decimals",
+        "1000 ints",
+        "1000 Decimals",
+        "int powers of two",
+        "float powers of two",
         "numeric keys",
         "int and Decimal",
         "nested dicts",
     ],
 )
-def test_result_with_a_few_equal_hash_keys_is_loaded(tmp_path, value):
+def test_result_with_equal_hash_keys_is_loaded(tmp_path, value):
     result_path = tmp_path / "result"
     with open(result_path, "wb") as f:
         f.write(b'{"success": true}\n')
@@ -1455,6 +1480,53 @@ def test_result_with_a_few_equal_hash_keys_is_loaded(tmp_path, value):
         pickler.fast = True
         pickler.dump(value)
     assert _read_result(str(result_path), 100) == ({"success": True, "result": value}, None)
+
+
+def test_result_with_many_decimal_nan_keys_is_loaded(tmp_path):
+    # The hash of a NaN depends on its address, so NaNs share one when an address is used again.
+    # The runner writes 1000 keys at a time, so the scan must keep the keys it has seen.
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump({Decimal(f"NaN{n}"): n for n in range(1, 30_001)})
+    record, error = _read_result(str(result_path), 100)
+    assert error is None
+    assert record["success"], record["error"]
+    # A NaN is not equal to itself, so compare the text of the keys.
+    assert {str(key): value for key, value in record["result"].items()} == {
+        f"NaN{n}": n for n in range(1, 30_001)
+    }
+
+
+def test_scan_of_dict_keys_takes_no_more_memory_than_the_limit():
+    # The keys arrive 1000 at a time, as the runner writes them. The memory of the dict that holds
+    # them counts against the limit. While it grows, its old and new tables both exist, and the
+    # keys themselves are not counted, as in the load.
+    batches = [
+        b"(" + b"".join(b"G" + struct.pack(">d", n + 0.5) + b"N" for n in batch) + b"u"
+        for batch in (range(first, first + 1000) for first in range(0, 50_000, 1000))
+    ]
+    pickled_result = io.BytesIO(b"\x80\x05}" + b"".join(batches) + b".")
+    tracemalloc.start()
+    try:
+        with pytest.raises(_ResultLimitError, match="EXECUTOR_MAX_MEMORY_LIMIT"):
+            _scan_result(pickled_result, 1)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 3 * 1024 * 1024
+
+
+def test_keys_of_finished_dicts_do_not_count_against_the_limit():
+    # 8000 dicts of one key: 80 bytes each for the dict and its item, over 200 with its keys.
+    rows = io.BytesIO()
+    pickler = pickle.Pickler(rows, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump([{"id": n} for n in range(8_000)])
+    rows.seek(0)
+    _scan_result(rows, 1)
 
 
 @pytest.mark.parametrize(

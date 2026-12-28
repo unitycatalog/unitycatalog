@@ -11,6 +11,7 @@ import pickletools
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, BinaryIO, Iterator
 
 import cloudpickle
@@ -172,26 +173,28 @@ _MIN_CONTAINER_BYTES = 64
 _MIN_ITEM_BYTES = 8
 
 
-# The most keys of one dict that may share a hash. Inserting a key compares it with every key
-# already in the dict that has the same hash, so a dict of N such keys takes about N * N / 2
-# comparisons to build. Keys of different values almost never share a hash by chance, but the
-# function can write the result file itself and choose keys that do, such as the multiples of
-# `sys.hash_info.modulus`, which would make the calling process hang while loading the result.
-_MAX_KEYS_PER_HASH = 16
+# The most CPU time, in seconds, that inserting the keys of all dicts of a result may take. A key is
+# compared with the keys that share its hash and passes the slots that other keys took, so the
+# function, which can write the result file itself, can choose keys that each take time in
+# proportion to the number of keys before them. Loading those would hang the calling process.
+# Millions of other keys take a second or two.
+_MAX_KEY_INSERT_SECONDS = 10.0
 
-_TOO_MANY_EQUAL_HASH_KEYS_MESSAGE = (
-    f"the result holds more than {_MAX_KEYS_PER_HASH} keys of one dict with the same hash"
+# The number of keys inserted between two checks of that time, for a dict without a Decimal key.
+_KEYS_PER_CHECK = 16
+
+_SLOW_KEYS_MESSAGE = (
+    f"inserting the keys of its dicts takes more than {_MAX_KEY_INSERT_SECONDS:g} seconds"
 )
 
-# The most bits of an int key that may share its hash with a Decimal key of the same dict. Python
-# converts the int to a Decimal to compare the two, which takes time that grows with the square of
-# its size: under a microsecond for 256 bits, but 12 seconds for 256 KB. Keys that long share a
-# hash only when the function chose them to.
-_MAX_INT_BITS_EQUAL_DECIMAL_HASH = 256
+# The most bits of an int key in a dict that also has a Decimal key. Python converts the int to a
+# Decimal to compare the two, which takes time that grows with the square of its size: about 16
+# microseconds for 4096 bits, but 12 seconds for 256 KB, in a single step that can't be stopped.
+_MAX_INT_BITS_NEXT_TO_DECIMAL = 4096
 
 _LONG_INT_AND_DECIMAL_KEYS_MESSAGE = (
-    f"the result holds an int key of more than {_MAX_INT_BITS_EQUAL_DECIMAL_HASH} bits and a "
-    "Decimal key of one dict with the same hash"
+    f"the result holds an int key of more than {_MAX_INT_BITS_NEXT_TO_DECIMAL} bits and a "
+    "Decimal key in one dict"
 )
 
 # The values that opcodes without an argument push, and the opcodes that push their argument.
@@ -201,31 +204,19 @@ _BYTES_OPCODES = {"SHORT_BINBYTES", "BINBYTES", "BINBYTES8"}
 
 
 class _Container:
-    """A list, tuple, dict or set on the scan's stack, which the scan does not build."""
+    """
+    A list, tuple, dict or set on the scan's stack. The scan does not build it, except for the
+    keys of a dict.
+    """
 
-    __slots__ = ("type_name", "hash_counts", "decimal_hashes", "long_int_hashes")
+    __slots__ = ("type_name", "keys", "has_decimal_key", "has_long_int_key")
 
     def __init__(self, type_name: str):
         self.type_name = type_name
-        # For a dict: the number of keys with each hash that `_has_distinct_hash` doesn't cover.
-        self.hash_counts: dict[int, int] | None = None
-        # For a dict: the hashes of its Decimal keys, and of its int keys of more than
-        # `_MAX_INT_BITS_EQUAL_DECIMAL_HASH` bits.
-        self.decimal_hashes: set[int] | None = None
-        self.long_int_hashes: set[int] | None = None
-
-
-def _has_distinct_hash(key: Any) -> bool:
-    """
-    Whether no other value of the types a result may hold has the hash of `key` without being
-    equal to it, unless it is counted in `_Container.hash_counts`. The hash of a str or bytes
-    value depends on a random seed per process, so the function can't choose such keys to share a
-    hash, and an int between -(modulus - 1) and modulus - 1 other than -1 is its own hash.
-    """
-    key_type = type(key)
-    if key_type is str or key_type is bytes or key is None or key_type is bool:
-        return True
-    return key_type is int and key != -1 and abs(key) < sys.hash_info.modulus
+        # For a dict: its keys, until it is added to another list, tuple or dict.
+        self.keys: dict[Any, None] | None = None
+        self.has_decimal_key = False
+        self.has_long_int_key = False
 
 
 class _ResultLimitError(Exception):
@@ -289,25 +280,29 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     result nested more than `_MAX_RESULT_DEPTH` deep, before the load hashes a deeply nested
     tuple as a dict key or set item, which recurses without a limit.
 
-    Raises `_ResultLimitError` before the load hashes a value in a way that the scan can't
-    bound: a set or frozenset, a list, tuple or dict as a dict key, more than
-    `_MAX_KEYS_PER_HASH` keys of one dict with the same hash, or a long int key with the hash of
-    a Decimal key. Sets and such keys can't be sent as JSON, inserting many distinct keys with one
-    hash takes time that grows with the square of their number, and comparing a long int with a
-    Decimal takes time that grows with the square of its size, outside the execution timeout.
+    Raises `_ResultLimitError` for keys that the load can't insert in bounded time, outside the
+    execution timeout: it inserts the keys of each dict into a dict of its own, in the order that
+    the load does, and stops when that has taken `_MAX_KEY_INSERT_SECONDS` in all. It refuses a
+    long int key next to a Decimal key before it compares them, since that one comparison can take
+    minutes. It also refuses a set or frozenset, and a list, tuple or dict as a dict key, none of
+    which can be sent as JSON.
 
     It follows the unpickler's stack, holding each value: a scalar or a tuple of them, which it
     builds the way the load does to hash a dict key, or a `_Container`. It keeps the nesting depth
     only of the values that are lists, tuples, dicts or sets other than the empty tuple, in arrays
     next to the stack; any other value has depth 0, or 1 for the empty tuple. So for a value or a
     mark on the stack the scan keeps a pointer, as the load does and as it counts, plus no more
-    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. It raises
-    `pickle.UnpicklingError` for a value it fails to build, so the load never reads opcodes that
-    the scan did not check.
+    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. The memory of the
+    dicts that hold the keys counts too, until the scan drops them, when their dict is added to
+    another value. It raises `pickle.UnpicklingError` for a value it fails to build, so the load
+    never reads opcodes that the scan did not check.
     """
     max_bytes = memory_limit * MB_CONVERSION
     max_opcodes = max_bytes // _MIN_ITEM_BYTES
     used_bytes = 0
+    # The memory of the dicts in `_Container.keys`, and the CPU time spent on filling them.
+    key_bytes = 0
+    key_seconds = 0.0
     values: list[Any] = []
     # The positions in `values` of the values with a depth of their own, in increasing order, and
     # those depths.
@@ -338,6 +333,54 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
         if not depth and any(_is_empty_tuple(value) for value in taken):
             depth = 1
         return depth, taken
+
+    def add_keys(container: _Container, keys: list[Any]) -> None:
+        nonlocal key_bytes, key_seconds
+        for key in keys:
+            _check_key(container, key)
+        if container.keys is None:
+            container.keys = {}
+            key_bytes += sys.getsizeof(container.keys)
+        inserted = container.keys
+        size = sys.getsizeof(inserted)
+        start = time.thread_time()
+        # In small groups, so the checks cost little and one group can't take long. One Decimal
+        # can take seconds, when it is compared with many ints that share its hash.
+        group = 1 if container.has_decimal_key else _KEYS_PER_CHECK
+        for first in range(0, len(keys), group):
+            for key in keys[first : first + group]:
+                inserted[key] = None
+            now = time.thread_time()
+            key_seconds += now - start
+            start = now
+            if key_seconds > _MAX_KEY_INSERT_SECONDS:
+                raise _ResultLimitError(
+                    f"The function's result can't be loaded: {_SLOW_KEYS_MESSAGE}"
+                )
+            new_size = sys.getsizeof(inserted)
+            if new_size != size:
+                key_bytes += new_size - size
+                size = new_size
+                check_memory()
+
+    def drop_keys(items: list[Any]) -> None:
+        """Frees the keys of the dicts in `items`, which are complete and never compared again."""
+        nonlocal key_bytes
+        for item in items:
+            if isinstance(item, _Container) and item.keys is not None:
+                key_bytes -= sys.getsizeof(item.keys)
+                item.keys = None
+
+    def check_memory() -> None:
+        stack_bytes = _MIN_ITEM_BYTES * (len(values) + len(marks))
+        if used_bytes + key_bytes + stack_bytes > max_bytes:
+            raise _ResultLimitError(
+                "The function's result holds more lists, tuples, dicts and items in them "
+                f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
+                f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set and "
+                f"{_MIN_ITEM_BYTES} for each item; return a smaller value or raise "
+                "EXECUTOR_MAX_MEMORY_LIMIT"
+            )
 
     def pop() -> tuple[int, Any]:
         if len(values) <= (marks[-1] if marks else 0):
@@ -395,6 +438,8 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(item_values)
                 if name == "FROZENSET":
                     raise _json_form_error("frozenset", "value")
+                if max_item_depth:
+                    drop_keys(item_values)
                 push(1 + max_item_depth, _container(name, item_values))
             elif name in _IN_PLACE_OPCODES:
                 item_values = _item_values(popped[1:], marked_values)
@@ -402,11 +447,17 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 depth, container = popped[0]
                 if name == "ADDITEMS":
                     raise _json_form_error("set", "value")
-                if name in ("SETITEM", "SETITEMS") and isinstance(container, _Container):
-                    for key in item_values[0::2]:
-                        _count_key(container, key)
+                if (
+                    name in ("SETITEM", "SETITEMS")
+                    and isinstance(container, _Container)
+                    and container.type_name == "dict"
+                ):
+                    add_keys(container, item_values[0::2])
                 if item_values:
-                    depth = max([depth, 1 + marked_depth, *(1 + d for d, _ in popped[1:])])
+                    item_depth = max([marked_depth, *(d for d, _ in popped[1:])])
+                    if item_depth:
+                        drop_keys(item_values)
+                    depth = max(depth, 1 + item_depth)
                 push(depth, container)
             elif name == "EMPTY_TUPLE":
                 # Shared, so it takes no memory, but it is one level of nesting.
@@ -439,14 +490,7 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                         push(0, global_class)
                     else:
                         push(0, _pushed_value(name, arg))
-            if used_bytes + _MIN_ITEM_BYTES * (len(values) + len(marks)) > max_bytes:
-                raise _ResultLimitError(
-                    "The function's result holds more lists, tuples, dicts and items in them "
-                    f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
-                    f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set and "
-                    f"{_MIN_ITEM_BYTES} for each item; return a smaller value or raise "
-                    "EXECUTOR_MAX_MEMORY_LIMIT"
-                )
+            check_memory()
     except ValueError as e:
         raise pickle.UnpicklingError(str(e)) from None
 
@@ -490,42 +534,20 @@ def _container(name: str, items: list[Any]) -> Any:
     return _Container({"EMPTY_LIST": "list", "EMPTY_DICT": "dict", "EMPTY_SET": "set"}[name])
 
 
-def _count_key(container: _Container, key: Any) -> None:
-    """Counts a key added to a dict, or raises for one that the load can't hash in bounded time."""
+def _check_key(container: _Container, key: Any) -> None:
+    """Raises for a dict key that has no JSON form, or that is too slow to compare with another."""
     if isinstance(key, _Container):
         raise _json_form_error(key.type_name, "dict key")
-    if type(key) is tuple:
+    key_type = type(key)
+    if key_type is tuple:
         raise _json_form_error("tuple", "dict key")
-    if _has_distinct_hash(key):
-        return
-    try:
-        key_hash = hash(key)
-    except TypeError:
-        # The load fails on this key too, before it compares it with any other.
-        return
-    if container.hash_counts is None:
-        container.hash_counts = {}
-    count = container.hash_counts.get(key_hash, 0) + 1
-    if count > _MAX_KEYS_PER_HASH:
+    if key_type is decimal.Decimal:
+        container.has_decimal_key = True
+    elif key_type is int and key.bit_length() > _MAX_INT_BITS_NEXT_TO_DECIMAL:
+        container.has_long_int_key = True
+    if container.has_decimal_key and container.has_long_int_key:
         raise _ResultLimitError(
-            f"The function's result can't be sent as JSON: {_TOO_MANY_EQUAL_HASH_KEYS_MESSAGE}"
-        )
-    container.hash_counts[key_hash] = count
-    if type(key) is decimal.Decimal:
-        if container.decimal_hashes is None:
-            container.decimal_hashes = set()
-        container.decimal_hashes.add(key_hash)
-        other_hashes = container.long_int_hashes
-    elif type(key) is int and key.bit_length() > _MAX_INT_BITS_EQUAL_DECIMAL_HASH:
-        if container.long_int_hashes is None:
-            container.long_int_hashes = set()
-        container.long_int_hashes.add(key_hash)
-        other_hashes = container.decimal_hashes
-    else:
-        return
-    if other_hashes is not None and key_hash in other_hashes:
-        raise _ResultLimitError(
-            f"The function's result can't be sent as JSON: {_LONG_INT_AND_DECIMAL_KEYS_MESSAGE}"
+            f"The function's result can't be loaded: {_LONG_INT_AND_DECIMAL_KEYS_MESSAGE}"
         )
 
 
