@@ -36,6 +36,20 @@ import org.junit.jupiter.params.provider.MethodSource;
 public class DeltaCreateTableMapperTest {
 
   @Test
+  public void testCreateLocationOfCloudRootWithoutBucketIsInvalidArgument() {
+    for (String location : new String[] {"s3:///", "gs:///", "abfss:///"}) {
+      DeltaCreateTableRequest request = new DeltaCreateTableRequest().location(location);
+      assertThatThrownBy(() -> new DeltaLocations.CreateTableLocationExtractor().extract(request))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> {
+                assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                assertThat(e.getMessage()).contains("no bucket or container");
+              });
+    }
+  }
+
+  @Test
   public void happyPathManagedBuildsCreateTable() {
     CreateTable created =
         DeltaCreateTableMapper.toCreateTable(

@@ -80,7 +80,7 @@ public class DeltaKernelUtils {
       String authToken,
       Map<String, String> userProperties) {
     try {
-      URI tablePathUri = URI.create(tablePath);
+      URI tablePathUri = toUri(tablePath);
       Engine engine = getEngine(tablePathUri, temporaryCredentials);
       // construct the schema
       StructType tableSchema = getSchema(columns);
@@ -197,20 +197,36 @@ public class DeltaKernelUtils {
   }
 
   /**
-   * Decodes a local file URI for Hadoop, leaving other URIs unchanged. Hadoop otherwise treats URI
-   * escapes as literal path characters.
+   * Decodes a local file URI for Hadoop, leaving other locations unchanged. Hadoop otherwise treats
+   * URI escapes as literal path characters. A cloud location is already a literal Hadoop path, so
+   * it is not parsed as a URI.
    *
-   * @param location the location URI
-   * @return the Hadoop path for the local table, or the unchanged URI
+   * @param location the stored location
+   * @return the Hadoop path for the local table, or the unchanged location
    */
   static String decodeLocalFileUri(String location) {
-    URI uri;
+    return isFileLocation(location) ? new Path(toUri(location)).toString() : location;
+  }
+
+  /**
+   * Returns the URI that names a stored location, for choosing a file system. A {@code file:}
+   * location is a URI, so its escapes are parsed. Any other location is a literal Hadoop path, so a
+   * space or a bare {@code %} in it is part of the name and is escaped in the URI that is returned.
+   *
+   * @param location the stored location
+   * @return the location as a URI
+   * @throws CliException if the location cannot be parsed
+   */
+  static URI toUri(String location) {
     try {
-      uri = URI.create(location);
+      return isFileLocation(location) ? URI.create(location) : new Path(location).toUri();
     } catch (IllegalArgumentException e) {
       throw new CliException("Invalid storage location: " + location, e);
     }
-    return "file".equalsIgnoreCase(uri.getScheme()) ? new Path(uri).toString() : location;
+  }
+
+  private static boolean isFileLocation(String location) {
+    return location.regionMatches(true, 0, "file:", 0, "file:".length());
   }
 
   /**
@@ -472,7 +488,7 @@ public class DeltaKernelUtils {
       int maxResults,
       String serverUrl,
       String authToken) {
-    Engine engine = getEngine(URI.create(table.getStorageLocation()), temporaryCredentials);
+    Engine engine = getEngine(toUri(table.getStorageLocation()), temporaryCredentials);
     try {
       Snapshot snapshot = loadLatestSnapshot(engine, table, serverUrl, authToken);
       StructType readSchema = snapshot.getSchema();

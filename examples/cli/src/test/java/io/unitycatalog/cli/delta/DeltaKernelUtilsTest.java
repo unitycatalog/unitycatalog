@@ -62,6 +62,54 @@ public class DeltaKernelUtilsTest {
   }
 
   @Test
+  public void testLiteralCloudPathWithSpace() {
+    // The server accepts a cloud location with a space as a literal object path.
+    assertThat(DeltaKernelUtils.toKernelPath("s3://bucket/sales data"))
+        .isEqualTo("s3a://bucket/sales data");
+  }
+
+  @Test
+  public void testLiteralCloudPathsGiveAnEngineUri() {
+    // Table read and write choose the file system from this URI.
+    assertThat(DeltaKernelUtils.toUri("s3://bucket/sales data").getAuthority()).isEqualTo("bucket");
+    assertThat(DeltaKernelUtils.toUri("s3://bucket/a%zz").getPath()).isEqualTo("/a%zz");
+    assertThatThrownBy(() -> DeltaKernelUtils.toUri("s3:"))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("s3:");
+  }
+
+  @Test
+  public void testReadAndWriteReachStorageAtLiteralCloudPaths() {
+    TemporaryCredentials credentials =
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("k").secretAccessKey("s").sessionToken("t"))
+            .externalLocationSettings(settings("http://127.0.0.1:1", "us-east-1", true));
+    for (String location : List.of("s3://bucket/sales data", "s3://bucket/a%zz")) {
+      TableInfo table = new TableInfo().storageLocation(location);
+      // The storage is unreachable, so each call fails; it must fail in the file system, not
+      // while parsing the location.
+      assertThatThrownBy(() -> DeltaKernelUtils.readDeltaTable(table, credentials, 1, null, null))
+          .satisfies(e -> assertReachedStorage(e));
+      assertThatThrownBy(
+              () ->
+                  DeltaKernelWriteUtils.writeSampleDataToDeltaTable(table, credentials, null, null))
+          .satisfies(e -> assertReachedStorage(e));
+    }
+  }
+
+  private static void assertReachedStorage(Throwable failure) {
+    StringBuilder chain = new StringBuilder();
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      chain.append(t.getClass().getName()).append(": ").append(t.getMessage()).append('\n');
+    }
+    assertThat(chain.toString())
+        .doesNotContain("URISyntaxException")
+        .doesNotContain("Illegal character")
+        .doesNotContain("Invalid storage location");
+  }
+
+  @Test
   public void testEncodedDirectoryWithoutALogDirectory(@TempDir Path root) throws IOException {
     Path decoded = root.resolve("sales data");
     String location = decoded.toUri().toString();
