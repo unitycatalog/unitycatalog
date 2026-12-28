@@ -36,6 +36,9 @@ jobs:
         run: |
           (cd ui && bun install --frozen-lockfile && bun run test:format)
 
+      - name: Run UI tests
+        run: (cd ui && CI=true bun run test -- --watchAll=false)
+
   ui-new-containers:
     name: Check ui-new container files
     runs-on: ubuntu-latest
