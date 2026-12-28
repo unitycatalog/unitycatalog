@@ -45,6 +45,7 @@ import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Integration tests for issuer/audience allowlist matching during token exchange. */
 public class AuthServiceAllowlistTest {
@@ -635,6 +636,16 @@ public class AuthServiceAllowlistTest {
           exchangeToken(idpToken(Map.of("sub", "person-1", "email", ENABLED_USER_EMAIL))),
           HttpStatus.NOT_IMPLEMENTED,
           "Token exchange is disabled in external mode");
+    }
+
+    @Test
+    public void testLogoutDoesNotRevokeTheIdpToken() {
+      String token = idpToken(Map.of("sub", "person-1", "email", ENABLED_USER_EMAIL));
+      assertThat(listCatalogs(token).status()).isEqualTo(HttpStatus.OK);
+      assertThat(call(HttpMethod.POST, "/api/1.0/unity-control/auth/logout", token, null).status())
+          .isEqualTo(HttpStatus.OK);
+      // docs/server/auth.md: logout does not revoke an identity provider's token.
+      assertThat(listCatalogs(token).status()).isEqualTo(HttpStatus.OK);
     }
 
     @Test
@@ -1384,6 +1395,7 @@ public class AuthServiceAllowlistTest {
    * token still work.
    */
   @Nested
+  @Testcontainers(disabledWithoutDocker = true)
   class ExternalModeKeycloak extends ExternalModeTestBase {
 
     private final KeycloakIdentityProvider keycloak = KeycloakIdentityProvider.get();
