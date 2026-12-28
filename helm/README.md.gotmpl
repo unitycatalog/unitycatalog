@@ -50,8 +50,9 @@ server:
 
 ## Storage credentials that need an encryption key
 `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+server encrypts their secret values with in its database. Create the key once. To change it later,
+[rotate it](https://docs.unitycatalog.io/server/s3-compatible/#rotate-the-credential-encryption-key),
+since values stored with a key cannot be read with another:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
