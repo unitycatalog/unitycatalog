@@ -109,6 +109,15 @@ public class ServerPropertiesTest {
         .hasMessageContaining("server.authorization.opa.decision-url is required");
   }
 
+  @Test
+  public void testExternalAuthenticationRequiresAuthorization() {
+    Properties props = new Properties();
+    props.setProperty(Property.AUTHENTICATION_TYPE.getKey(), "external");
+    assertThatThrownBy(() -> new ServerProperties(props))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("server.authorization=enable");
+  }
+
   private void testValidProperty(Property property, String value) {
     Properties props = new Properties();
     props.setProperty(property.getKey(), value);
@@ -721,7 +730,7 @@ public class ServerPropertiesTest {
   @Test
   public void testAuthenticationTypeAndIdentityProviders() {
     assertThat(new ServerProperties(new Properties()).isExternalAuthentication()).isFalse();
-    testValidProperty(Property.AUTHENTICATION_TYPE, "external");
+    testValidProperty(Property.AUTHENTICATION_TYPE, "internal");
     testInvalidProperty(
         Property.AUTHENTICATION_TYPE,
         "mixed",
@@ -730,6 +739,7 @@ public class ServerPropertiesTest {
 
     Properties props = new Properties();
     props.setProperty("server.authentication.type", "external");
+    props.setProperty("server.authorization", "enable");
     props.setProperty("server.authentication.idp.okta.issuer", "https://acme.okta.com/oauth2/aus1");
     props.setProperty("server.authentication.idp.okta.audience", "unitycatalog");
     props.setProperty("server.authentication.idp.okta.subject-claim", "OKTA");
@@ -832,6 +842,7 @@ public class ServerPropertiesTest {
     String prefix = "UC_SERVER_AUTHENTICATION_IDP_";
     Properties props = new Properties();
     props.setProperty("server.authentication.type", "external");
+    props.setProperty("server.authorization", "enable");
 
     // A block set only in the environment: the name is the lower-cased <NAME>, and the attribute
     // is the longest known suffix.

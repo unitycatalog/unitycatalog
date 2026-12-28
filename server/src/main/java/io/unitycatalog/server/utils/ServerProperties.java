@@ -487,8 +487,19 @@ public class ServerProperties {
     }
     validateAuthAllowlistConfiguration();
     validateStorageCleanupConfiguration();
+    validateExternalAuthenticationConfiguration();
     warnAboutExternalModeConfiguration(getIdentityProviders());
     validateOpaConfiguration();
+  }
+
+  private void validateExternalAuthenticationConfiguration() {
+    // The authentication decorator is installed only when authorization is enabled, so external
+    // authentication with authorization disabled would start a server that checks no token.
+    if (isExternalAuthentication() && !isAuthorizationEnabled()) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "server.authorization=enable is required when server.authentication.type=external");
+    }
   }
 
   private void validateOpaConfiguration() {
