@@ -39,8 +39,12 @@ import org.testcontainers.utility.DockerImageName;
  */
 public final class KeycloakIdentityProvider {
 
+  /** Keycloak 26.4, pinned by digest like the other test images. */
   private static final DockerImageName IMAGE =
-      DockerImageName.parse("quay.io/keycloak/keycloak:26.4");
+      DockerImageName.parse(
+          "quay.io/keycloak/keycloak@sha256:"
+              + "9409c59bdfb65dbffa20b11e6f18b8abb9281d480c7ca402f51ed3d5977e6007");
+
   private static final int PORT = 8080;
   private static final String ADMIN = "admin";
   private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -92,11 +96,17 @@ public final class KeycloakIdentityProvider {
                     .forPort(PORT)
                     .withStartupTimeout(Duration.ofMinutes(3)));
     container.start();
-    // Keycloak names the issuer after the URL a token is requested from; the server under test
-    // fetches discovery and keys from the same URL.
-    baseUrl = "http://" + container.getHost() + ":" + container.getMappedPort(PORT);
-    client = WebClient.of(baseUrl);
-    createRealms();
+    try {
+      // Keycloak names the issuer after the URL a token is requested from; the server under test
+      // fetches discovery and keys from the same URL.
+      baseUrl = "http://" + container.getHost() + ":" + container.getMappedPort(PORT);
+      client = WebClient.of(baseUrl);
+      createRealms();
+    } catch (RuntimeException | Error e) {
+      // The caller gets no instance to stop, so a started container would be left running.
+      container.stop();
+      throw e;
+    }
   }
 
   /** The Keycloak for this test JVM, started on first use. */
