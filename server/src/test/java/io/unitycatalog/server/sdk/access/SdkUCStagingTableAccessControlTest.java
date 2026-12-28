@@ -22,6 +22,7 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -45,6 +46,17 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
               .position(0)
               .nullable(true));
 
+  private static final ColumnInfo OTHER_COLUMN =
+      new ColumnInfo()
+          .name("other_column")
+          .typeText("INTEGER")
+          .typeJson(
+              "{\"name\":\"other_column\",\"type\":\"integer\","
+                  + "\"nullable\":true,\"metadata\":{}}")
+          .typeName(ColumnTypeName.INT)
+          .position(1)
+          .nullable(true);
+
   @Override
   protected StagingHandle createStaging(
       ServerConfig config, String catalog, String schema, String name) throws Exception {
@@ -57,21 +69,29 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
 
   @Override
   protected FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception {
-    TableInfo info =
-        new TablesApi(TestUtils.createApiClient(config))
-            .createTable(
-                new CreateTable()
-                    .name(name)
-                    .catalogName(TestUtils.CATALOG_NAME)
-                    .schemaName(TestUtils.SCHEMA_NAME)
-                    .columns(COLUMNS)
-                    .comment(comment)
-                    .tableType(TableType.MANAGED)
-                    .dataSourceFormat(DataSourceFormat.DELTA)
-                    .storageLocation(staging.location())
-                    .properties(Map.of(TableProperties.UC_TABLE_ID, staging.id())));
-    return new FinalizedTable(info.getTableId(), info.getStorageLocation());
+      ServerConfig config, StagingHandle staging, String name, CreateRequest request)
+      throws Exception {
+    Map<String, String> properties =
+        new HashMap<>(Map.of(TableProperties.UC_TABLE_ID, staging.id()));
+    CreateTable createTable =
+        new CreateTable()
+            .name(name)
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(COLUMNS)
+            .tableType(TableType.MANAGED)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(staging.location())
+            .properties(properties);
+    switch (request) {
+      case AS_STAGED -> {}
+      case OTHER_COMMENT -> createTable.comment("a comment");
+      case OTHER_COLUMNS -> createTable.columns(List.of(COLUMNS.get(0), OTHER_COLUMN));
+      case OTHER_PROPERTIES -> properties.put("other_key", "other_value");
+      case OTHER_LOCATION -> createTable.storageLocation(staging.location() + "/other");
+    }
+    TableInfo info = new TablesApi(TestUtils.createApiClient(config)).createTable(createTable);
+    return new FinalizedTable(info.getTableId(), info.getStorageLocation(), info);
   }
 
   @Override

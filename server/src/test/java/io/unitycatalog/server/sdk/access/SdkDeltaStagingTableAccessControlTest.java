@@ -39,15 +39,15 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
 
   /** Single-column schema mirroring {@link SdkUCStagingTableAccessControlTest#COLUMNS}. */
   private static final DeltaStructType SCHEMA =
-      new DeltaStructType()
-          .type("struct")
-          .fields(
-              List.of(
-                  new DeltaStructField()
-                      .name("test_column")
-                      .type(new DeltaPrimitiveType().type("integer"))
-                      .nullable(true)
-                      .metadata(new DeltaStructFieldMetadata())));
+      new DeltaStructType().type("struct").fields(List.of(field("test_column")));
+
+  private static DeltaStructField field(String name) {
+    return new DeltaStructField()
+        .name(name)
+        .type(new DeltaPrimitiveType().type("integer"))
+        .nullable(true)
+        .metadata(new DeltaStructFieldMetadata());
+  }
 
   @Override
   protected StagingHandle createStaging(
@@ -60,15 +60,25 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
 
   @Override
   protected FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception {
+      ServerConfig config, StagingHandle staging, String name, CreateRequest request)
+      throws Exception {
+    DeltaCreateTableRequest createTable = buildCreateRequest(staging, name);
+    switch (request) {
+      case AS_STAGED -> {}
+      case OTHER_COMMENT -> createTable.comment("a comment");
+      case OTHER_COLUMNS ->
+          createTable.columns(
+              new DeltaStructType()
+                  .type("struct")
+                  .fields(List.of(SCHEMA.getFields().get(0), field("other_column"))));
+      case OTHER_PROPERTIES -> createTable.getProperties().put("other_key", "other_value");
+      case OTHER_LOCATION -> createTable.location(staging.location() + "/other");
+    }
     DeltaLoadTableResponse resp =
         deltaTablesApi(config)
-            .createTable(
-                TestUtils.CATALOG_NAME,
-                TestUtils.SCHEMA_NAME,
-                buildCreateRequest(staging, name).comment(comment));
+            .createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createTable);
     return new FinalizedTable(
-        resp.getMetadata().getTableUuid().toString(), resp.getMetadata().getLocation());
+        resp.getMetadata().getTableUuid().toString(), resp.getMetadata().getLocation(), resp);
   }
 
   @Override

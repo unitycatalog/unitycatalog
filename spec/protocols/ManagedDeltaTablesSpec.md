@@ -450,11 +450,13 @@ A staging table can be finalized at most once, and only by the principal that cr
 - The table is exactly what the request describes: a table of the requested name exists, its location and `io.unitycatalog.tableId` are the request's `location` and `properties["io.unitycatalog.tableId"]`, its columns, comment, properties and UniForm metadata are the request's, and the caller created it and still owns it.
 - Nothing has happened to the table since it was created: no commit beyond version 0, and no update of its metadata.
 
-Every other request for a name that is taken gets `AlreadyExistsException`. Any commit or update of the table ends the recognition, even one that is later undone, such as an owner change that is changed back. A retry whose table was dropped in the meantime fails, and the table is not created again. A server that predates this behavior rejects every retry. In each of these cases the client disambiguates the rejection as follows:
+Every other request for a name that is taken gets `AlreadyExistsException`. Any commit or update of the table ends the recognition, even one that is later undone, such as an owner change that is changed back. A server that predates this behavior rejects every retry. In each of these cases the client disambiguates the rejection as follows:
 
 1. Call [`loadTable`](#load-a-table) with the target name.
 2. If the table exists and its `metadata.table-uuid` equals the staging `table-id`, the original `createTable` succeeded: only the staging table's creator can finalize it, so no other principal could have produced this table. Treat the create as complete.
 3. Otherwise the rejection is genuine; resolve the underlying error (for example, a name conflict with an unrelated table) before retrying.
+
+A retry whose table was dropped in the meantime fails, and the table is not created again.
 
 #### Responses
 **200: Request completed successfully.** Returns the same response as [Load a Table](#load-a-table).

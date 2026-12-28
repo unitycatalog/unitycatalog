@@ -41,8 +41,23 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   /** Just-created staging table identifier (id + storage location). */
   protected record StagingHandle(String id, String location) {}
 
-  /** Result of finalizing a managed table from a staging location. */
-  protected record FinalizedTable(String tableId, String storageLocation) {}
+  /**
+   * Result of finalizing a managed table from a staging location. {@code response} is the surface's
+   * whole create response, so comparing two results compares everything the caller got.
+   */
+  protected record FinalizedTable(String tableId, String storageLocation, Object response) {}
+
+  /**
+   * The create request {@link #finalizeManagedTable} sends: as staged, or differing in one part.
+   */
+  protected enum CreateRequest {
+    AS_STAGED,
+    OTHER_COMMENT,
+    OTHER_COLUMNS,
+    OTHER_PROPERTIES,
+    /** Another location under the staging location, with the staging table's id. */
+    OTHER_LOCATION
+  }
 
   /** Surface-specific {@code createStagingTable} RPC. */
   protected abstract StagingHandle createStaging(
@@ -51,12 +66,15 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   /** Surface-specific {@code createTable} RPC that finalizes a managed table from a staging. */
   protected FinalizedTable finalizeManagedTable(
       ServerConfig config, StagingHandle staging, String name) throws Exception {
-    return finalizeManagedTable(config, staging, name, /* comment= */ null);
+    return finalizeManagedTable(config, staging, name, CreateRequest.AS_STAGED);
   }
 
-  /** As {@link #finalizeManagedTable(ServerConfig, StagingHandle, String)}, with a comment. */
+  /**
+   * As {@link #finalizeManagedTable(ServerConfig, StagingHandle, String)}, with {@code request}.
+   */
   protected abstract FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name, String comment) throws Exception;
+      ServerConfig config, StagingHandle staging, String name, CreateRequest request)
+      throws Exception;
 
   /**
    * Surface-specific temporary-credentials RPC for the table identified by {@code tableId} (which
@@ -255,11 +273,15 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
         () -> finalizeManagedTable(userAConfig, staging, "other_name"),
         ErrorCode.FAILED_PRECONDITION,
         "Staging table already committed");
-    // A resend that no longer describes the table conflicts too.
-    assertErrorInSurfaceFormat(
-        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME, "a comment"),
-        ErrorCode.TABLE_ALREADY_EXISTS,
-        exists);
+    // A resend that differs from the table in any one part conflicts too.
+    for (CreateRequest request : CreateRequest.values()) {
+      if (request != CreateRequest.AS_STAGED) {
+        assertErrorInSurfaceFormat(
+            () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME, request),
+            ErrorCode.TABLE_ALREADY_EXISTS,
+            exists);
+      }
+    }
     // Once the table has another owner, User A can no longer read it, and the resend conflicts.
     TablesApi adminTablesApi = new TablesApi(adminApiClient);
     adminTablesApi.updateTable(TestUtils.TABLE_FULL_NAME, new UpdateTable().owner(userBEmail));
