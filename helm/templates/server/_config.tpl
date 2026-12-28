@@ -177,8 +177,8 @@ The database password, for the server and upgrade-schema containers.
 
 {{/*
 Secrets for the server container (see "Secrets" in docs/server/configuration.md): the database
-password, every part of each storage credential and the credential encryption key come from here,
-not from the generated properties files, which are written only at pod start.
+password, every part of each storage credential and the credential encryption key and its previous
+keys come from here, not from the generated properties files, which are written only at pod start.
 */}}
 {{- define "unitycatalog.server.secretEnv" -}}
 {{- include "unitycatalog.server.dbPasswordEnv" . }}
@@ -222,6 +222,13 @@ not from the generated properties files, which are written only at pod start.
 {{- end }}
 {{- with .Values.server.credentialEncryptionPreviousKeysSecret }}
 {{- if .name }}
+{{- $currentKeyName := "" }}
+{{- with $.Values.server.credentialEncryptionKeySecret }}
+{{- $currentKeyName = .name }}
+{{- end }}
+{{- if not $currentKeyName }}
+{{- fail "server.credentialEncryptionPreviousKeysSecret.name requires server.credentialEncryptionKeySecret.name" }}
+{{- end }}
 - name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS
   valueFrom:
     secretKeyRef:

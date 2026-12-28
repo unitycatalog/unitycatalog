@@ -369,27 +369,56 @@ jobs:
           default_render="$(helm template uc helm)"
           ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_' <<<"$default_render" || exit 1
           # With any database, in the one env list of the server container, and never in the file.
-          for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
-            key_only="$(helm template uc helm $values --set server.credentialEncryptionKeySecret.name=k)"
+          for values_file in "" "helm/ci/postgresql-values.yaml" "helm/ci/mysql-values.yaml"; do
+            values_args=()
+            if [ -n "$values_file" ]; then values_args=(-f "$values_file"); fi
+            key_only="$(helm template uc helm "${values_args[@]}" --set server.credentialEncryptionKeySecret.name=k)"
             [ "$(grep -c -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY$' <<<"$key_only")" -eq 1 ]
             check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$key_only"
             ! grep -qE 'server\.credential-encryption-key|UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$key_only" || exit 1
+            both="$(helm template uc helm "${values_args[@]}" --set server.credentialEncryptionKeySecret.name=k \
+              --set server.credentialEncryptionPreviousKeysSecret.name=k2)"
+            [ "$(grep -c -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS$' <<<"$both")" -eq 1 ]
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$both"
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS k2 previousKeys <<<"$both"
+            ! grep -qE 'server\.credential-encryption-(key|previous-keys)' <<<"$both" || exit 1
+          done
+          # Clearing the previous-keys Secret name omits the variable while keeping the current key.
+          for clear in "" null; do
+            cleared="$(helm template uc helm --set server.credentialEncryptionKeySecret.name=k \
+              --set "server.credentialEncryptionPreviousKeysSecret.name=$clear")"
+            check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$cleared"
+            ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$cleared" || exit 1
+          done
+          # Previous keys without a current key fail at render time instead of crash-looping pods.
+          for cur_set in "" "server.credentialEncryptionKeySecret=null" "server.credentialEncryptionKeySecret.name="; do
+            cur_args=()
+            if [ -n "$cur_set" ]; then cur_args=(--set "$cur_set"); fi
+            if err="$(helm template uc helm "${cur_args[@]}" \
+              --set server.credentialEncryptionPreviousKeysSecret.name=k 2>&1)"; then exit 1; fi
+            grep -qF 'server.credentialEncryptionPreviousKeysSecret.name requires server.credentialEncryptionKeySecret.name' <<<"$err"
           done
           # Rotation can use a second entry in the current Secret. An upgrade with --reuse-values from an
           # older release has no key value for the previous keys; keep the default.
-          for reuse in "" "--set server.credentialEncryptionPreviousKeysSecret.key=null"; do
-            rotation="$(helm template uc helm $reuse --set server.credentialEncryptionKeySecret.name=k \
+          for reuse_set in "" "server.credentialEncryptionPreviousKeysSecret.key=null"; do
+            reuse_args=()
+            if [ -n "$reuse_set" ]; then reuse_args=(--set "$reuse_set"); fi
+            rotation="$(helm template uc helm "${reuse_args[@]}" --set server.credentialEncryptionKeySecret.name=k \
               --set server.credentialEncryptionPreviousKeysSecret.name=k)"
             check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_KEY k encryptionKey <<<"$rotation"
             check_server_secret UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS k previousKeys <<<"$rotation"
           done
-          if err="$(helm template uc helm --set server.credentialEncryptionPreviousKeysSecret.name=k \
+          if err="$(helm template uc helm --set server.credentialEncryptionKeySecret.name=k \
+            --set server.credentialEncryptionPreviousKeysSecret.name=k \
             --set server.credentialEncryptionPreviousKeysSecret.key= 2>&1)"; then exit 1; fi
           grep -qF 'Previous credential encryption keys secret key is required' <<<"$err"
-          # On MySQL, JDK_JAVA_OPTIONS follows the key in the same env list: no second env: between
-          # them.
-          mysql_out="$(helm template uc helm -f helm/ci/mysql-values.yaml --set server.credentialEncryptionKeySecret.name=k)"
+          # On MySQL, JDK_JAVA_OPTIONS follows the encryption keys in the same env list: no second
+          # env: between them.
+          mysql_out="$(helm template uc helm -f helm/ci/mysql-values.yaml \
+            --set server.credentialEncryptionKeySecret.name=k \
+            --set server.credentialEncryptionPreviousKeysSecret.name=k2)"
           between="$(sed -n '/- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY$/,/- name: JDK_JAVA_OPTIONS$/p' <<<"$mysql_out")"
+          grep -qF -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$between"
           grep -qF -- '- name: JDK_JAVA_OPTIONS' <<<"$between"
           ! grep -qE '^\s*env:' <<<"$between" || exit 1
           # The rendered chart no longer has DB_PASSWORD.

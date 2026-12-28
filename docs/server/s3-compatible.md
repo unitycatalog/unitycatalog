@@ -63,7 +63,10 @@ still works.
 
 ## Rotate the credential encryption key
 
-With the Helm chart, follow the chart's own steps instead of the numbered ones below: see [Kubernetes](#kubernetes).
+With the Helm chart, follow the chart's own steps instead of the numbered ones below: see
+[Kubernetes](#kubernetes). Those steps also cover other releases and non-Helm servers sharing the
+database (create the new key once, use it everywhere, and finish each of steps 2, 3, and 5 across
+every server before moving on).
 
 `server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
 comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
@@ -217,4 +220,4 @@ With the [Helm chart](helm.md), set `server.credentialEncryptionKeySecret.name` 
 `server.credentialEncryptionPreviousKeysSecret.name` for the previous keys during rotation. Each names a
 Kubernetes Secret. See the chart's
 [Storage credentials that need an encryption key](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key)
-section.
+section, including the rotation steps.
