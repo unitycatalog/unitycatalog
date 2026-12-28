@@ -2,6 +2,7 @@ package io.unitycatalog.server.migrate;
 
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.UniqueKeyMigration.Key;
+import io.unitycatalog.server.migrate.UniqueKeys.Reference;
 import io.unitycatalog.server.migrate.UniqueKeys.Row;
 import io.unitycatalog.server.migrate.UniqueKeys.Target;
 import java.io.BufferedReader;
@@ -16,8 +17,10 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -162,6 +165,11 @@ final class DuplicateFixer {
       }
       Row row = rows.get(picked - 1);
       NewValue value = newValue(connection, group.target(), row, pending);
+      if (value == null) {
+        // The operator declined the rename: pick a row again, or skip the group.
+        out.println();
+        continue;
+      }
       rows.set(picked - 1, new Row(row.id(), value.stored()));
       open.remove(Integer.valueOf(picked));
       String id = ids(rows).get(picked - 1);
@@ -217,7 +225,7 @@ final class DuplicateFixer {
   /**
    * Asks for a new value until it is valid, free in the group's key and in every other pending key
    * of the table that covers the fix column (a rename could break such a key, whose groups this run
-   * does not walk again), and stored.
+   * does not walk again), and stored. Null when the operator declines the rows it would move.
    */
   private NewValue newValue(Connection connection, Target target, Row row, List<Target> pending)
       throws SQLException {
@@ -233,6 +241,12 @@ final class DuplicateFixer {
       }
       // The stored value of a lower-cased column is the lower-case one.
       String stored = key.isLowercased(key.fix()) ? UniqueKeyMigration.lowercase(value) : value;
+      // Lower-casing can lengthen the value past the column, so the stored value is validated too.
+      problem = stored.equals(value) ? null : UniqueKeys.validate(key.validator(), stored);
+      if (problem != null) {
+        out.println("  " + style.error() + " Not valid: " + problem);
+        continue;
+      }
       if (UniqueKeys.isTaken(connection, target, row.id(), stored)) {
         out.println("  " + style.error() + " " + stored + " is taken in this group's key");
         continue;
@@ -241,6 +255,10 @@ final class DuplicateFixer {
       if (takenIn != null) {
         out.println("  " + style.error() + " " + stored + " is taken in key " + takenIn.label());
         continue;
+      }
+      if (!confirmCarryOver(connection, target, row, stored)) {
+        out.println("  " + style.dot() + " Not renamed.");
+        return null;
       }
       try {
         update(connection, target, row, stored);
@@ -316,6 +334,7 @@ final class DuplicateFixer {
           }
         }
       }
+      carryOver(connection, target, row, value);
       connection.commit();
     } catch (SQLException | RuntimeException e) {
       failure = e;
@@ -350,6 +369,153 @@ final class DuplicateFixer {
         failure.addSuppressed(restoreFailure);
       }
     }
+  }
+
+  /** How many rows a rename's preview lists per table before it counts the rest. */
+  private static final int PREVIEW_ROWS = 20;
+
+  /** A row of a rename's preview: its id and label, and the columns that move. */
+  private record Moved(String id, String label, List<String> columns) {}
+
+  /** A row that names the renamed user: its id as the database returns it, and its label. */
+  private record Named(Object id, String label) {}
+
+  /**
+   * Shows the rows whose owner, created_by or updated_by a rename moves to {@code value}, one table
+   * per table, and asks the operator to confirm. It runs outside a transaction, so it never waits
+   * for the operator with one open: the servers are stopped and the run lock is held, so the rows
+   * can't change before the update. True when nothing moves or the operator confirms.
+   */
+  private boolean confirmCarryOver(Connection connection, Target target, Row row, String value)
+      throws SQLException {
+    // Keyed by id: neither a name nor a version is unique across its table.
+    Map<String, Map<String, Moved>> moved = new LinkedHashMap<>();
+    for (Reference reference : carried(connection, target, row, /* announce= */ true)) {
+      for (Named named : named(connection, reference, row.fixValue())) {
+        String id = show(named.id());
+        moved
+            .computeIfAbsent(reference.table(), t -> new LinkedHashMap<>())
+            .computeIfAbsent(id, i -> new Moved(i, named.label(), new ArrayList<>()))
+            .columns()
+            .add(reference.column());
+      }
+    }
+    if (moved.isEmpty()) {
+      return true;
+    }
+    out.println();
+    out.println("The rename moves " + row.fixValue() + " to " + value + " in these rows:");
+    for (Map.Entry<String, Map<String, Moved>> table : moved.entrySet()) {
+      List<Moved> rows = List.copyOf(table.getValue().values());
+      List<List<String>> cells = new ArrayList<>();
+      for (Moved each : rows.subList(0, Math.min(rows.size(), PREVIEW_ROWS))) {
+        cells.add(List.of(each.id(), each.label(), String.join(", ", each.columns())));
+      }
+      if (rows.size() > PREVIEW_ROWS) {
+        cells.add(List.of("", "... and " + (rows.size() - PREVIEW_ROWS) + " more", ""));
+      }
+      String label = new Reference(table.getKey(), "").label();
+      out.println();
+      out.println("  " + table.getKey());
+      out.print(style.table(List.of("id", label, "moved"), cells, List.of()));
+    }
+    out.println();
+    out.print("Rename and move these rows? [y/N]: ");
+    return readLine().equalsIgnoreCase("y");
+  }
+
+  /**
+   * The rows of {@code reference}'s table whose column is exactly {@code value}. The database's
+   * equality only narrows the rows: the values are compared here, so a case-ignoring collation
+   * can't match a row that holds the address in another case.
+   */
+  private static List<Named> named(Connection connection, Reference reference, String value)
+      throws SQLException {
+    List<Named> named = new ArrayList<>();
+    try (PreparedStatement select =
+        connection.prepareStatement(
+            "SELECT id, %s, %s FROM %s WHERE %s = ? ORDER BY %s, id"
+                .formatted(
+                    reference.label(),
+                    reference.column(),
+                    reference.table(),
+                    reference.column(),
+                    reference.label()))) {
+      select.setString(1, value);
+      try (ResultSet rs = select.executeQuery()) {
+        while (rs.next()) {
+          if (value.equals(rs.getString(3))) {
+            named.add(new Named(rs.getObject(1), String.valueOf(rs.getObject(2))));
+          }
+        }
+      }
+    }
+    return named;
+  }
+
+  /**
+   * Carries a rename over to the columns that hold the old value ({@link UniqueKeys#references}),
+   * in the rename's transaction. Only the rows that {@link #named} finds change, each by id, so a
+   * user who keeps the address in another case keeps their own rows.
+   */
+  private void carryOver(Connection connection, Target target, Row row, String value)
+      throws SQLException {
+    for (Reference reference : carried(connection, target, row, /* announce= */ false)) {
+      try (PreparedStatement update =
+          connection.prepareStatement(
+              "UPDATE %s SET %s = ? WHERE id = ?"
+                  .formatted(reference.table(), reference.column()))) {
+        for (Named named : named(connection, reference, row.fixValue())) {
+          update.setString(1, value);
+          UniqueKeys.bindId(update, 2, named.id());
+          update.addBatch();
+        }
+        update.executeBatch();
+      }
+    }
+  }
+
+  /**
+   * The columns a rename of {@code row} carries over to, or none. When another row of the table has
+   * the very same old value, the server could never tell the two apart, so every value that names
+   * it already acted for both: it stays with the address while another row still has it, and the
+   * operator is told when {@code announce} is set. The values are compared here, as in {@link
+   * #named}, so a row that differs only in case is not such a row.
+   */
+  private List<Reference> carried(Connection connection, Target target, Row row, boolean announce)
+      throws SQLException {
+    Key key = target.key();
+    List<Reference> references = UniqueKeys.references(key);
+    String old = row.fixValue();
+    if (references.isEmpty() || old == null) {
+      return List.of();
+    }
+    boolean isShared = false;
+    try (PreparedStatement shared =
+        connection.prepareStatement(
+            "SELECT %s FROM %s WHERE %s = ? AND %s <> ?"
+                .formatted(key.fix(), key.table(), key.fix(), target.primaryKey().get(0)))) {
+      shared.setString(1, old);
+      UniqueKeys.bindId(shared, 2, row.id());
+      try (ResultSet rs = shared.executeQuery()) {
+        while (rs.next() && !isShared) {
+          isShared = old.equals(rs.getString(1));
+        }
+      }
+    }
+    if (!isShared) {
+      return references;
+    }
+    if (announce) {
+      out.println(
+          "  "
+              + style.bullet()
+              + " "
+              + old
+              + " is also the address of another user, so the owner, created_by and updated_by"
+              + " values that name it stay with the address.");
+    }
+    return List.of();
   }
 
   /** Puts back the session's SQL mode, where {@code update} changed it, and its auto-commit. */

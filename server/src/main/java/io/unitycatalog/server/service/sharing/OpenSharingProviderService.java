@@ -16,21 +16,18 @@ import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
 import com.linecorp.armeria.server.annotation.ProducesJson;
 import com.linecorp.armeria.server.annotation.StatusCode;
-import io.opensharing.ObjectNames;
 import io.opensharing.auth.Ownership;
 import io.opensharing.auth.UserContext;
 import io.opensharing.http.ApiException;
 import io.opensharing.http.ListResponse;
 import io.opensharing.recipient.CreateRecipientRequest;
 import io.opensharing.recipient.IssuedTokenResponse;
-import io.opensharing.recipient.RecipientEntity;
 import io.opensharing.recipient.RecipientResponse;
 import io.opensharing.recipient.RecipientService;
 import io.opensharing.recipient.RotateTokenRequest;
 import io.opensharing.recipient.UpdateRecipientRequest;
 import io.opensharing.runtime.OpenSharing;
 import io.opensharing.share.CreateShareRequest;
-import io.opensharing.share.ShareEntity;
 import io.opensharing.share.SharePermissionResponse;
 import io.opensharing.share.ShareResponse;
 import io.opensharing.share.ShareService;
@@ -51,8 +48,6 @@ import io.unitycatalog.server.service.AuthorizedService;
 import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
-import jakarta.persistence.EntityManager;
-import jakarta.persistence.LockModeType;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
@@ -210,11 +205,7 @@ public final class OpenSharingProviderService extends AuthorizedService
             request.updates(),
             newOwner.getId());
     return transferOwnership(
-        newOwner,
-        ShareEntity.class,
-        share,
-        () -> shares.update(caller, share, transfer),
-        ShareResponse::id);
+        newOwner, () -> shares.update(caller, share, transfer), ShareResponse::id);
   }
 
   /**
@@ -335,11 +326,7 @@ public final class OpenSharingProviderService extends AuthorizedService
     UpdateRecipientRequest transfer =
         new UpdateRecipientRequest(request.comment(), newOwner.getId());
     return transferOwnership(
-        newOwner,
-        RecipientEntity.class,
-        recipient,
-        () -> recipients.update(caller, recipient, transfer),
-        RecipientResponse::id);
+        newOwner, () -> recipients.update(caller, recipient, transfer), RecipientResponse::id);
   }
 
   /**
@@ -423,17 +410,14 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   /**
    * Runs OpenSharing's transfer and moves the OWNER record in UC's authorizer to the new owner in
-   * one transaction, then reloads the authorizer, as UC's own owner changes do. The transaction
-   * starts by locking the object's row, so transfers of one object take turns, and each replaces
-   * whichever owner the one before it left, on both sides.
+   * one transaction, then reloads the authorizer, as UC's own owner changes do. OpenSharing locks
+   * the object's row for the transfer and reads the object again under the lock, so transfers of
+   * one object take turns, and each replaces whichever owner the one before it left, on both sides.
    *
-   * @param entity OpenSharing's entity of the object
-   * @param name the object's name
    * @param transfer OpenSharing's update, with the new owner's id
    * @param id the id of the object {@code transfer} returns
    */
-  private <T> T transferOwnership(
-      User newOwner, Class<?> entity, String name, Supplier<T> transfer, Function<T, String> id) {
+  private <T> T transferOwnership(User newOwner, Supplier<T> transfer, Function<T, String> id) {
     return updateWithOwnerReload(
         newOwner.getEmail(),
         commitAttempted ->
@@ -443,10 +427,6 @@ public final class OpenSharingProviderService extends AuthorizedService
                 false,
                 Connection.TRANSACTION_READ_COMMITTED,
                 em -> {
-                  // OpenSharing reads the object before it locks the row. In one transaction it
-                  // would keep that read through the wait for the lock, and not write a new owner
-                  // that equals the owner it read, while the OWNER record here still moved.
-                  lock(em, entity, name);
                   T transferred = transfer.get();
                   ownership.updateOwner(
                       em.unwrap(Session.class),
@@ -455,13 +435,5 @@ public final class OpenSharingProviderService extends AuthorizedService
                       commitAttempted);
                   return transferred;
                 }));
-  }
-
-  /** Locks the row of the object called {@code name}, when there is one, as OpenSharing does. */
-  private static void lock(EntityManager em, Class<?> entity, String name) {
-    em.createQuery("select e from " + entity.getSimpleName() + " e where e.name = :name", entity)
-        .setParameter("name", ObjectNames.normalize(name))
-        .setLockMode(LockModeType.PESSIMISTIC_WRITE)
-        .getResultList();
   }
 }
