@@ -123,6 +123,32 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
+  public void testRawSemicolonInPathIsRejected() throws Exception {
+    TableInfo prefixTable = createExternalTable("a");
+    TableInfo semicolonTable = createExternalTable("a;b");
+    String prefixPath = "/api/2.1/unity-catalog/tables/" + TestUtils.SCHEMA_FULL_NAME + ".a";
+
+    // Armeria would drop ";b" and delete table "a"
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRaw(serverConfig, "DELETE", prefixPath + ";b", Optional.empty()),
+        ErrorCode.INVALID_ARGUMENT,
+        "must be encoded as %3B");
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath).body())
+        .contains(prefixTable.getTableId());
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath + "%3Bb").body())
+        .contains(semicolonTable.getTableId());
+
+    assertThat(
+            TestUtils.sendRaw(serverConfig, "DELETE", prefixPath + "%3Bb", Optional.empty())
+                .statusCode())
+        .isEqualTo(200);
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath).body())
+        .contains(prefixTable.getTableId());
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRawGet(serverConfig, prefixPath + "%3Bb"), ErrorCode.TABLE_NOT_FOUND, "a;b");
+  }
+
+  @Test
   public void testCreateExternalTablePreservesPercentKeys() throws Exception {
     for (String scheme : List.of("s3", "gs")) {
       String location = scheme + "://bucket/sales%20data/value=%2F%25";

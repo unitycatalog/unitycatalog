@@ -566,9 +566,24 @@ public class ArmeriaServerBuilder {
         .decorator(
             delegate -> {
               UnityAccessDecorator.validateResponseFilter(delegate);
-              return new ServiceExceptionHandlingDecorator(delegate, handler);
+              return new ServiceExceptionHandlingDecorator(
+                  delegate.decorate(ArmeriaServerBuilder::rejectRawSemicolon), handler);
             })
         .build(service);
+  }
+
+  /**
+   * Rejects a path with an unencoded {@code ;}. Armeria drops it and the rest of its segment as
+   * matrix variables, so a request for {@code a;b} would otherwise act on {@code a}. An encoded
+   * {@code %3B} is kept.
+   */
+  private static HttpResponse rejectRawSemicolon(
+      HttpService delegate, ServiceRequestContext ctx, HttpRequest req) throws Exception {
+    if (ctx.routingContext().requestTarget().maybePathWithMatrixVariables().indexOf(';') >= 0) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "A semicolon in a request path must be encoded as %3B");
+    }
+    return delegate.serve(ctx, req);
   }
 
   /**
