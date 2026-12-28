@@ -74,12 +74,10 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
         path,
         privileges,
         use,
-        () -> {
-          if (CredentialUse.CLIENT.equals(use)) {
-            externalLocationUtils.validateNoManagedStorageAlias(path);
-          }
-          return externalLocationUtils.getExternalLocationCredentialForPath(path);
-        });
+        () ->
+            CredentialUse.CLIENT.equals(use)
+                ? externalLocationUtils.getClientCredentialForPath(path)
+                : externalLocationUtils.getExternalLocationCredentialForPath(path));
   }
 
   @Override

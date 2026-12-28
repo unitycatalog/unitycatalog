@@ -132,6 +132,55 @@ class DataSecurableStorageOverlapTest {
                         .storageRoot(storageRoot)));
   }
 
+  // Credentials for the table or volume would cover the namespace's managed storage, so they would
+  // be refused once it exists.
+  @ParameterizedTest
+  @CsvSource({
+    // The storage root is at or under the table or volume.
+    "s3://bucket/data/%61, s3://bucket/data/a",
+    "s3://bucket/data/a, s3://bucket/data/%61/managed",
+    "gs://bucket/data/%61, gs://bucket/data/a",
+    "gs://bucket/data/a, gs://bucket/data/%61/managed",
+    "abfss://c@account.dfs.core.windows.net/data/%61, abfs://c@account.dfs.core.windows.net/data/a",
+    // S3 and GCS keys have no '..' semantics, so this root is under data/a/.
+    "s3://bucket/data/%61, s3://bucket/data/a/%2E%2E/b",
+    "gs://bucket/data/%61, gs://bucket/data/a/%2E%2E/b",
+    // Only the managed storage under the root is at or under the table or volume.
+    "s3://bucket/data/a/%5F%5Funitystorage, s3://bucket/data/a",
+    "gs://bucket/data/a/%5F%5Funitystorage/catalogs, gs://bucket/data/a",
+    "gs://bucket/data/a/%5F%5Funitystorage/schemas, gs://bucket/data/a"
+  })
+  void namespaceManagedStorageCannotBeInsideAnAliasOfADataSecurable(
+      String location, String storageRoot) {
+    create("volume").accept(location);
+
+    boolean isSchemaOnly = location.endsWith("/schemas");
+    boolean isCatalogOnly = location.endsWith("/catalogs");
+    if (!isSchemaOnly) {
+      assertInvalidArgument(() -> createCatalog("other", storageRoot));
+    }
+    if (!isCatalogOnly) {
+      assertInvalidArgument(() -> createSchema("other", storageRoot));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/data/%61, s3://bucket/data/ab",
+    "s3://bucket/data/%61, s3://bucket/data",
+    "s3://bucket/data/%61, s3://bucket2/data/a",
+    "gs://bucket/data/%61, gs://bucket/data/ab",
+    "gs://bucket/data/%61, gs://bucket/data",
+    "abfss://c@account.dfs.core.windows.net/data/%61, abfs://c@account.dfs.core.windows.net/data"
+  })
+  void namespaceStorageRootCanBeOutsideAnAliasOfADataSecurable(
+      String location, String storageRoot) {
+    create("table").accept(location);
+
+    createCatalog("other", storageRoot);
+    createSchema("other", storageRoot);
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"s3://bucket/data", "s3://bucket"})
   void namespaceStorageRootCanBeAboveADataSecurable(String storageRoot) {
@@ -281,6 +330,18 @@ class DataSecurableStorageOverlapTest {
                       DataSourceFormat.ICEBERG);
       default -> throw new IllegalArgumentException(kind);
     };
+  }
+
+  private void createCatalog(String name, String storageRoot) {
+    repositories
+        .getCatalogRepository()
+        .addCatalog(new CreateCatalog().name(name).storageRoot(storageRoot));
+  }
+
+  private void createSchema(String name, String storageRoot) {
+    repositories
+        .getSchemaRepository()
+        .createSchema(new CreateSchema().catalogName(CATALOG).name(name).storageRoot(storageRoot));
   }
 
   private void createModel() {

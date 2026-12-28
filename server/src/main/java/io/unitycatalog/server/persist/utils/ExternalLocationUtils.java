@@ -29,6 +29,7 @@ import java.net.URISyntaxException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -186,6 +187,18 @@ public class ExternalLocationUtils {
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.REGISTERED_MODEL),
           UNCOMMITTED_STAGING_TABLE_DAO_INFO);
 
+  /** {@link #MANAGED_STORAGE_DAO_INFOS} and managed tables, some of which are stored outside it. */
+  private static final List<DaoClassInfo> MANAGED_STORAGE_AND_TABLE_DAO_INFOS =
+      Stream.concat(MANAGED_STORAGE_DAO_INFOS.stream(), Stream.of(MANAGED_TABLE_DAO_INFO)).toList();
+
+  /**
+   * LIKE patterns, with {@code !} as the escape character, of stored cloud locations that can name
+   * the same storage as a differently written one: with an escape, a query or a fragment, or not in
+   * the form {@link NormalizedURL} writes (a trailing or repeated slash, or a dot segment).
+   */
+  private static final List<String> ALIAS_SPELLING_PATTERNS =
+      List.of("%!%%", "%?%", "%#%", "%/", "%/.%", "%://%//%");
+
   private static final String FORCE_HINT = "Set force to true to skip this check.";
 
   /**
@@ -239,13 +252,41 @@ public class ExternalLocationUtils {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
-          validateNotManagedTable(session, url);
-          validateNotUnownedManagedStorage(session, url);
-          validateAzurePathIdentity(session, url);
+          validatePathAccess(session, url);
           return null;
         },
         "Failed to check storage cleanup reservations",
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
+  }
+
+  private void validatePathAccess(Session session, NormalizedURL url) {
+    validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+    validateNotManagedTable(session, url);
+    validateNotUnownedManagedStorage(session, url);
+    validateAzurePathIdentity(session, url);
+  }
+
+  /**
+   * Checks a requested path like {@link #validatePathAccess(NormalizedURL)} and finds its
+   * credential like {@link #getExternalLocationCredentialForPath(NormalizedURL)}, both in one
+   * snapshot. The path check covers managed storage, so the credential can be vended to a client
+   * without {@link #getClientCredentialForPath}.
+   *
+   * @param url the normalized request path
+   * @return the covering location and its credential, or empty if there is none or the path is
+   *     local
+   */
+  public Optional<LocationCredential> getPathAccessCredential(NormalizedURL url) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validatePathAccess(session, url);
+          return UriScheme.fromURI(url.toUri()) == UriScheme.FILE
+              ? Optional.<LocationCredential>empty()
+              : getExternalLocationCredentialForPath(session, url, () -> {});
+        },
+        "Failed to check path access",
         /* readOnly= */ true,
         Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
@@ -277,7 +318,8 @@ public class ExternalLocationUtils {
    *
    * <ul>
    *   <li>A path under a data securable is accepted only if its decoded form stays inside that
-   *       securable's decoded location.
+   *       securable's decoded location, and only if an external one does not reach managed storage
+   *       through a different spelling.
    *   <li>Any other path is denied when either form has a {@code __unitystorage} segment, is above
    *       a catalog or schema managed location, is at, under, or above an uncommitted staging
    *       location, or decodes to a path above a registered model. Older uncommitted staging
@@ -302,6 +344,7 @@ public class ExternalLocationUtils {
             .findFirst();
     if (owner.isPresent()
         ? !stillCovers(storageIdentity(getStorageLocation(owner.get())), identity)
+            || hasManagedStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS)
         : overlapsManagedStorage(session, url)) {
       throw pathNotAccessibleThroughExternalLocation(url);
     }
@@ -580,6 +623,30 @@ public class ExternalLocationUtils {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> getExternalLocationCredentialForPath(session, url, afterLocationRead),
+        "Failed to get storage credential by URL",
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
+  }
+
+  /**
+   * Like {@link #getExternalLocationCredentialForPath(NormalizedURL)}, for a credential that a
+   * client gets. In the same snapshot, it refuses a stored location that reaches managed storage
+   * through a different spelling. {@link #validateExternalStorageAvailable} refuses such a location
+   * for a new external table or volume; this covers the ones stored before it did.
+   *
+   * @throws BaseException with PERMISSION_DENIED if the location overlaps managed storage
+   */
+  public Optional<LocationCredential> getClientCredentialForPath(NormalizedURL url) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          if (hasManagedStorageAlias(session, url, MANAGED_STORAGE_AND_TABLE_DAO_INFOS)) {
+            throw new BaseException(
+                ErrorCode.PERMISSION_DENIED,
+                "Input path '" + url + "' overlaps with managed storage.");
+          }
+          return getExternalLocationCredentialForPath(session, url, () -> {});
+        },
         "Failed to get storage credential by URL",
         /* readOnly= */ true,
         Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
@@ -923,7 +990,7 @@ public class ExternalLocationUtils {
    *       storage)
    *   <li>The URL is not a parent directory that would contain managed storage locations (above
    *       managed storage)
-   *   <li>On S3 and GCS, the URL is not a different spelling of a path that overlaps managed
+   *   <li>On cloud storage, the URL is not a different spelling of a path that overlaps managed
    *       storage
    * </ol>
    *
@@ -937,44 +1004,20 @@ public class ExternalLocationUtils {
   private static void validateNotOverlapWithManagedStorage(Session session, NormalizedURL url) {
     validateNotSameOrUnderManagedStoragePrefix(url);
     validateNotAboveManagedStorage(session, url);
-    if (hasManagedObjectKeyAlias(session, url)) {
+    if (hasManagedStorageAlias(session, url, MANAGED_STORAGE_AND_TABLE_DAO_INFOS)) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT, "Input path '" + url + "' overlaps with managed storage.");
     }
   }
 
   /**
-   * Refuses client credentials for a stored location that reaches managed storage through a
-   * different spelling. {@link #validateExternalStorageAvailable} refuses such a location for a new
-   * external table or volume; this covers the ones stored before it did. A location that is in
-   * managed storage as written was allocated by the server, so it is not checked.
-   *
-   * @param url the location to vend a credential for
-   * @throws BaseException with PERMISSION_DENIED if the location overlaps managed storage
+   * Whether a cloud URL overlaps managed storage that is stored in a different spelling. A location
+   * that is in managed storage as written was allocated by the server, so it is not checked.
    */
-  public void validateNoManagedStorageAlias(NormalizedURL url) {
-    if (url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)) {
-      return;
-    }
-    TransactionManager.executeWithTransaction(
-        sessionFactory,
-        session -> {
-          if (hasManagedObjectKeyAlias(session, url)) {
-            throw new BaseException(
-                ErrorCode.PERMISSION_DENIED,
-                "Input path '" + url + "' overlaps with managed storage.");
-          }
-          return null;
-        },
-        "Failed to check managed storage",
-        /* readOnly= */ true);
-  }
-
-  /** Whether an S3 or GCS URL overlaps managed storage that is stored in a different spelling. */
-  private static boolean hasManagedObjectKeyAlias(Session session, NormalizedURL url) {
-    UriScheme scheme = UriScheme.fromURI(url.toUri());
-    return (scheme == UriScheme.S3 || scheme == UriScheme.GS)
-        && hasStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true);
+  private static boolean hasManagedStorageAlias(
+      Session session, NormalizedURL url, List<DaoClassInfo> managedStorage) {
+    return !url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)
+        && hasCloudStorageAlias(session, url, managedStorage, /* includeSubdir= */ true);
   }
 
   /**
@@ -1096,23 +1139,24 @@ public class ExternalLocationUtils {
    */
   public static boolean hasPendingCleanupOverlap(Session session, NormalizedURL url) {
     return hasOverlap(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true)
-        || hasCloudStorageAlias(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true);
+        || hasCloudStorageAlias(session, url, List.of(PENDING_CLEANUP_TASK_DAO_INFO), true);
   }
 
   private static boolean hasCleanupReservationOverlap(
       Session session, NormalizedURL url, boolean includeSubdir) {
     return hasOverlap(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir)
-        || hasCloudStorageAlias(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
+        || hasCloudStorageAlias(
+            session, url, List.of(STORAGE_CLEANUP_TASK_DAO_INFO), includeSubdir);
   }
 
   private static boolean hasCloudStorageAlias(
-      Session session, NormalizedURL url, DaoClassInfo type, boolean includeSubdir) {
+      Session session, NormalizedURL url, List<DaoClassInfo> types, boolean includeSubdir) {
     UriScheme scheme = UriScheme.fromURI(url.toUri());
     return (scheme == UriScheme.ABFS
             || scheme == UriScheme.ABFSS
             || scheme == UriScheme.S3
             || scheme == UriScheme.GS)
-        && hasStorageAlias(session, url, List.of(type), includeSubdir);
+        && hasStorageAlias(session, url, types, includeSubdir);
   }
 
   private static void validateNoCleanupReservation(
@@ -1306,49 +1350,27 @@ public class ExternalLocationUtils {
 
   private static boolean hasStorageAlias(
       Session session, NormalizedURL path, List<DaoClassInfo> types, boolean includeSubdir) {
-    URI uri = path.toUri();
-    // S3 and GCS credentials are scoped by the bucket as written, so only stored locations that
-    // start with the same one can share storage with the path. Azure credentials use the decoded
-    // container and account, so every Azure location is read.
-    List<String> prefixes =
-        switch (UriScheme.fromURI(uri)) {
-          case FILE -> List.of("file:");
-          case ABFS, ABFSS -> List.of("abfs");
-          case S3, GS -> List.of(uri.getScheme() + "://" + uri.getRawAuthority());
-          default -> List.of();
-        };
-    if (prefixes.isEmpty()) {
-      return false;
-    }
-    // Client credentials for external tables and volumes run this check too, so skip parsing the
-    // stored locations that cannot be aliases.
-    boolean isPlainPath = isPlainObjectLocation(path.toString());
     for (DaoClassInfo type : types) {
+      Optional<AliasCandidates> candidates = aliasCandidates(path, type.urlFieldName);
+      if (candidates.isEmpty()) {
+        return false;
+      }
       String filter = type.filterCondition.isEmpty() ? "" : type.filterCondition + " AND ";
-      String field = type.urlFieldName;
       SelectionQuery<String> query =
           session.createSelectionQuery(
               "SELECT "
-                  + field
+                  + type.urlFieldName
                   + " FROM "
                   + type.clazz.getSimpleName()
                   + " WHERE "
                   + filter
                   + "("
-                  + IntStream.range(0, prefixes.size())
-                      .mapToObj(i -> field + " LIKE :prefix" + i + " ESCAPE '!'")
-                      .collect(Collectors.joining(" OR "))
+                  + candidates.get().condition()
                   + ")",
               String.class);
-      for (int i = 0; i < prefixes.size(); i++) {
-        String prefix = prefixes.get(i);
-        query.setParameter(
-            "prefix" + i, prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%");
-      }
+      candidates.get().parameters().forEach(query::setParameter);
       try (Stream<String> locations = query.getResultStream()) {
-        if (locations
-            .filter(stored -> !isPlainPath || !isPlainObjectLocation(stored))
-            .anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
+        if (locations.anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
           return true;
         }
       }
@@ -1356,13 +1378,64 @@ public class ExternalLocationUtils {
     return false;
   }
 
+  /** An HQL condition for the stored locations to compare with a path, and its parameters. */
+  private record AliasCandidates(String condition, Map<String, String> parameters) {}
+
   /**
-   * Whether an S3 or GCS location has no escape, query or fragment, so its key is the path as
-   * written. Two such locations overlap only as written, which the SQL overlap checks handle.
+   * Selects the stored locations that can be a different spelling of {@code path}, so that the
+   * others are not read. Two cloud locations without an escape, a query or a fragment overlap only
+   * as written, which the SQL overlap checks handle. So a path without them is compared only with
+   * the stored locations that match {@link #ALIAS_SPELLING_PATTERNS}.
+   *
+   * @return the condition, or empty if the path's scheme has no aliases
    */
-  private static boolean isPlainObjectLocation(String location) {
-    return (location.startsWith("s3://") || location.startsWith("gs://"))
-        && CharMatcher.anyOf("%?#").matchesNoneOf(location);
+  private static Optional<AliasCandidates> aliasCandidates(NormalizedURL path, String field) {
+    URI uri = path.toUri();
+    boolean isPlainPath = CharMatcher.anyOf("%?#").matchesNoneOf(path.toString());
+    Map<String, String> parameters = new HashMap<>();
+    String condition =
+        switch (UriScheme.fromURI(uri)) {
+          case FILE -> field + " LIKE 'file:%'";
+          // Credentials are scoped by the bucket as written, so only its locations are read.
+          case S3, GS -> {
+            String inBucket =
+                isAtOrUnderRoot(field, uri.getScheme() + "://" + uri.getRawAuthority(), parameters);
+            yield isPlainPath ? inBucket + " AND " + hasAliasSpelling(field, parameters) : inBucket;
+          }
+          // Credentials use the decoded container and account, so an escaped spelling of the
+          // container is read too, and so are both schemes.
+          case ABFS, ABFSS -> {
+            String aliasSpelling =
+                "(" + field + " LIKE 'abfs%' AND " + hasAliasSpelling(field, parameters) + ")";
+            yield isPlainPath
+                ? aliasSpelling
+                : aliasSpelling
+                    + " OR "
+                    + isAtOrUnderRoot(field, "abfs://" + uri.getAuthority(), parameters)
+                    + " OR "
+                    + isAtOrUnderRoot(field, "abfss://" + uri.getAuthority(), parameters);
+          }
+          default -> null;
+        };
+    return Optional.ofNullable(condition).map(sql -> new AliasCandidates(sql, parameters));
+  }
+
+  private static String isAtOrUnderRoot(String field, String root, Map<String, String> parameters) {
+    int i = parameters.size();
+    parameters.put("root" + i, root);
+    parameters.put(
+        "underRoot" + i, root.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "/%");
+    return "(%1$s = :root%2$d OR %1$s LIKE :underRoot%2$d ESCAPE '!')".formatted(field, i);
+  }
+
+  private static String hasAliasSpelling(String field, Map<String, String> parameters) {
+    return IntStream.range(0, ALIAS_SPELLING_PATTERNS.size())
+        .mapToObj(
+            i -> {
+              parameters.put("spelling" + i, ALIAS_SPELLING_PATTERNS.get(i));
+              return field + " LIKE :spelling" + i + " ESCAPE '!'";
+            })
+        .collect(Collectors.joining(" OR ", "(", ")"));
   }
 
   private static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
@@ -1513,15 +1586,31 @@ public class ExternalLocationUtils {
 
   /**
    * Validates that a catalog or schema storage root is not at or under a table, volume, or
-   * registered model, so that its managed storage cannot land inside their directories.
+   * registered model, so that its managed storage cannot land inside their directories. A location
+   * in a different spelling counts too: {@link #getClientCredentialForPath} would refuse
+   * credentials for that table or volume once the catalog or schema exists. Such a location that
+   * contains the storage root also contains the storage location, so only the latter is compared.
    *
    * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
    * @param storageRoot the storage root of the new catalog or schema
-   * @throws BaseException with INVALID_ARGUMENT if a data securable contains the storage root
+   * @param storageLocation its managed storage location under the root
+   * @throws BaseException with INVALID_ARGUMENT if a data securable contains either of them
    */
   public static void validateStorageRootNotInDataSecurable(
-      Session session, NormalizedURL storageRoot) {
+      Session session, NormalizedURL storageRoot, NormalizedURL storageLocation) {
     validateNoDataSecurableOverlap(session, storageRoot, /* includeSubdir= */ false);
+    if (hasCloudStorageAlias(
+        session,
+        storageLocation,
+        DATA_SECURABLE_TYPES.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList(),
+        /* includeSubdir= */ false)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Input path '"
+              + storageRoot
+              + "' overlaps with an existing table, volume, or registered model that is stored"
+              + " under a different spelling of the path.");
+    }
   }
 
   private static void validateNoDataSecurableOverlap(

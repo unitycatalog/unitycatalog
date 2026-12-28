@@ -13,12 +13,14 @@ import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.server.model.PathOperation;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collections;
+import java.util.Optional;
 import java.util.Set;
 
 public class TemporaryPathCredentialsService implements UnityCatalogRestService {
@@ -116,13 +118,16 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
           GenerateTemporaryPathCredential generateTemporaryPathCredential) {
     NormalizedURL location = NormalizedURL.from(generateTemporaryPathCredential.getUrl());
     ValidationUtils.checkArgument(location != null, "Storage location is null.");
-    externalLocationUtils.validatePathAccess(location);
+    // The path check covers managed storage too, so its result is vended without another lookup.
+    Optional<LocationCredential> credential =
+        externalLocationUtils.getPathAccessCredential(location);
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
             location,
             pathOperationToPrivileges(
                 ValidationUtils.checkNotNull(
                     generateTemporaryPathCredential.getOperation(), "operation is required.")),
-            CredentialUse.CLIENT));
+            CredentialUse.CLIENT,
+            credential));
   }
 }

@@ -84,9 +84,10 @@ public class CatalogRepository {
                 "Catalog already exists: " + createCatalog.getName());
           }
           if (storageRoot != null) {
-            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+            NormalizedURL storageLocation = NormalizedURL.from(catalogInfo.getStorageLocation());
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(
+                session, storageRoot, storageLocation);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             repositories
                 .getStorageLocationValidator()
                 .validateCatalogStorageRoot(session, storageRoot);
