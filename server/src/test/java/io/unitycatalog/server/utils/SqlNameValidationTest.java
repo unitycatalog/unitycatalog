@@ -22,7 +22,8 @@ public class SqlNameValidationTest {
         "issue$components",
         "issue#1",
         "a+b",
-        "Grüße_äöü"
+        "Grüße_äöü",
+        "a😀b"
       })
   public void testValidName(String name) {
     assertThatCode(() -> ValidationUtils.validateSqlObjectName(name)).doesNotThrowAnyException();
@@ -33,6 +34,12 @@ public class SqlNameValidationTest {
   public void testNameWithInvalidCharacter(String name) {
     assertInvalid(
         name, "a name cannot contain a period, space, forward slash (/) or control characters");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a\uD800b", "a\uDC00b", "\uD83D", "a\uDE00\uD83Db"}) // lone surrogates
+  public void testNameWithLoneSurrogate(String name) {
+    assertInvalid(name, "Invalid name: a name must be valid Unicode");
   }
 
   @Test

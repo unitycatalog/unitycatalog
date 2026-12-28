@@ -4,6 +4,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -25,6 +26,11 @@ public class ValidationUtils {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "Name cannot be longer than " + MAX_NAME_LENGTH + " characters");
+    }
+    // A lone UTF-16 surrogate cannot be URL-encoded, so the object could never be read again.
+    if (!StandardCharsets.UTF_8.newEncoder().canEncode(name)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Invalid name: a name must be valid Unicode");
     }
     if (INVALID_CHARACTERS.matcher(name).find()) {
       throw new BaseException(
