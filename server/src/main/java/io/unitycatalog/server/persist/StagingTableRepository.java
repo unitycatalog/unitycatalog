@@ -117,6 +117,8 @@ public class StagingTableRepository {
               .validateManagedLocation(
                   session, stagingLocation, Constants.MAX_STORAGE_LOCATION_LENGTH, extent);
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, stagingLocation);
+          ExternalLocationUtils.validateDefaultLocationNotInDataSecurable(
+              session, catalogAndSchemaDao, stagingLocation);
           UUID schemaId = catalogAndSchemaDao.schemaInfoDAO().getId();
           validateIfAlreadyExists(session, schemaId, createStagingTable.getName(), stagingLocation);
 

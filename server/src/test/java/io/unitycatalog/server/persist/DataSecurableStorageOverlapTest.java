@@ -14,11 +14,13 @@ import io.unitycatalog.server.model.ColumnTypeName;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateRegisteredModel;
 import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateStagingTable;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.CreateVolumeRequestContent;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.VolumeType;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -50,6 +52,7 @@ class DataSecurableStorageOverlapTest {
   private static final String SCHEMA = "schema";
   private static final String LOCATION = "s3://bucket/data/orders";
   private static final String MODEL_STORAGE_ROOT = "s3://bucket/models";
+  private static final String TABLE_STORAGE_ROOT = "s3://bucket/tables";
 
   @TempDatabase private TestDatabase testDatabase;
   private Repositories repositories;
@@ -63,6 +66,8 @@ class DataSecurableStorageOverlapTest {
     properties.setProperty("server.env", "test");
     properties.setProperty(
         ServerProperties.Property.MODEL_STORAGE_ROOT.getKey(), MODEL_STORAGE_ROOT);
+    properties.setProperty(
+        ServerProperties.Property.TABLE_STORAGE_ROOT.getKey(), TABLE_STORAGE_ROOT);
     SessionFactory sessionFactory = testDatabase.sessionFactory();
     repositories = new Repositories(sessionFactory, new ServerProperties(properties));
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
@@ -148,7 +153,11 @@ class DataSecurableStorageOverlapTest {
     // Only the managed storage under the root is at or under the table or volume.
     "s3://bucket/data/a/%5F%5Funitystorage, s3://bucket/data/a",
     "gs://bucket/data/a/%5F%5Funitystorage/catalogs, gs://bucket/data/a",
-    "gs://bucket/data/a/%5F%5Funitystorage/schemas, gs://bucket/data/a"
+    "gs://bucket/data/a/%5F%5Funitystorage/schemas, gs://bucket/data/a",
+    // Credentials leave out the query, so the namespace's managed storage is all of data/a.
+    "s3://bucket/data/a/files, s3://bucket/data/a?x=1",
+    "s3://bucket/data/%61/files, s3://bucket/data/a?x=1",
+    "gs://bucket/data/a/files, gs://bucket/data/a#x"
   })
   void namespaceManagedStorageCannotBeInsideAnAliasOfADataSecurable(
       String location, String storageRoot) {
@@ -179,6 +188,49 @@ class DataSecurableStorageOverlapTest {
 
     createCatalog("other", storageRoot);
     createSchema("other", storageRoot);
+  }
+
+  // The default storage roots belong to no catalog or schema, so the managed table and the model
+  // are checked themselves. Either creation order is refused.
+  @ParameterizedTest
+  @CsvSource({
+    "volume, model, s3://bucket/%6Dodels",
+    "table, model, s3://bucket/%6Dodels/%5F%5Funitystorage",
+    "volume, staging_table, s3://bucket/%74ables",
+    "table, staging_table, s3://bucket/%74ables/%5F%5Funitystorage/tables"
+  })
+  void defaultManagedStorageCannotBeInsideAnAliasOfADataSecurable(
+      String external, String managed, String location) {
+    create(external).accept(location);
+
+    assertInvalidArgument(() -> createManaged(managed));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "volume, model, s3://bucket/%6Dodels",
+    "table, model, s3://bucket/%6Dodels",
+    "volume, staging_table, s3://bucket/%74ables",
+    "table, staging_table, s3://bucket/%74ables"
+  })
+  void dataSecurableCannotBeAnAliasOfDefaultManagedStorage(
+      String external, String managed, String location) {
+    createManaged(managed);
+
+    assertThatThrownBy(() -> create(external).accept(location))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("overlaps with managed storage.");
+  }
+
+  @Test
+  void defaultManagedStorageCanBeOutsideAnAliasOfADataSecurable() {
+    create("volume").accept("s3://bucket/%6Dodels2");
+    create("volume").accept("s3://bucket/%74ables/files");
+
+    createManaged("model");
+    createManaged("staging_table");
   }
 
   @ParameterizedTest
@@ -342,6 +394,18 @@ class DataSecurableStorageOverlapTest {
     repositories
         .getSchemaRepository()
         .createSchema(new CreateSchema().catalogName(CATALOG).name(name).storageRoot(storageRoot));
+  }
+
+  private void createManaged(String kind) {
+    if (kind.equals("model")) {
+      createModel();
+    } else {
+      repositories
+          .getStagingTableRepository()
+          .createStagingTable(
+              new CreateStagingTable().catalogName(CATALOG).schemaName(SCHEMA).name("staged"),
+              StorageLimits.Extent.MANAGED_DELTA_TABLE);
+    }
   }
 
   private void createModel() {

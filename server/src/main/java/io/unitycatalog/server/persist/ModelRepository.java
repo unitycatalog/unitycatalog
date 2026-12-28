@@ -250,6 +250,8 @@ public class ModelRepository {
           NormalizedURL storageLocation =
               ExternalLocationUtils.getManagedLocationForModel(parentStorageLocation, modelId);
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+          ExternalLocationUtils.validateDefaultLocationNotInDataSecurable(
+              session, catalogAndSchemaDao, storageLocation);
           repositories
               .getStorageLocationValidator()
               .validateModelLocation(session, storageLocation);

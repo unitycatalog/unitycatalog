@@ -1182,10 +1182,140 @@ public class ExternalLocationUtilsTest {
           assertThat(statistics.getTransactionCount()).isEqualTo(1);
         }
         urls.verify(() -> NormalizedURL.from(escaped), atLeastOnce());
-        urls.verify(() -> NormalizedURL.from(plain), path == plainPath ? never() : atLeastOnce());
+        urls.verify(() -> NormalizedURL.from(plain), never());
         urls.verify(() -> NormalizedURL.from(otherPlain), never());
       }
     }
+
+    // The tables that can be large have no index on the location, so a plain one skips them.
+    statistics.clear();
+    externalLocationUtils.getClientCredentialForPath(plainPath);
+    assertThat(statistics.getQueries())
+        .noneMatch(
+            query ->
+                query.contains("TableInfoDAO")
+                    || query.contains("StagingTableDAO")
+                    || query.contains("RegisteredModelInfoDAO"));
+  }
+
+  /** An escaped location is also compared with plain stored ones, which SQL narrows down. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/%61,s3://bucket/a,true",
+    "s3://bucket/%61,s3://bucket/a/t,true",
+    "s3://bucket/%61/t%20x,s3://bucket/a,true",
+    "s3://bucket/%61,s3://bucket/ab,false",
+    "s3://bucket/%61,s3://bucket2/a,false",
+    "gs://bucket/%61/%2E%2E/b,gs://bucket/a,true",
+    "gs://bucket/a/%2E%2E/b,gs://bucket/b,true",
+    "gs://bucket/a/%2E%2E/b,gs://bucket/c,false",
+    "abfs://c@account.dfs.core.windows.net/%61,abfss://c@account.dfs.core.windows.net/a/t,true",
+    "abfs://c@account.dfs.core.windows.net/%61/t,abfss://c@account.dfs.core.windows.net/a,true",
+    "abfs://c@account.dfs.core.windows.net/%61,abfss://c@account.dfs.core.windows.net/ab,false"
+  })
+  public void escapedLocationIsComparedWithPlainManagedTables(
+      String location, String tableLocation, boolean isOverlap) {
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .url(tableLocation)
+            .build());
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(location);
+    if (isOverlap) {
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> externalLocationUtils.getClientCredentialForPath(url));
+    } else {
+      assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
+    }
+  }
+
+  /** The default storage roots are in no catalog or schema row, so they are compared themselves. */
+  @Test
+  public void clientCredentialIsRefusedForAnAliasOfADefaultStorageRoot() {
+    ExternalLocationUtils utils =
+        new ExternalLocationUtils(
+            sessionFactory, List.of(NormalizedURL.from("s3://bucket/%74ables")));
+    NormalizedURL alias = NormalizedURL.from("s3://bucket/tables");
+    assertManagedStorageOverlap(
+        alias, ErrorCode.PERMISSION_DENIED, () -> utils.getClientCredentialForPath(alias));
+    assertThat(utils.getClientCredentialForPath(NormalizedURL.from("s3://bucket/tables/files")))
+        .isEmpty();
+  }
+
+  /** Earlier releases stored locations that NormalizedURL now writes differently. */
+  @ParameterizedTest
+  @ValueSource(strings = {"/data/a/", "/data//a", "/data/./a", "/data/x/../a"})
+  public void storedLocationThatIsNotNormalizedIsCompared(String stored) {
+    for (String bucket :
+        List.of("s3://bucket", "gs://bucket", "abfss://c@account.dfs.core.windows.net")) {
+      session.beginTransaction();
+      session.persist(
+          TableInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("orders_" + UUID.randomUUID())
+              .type("MANAGED")
+              .url(bucket + stored)
+              .build());
+      for (String path : List.of("/data/a", "/data/a/t", "/data")) {
+        NormalizedURL url = NormalizedURL.from(bucket + path);
+        assertManagedStorageOverlap(
+            url,
+            ErrorCode.INVALID_ARGUMENT,
+            () -> ExternalLocationUtils.validateExternalStorageAvailable(session, url));
+      }
+      ExternalLocationUtils.validateExternalStorageAvailable(
+          session, NormalizedURL.from(bucket + "/data/ab"));
+      session.getTransaction().commit();
+    }
+  }
+
+  /**
+   * A path under an external volume can have a managed storage segment as written. Whether it is
+   * allowed depends on where the volume is stored.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"s3://bucket", "gs://bucket", "abfss://container@account.dfs.core.windows.net"})
+  public void externalOwnerCannotReachManagedStorageThroughAManagedSegment(String bucket) {
+    String managed = "/__unitystorage/catalogs/" + UUID.randomUUID();
+    String managedVolume = bucket + "/%62" + managed + "/volumes/" + UUID.randomUUID();
+    session.beginTransaction();
+    for (String location : List.of(bucket + "/a" + managed, bucket + "/%62" + managed)) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    for (String location : List.of(bucket + "/%61", managedVolume)) {
+      session.persist(
+          VolumeInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("volume_" + UUID.randomUUID())
+              .storageLocation(location)
+              .build());
+    }
+    session.getTransaction().commit();
+
+    NormalizedURL external = NormalizedURL.from(bucket + "/%61" + managed);
+    assertThatThrownBy(() -> externalLocationUtils.getPathAccessCredential(external))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessageContaining("is not accessible through an external location.");
+    // The managed volume's own files stay reachable.
+    assertThat(
+            externalLocationUtils.getPathAccessCredential(
+                NormalizedURL.from(managedVolume + "/file")))
+        .isEmpty();
   }
 
   /** An external table or volume stored before its location was checked gets no path credential. */
