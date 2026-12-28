@@ -26,10 +26,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.event.service.spi.EventListenerRegistry;
+import org.hibernate.event.spi.EventType;
+import org.hibernate.event.spi.PostLoadEventListener;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -220,6 +227,35 @@ public class StorageCleanupTaskRepositoryTest {
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  @Timeout(60)
+  void claimTakesTheNextTaskWhenAnotherWorkerWinsTheOldest() {
+    StorageCleanupTaskDAO oldest =
+        create("s3://bucket/oldest", add(databaseNow(), Duration.ofMinutes(-2)));
+    StorageCleanupTaskDAO next =
+        create("s3://bucket/next", add(databaseNow(), Duration.ofMinutes(-1)));
+    // The other worker claims once this claim has read the oldest task, before it updates it.
+    AtomicBoolean raced = new AtomicBoolean();
+    AtomicReference<Optional<Claim>> winner = new AtomicReference<>();
+    PostLoadEventListener otherWorker =
+        event -> {
+          if (raced.compareAndSet(false, true)) {
+            winner.set(repository.claim(LEASE_DURATION, Duration.ZERO));
+          }
+        };
+    sessionFactory
+        .unwrap(SessionFactoryImplementor.class)
+        .getServiceRegistry()
+        .requireService(EventListenerRegistry.class)
+        .appendListeners(EventType.POST_LOAD, otherWorker);
+
+    Optional<Claim> loser = repository.claim(LEASE_DURATION, Duration.ZERO);
+
+    assertThat(winner.get()).get().extracting(Claim::resourceId).isEqualTo(oldest.getId());
+    assertThat(loser).get().extracting(Claim::resourceId).isEqualTo(next.getId());
+    assertThat(repository.claim(LEASE_DURATION, Duration.ZERO)).isEmpty();
   }
 
   @Test
