@@ -419,6 +419,10 @@ jobs:
           for file in $(yq 'select(.kind == "ConfigMap") | .data | keys | .[]' "$dir/rendered.yaml"); do
             yq "select(.kind == \"ConfigMap\") | .data[\"$file\"]" "$dir/rendered.yaml" > "$dir/templates/$file"
           done
+          # The default templates have no variables, so add one to tell envsubst from a plain copy.
+          for file in server.properties hibernate.properties; do
+            printf '\nci.init-test=${UC_INIT_TEST}\n' >> "$dir/templates/$file.template"
+          done
           touch "$dir/key/private_key.pem"
           # Fails as apk does without the Alpine package repositories, and logs that it ran.
           printf '#!/bin/sh\necho "$*" >> /stub/apk.log\nexit 1\n' > "$dir/bin/apk"
@@ -427,7 +431,8 @@ jobs:
           # with its mounts, without network and with the stub apk.
           run_init() {
             rm -f "$dir/bin/apk.log"
-            docker run --rm --network none -v "$dir/templates:$(mount config-templates)" -v "$2:$(mount config-volume)" \
+            docker run --rm --network none -e UC_INIT_TEST=rendered \
+              -v "$dir/templates:$(mount config-templates)" -v "$2:$(mount config-volume)" \
               -v "$dir/key:$(mount jwt-key-volume)" -v "$dir/bin:/stub" "$1" \
               /bin/sh -c 'PATH="/stub:$PATH" && exec /bin/sh -c "$1"' sh "$script"
           }
@@ -444,9 +449,11 @@ jobs:
           run_init uc-init-envsubst:ci "$conf"
           [ ! -e "$dir/bin/apk.log" ]
           grep -qxF "server.token-signing-private-key-file=$(mount jwt-key-volume)/private_key.pem" "$conf/server.properties"
-          for file in server.properties server.log4j2.properties hibernate.properties; do
-            [ "$(wc -l < "$conf/$file")" -gt 1 ]
+          for file in server.properties hibernate.properties; do
+            grep -qxF 'ci.init-test=rendered' "$conf/$file"
           done
+          # Copied as is, so the Log4j ${hostName} lookup survives.
+          cmp "$dir/templates/server.log4j2.properties.template" "$conf/server.log4j2.properties"
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
