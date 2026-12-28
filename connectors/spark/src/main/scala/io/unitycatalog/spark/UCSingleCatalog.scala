@@ -605,6 +605,14 @@ class UCSingleCatalog
   }
 
   override def alterTable(ident: Identifier, changes: TableChange*): Table = {
+    // Delta handles a rename together with other changes in one pass that does not carry
+    // per-column metadata across the rename (for example `delta.typeChanges` of a widened
+    // column), so a rename is accepted only on its own.
+    if (changes.size > 1 && changes.exists(_.isInstanceOf[TableChange.RenameColumn])) {
+      throw new UnsupportedOperationException(
+        "RENAME COLUMN must be issued as its own ALTER TABLE statement, " +
+          "not combined with other changes")
+    }
     AlterTableAtomicity.validateAtomicTableChanges(
       changes.toArray, loadTable(ident).columns().map(_.name()))
     delegate.alterTable(ident, changes: _*)

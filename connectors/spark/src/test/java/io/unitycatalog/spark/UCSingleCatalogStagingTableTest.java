@@ -261,12 +261,6 @@ public class UCSingleCatalogStagingTableTest {
               TableChange.updateColumnComment(new String[] {"name"}, "second"),
               TableChange.updateColumnPosition(
                   new String[] {"name"}, TableChange.ColumnPosition.first())
-            }),
-        Arguments.of(
-            "RenameColumn with other column changes",
-            new TableChange[] {
-              TableChange.renameColumn(id, "renamed_id"),
-              TableChange.updateColumnComment(new String[] {"name"}, "comment")
             }));
   }
 
@@ -279,6 +273,39 @@ public class UCSingleCatalogStagingTableTest {
     catalog.alterTable(IDENT, changes);
 
     verify(mockDelegate).alterTable(IDENT, changes);
+  }
+
+  private static Stream<Arguments> renameWithOtherChanges() {
+    String[] id = {"id"};
+    return Stream.of(
+        Arguments.of(
+            "RenameColumn and UpdateColumnComment",
+            new TableChange[] {
+              TableChange.renameColumn(id, "renamed_id"),
+              TableChange.updateColumnComment(new String[] {"name"}, "comment")
+            }),
+        Arguments.of(
+            "RenameColumn and UpdateColumnType",
+            new TableChange[] {
+              TableChange.renameColumn(id, "renamed_id"),
+              TableChange.updateColumnType(id, DataTypes.LongType)
+            }),
+        Arguments.of(
+            "SetProperty and RenameColumn",
+            new TableChange[] {
+              TableChange.setProperty("k", "v"), TableChange.renameColumn(id, "renamed_id")
+            }));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("renameWithOtherChanges")
+  public void testAlterTableRejectsRenameWithOtherChanges(String name, TableChange[] changes) {
+    assertThatThrownBy(() -> catalog.alterTable(IDENT, changes))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage(
+            "RENAME COLUMN must be issued as its own ALTER TABLE statement, "
+                + "not combined with other changes");
+    verifyNoInteractions(mockDelegate);
   }
 
   private static Stream<Arguments> mixedAlterTableChanges() {
@@ -297,10 +324,6 @@ public class UCSingleCatalogStagingTableTest {
             new TableChange[] {
               setProperty, TableChange.updateColumnType(new String[] {"id"}, DataTypes.LongType)
             }),
-        Arguments.of(
-            "SetProperty and RenameColumn",
-            "SetProperty, RenameColumn",
-            new TableChange[] {setProperty, TableChange.renameColumn(new String[] {"id"}, "c")}),
         Arguments.of(
             "SetProperty and RemoveProperty",
             "SetProperty, RemoveProperty",

@@ -353,7 +353,7 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
         .doesNotContain("full_name");
     assertThat(failure)
         .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("Apply each kind in its own ALTER TABLE.");
+        .hasMessageContaining("RENAME COLUMN must be issued as its own ALTER TABLE statement");
   }
 
   @Test
@@ -388,16 +388,20 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     JsonNode topBefore = storedColumnMetadata(fullTableName, 1);
     JsonNode nestedBefore = storedNestedFieldMetadata(fullTableName, 2, 0);
 
+    // Read the server after the nested rename alone, so the full schema that the next rename sends
+    // cannot hide a missed update.
     sql("ALTER TABLE %s RENAME COLUMN info.first TO given", fullTableName);
-    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
+    JsonNode nestedField =
+        new ObjectMapper()
+            .readTree(loadTableInfo(fullTableName).getColumns().get(2).getTypeJson())
+            .at("/type/fields/0");
+    assertThat(nestedField.get("name").asText()).isEqualTo("given");
+    assertSameColumnMapping(nestedField.get("metadata"), nestedBefore);
 
+    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
     List<ColumnInfo> stored = loadTableInfo(fullTableName).getColumns();
     assertThat(stored).extracting(ColumnInfo::getName).containsExactly("i", "full_name", "info");
-    JsonNode nestedField =
-        new ObjectMapper().readTree(stored.get(2).getTypeJson()).at("/type/fields/0");
-    assertThat(nestedField.get("name").asText()).isEqualTo("given");
     assertSameColumnMapping(storedColumnMetadata(fullTableName, 1), topBefore);
-    assertSameColumnMapping(nestedField.get("metadata"), nestedBefore);
   }
 
   private void assertSameColumnMapping(JsonNode after, JsonNode before) {
