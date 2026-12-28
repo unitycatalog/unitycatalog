@@ -139,8 +139,10 @@ class UnityCatalogServerSigtermTest {
               .anyMatch(line -> line.contains(ServerPortBindException.class.getName()));
           continue;
         }
+        String listening = "Unity Catalog server is listening on port " + port;
         assertThat(child.output)
-            .contains(UnityCatalogServer.listeningMessage(port, observabilityPort));
+            .contains(listening + " (observability on port " + observabilityPort + ").");
+        assertThat(UnityCatalogServer.listeningMessage(port, null)).isEqualTo(listening + ".");
 
         child.sendSigterm();
 

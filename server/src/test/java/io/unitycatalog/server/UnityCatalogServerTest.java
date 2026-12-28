@@ -428,14 +428,6 @@ public class UnityCatalogServerTest extends BaseServerTest {
   }
 
   @Test
-  public void listeningMessageNamesTheObservabilityPortOnlyWhenEnabled() {
-    assertThat(UnityCatalogServer.listeningMessage(8080, null))
-        .isEqualTo("Unity Catalog server is listening on port 8080.");
-    assertThat(UnityCatalogServer.listeningMessage(8080, 8081))
-        .isEqualTo("Unity Catalog server is listening on port 8080 (observability on port 8081).");
-  }
-
-  @Test
   public void leavesObservabilityPortUnboundWhenDisabled() throws Exception {
     int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
     try (ServerSocket unusedObservabilityPort = new ServerSocket(observabilityPort)) {
