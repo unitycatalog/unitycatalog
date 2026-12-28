@@ -234,8 +234,8 @@ The server rejects a location with `INVALID_ARGUMENT` when its database column o
   name is at most 1,024 characters and 254 path segments, and on GCS at most 1,024 bytes, whatever the server is
   configured with. On S3 it is at most 1,024 bytes for a location whose storage credential is an `aws_iam_role`, or on a
   bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked. A
-  client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
-  written with, and an escaped slash (`%2F`) starts a new path segment.
+  cloud path is counted as stored, so an escape counts as the three characters it is written with, and an escaped slash
+  (`%2F`) stays inside one path segment.
 - Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
   characters when it assumes a role. Every location can be vended credentials to write to it, so managed locations,
   external locations, external tables and external volumes are all checked with the read and write policy. On a GCS

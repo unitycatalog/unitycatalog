@@ -32,7 +32,6 @@ import io.unitycatalog.cli.UnityCatalogCli;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.IOException;
-import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -72,7 +71,8 @@ public class DeltaKernelWriteUtils {
       String authToken) {
     String tablePath = table.getStorageLocation();
     try {
-      Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
+      Engine engine =
+          DeltaKernelUtils.getEngine(DeltaKernelUtils.toUri(tablePath), temporaryCredentials);
       String kernelPath = DeltaKernelUtils.toKernelPath(tablePath);
       if (DeltaKernelUtils.isCatalogManaged(table)) {
         // Unity Catalog keeps a limited number of unpublished commits and refuses more, so publish

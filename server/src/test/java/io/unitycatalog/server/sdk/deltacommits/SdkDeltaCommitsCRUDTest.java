@@ -940,6 +940,14 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         "table_id");
   }
 
+  /** A cloud root with no bucket is a client error, not an internal one. */
+  @Test
+  public void testCommitRejectsCloudRootWithoutBucket() {
+    for (String tableUri : new String[] {"s3:///", "gs:///", "abfss:///"}) {
+      checkCommitInvalidParameter(1L, c -> c.setTableUri(tableUri), "bucket");
+    }
+  }
+
   @Test
   public void testBackfillCommitAtDifferentVersions() throws ApiException, IOException {
     // Backfill when there's no commit

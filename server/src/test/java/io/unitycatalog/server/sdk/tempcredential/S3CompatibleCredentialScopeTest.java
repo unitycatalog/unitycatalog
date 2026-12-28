@@ -324,7 +324,7 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testVolumeCredentialsReadCliEscapedRoot() throws ApiException {
+  public void testVolumeCredentialsReadLiteralEscapedRoot() throws ApiException {
     createDirectoryWithFile("sales data");
     createDirectoryWithFile("sales%20data");
     VolumeInfo volume =
@@ -341,16 +341,15 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
             new GenerateTemporaryVolumeCredential()
                 .volumeId(volume.getVolumeId())
                 .operation(VolumeOperation.READ_VOLUME));
-    URI file = URI.create(volume.getStorageLocation() + "/").resolve(FILE);
-    org.apache.hadoop.fs.Path path =
-        new org.apache.hadoop.fs.Path(URI.create(file.toString().replace("s3:", "s3a:")));
-    String key = path.toUri().getPath().substring(1);
-    assertThat(key).isEqualTo(keyOf("sales data", FILE));
     try (S3Client client = sessionClient(credentials)) {
-      assertThat(client.getObjectAsBytes(b -> b.bucket(BUCKET).key(key)).asUtf8String())
+      // The stored root names the literal folder sales%20data, not the folder sales data.
+      assertThat(
+              client
+                  .getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf("sales%20data", FILE)))
+                  .asUtf8String())
           .isEqualTo("x");
       assertDenied(
-          c -> c.getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf("sales%20data", FILE))), client);
+          c -> c.getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf("sales data", FILE))), client);
     }
   }
 }
