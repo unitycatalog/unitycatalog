@@ -3,7 +3,10 @@ package io.unitycatalog.spark
 import java.util
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import io.unitycatalog.client.ApiException
 import io.unitycatalog.client.model.{
   ColumnInfo,
@@ -40,7 +43,8 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.{DataType, Metadata, StructType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types._
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -363,11 +367,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
-    if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType()))) {
-      new CharVarcharView(builder)
-    } else {
-      builder.build()
-    }
+    if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType)))
+      new CharVarcharView(builder) else builder.build()
   }
 
   /**
@@ -418,13 +419,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     DependencyList.of(sparkDeps)
   }
 
-  /** Compares the parts of the columns a view statement sets, ignoring server-filled fields. */
+  /** Compares view columns, ignoring server-filled fields and Spark's CHAR/VARCHAR marker. */
   private def columnsDiffer(
       requested: util.List[ColumnInfo],
       stored: util.List[ColumnInfo]): Boolean = {
     def schema(columns: util.List[ColumnInfo]) =
       Option(columns).map(_.asScala.toSeq).getOrElse(Seq.empty).map { c =>
-        (c.getName, c.getTypeText, c.getTypeJson, c.getNullable, c.getComment)
+        (c.getName, c.getTypeText, withoutMarker(c.getTypeJson), c.getNullable, c.getComment)
       }
     schema(requested) != schema(stored)
   }
@@ -445,12 +446,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    // A caller may pass a loaded view back through the `ViewCatalog` API. By default its
-    // `columns()` have STRING for CHAR/VARCHAR, so storing them would lose the declared types.
-    // This does not cover a new `View` built from those columns.
+    // Keep a loaded CharVarcharView's stored columns directly (preserves unparseable metadata
+    // and stored markers). For a View rebuilt from `loaded.columns()`, restore CHAR/VARCHAR.
     val columns = view match {
       case loaded: CharVarcharView => loaded.declaredColumns
-      case _ => view.columns()
+      case _ => view.columns().map(restoreCharVarcharColumn)
     }
     columns.toSeq.zipWithIndex.map { case (col, i) =>
       val column = new ColumnInfo()
@@ -464,28 +464,79 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       column
     }
   }
+
+  // Spark does not expose CHAR_VARCHAR_TYPE_STRING_METADATA_KEY outside org.apache.spark.sql.
+  private val CharVarcharMarker = "__CHAR_VARCHAR_TYPE_STRING"
+  private val metadataMapper = new ObjectMapper()
+
+  private def withoutMarker(typeJson: String): String =
+    if (typeJson == null || !typeJson.contains(CharVarcharMarker)) typeJson
+    else try metadataMapper.readTree(typeJson) match {
+      case obj: ObjectNode => obj.get("metadata") match {
+        case meta: ObjectNode if meta.remove(CharVarcharMarker) != null => obj.toString
+        case _ => typeJson
+      }
+      case _ => typeJson
+    } catch { case NonFatal(_) => typeJson }
+
+  private def restoreCharVarcharColumn(col: Column): Column = {
+    val metaJson = col.metadataInJSON
+    if (CharVarcharUtils.hasCharVarchar(col.dataType) || metaJson == null ||
+        !metaJson.contains(CharVarcharMarker)) return col
+    try metadataMapper.readTree(metaJson) match {
+      case meta: ObjectNode =>
+        Option(meta.get(CharVarcharMarker)).filter(_.isTextual).flatMap { marker =>
+          restoreCharVarcharType(col.dataType, DataType.fromDDL(marker.asText()))
+        }.filter(_ != col.dataType).map { restored =>
+          meta.remove(CharVarcharMarker)
+          Column.create(col.name, restored, col.nullable, col.comment, meta.toString)
+        }.getOrElse(col)
+      case _ => col
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Keeping ${col.name} as ${col.dataType.catalogString}; cannot restore", e)
+        col
+    }
+  }
+
+  // Merge CHAR/VARCHAR leaves only when the full shape and collations match, preserving nested
+  // field nullability, metadata, and array/map nullability flags.
+  private def restoreCharVarcharType(current: DataType, raw: DataType): Option[DataType] =
+    (current, raw) match {
+      case (c: StringType, r: CharType) if c == r.toStringType => Some(r)
+      case (c: StringType, r: VarcharType) if c == r.toStringType => Some(r)
+      case (TimestampType, TimestampNTZType) if SQLConf.get.timestampType == TimestampNTZType =>
+        Some(TimestampType)
+      case (ArrayType(ce, containsNull), ArrayType(re, _)) =>
+        restoreCharVarcharType(ce, re).map(ArrayType(_, containsNull))
+      case (MapType(ck, cv, valueContainsNull), MapType(rk, rv, _)) =>
+        for (k <- restoreCharVarcharType(ck, rk); v <- restoreCharVarcharType(cv, rv))
+          yield MapType(k, v, valueContainsNull)
+      case (StructType(cf), StructType(rf))
+          if cf.length == rf.length && cf.zip(rf).forall(p => p._1.name == p._2.name) =>
+        val fields = cf.zip(rf).map { case (c, r) =>
+          restoreCharVarcharType(c.dataType, r.dataType).map(dt => c.copy(dataType = dt))
+        }
+        if (fields.forall(_.isDefined)) Some(StructType(fields.map(_.get))) else None
+      case (c, r) if c == r => Some(c)
+      case _ => None
+    }
 }
 
-/**
- * A loaded view with CHAR/VARCHAR columns. With default settings Spark fails a query that returns
- * such a column if `columns()` has these types, so `columns()` returns STRING with the declared
- * type in the metadata, as Spark's session catalog does. With
- * `spark.sql.preserveCharVarcharTypeInfo=true` Spark keeps the types, and so does `columns()`.
- * `View.schema()` reads the stored columns, not this override, so it keeps the declared types.
- * `columns()`, like `schema()`, throws if a converted column has metadata Spark cannot represent.
- */
+/** Loaded view for CHAR/VARCHAR: Spark cannot encode them in `columns()`, so default
+ * `columns()` maps them to STRING + marker (as Spark's session catalog does); with
+ * `preserveCharVarcharTypeInfo=true` it returns stored columns unchanged. */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
-
-  /** The columns as Unity Catalog stores them. */
   def declaredColumns: Array[Column] = super.columns()
-
   // Not built from `schema()`, which also parses the metadata of columns this does not convert.
-  override def columns(): Array[Column] = declaredColumns.map {
-    case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
-      val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
-      val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
-        new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
-      Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
-    case c => c
-  }
+  override def columns(): Array[Column] =
+    if (SQLConf.get.preserveCharVarcharTypeInfo) declaredColumns
+    else declaredColumns.map {
+      case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
+        val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
+        val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+          new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
+        Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
+      case c => c
+    }
 }
