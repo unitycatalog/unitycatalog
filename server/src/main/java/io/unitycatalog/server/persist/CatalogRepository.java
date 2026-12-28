@@ -131,11 +131,18 @@ public class CatalogRepository {
     List<CatalogInfoDAO> catalogInfoDAOList =
         LISTING_HELPER.listEntity(session, maxResults, pageToken, null);
     String nextPageToken = LISTING_HELPER.getNextPageToken(catalogInfoDAOList, maxResults);
+    Map<UUID, List<PropertyDAO>> propertiesByCatalogId =
+        PropertyRepository.findPropertiesByEntityIds(
+            session,
+            catalogInfoDAOList.stream().map(CatalogInfoDAO::getId).toList(),
+            Constants.CATALOG);
     List<CatalogInfo> result = new ArrayList<>();
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
       RepositoryUtils.attachProperties(
-          catalogInfo, CatalogInfo::setProperties, catalogInfo.getId(), Constants.CATALOG, session);
+          catalogInfo,
+          CatalogInfo::setProperties,
+          propertiesByCatalogId.getOrDefault(catalogInfoDAO.getId(), List.of()));
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
