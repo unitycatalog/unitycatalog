@@ -28,7 +28,7 @@ import org.hibernate.annotations.DynamicUpdate;
 @SuperBuilder
 @EqualsAndHashCode(callSuper = true)
 public class CatalogInfoDAO extends IdentifiableDAO {
-  @Column(name = "comment")
+  @Column(name = "comment", length = 65536)
   private String comment;
 
   @Column(name = "owner")
