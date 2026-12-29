@@ -6,6 +6,8 @@ import static org.mockito.ArgumentMatchers.any;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
+import io.delta.kernel.commit.CommitFailedException;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
 import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
@@ -245,6 +247,11 @@ public class UnityCatalogCliTest {
             "function call --full_name c.s.f --input_params 1 --server http://127.0.0.1:1",
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
+        // An unknown host. An uppercase scheme gets the default port too.
+        Arguments.of(
+            "catalog list --server HTTP://uc.invalid",
+            "",
+            "Cannot connect to HTTP://uc.invalid:8080. Is the server running?"),
         Arguments.of(
             "catalog list --server http://my_host:80",
             "",
@@ -316,23 +323,48 @@ public class UnityCatalogCliTest {
     assertThat(requestPaths).hasSize(requests);
   }
 
-  /** Delta gives up on a commit, because all its retries got no answer or were refused. */
+  static Stream<Arguments> lostCommitReplies() {
+    String conflict = "{\"error\":{\"message\":\"v1 exists\",\"type\":\"ConflictException\"}}";
+    String busy = "{\"error_code\":\"BUSY\",\"message\":\"Too many requests\"}";
+    return Stream.of(
+        // The server saved the first attempt, so it refuses the second one.
+        Arguments.of(
+            new CommitStateUnknownException(
+                1,
+                2,
+                new CommitFailedException(true, true, "", new ApiException(409, null, conflict))),
+            "v1 exists (ConflictException)\n"),
+        // The last retry got an error, no answer, or no connection.
+        Arguments.of(
+            new MaxCommitRetryLimitReachedException(1, 200, new ApiException(429, null, busy)),
+            "Too many requests (BUSY)\n"),
+        Arguments.of(
+            new MaxCommitRetryLimitReachedException(
+                1, 200, new ApiException(new EOFException("EOF"))),
+            "Failed to write sample data to Delta table s3://bucket/t\nCaused by: EOF\n"),
+        Arguments.of(
+            new MaxCommitRetryLimitReachedException(
+                1, 200, new ApiException(new ConnectException())),
+            "Cannot connect to http://127.0.0.1:"));
+  }
+
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testLostCommitReplyKeepsVersionInStackTrace(boolean isServerDown) {
+  @MethodSource("lostCommitReplies")
+  public void testLostCommitReply(RuntimeException commitError, String reason) {
     responseBody = "{\"data_source_format\":\"DELTA\",\"storage_location\":\"s3://bucket/t\"}";
-    IOException lostReply = isServerDown ? new ConnectException() : new EOFException();
     try (MockedStatic<DeltaKernelWriteUtils> deltaKernelWriteUtils =
         Mockito.mockStatic(DeltaKernelWriteUtils.class)) {
       deltaKernelWriteUtils
           .when(() -> DeltaKernelWriteUtils.writeSampleDataToDeltaTable(any(), any(), any(), any()))
-          .thenThrow(new MaxCommitRetryLimitReachedException(1, 200, new ApiException(lostReply)));
+          .thenThrow(commitError);
       assertThatThrownBy(() -> runCli("", "table", "write", "--full_name", "c.s.t"))
-          .hasMessageStartingWith(
-              isServerDown
-                  ? "Cannot connect to http://127.0.0.1:"
-                  : "Failed to write sample data to Delta table s3://bucket/t")
-          .hasStackTraceContaining("Commit attempt for version 1 failed");
+          .hasStackTraceContaining("for version 1 failed")
+          .extracting(UnityCatalogCli::getReason)
+          .asString()
+          .startsWith(reason)
+          .contains("for version 1 failed")
+          .endsWith(
+              "\nThe commit may have been saved anyway. Check the table before you try again.");
     }
   }
 

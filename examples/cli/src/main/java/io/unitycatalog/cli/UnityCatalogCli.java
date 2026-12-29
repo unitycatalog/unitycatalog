@@ -4,6 +4,8 @@ import static io.unitycatalog.cli.utils.CliUtils.commonOptions;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.base.Throwables;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
@@ -228,17 +230,28 @@ public class UnityCatalogCli {
     } else if (rootCause instanceof io.unitycatalog.control.ApiException e) {
       response = e.getResponseBody();
     }
+    String warning = "";
+    for (Throwable cause : Throwables.getCausalChain(failure)) {
+      if (cause instanceof CommitStateUnknownException
+          || cause instanceof MaxCommitRetryLimitReachedException) {
+        // The server may have saved the commit before its reply got lost.
+        warning =
+            "\n"
+                + cause.getMessage()
+                + "\nThe commit may have been saved anyway. Check the table before you try again.";
+      }
+    }
     try {
       JSONObject error = new JSONObject(Objects.requireNonNullElse(response, ""));
       if (error.has("error")) {
         // The Delta API nests its error, with a "type" instead of an error code.
         error = error.getJSONObject("error");
-        return error.getString("message") + " (" + error.getString("type") + ")";
+        return error.getString("message") + " (" + error.getString("type") + ")" + warning;
       }
       // A SCIM error has its message in "detail", and no error code.
       return error.has("detail")
           ? error.getString("detail")
-          : error.getString("message") + " (" + error.getString("error_code") + ")";
+          : error.getString("message") + " (" + error.getString("error_code") + ")" + warning;
     } catch (JSONException notFromTheServer) {
       String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());
       // The message of a FileSystemException can be only the path, without what went wrong.
@@ -248,8 +261,8 @@ public class UnityCatalogCli {
               : rootCause.getMessage();
       // "Cannot connect to ..." already explains its cause.
       return message.contains(cause) || message.startsWith(CANNOT_CONNECT)
-          ? message
-          : message + "\nCaused by: " + cause;
+          ? message + warning
+          : message + "\nCaused by: " + cause + warning;
     }
   }
 
@@ -374,9 +387,9 @@ public class UnityCatalogCli {
               + ". It must start with http:// or https:// and have a valid host name.");
     }
     int port = uri.getPort();
-    if (port == -1 && uri.getScheme().equals("https")) {
+    if (port == -1 && uri.getScheme().equalsIgnoreCase("https")) {
       port = 443;
-    } else if (port == -1 && uri.getScheme().equals("http")) {
+    } else if (port == -1 && uri.getScheme().equalsIgnoreCase("http")) {
       port = 8080;
     }
     return uri.getScheme()
