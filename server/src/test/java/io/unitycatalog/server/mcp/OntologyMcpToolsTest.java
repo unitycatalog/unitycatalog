@@ -335,12 +335,14 @@ public class OntologyMcpToolsTest extends BaseServerTest {
     var newer = post("/knowledge/pages", prefix + "Revenue archive\"}");
     assertThat(OffsetDateTime.parse(newer.path("create_time").asText()))
         .isAfter(OffsetDateTime.parse(exact.path("create_time").asText()));
-    var results =
-        call("ontology_search", JSON.createObjectNode().put("search_query", "revenue"))
-            .path("results");
-    assertThat(results.size()).isEqualTo(2);
-    assertThat(results.get(0).path("title").asText()).isEqualTo("Revenue");
-    assertThat(results.get(1).path("title").asText()).isEqualTo("Revenue archive");
+    for (String query : List.of("revenue", "ｒｅｖｅｎｕｅ")) {
+      var results =
+          call("ontology_search", JSON.createObjectNode().put("search_query", query))
+              .path("results");
+      assertThat(results.size()).isEqualTo(2);
+      assertThat(results.get(0).path("title").asText()).isEqualTo("Revenue");
+      assertThat(results.get(1).path("title").asText()).isEqualTo("Revenue archive");
+    }
   }
 
   @Test
@@ -358,8 +360,7 @@ public class OntologyMcpToolsTest extends BaseServerTest {
               .toString());
     }
     var results =
-        call("ontology_search", JSON.createObjectNode().put("search_query", "이탈률"))
-            .path("results");
+        call("ontology_search", JSON.createObjectNode().put("search_query", "이탈률")).path("results");
     assertThat(results.size()).isEqualTo(2);
     assertThat(results.get(0).path("title").asText()).isEqualTo(decomposed);
   }
