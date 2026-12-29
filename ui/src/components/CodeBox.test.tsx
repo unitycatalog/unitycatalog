@@ -13,6 +13,19 @@ describe('CodeBox', () => {
     const code = screen.getByText(definition, { normalizer: exactNormalizer });
     expect(code).toBeInTheDocument();
     expect(code).toHaveTextContent(definition, { normalizeWhitespace: false });
+    expect(code).not.toContainHTML('<br />');
+  });
+
+  test('preserves newlines and inner escaped newline literals in multiline definitions ending with a newline', () => {
+    const definition =
+      'def format_lines(items):\n    return "\\n".join(items)\n';
+
+    render(<CodeBox definition={definition} />);
+
+    const code = screen.getByText(definition, { normalizer: exactNormalizer });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent(definition, { normalizeWhitespace: false });
+    expect(code).not.toContainHTML('<br />');
   });
 
   test('expands legacy single-line escaped newline definitions onto separate lines', () => {
@@ -39,6 +52,35 @@ describe('CodeBox', () => {
     });
   });
 
+  test.each([
+    ['LF', 'b = a + 1\\nreturn b\n', 'b = a + 1\nreturn b\n'],
+    ['CRLF', 'b = a + 1\\nreturn b\r\n', 'b = a + 1\nreturn b\r\n'],
+  ])(
+    'expands legacy single-line definitions ending with a real %s while preserving it',
+    (_label, input, expected) => {
+      render(<CodeBox definition={input} />);
+
+      const code = screen.getByText(expected, { normalizer: exactNormalizer });
+      expect(code).toBeInTheDocument();
+      expect(code).toHaveTextContent(expected, {
+        normalizeWhitespace: false,
+      });
+      expect(code).not.toContainHTML('<br />');
+    },
+  );
+
+  test('expands quoted escaped newlines in legacy single-line definitions', () => {
+    render(<CodeBox definition={'return "a\\nb"'} />);
+
+    const code = screen.getByText('return "a\nb"', {
+      normalizer: exactNormalizer,
+    });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent('return "a\nb"', {
+      normalizeWhitespace: false,
+    });
+  });
+
   test('renders an empty code block when definition is empty', () => {
     render(<CodeBox definition="" />);
 
@@ -48,6 +90,7 @@ describe('CodeBox', () => {
     });
     expect(code).toBeInTheDocument();
     expect(code).toHaveTextContent('', { normalizeWhitespace: false });
+    expect(code).toBeEmptyDOMElement();
   });
 
   test('applies whiteSpace pre-wrap on the code container', () => {

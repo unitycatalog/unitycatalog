@@ -5,9 +5,9 @@ interface CodeBoxProps {
 }
 
 export default function CodeBox({ definition }: CodeBoxProps) {
-  // Legacy single-line definitions encode line breaks as literal "\n";
-  // in multiline definitions, "\n" is part of the code (such as a string literal).
-  const formatted = definition.includes('\n')
+  // Legacy single-line definitions encode line breaks as literal "\n" (even with trailing line
+  // breaks, matching python_engine.py); in multiline definitions, "\n" is part of the code.
+  const formatted = definition.replace(/[\r\n]+$/, '').includes('\n')
     ? definition
     : definition.replace(/\\n/g, '\n');
 
