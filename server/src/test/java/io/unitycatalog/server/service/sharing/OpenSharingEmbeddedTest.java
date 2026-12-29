@@ -17,9 +17,11 @@ import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.RequestHeadersBuilder;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -208,6 +210,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
         scenario(
             "useRecipientReadsAndRedeemsAnotherOwnersActivationLink",
             this::useRecipientReadsAndRedeemsAnotherOwnersActivationLink),
+        scenario(
+            "rawSemicolonIsRejectedBeforeAuthentication",
+            this::rawSemicolonIsRejectedBeforeAuthentication),
         scenario("requestLogLeavesActivationCodesOut", this::requestLogLeavesActivationCodesOut),
         scenario(
             "recipientLosesSharedTableOnceShareOwnerIsDeleted",
@@ -1156,6 +1161,34 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     public void append(LogEvent event) {
       lines.add(event.getMessage().getFormattedMessage());
     }
+  }
+
+  private void rawSemicolonIsRejectedBeforeAuthentication() throws Exception {
+    JsonNode acme = aliceSharesOrdersWithAcme();
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+
+    // Without the check, the recipient would read the tables of share "sales".
+    String recipientPath = PROTOCOL + "/shares/sales%s/schemas/sales/tables";
+    expectRawSemicolonRejected(token, recipientPath.formatted(";x"));
+    // Armeria's client would send the %3B as a raw semicolon.
+    ServerConfig recipientConfig = new ServerConfig(serverConfig.getServerUrl(), token);
+    assertThat(TestUtils.sendRawGet(recipientConfig, recipientPath.formatted("%3Bx")).statusCode())
+        .isEqualTo(404);
+
+    // A caller with no token, and one with no access, get the same error, not a 401 or 403.
+    String table = UC + "/tables/main.sales.orders";
+    revoke("table", "main.sales.orders", "SELECT");
+    expect(401, null, HttpMethod.GET, table, null);
+    expect(403, alice, HttpMethod.GET, table, null);
+    expectRawSemicolonRejected(null, table + ";x");
+    expectRawSemicolonRejected(alice, table + ";x");
+  }
+
+  private void expectRawSemicolonRejected(String token, String path) {
+    assertThat(expect(400, token, HttpMethod.GET, path, null).path("message").asText())
+        .as(path)
+        .isEqualTo("A semicolon in a request path must be encoded as %3B");
   }
 
   /** Alice, given the privileges to, shares main.sales.orders as sales.orders with acme. */

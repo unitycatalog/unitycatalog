@@ -14,6 +14,7 @@ import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.Http1HeaderNaming;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
+import com.linecorp.armeria.common.RequestTarget;
 import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
@@ -308,6 +309,37 @@ public class ArmeriaServerBuilder {
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
     return this;
+  }
+
+  /**
+   * Rejects a request path with an unencoded {@code ;} on the whole API virtual host, including the
+   * {@link #selfAuthenticated} routes. Armeria drops the {@code ;} and the rest of its segment as
+   * matrix variables, so a request for {@code a;b} would otherwise act on {@code a}. Register after
+   * the security decorators, so that they never authorize the shortened path.
+   */
+  ArmeriaServerBuilder withSemicolonCheck() {
+    // Without authorization there are no security decorators to render the exception.
+    apiVirtualHost.decorator(
+        delegate ->
+            new GlobalExceptionHandlingDecorator(
+                delegate.decorate(
+                    (next, ctx, req) -> {
+                      if (isTruncated(ctx.routingContext().requestTarget())) {
+                        throw new BaseException(
+                            ErrorCode.INVALID_ARGUMENT,
+                            "A semicolon in a request path must be encoded as %3B");
+                      }
+                      return next.serve(ctx, req);
+                    })));
+    return this;
+  }
+
+  /**
+   * Whether Armeria dropped part of the path. Looking for a {@code ;} instead would also reject
+   * {@code %3B} when Armeria's {@code allowSemicolonInPathComponent} flag is on, which decodes it.
+   */
+  static boolean isTruncated(RequestTarget target) {
+    return !target.path().equals(target.maybePathWithMatrixVariables());
   }
 
   /**
