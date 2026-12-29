@@ -5,6 +5,7 @@ import static java.util.Collections.singletonList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -224,6 +225,7 @@ public class UCSingleCatalogStagingTableTest {
 
   @Test
   public void testAlterTableDelegatesRenameColumn() throws Exception {
+    setDeltaApiReady(true);
     Table table = mock(Table.class);
     TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
     when(mockDelegate.alterTable(IDENT, change)).thenReturn(table);
@@ -231,6 +233,75 @@ public class UCSingleCatalogStagingTableTest {
     Table result = catalog.alterTable(IDENT, new TableChange[] {change});
 
     verify(mockDelegate).alterTable(IDENT, change);
+    assertThat(result).isSameAs(table);
+  }
+
+  @Test
+  public void testAlterTableRejectsRenameColumnOfManagedTableWithoutDeltaApi() throws Exception {
+    setDeltaApiReady(false);
+    mockExistingTableLookup(existingDeltaTableInfo(TableType.MANAGED, null));
+    TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
+
+    assertThatThrownBy(() -> catalog.alterTable(IDENT, new TableChange[] {change}))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("requires the Delta REST API");
+
+    verify(mockDelegate, never()).alterTable(any(), any(TableChange[].class));
+  }
+
+  @Test
+  public void testAlterTableDelegatesRenameColumnOfExternalTableWithoutDeltaApi() throws Exception {
+    setDeltaApiReady(false);
+    mockExistingTableLookup(existingDeltaTableInfo(TableType.EXTERNAL, null));
+    mockTableWithColumns("old_name");
+    Table table = mock(Table.class);
+    TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
+    when(mockDelegate.alterTable(IDENT, change)).thenReturn(table);
+
+    Table result = catalog.alterTable(IDENT, new TableChange[] {change});
+
+    verify(mockDelegate).alterTable(IDENT, change);
+    assertThat(result).isSameAs(table);
+  }
+
+  @Test
+  public void testAlterTableDelegatesRenameColumnOfMissingTableWithoutDeltaApi() throws Exception {
+    setDeltaApiReady(false);
+    TablesApi tablesApi = mock(TablesApi.class);
+    mockMissingTableLookup(tablesApi);
+    mockTableWithColumns("old_name");
+    Table table = mock(Table.class);
+    TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
+    when(mockDelegate.alterTable(IDENT, change)).thenReturn(table);
+
+    Table result = catalog.alterTable(IDENT, new TableChange[] {change});
+
+    verify(mockDelegate).alterTable(IDENT, change);
+    assertThat(result).isSameAs(table);
+  }
+
+  @Test
+  public void testAlterTableDelegatesRenameColumnOfPathTableWithoutDeltaApi() throws Exception {
+    setDeltaApiReady(false);
+    // Whatever UC would report for the path, a path table is not a UC managed table.
+    TablesApi tablesApi = mock(TablesApi.class);
+    when(tablesApi.getTable(any(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(existingDeltaTableInfo(TableType.MANAGED, null));
+    when(mockDelegate.name()).thenReturn("main");
+    setField(catalog, "tablesApi", tablesApi);
+    setCatalogUri(catalog);
+    Identifier pathIdent = Identifier.of(new String[] {"delta"}, "/tmp/path_table");
+    Table loaded = mock(Table.class);
+    when(loaded.columns())
+        .thenReturn(new Column[] {Column.create("old_name", DataTypes.StringType)});
+    when(mockDelegate.loadTable(pathIdent)).thenReturn(loaded);
+    Table table = mock(Table.class);
+    TableChange change = TableChange.renameColumn(new String[] {"old_name"}, "new_name");
+    when(mockDelegate.alterTable(pathIdent, change)).thenReturn(table);
+
+    Table result = catalog.alterTable(pathIdent, new TableChange[] {change});
+
+    verify(mockDelegate).alterTable(pathIdent, change);
     assertThat(result).isSameAs(table);
   }
 

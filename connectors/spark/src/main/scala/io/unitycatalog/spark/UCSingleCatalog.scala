@@ -613,6 +613,17 @@ class UCSingleCatalog
         "RENAME COLUMN must be issued as its own ALTER TABLE statement, " +
           "not combined with other changes")
     }
+    // Only the Delta REST API path sends a managed table's new columns to UC. On the legacy commit
+    // path Delta would rename the column in the Delta log while UC keeps the old name.
+    if (!shouldUseDeltaAPI &&
+        changes.exists(_.isInstanceOf[TableChange.RenameColumn]) &&
+        !isDeltaOrIcebergPathTable(ident) &&
+        resolveExistingTableForReplace(ident, allowMissingTable = true)
+          .exists(_.getTableType == TableType.MANAGED)) {
+      throw new UnsupportedOperationException(
+        "RENAME COLUMN on a managed Unity Catalog table requires the Delta REST API " +
+          "(deltaRestApi.enabled=true with Delta 4.3.0 or later)")
+    }
     AlterTableAtomicity.validateAtomicTableChanges(
       changes.toArray, loadTable(ident).columns().map(_.name()))
     delegate.alterTable(ident, changes: _*)
@@ -1251,7 +1262,8 @@ private[spark] class UCProxy(
     val sortedPartitionCols = partitionCols.sortBy(_.getPartitionIndex.intValue)
     // Spark's file sources read and write a table as its data columns followed by its partition
     // columns, the order Spark's own catalog stores. Other formats keep the declared order.
-    val fields = (if (UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)) {
+    val isFileSource = UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)
+    val fields = (if (isFileSource) {
       dataCols ++ sortedPartitionCols
     } else {
       columns
@@ -1321,8 +1333,10 @@ private[spark] class UCProxy(
     )
     // Spark separates table lookup and data source resolution. To support Spark native data
     // sources, here we return the `V1Table` which only contains the table metadata. Spark will
-    // resolve the data source and create scan node later.
-    asV1Table(sparkTable)
+    // resolve the data source and create scan node later. File sources read CHAR and VARCHAR as
+    // STRING and need the catalog table to hold them that way, as Spark's session catalog does.
+    // Other formats keep the declared types.
+    if (isFileSource) V1TableWithCharVarchar(sparkTable) else asV1Table(sparkTable)
   }
 
   private[spark] def toStructField(col: ColumnInfo): StructField =

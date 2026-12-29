@@ -960,6 +960,41 @@ Rename Table
     name in UC: its ID, data, and storage location stay the same. On Spark 4.2 and later,
     `ALTER VIEW ... RENAME TO` renames a view the same way.
 
+Rename Column
+
+=== "Spark SQL"
+
+    ```sql
+    -- Rename a top-level column
+    ALTER TABLE demo.mytable RENAME COLUMN name TO full_name;
+
+    -- Rename a field inside a struct column
+    ALTER TABLE demo.mytable RENAME COLUMN info.first TO given;
+    ```
+
+=== "PySpark"
+
+    ```python
+    spark.sql("ALTER TABLE demo.mytable RENAME COLUMN name TO full_name")
+    ```
+
+!!! note
+    - `RENAME COLUMN` requires a connector build that includes rename support (Unity Catalog
+      0.9.0 or later). The 0.8.0 connector used in the setup commands above rejects every
+      column rename.
+    - Issue `RENAME COLUMN` as its own `ALTER TABLE` statement. A rename combined with any other
+      change in one call is rejected before anything is committed.
+    - The Delta table must have column mapping enabled (`delta.columnMapping.mode` set to `name`);
+      Delta rejects the rename otherwise.
+    - On a managed Delta table the new column names are also stored in UC, but only when the
+      connector uses the Delta REST API (`deltaRestApi.enabled` is `true`, the default, with
+      Delta 4.3.0 or later). Without it, the rename is rejected because it would leave the
+      column names stored in UC out of step with the Delta log.
+    - A managed-table rename also fails while the table has a column of type `VOID`, because the
+      server cannot read a schema that contains it.
+    - External Delta tables do not store their columns in UC, so a rename changes the Delta log
+      only and UC keeps the old column names.
+
 Drop Table
 
 === "Spark SQL"

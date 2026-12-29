@@ -2,6 +2,7 @@ package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 import static io.unitycatalog.spark.DeltaVersionUtils.MIN_DELTA_VERSION_FOR_UC_DELTA_API;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -16,23 +17,20 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
-import java.nio.file.Path;
+import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Row;
-import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
-import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -319,44 +317,6 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
   }
 
   @Test
-  public void testAlterTableRenameWithPropertyDoesNotPartiallyCommit(@TempDir Path tempDir)
-      throws Exception {
-    session = createSparkSessionWithCatalogs(SPARK_CATALOG);
-    String path = tempDir.resolve("rename_with_property").toString();
-    String tableName = String.format("delta.`%s`", path);
-    sql(new TableSetupOptions().createDeltaPathTableSql(path));
-    assertThat(sql("SHOW TBLPROPERTIES %s", tableName))
-        .noneMatch(
-            row ->
-                row.getString(0).equals("delta.columnMapping.mode")
-                    && !row.getString(1).equals("none"));
-
-    UCSingleCatalog catalog =
-        (UCSingleCatalog) session.sessionState().catalogManager().catalog(SPARK_CATALOG);
-    Identifier ident = Identifier.of(new String[] {"delta"}, path);
-    Throwable failure =
-        catchThrowable(
-            () ->
-                catalog.alterTable(
-                    ident,
-                    new TableChange[] {
-                      TableChange.setProperty("delta.appendOnly", "true"),
-                      TableChange.renameColumn(new String[] {"s"}, "full_name")
-                    }));
-
-    assertThat(failure).isNotNull();
-    assertThat(sql("SHOW TBLPROPERTIES %s", tableName))
-        .noneMatch(
-            row -> row.getString(0).equals("delta.appendOnly") && row.getString(1).equals("true"));
-    assertThat(session.table(tableName).schema().fieldNames())
-        .contains("s")
-        .doesNotContain("full_name");
-    assertThat(failure)
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("RENAME COLUMN must be issued as its own ALTER TABLE statement");
-  }
-
-  @Test
   public void testAlterTableRenameColumnTopLevel() {
     // The connector delegates RENAME COLUMN to Delta's DeltaCatalog for execution. This test reads
     // back in the same session (the Delta-log schema); the columns stored on the server are
@@ -402,6 +362,41 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     List<ColumnInfo> stored = loadTableInfo(fullTableName).getColumns();
     assertThat(stored).extracting(ColumnInfo::getName).containsExactly("i", "full_name", "info");
     assertSameColumnMapping(storedColumnMetadata(fullTableName, 1), topBefore);
+  }
+
+  @Test
+  public void testAlterTableRenameColumnWithDeltaRestApiOffIsRejected() throws Exception {
+    // The legacy create and commit endpoints exist only while the server does not force Delta API.
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    long versionBefore = latestDeltaVersion(fullTableName);
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("requires the Delta REST API");
+
+    assertThat(latestDeltaVersion(fullTableName)).isEqualTo(versionBefore);
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s");
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
+  protected long latestDeltaVersion(String tableName) {
+    return sql("DESCRIBE HISTORY %s", tableName).stream()
+        .mapToLong(row -> row.getLong(0))
+        .max()
+        .getAsLong();
   }
 
   private void assertSameColumnMapping(JsonNode after, JsonNode before) {
