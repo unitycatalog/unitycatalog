@@ -422,6 +422,22 @@ jobs:
           out="$(log4j2 --set server.logLevel=debug)"
           grep -qx 'rootLogger.level=debug' <<<"$out"
           grep -qx 'appender.auditFile.type=RollingFile' <<<"$out"
+          # The other multiline values also render when their first line is indented. The chart adds lines after
+          # some of them, so only the leading lines are compared.
+          starts_with_override() {
+            [ "$(head -n "$(wc -l <"$override")" <<<"$1")" = "$(cat "$override")" ]
+          }
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml \
+            --set-file server.config.override=$override --set-file server.db.overrideConfig=$override)"
+          starts_with_override "$(yq '.data["server.properties.template"]' <<<"$out")"
+          starts_with_override "$(yq '.data["hibernate.properties.template"]' <<<"$out")"
+          ssl=(--set server.db.type=postgresql --set server.db.postgresqlConfig.ssl.enabled=true
+            --set-file server.db.postgresqlConfig.ssl.rootCert=$override)
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml "${ssl[@]}")"
+          starts_with_override "$(yq '.data["dbcaroot.crt"]' <<<"$out")"
+          out="$(helm template uc helm --show-only templates/server/deployment.yaml "${ssl[@]}")"
+          starts_with_override "$(yq '.spec.template.spec.initContainers[].env[]
+            | select(.name == "DB_ROOT_CERT") | .value' <<<"$out")"
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
