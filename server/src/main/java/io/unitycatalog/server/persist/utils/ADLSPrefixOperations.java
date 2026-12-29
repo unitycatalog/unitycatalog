@@ -6,8 +6,9 @@ import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.ListPathsOptions;
 import com.azure.storage.file.datalake.models.PathItem;
 import io.unitycatalog.server.utils.CooperativeDeadline;
+import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.UriScheme;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
@@ -35,28 +36,24 @@ final class ADLSPrefixOperations implements SupportsPrefixOperations {
 
   /**
    * @param fileIO credentialed FileIO owned and closed by these prefix operations
-   * @param boundPrefix ADLS directory location as stored, including its trailing slash
+   * @param location ADLS directory location as stored; its literal path is the directory
    * @param deadline shared attempt deadline and shutdown interruption check
    */
-  ADLSPrefixOperations(ADLSFileIO fileIO, String boundPrefix, CooperativeDeadline deadline) {
-    int schemeEnd = boundPrefix.indexOf("://");
-    int pathStart = schemeEnd < 0 ? -1 : boundPrefix.indexOf('/', schemeEnd + 3);
-    String scheme = schemeEnd < 0 ? "" : boundPrefix.substring(0, schemeEnd);
-    String authority = pathStart < 0 ? "" : boundPrefix.substring(schemeEnd + 3, pathStart);
-    String path = pathStart < 0 ? "" : boundPrefix.substring(pathStart);
-    if (!("abfs".equals(scheme) || "abfss".equals(scheme))
-        || !isValidAuthority(scheme, authority)
-        || path.chars().allMatch(character -> character == '/')
-        || !path.endsWith("/")
-        || path.contains("//")
+  ADLSPrefixOperations(ADLSFileIO fileIO, NormalizedURL location, CooperativeDeadline deadline) {
+    URI uri = location.toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    String authority = uri.getRawAuthority();
+    String path = location.getStoragePath();
+    if (!(scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+        || authority == null
+        || location.isCloudStorageRoot()
         || hasDotSegment(path)) {
-      throw new IllegalArgumentException(
-          "Bound prefix must identify an ADLS directory ending in '/'");
+      throw new IllegalArgumentException("Bound location must identify an ADLS directory");
     }
     this.fileIO = Objects.requireNonNull(fileIO, "fileIO");
-    this.boundPrefix = boundPrefix;
-    this.directory = path.substring(1, path.length() - 1);
-    this.containerRoot = scheme + "://" + authority + "/";
+    this.boundPrefix = location + "/";
+    this.directory = path.substring(1);
+    this.containerRoot = uri.getScheme() + "://" + authority + "/";
     this.deadline = Objects.requireNonNull(deadline, "deadline");
   }
 
@@ -167,15 +164,6 @@ final class ADLSPrefixOperations implements SupportsPrefixOperations {
         return item;
       }
     };
-  }
-
-  private static boolean isValidAuthority(String scheme, String authority) {
-    try {
-      return !authority.isEmpty()
-          && new URI(scheme + "://" + authority + "/").getAuthority() != null;
-    } catch (URISyntaxException e) {
-      return false;
-    }
   }
 
   private static boolean hasDotSegment(String path) {

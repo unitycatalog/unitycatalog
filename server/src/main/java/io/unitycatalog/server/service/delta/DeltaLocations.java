@@ -53,10 +53,16 @@ public final class DeltaLocations {
 
   /**
    * Formats a non-null stored staging location for a Delta client. Delta passes it to Spark as the
-   * table location, and Spark reads that as a Hadoop path, so it is a path, not a URI.
+   * table location, and Spark reads that as a Hadoop path, so it is a path, not a URI. A local
+   * location keeps the {@code file:///} form the loaded table location and the credential prefix
+   * use; Hadoop's {@code Path.toString()} would drop the empty authority.
    */
   static String toDeltaPath(String location) {
-    return new Path(NormalizedURL.from(location).toUri()).toString();
+    URI uri = NormalizedURL.from(location).toUri();
+    Path path = new Path(uri);
+    return UriScheme.fromURI(uri) == UriScheme.FILE
+        ? "file://" + path.toUri().getPath()
+        : path.toString();
   }
 
   private static boolean isCloud(NormalizedURL url) {
