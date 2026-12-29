@@ -126,17 +126,22 @@ The fake follows the server's API. It rejects malformed items the way the server
 
 Suppose one session records a churn rule and a later session revises it. Use the
 rule's stable key for `external_id` and put the revision reference in the body.
-Use the time of the decision as `source_update_time`. Using the export time
+Use the time of the decision as `source_update_time`. The server only marks an
+update `STALE` when both the stored snippet and the incoming item have a
+`source_update_time` and the incoming timestamp is strictly older; missing or
+tied timestamps still replace the stored snippet (note that `rfc3339_utc` drops
+fractional seconds, so same-second decisions can tie). Using the export time
 instead would let a late replay of the first session overwrite the revision.
 
 This example syncs a source that holds two rules, `churn` and `renewal`.
 A stale check only protects keys present in the input. If you replay only
-`churn`, finishing the sync can remove `renewal` even when the server rejects
-the stale `churn` update. Send the current full snapshot on every run,
-including unchanged rules. An older export can still drop rules added since
-then or restore rules deleted since then (both keys survive below only because
-the key set didn't change, and the final partial replay shows what not to
-send).
+`churn`, finishing the sync removes `renewal` (unless the
+[safety check](#replace-semantics-and-the-safety-check) stops the run) even
+when the server keeps the stored `churn` snippet. Send the current full
+snapshot on every run, including unchanged rules. An older export can still
+drop rules added since then or restore rules deleted since then (both keys
+survive below only because the key set didn't change, and the final partial
+replay shows what not to send).
 
 ```python
 from unitycatalog.knowledge.connectors.framework import Connector, SnippetItem, sync
@@ -179,7 +184,7 @@ def test_decision_replay():
     assert set(stored) == {"churn", "renewal"}
     assert stored["churn"]["snippet"]["body"] == "Exclude trials.\n\nEvidence: review-9"
 
-    # What not to send: a partial replay (even a stale one) removes omitted keys when the run finishes.
+    # What not to send: this partial replay drops one key, below the safety check's limit.
     assert publish(first)["STALE"] == 1
     assert set(fake.source_snippets(source)) == {"churn"}
 ```
