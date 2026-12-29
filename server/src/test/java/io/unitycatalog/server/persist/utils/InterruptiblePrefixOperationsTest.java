@@ -21,6 +21,7 @@ import io.unitycatalog.server.utils.CooperativeDeadline;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -109,7 +110,8 @@ class InterruptiblePrefixOperationsTest {
                 index -> {
                   Blob blob = mock(Blob.class);
                   when(blob.getBucket()).thenReturn("bucket");
-                  when(blob.getName()).thenReturn("tables/id/" + index);
+                  // GCSFileIO.deleteFiles would read the number as an object generation.
+                  when(blob.getName()).thenReturn("tables/id/invoice #" + index);
                   when(blob.getSize()).thenReturn(1L);
                   return blob;
                 })
@@ -120,12 +122,13 @@ class InterruptiblePrefixOperationsTest {
     when(storage.delete(anyIterable()))
         .thenAnswer(
             invocation -> {
-              Iterable<BlobId> batch = invocation.getArgument(0);
-              batch.forEach(deleted::add);
+              List<BlobId> batch = invocation.getArgument(0);
+              deleted.addAll(batch);
               if (expireDeadline) {
                 when(clock.instant()).thenReturn(expiresAt);
               }
-              return List.of();
+              // GCS reports false for an object that is already gone, which is not a failure.
+              return Collections.nCopies(batch.size(), false);
             });
     try (InterruptiblePrefixOperations gcs =
         new InterruptiblePrefixOperations(new GCSFileIO(() -> storage), prefix, deadline)) {
@@ -140,8 +143,30 @@ class InterruptiblePrefixOperationsTest {
     assertThat(deleted)
         .containsExactlyElementsOf(
             IntStream.range(0, expireDeadline ? 1000 : 1001)
-                .mapToObj(index -> BlobId.of("bucket", "tables/id/" + index))
+                .mapToObj(index -> BlobId.of("bucket", "tables/id/invoice #" + index))
                 .toList());
+  }
+
+  @Test
+  void gcsDeletionRejectsListedLocationsOutsideTheBoundPrefix() {
+    String prefix = "gs://bucket/tables/id/";
+    Storage storage = mock(Storage.class);
+    GCSFileIO gcsFileIO = mock(GCSFileIO.class);
+    when(gcsFileIO.client(prefix)).thenReturn(storage);
+    when(gcsFileIO.listPrefix(prefix))
+        .thenReturn(
+            List.of(
+                new FileInfo(prefix + "part-0", 1, 1),
+                new FileInfo("gs://bucket/tables/id2/part-0", 1, 1)));
+
+    try (InterruptiblePrefixOperations gcs =
+        new InterruptiblePrefixOperations(gcsFileIO, prefix, deadline)) {
+      assertThatThrownBy(() -> gcs.deletePrefix(prefix))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Listed location is outside the bound prefix");
+    }
+    verifyNoInteractions(storage);
+    verify(gcsFileIO, never()).deleteFiles(any());
   }
 
   @Test

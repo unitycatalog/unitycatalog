@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist.utils;
 
+import com.google.cloud.storage.BlobId;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -9,6 +10,7 @@ import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import org.apache.iceberg.aws.s3.S3FileIO;
+import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
@@ -97,6 +99,8 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
       }
       if (delegate instanceof S3FileIO s3FileIO) {
         deleteS3Objects(s3FileIO, batch);
+      } else if (delegate instanceof GCSFileIO gcsFileIO) {
+        deleteGcsObjects(gcsFileIO, batch);
       } else {
         delegate.deleteFiles(batch);
       }
@@ -109,19 +113,9 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
    * the name of a file that a user put in a volume.
    */
   private void deleteS3Objects(S3FileIO s3FileIO, List<String> locations) {
-    int bucketStart = boundPrefix.indexOf("://") + "://".length();
-    int bucketEnd = boundPrefix.indexOf('/', bucketStart);
-    String bucket = boundPrefix.substring(bucketStart, bucketEnd);
-    // The listing only returns keys under the bound prefix; check it here as well, since the key
-    // is cut from the location below and must not reach outside the prefix being cleaned up.
-    for (String location : locations) {
-      if (!location.startsWith(boundPrefix)) {
-        throw new IllegalArgumentException("Listed location is outside the bound prefix");
-      }
-    }
+    String bucket = boundBucket();
     List<ObjectIdentifier> objects =
-        locations.stream()
-            .map(location -> location.substring(bucketEnd + 1))
+        objectKeys(locations).stream()
             .map(key -> ObjectIdentifier.builder().key(key).build())
             .toList();
     DeleteObjectsResponse response =
@@ -142,6 +136,38 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
               .collect(Collectors.joining(", ")));
       throw new BulkDeletionFailureException(response.errors().size());
     }
+  }
+
+  /**
+   * Deletes listed GCS objects by their exact names. {@link GCSFileIO#deleteFiles} parses a
+   * trailing {@code #<digits>} as an object generation, but it is valid in the name of a file that
+   * a user put in a volume.
+   */
+  private void deleteGcsObjects(GCSFileIO gcsFileIO, List<String> locations) {
+    String bucket = boundBucket();
+    List<BlobId> objects =
+        objectKeys(locations).stream().map(key -> BlobId.of(bucket, key)).toList();
+    // The result is ignored, as GCSFileIO does: it is also false for an object that is already
+    // gone.
+    gcsFileIO.client(boundPrefix).delete(objects);
+  }
+
+  private String boundBucket() {
+    int bucketStart = boundPrefix.indexOf("://") + "://".length();
+    return boundPrefix.substring(bucketStart, boundPrefix.indexOf('/', bucketStart));
+  }
+
+  /** Cuts the object keys from listed locations, without parsing the locations as URIs. */
+  private List<String> objectKeys(List<String> locations) {
+    // The listing only returns keys under the bound prefix; check it here as well, since the key
+    // is cut from the location below and must not reach outside the prefix being cleaned up.
+    for (String location : locations) {
+      if (!location.startsWith(boundPrefix)) {
+        throw new IllegalArgumentException("Listed location is outside the bound prefix");
+      }
+    }
+    int keyStart = boundPrefix.indexOf('/', boundPrefix.indexOf("://") + "://".length()) + 1;
+    return locations.stream().map(location -> location.substring(keyStart)).toList();
   }
 
   @Override
