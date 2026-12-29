@@ -141,10 +141,11 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a cloud registration path. Azure escapes retain their stored spelling, except when
-   * decoding them would change path segments. Resource lookups do not apply request validation.
+   * Validates a cloud registration path. A cloud path is literal, so a percent sequence such as
+   * {@code %2F} or {@code %2E%2E} is part of an object name, not a separator or a dot segment. An
+   * Azure path must be hierarchical. Resource lookups do not apply request validation.
    *
-   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure path
+   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or opaque Azure path
    */
   public void validateCloudStoragePath() {
     URI uri = toUri();
@@ -165,8 +166,9 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a registration root. Azure percent escapes are rejected because credential and
-   * cleanup operations decode them; other noncanonical spellings are rejected too.
+   * Validates a registration root. A new Azure root must not contain {@code %}, and its path must
+   * be written as {@code java.net.URI} writes it in ASCII form, so a non-ASCII character such as
+   * {@code é} is rejected.
    *
    * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
    */

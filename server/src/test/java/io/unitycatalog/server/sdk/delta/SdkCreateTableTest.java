@@ -590,6 +590,29 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     assertThat(created.getMetadata().getTableUuid()).isEqualTo(staging.getTableId());
   }
 
+  /** A staging location under a local root is returned in the file:/// form the load uses. */
+  @Test
+  public void localStagingLocationMatchesLoadedLocation() throws Exception {
+    java.nio.file.Path root = java.nio.file.Files.createTempDirectory("uc-plain");
+    String catalog = "local_plain_catalog";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog).storageRoot(root.toString()));
+    schemaOperations.createSchema(
+        new CreateSchema().name(TestUtils.SCHEMA_NAME2).catalogName(catalog));
+
+    DeltaStagingTableResponse staging =
+        deltaTablesApi.createStagingTable(
+            catalog,
+            TestUtils.SCHEMA_NAME2,
+            new DeltaCreateStagingTableRequest().name("tbl_plain"));
+    deltaTablesApi.createTable(
+        catalog, TestUtils.SCHEMA_NAME2, managedTableRequest("tbl_plain", staging));
+    DeltaLoadTableResponse loaded =
+        deltaTablesApi.loadTable(catalog, TestUtils.SCHEMA_NAME2, "tbl_plain");
+
+    assertThat(staging.getLocation()).startsWith("file:///");
+    assertThat(loaded.getMetadata().getLocation()).isEqualTo(staging.getLocation());
+  }
+
   /** Creates a catalog + schema whose staging tables resolve under s3://test-bucket0/. */
   @SneakyThrows
   private void createS3Catalog() {

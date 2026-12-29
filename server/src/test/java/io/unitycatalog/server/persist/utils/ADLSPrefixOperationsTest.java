@@ -24,6 +24,7 @@ import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.ListPathsOptions;
 import com.azure.storage.file.datalake.models.PathItem;
 import io.unitycatalog.server.cleanup.StorageCleanupWorker;
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.CleanupTaskRepository.Claim;
 import io.unitycatalog.server.persist.ManagedResourceType;
@@ -64,7 +65,7 @@ class ADLSPrefixOperationsTest {
   private final Clock clock = mock(Clock.class);
   private final CooperativeDeadline deadline = new CooperativeDeadline(clock, NOW.plusSeconds(20));
   private final ADLSPrefixOperations operations =
-      new ADLSPrefixOperations(fileIO, PREFIX, deadline);
+      new ADLSPrefixOperations(fileIO, NormalizedURL.from(PREFIX), deadline);
   private final Map<String, Boolean> paths = new LinkedHashMap<>();
   private final List<String> deleted = new ArrayList<>();
   private Thread expectedThread;
@@ -272,19 +273,18 @@ class ADLSPrefixOperationsTest {
 
   @Test
   void rejectsInvalidBoundDirectoriesBeforeStorageAccess() {
-    for (String prefix :
-        List.of(
-            CONTAINER,
-            PREFIX + "a//b/",
-            "abfss:///root/",
-            "abfss://bad container@account.dfs.core.windows.net/root/",
-            PREFIX + "../",
-            PREFIX + "?query",
-            PREFIX + "#fragment",
-            PREFIX.substring(0, PREFIX.length() - 1),
-            "s3://bucket/root/")) {
-      assertThatThrownBy(() -> new ADLSPrefixOperations(fileIO, prefix, deadline))
+    for (String location : List.of(CONTAINER, "abfss:///root/", "s3://bucket/root/")) {
+      assertThatThrownBy(
+              () -> new ADLSPrefixOperations(fileIO, NormalizedURL.from(location), deadline))
           .isInstanceOf(IllegalArgumentException.class);
+    }
+    // A stored location cannot hold these spellings, so they never reach the constructor.
+    for (String location :
+        List.of(
+            "abfss://bad container@account.dfs.core.windows.net/root/",
+            PREFIX + "x?query/",
+            PREFIX + "x#fragment/")) {
+      assertThatThrownBy(() -> NormalizedURL.from(location)).isInstanceOf(BaseException.class);
     }
     verifyNoInteractions(client);
   }
@@ -313,7 +313,8 @@ class ADLSPrefixOperationsTest {
     paths.put(directory, true);
     paths.put(directory + "/literal%2Fname", false);
     when(fileIO.client(prefix)).thenReturn(client);
-    try (ADLSPrefixOperations encoded = new ADLSPrefixOperations(fileIO, prefix, deadline)) {
+    try (ADLSPrefixOperations encoded =
+        new ADLSPrefixOperations(fileIO, NormalizedURL.from(prefix), deadline)) {
       String location = encoded.listPrefix(prefix).iterator().next().location();
       assertThat(java.net.URI.create(location).getPath())
           .isEqualTo("/" + directory + "/literal%2Fname");
@@ -338,7 +339,7 @@ class ADLSPrefixOperationsTest {
     paths.put(expectedDirectory + "/data", false);
     when(fileIO.client(prefix)).thenReturn(client);
 
-    try (ADLSPrefixOperations cleanup = new ADLSPrefixOperations(fileIO, prefix, deadline)) {
+    try (ADLSPrefixOperations cleanup = new ADLSPrefixOperations(fileIO, location, deadline)) {
       cleanup.deletePrefix(prefix);
     }
     assertThat(paths).isEmpty();
@@ -393,7 +394,8 @@ class ADLSPrefixOperationsTest {
         .thenAnswer(
             invocation -> {
               expectedThread = Thread.currentThread();
-              return new ADLSPrefixOperations(fileIO, PREFIX, invocation.getArgument(2));
+              return new ADLSPrefixOperations(
+                  fileIO, NormalizedURL.from(PREFIX), invocation.getArgument(2));
             });
 
     ServerProperties properties = new ServerProperties();
