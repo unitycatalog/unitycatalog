@@ -82,10 +82,8 @@ setting `location`, or removing it from a namespace that has one, fails with `50
 with `400 Bad Request`.
 
 A namespace `comment` that contains the NUL character (`\u0000`), or that is longer than 65,536 UTF-16 code units,
-fails with `400 Bad Request` on `createNamespace` and `updateProperties`, and nothing in the request is applied. The
-Iceberg REST API applies these limits whichever database the server uses. A schema comment set through the UC REST API
-is not checked this way: there the database decides, so H2 stores a NUL character, PostgreSQL cannot store one and the
-request fails with a server error (`500`), and MySQL accepts a longer comment.
+fails with `400 Bad Request` on `createNamespace` and `updateProperties`, and nothing in the request is applied. These
+limits apply whichever database the server uses, and the UC REST API has the same ones for a schema's comment.
 
 ### Tables
 

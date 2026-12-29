@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.SchemaInfo;
+import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.BaseSchemaCRUDTest;
@@ -61,6 +63,54 @@ public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
           ErrorCode.INVALID_ARGUMENT,
           unstorable.message());
       assertThat(schemaOperations.getSchema(fullName).getProperties()).isEqualTo(Map.of("a", "b"));
+    }
+  }
+
+  /**
+   * A comment the schema's comment column cannot store is a 400 on create and update, and changes
+   * nothing. The length counts UTF-16 code units, and each of these emoji is two.
+   */
+  @Test
+  public void testUnstorableCommentsAreRejected() throws Exception {
+    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
+    String longestEmojiComment = Character.toString(0x1F600).repeat(32768);
+    CreateSchema create =
+        new CreateSchema().name(TestUtils.SCHEMA_NAME).catalogName(TestUtils.CATALOG_NAME);
+    String tooLong = "Schema comment cannot be longer than 65536 UTF-16 code units";
+    Map<String, String> messagesByComment =
+        Map.of(
+            "a\0b",
+            "Schema comment cannot contain the NUL character (\\u0000)",
+            "x".repeat(65537),
+            tooLong,
+            longestEmojiComment + "x",
+            tooLong);
+
+    for (Map.Entry<String, String> unstorable : messagesByComment.entrySet()) {
+      TestUtils.assertApiException(
+          () -> schemaOperations.createSchema(create.comment(unstorable.getKey())),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.getValue());
+    }
+    assertThat(schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.empty())).isEmpty();
+
+    // A comment of exactly the limit is stored whole.
+    schemaOperations.createSchema(create.comment(longestEmojiComment).properties(Map.of("a", "b")));
+    SchemaInfo before = schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME);
+    assertThat(before.getComment()).isEqualTo(longestEmojiComment);
+
+    for (Map.Entry<String, String> unstorable : messagesByComment.entrySet()) {
+      TestUtils.assertApiException(
+          () ->
+              schemaOperations.updateSchema(
+                  TestUtils.SCHEMA_FULL_NAME,
+                  new UpdateSchema()
+                      .newName(TestUtils.SCHEMA_NEW_NAME)
+                      .comment(unstorable.getKey())
+                      .properties(Map.of("a", "changed"))),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.getValue());
+      assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME)).isEqualTo(before);
     }
   }
 }
