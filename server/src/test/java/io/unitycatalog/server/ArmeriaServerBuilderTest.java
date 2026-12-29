@@ -5,21 +5,37 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
+import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.HttpData;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.JacksonRequestConverterFunction;
 import com.linecorp.armeria.server.annotation.RequestConverterFunction;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -116,6 +132,96 @@ public class ArmeriaServerBuilderTest {
               assertThat(ex.getErrorMessage()).isEqualTo("Internal server error");
               assertThat(ex.getCause()).isInstanceOf(InvalidDefinitionException.class);
             });
+  }
+
+  @Test
+  public void requestSpansLeaveCredentialPathsOut() throws IOException {
+    ArmeriaServerBuilder builder =
+        newBuilder(findAvailablePort())
+            .selfAuthenticated(
+                host ->
+                    host.service("/share/activations/{code}", (ctx, req) -> HttpResponse.of(200)))
+            .credentialPath("/share", "/share/activations");
+
+    List<SpanData> spans =
+        spansOf(
+            builder,
+            "/share/activations/SECRET",
+            // Finds no route, so it may be a misspelled activation link.
+            "/share/activation/SECRET",
+            "/elsewhere/name");
+
+    assertThat(spans)
+        .extracting(span -> span.getAttributes().asMap().toString())
+        .noneMatch(attributes -> attributes.contains("SECRET"));
+    assertThat(spans).extracting(SpanData::getName).noneMatch(name -> name.contains("SECRET"));
+    assertThat(spans)
+        .extracting(span -> span.getAttributes().get(AttributeKey.stringKey("url.path")))
+        .containsExactlyInAnyOrder(
+            "/share/activations/<redacted>", "/share/<redacted>", "/elsewhere/name");
+  }
+
+  @Test
+  public void requestSpanIsCurrentInAuthChecksAndHandlers() throws IOException {
+    // The auth checks and the handler each run on the blocking pool, with an event loop hop
+    // between.
+    List<String> current = new CopyOnWriteArrayList<>();
+    ArmeriaServerBuilder builder =
+        newBuilder(findAvailablePort())
+            .annotate("probe", new ProbeService(current))
+            .withSecurityDecorators(
+                (delegate, ctx, req) -> delegate.serve(ctx, req),
+                (delegate, ctx, req) -> {
+                  current.add(Span.current().getSpanContext().getSpanId());
+                  return delegate.serve(ctx, req);
+                });
+
+    List<SpanData> spans = spansOf(builder, "/api/probe");
+
+    assertThat(spans).hasSize(1);
+    String requestSpan = spans.get(0).getSpanId();
+    assertThat(current).containsExactly(requestSpan, requestSpan);
+  }
+
+  /** The spans a server built by {@code builder} records for one GET of each path. */
+  private static List<SpanData> spansOf(ArmeriaServerBuilder builder, String... paths) {
+    InMemorySpanExporter exporter = InMemorySpanExporter.create();
+    try (OpenTelemetrySdk openTelemetry =
+            OpenTelemetrySdk.builder()
+                .setTracerProvider(
+                    SdkTracerProvider.builder()
+                        .addSpanProcessor(SimpleSpanProcessor.create(exporter))
+                        .build())
+                .build();
+        Server server = builder.withRequestTracing(openTelemetry).build()) {
+      server.start().join();
+      WebClient client = WebClient.of("http://127.0.0.1:" + server.activeLocalPort());
+      for (String path : paths) {
+        client.get(path).aggregate().join();
+      }
+      // Stopping waits for the requests to end, but a span ends just after its request does.
+      server.stop().join();
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (exporter.getFinishedSpanItems().size() < paths.length
+          && System.nanoTime() < deadline) {
+        Thread.onSpinWait();
+      }
+      return exporter.getFinishedSpanItems();
+    }
+  }
+
+  private static int findAvailablePort() throws IOException {
+    try (ServerSocket socket = new ServerSocket(0)) {
+      return socket.getLocalPort();
+    }
+  }
+
+  private record ProbeService(List<String> current) implements UnityCatalogRestService {
+    @Get("")
+    public HttpResponse probe() {
+      current.add(Span.current().getSpanContext().getSpanId());
+      return HttpResponse.of(200);
+    }
   }
 
   private interface AbstractDto {}

@@ -4,6 +4,7 @@ import static io.unitycatalog.server.utils.TestUtils.sendRawGet;
 import static io.unitycatalog.server.utils.TestUtils.sendRawJsonPost;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
@@ -13,6 +14,7 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.base.BaseServerTest;
+import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -42,13 +44,18 @@ public class RequestTracingTest extends BaseServerTest {
                   .build())
           .build();
 
+  /** False leaves the server with GlobalOpenTelemetry, as it runs in production. */
+  private boolean injectOpenTelemetry = true;
+
   {
     observabilityEnabled = true;
   }
 
   @Override
   protected void customizeServerBuilder(UnityCatalogServer.Builder builder) {
-    builder.openTelemetry(openTelemetry);
+    if (injectOpenTelemetry) {
+      builder.openTelemetry(openTelemetry);
+    }
   }
 
   @AfterEach
@@ -98,6 +105,37 @@ public class RequestTracingTest extends BaseServerTest {
     assertThat(spans.getFinishedSpanItems())
         .extracting(span -> span.getAttributes().get(HTTP_ROUTE))
         .containsOnly(API + "/catalogs");
+  }
+
+  @Test
+  public void requestRejectedByAuthenticationGetsASpan() throws Exception {
+    serverProperties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
+    restartServer();
+
+    assertThat(sendRawGet(serverConfig, API + "/catalogs").statusCode()).isEqualTo(401);
+
+    SpanData span = awaitSpan(any -> true);
+    assertThat(span.getKind()).isEqualTo(SpanKind.SERVER);
+    assertThat(span.getAttributes().get(HTTP_ROUTE)).isEqualTo(API + "/catalogs");
+    assertThat(span.getAttributes().get(HTTP_STATUS)).isEqualTo(401L);
+  }
+
+  @Test
+  public void withoutAnInjectedSdkTheGlobalOneRecordsSpans() throws Exception {
+    injectOpenTelemetry = false;
+    GlobalOpenTelemetry.resetForTest();
+    try {
+      restartServer();
+      // Building a server leaves the global free for the application that embeds it.
+      assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+
+      GlobalOpenTelemetry.set(openTelemetry);
+      restartServer();
+      assertThat(sendRawGet(serverConfig, API + "/catalogs").statusCode()).isEqualTo(200);
+      awaitSpan(span -> (API + "/catalogs").equals(span.getAttributes().get(HTTP_ROUTE)));
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+    }
   }
 
   private SpanData awaitSpan(Predicate<SpanData> matching) throws InterruptedException {

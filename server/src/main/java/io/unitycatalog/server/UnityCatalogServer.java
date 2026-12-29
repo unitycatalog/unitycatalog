@@ -392,10 +392,12 @@ public class UnityCatalogServer implements AutoCloseable {
     if (metrics != null) {
       armeriaServerBuilder.meterRegistry(metrics.registry());
     }
+    // getOrNoop(), because get() would register the no-op as the global when nothing is registered
+    // yet, and an application that embeds the server could then no longer register its SDK.
     armeriaServerBuilder.withRequestTracing(
         unityCatalogServerBuilder.openTelemetry != null
             ? unityCatalogServerBuilder.openTelemetry
-            : GlobalOpenTelemetry.get());
+            : GlobalOpenTelemetry.getOrNoop());
     initializeCleanup(unityCatalogServerBuilder.serverProperties, repositories, domainMetrics);
 
     return armeriaServerBuilder.build();
@@ -858,8 +860,8 @@ public class UnityCatalogServer implements AutoCloseable {
     }
 
     /**
-     * Records API request spans with this {@link OpenTelemetry} instead of {@link
-     * GlobalOpenTelemetry}. Lets tests capture spans with an in-memory SDK.
+     * Records API request spans with this {@link OpenTelemetry} instead of the one registered with
+     * {@link GlobalOpenTelemetry} when the server is built.
      */
     public UnityCatalogServer.Builder openTelemetry(OpenTelemetry openTelemetry) {
       this.openTelemetry = Objects.requireNonNull(openTelemetry, "openTelemetry");

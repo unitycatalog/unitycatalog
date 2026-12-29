@@ -185,22 +185,30 @@ observability port are not traced. Tracing does not depend on `--obs-port`.
 The server records spans through `GlobalOpenTelemetry`, so it records **nothing** unless an
 OpenTelemetry agent or SDK registers itself there. For example, start the server with the
 [OpenTelemetry Java agent](https://opentelemetry.io/docs/zero-code/java/agent/), or with
-dd-java-agent and `DD_TRACE_OTEL_ENABLED=true`.
+dd-java-agent and `DD_TRACE_OTEL_ENABLED=true`. An application that embeds the server must register
+its SDK before it builds the server, or pass it to `UnityCatalogServer.Builder#openTelemetry`.
 
 Each span carries the standard HTTP server attributes (`http.request.method`,
-`http.response.status_code`, and so on). `http.route` and the span name use the path as the API
-specification writes it, with path parameters in braces, so all requests to one endpoint share a
-name:
+`http.response.status_code`, and so on). `http.route` and the span name use the server's route
+pattern, with path parameters in braces, so all requests to one endpoint share a name:
 
 ```text
 GET /api/2.1/unity-catalog/catalogs/{name}
 ```
 
+Most route patterns match the paths in the API specification, but some differ. For example, the
+specification's `/permissions/{securable_type}/{full_name}` has one route per securable type, such as
+`/permissions/catalog/{name}`.
+
+`url.path` is the request's path. Like the request log, it leaves out the activation codes of
+[OpenSharing](opensharing.md) links.
+
 !!! note "OpenTelemetry Java agent"
     The OpenTelemetry Java agent traces Netty and Armeria itself, and its span takes the server's
     place: each request still gets one span, but named with Armeria's route syntax
     (`/catalogs/:name`), and requests to the observability port are traced too. To get the
-    server's spans instead, turn off the agent's own instrumentation:
+    server's spans instead, turn off the agent's own instrumentation. Do so when OpenSharing is
+    enabled: the agent's span records the full request path, activation codes included.
 
     ```sh
     -Dotel.instrumentation.netty.enabled=false -Dotel.instrumentation.armeria.enabled=false
