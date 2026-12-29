@@ -463,7 +463,8 @@ lazy val server = (project in file("server"))
       "com.azure" % "azure-identity" % "1.18.6",
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
-      // For GCS Access
+      // For GCS Access. Keep google-auth-library-oauth2-http on the version google-cloud-storage
+      // depends on; both come from the same google-cloud-java release.
       "com.google.cloud" % "google-cloud-storage" % "2.79.0",
       "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
@@ -513,8 +514,7 @@ lazy val server = (project in file("server"))
       // Also a direct dependency so the published POM carries the Failsafe pin from
       // dependencyOverrides below; see the TODO there.
       "dev.failsafe" % "failsafe" % "3.2.3",
-      // Also a direct dependency so the published POM carries the snappy-java pin from
-      // dependencyOverrides below.
+      // A direct dependency, not an override, so the published POM carries the version too.
       "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
@@ -578,7 +578,6 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
-      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
