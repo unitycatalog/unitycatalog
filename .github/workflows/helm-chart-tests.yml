@@ -62,7 +62,7 @@ jobs:
           # --set passes a whole number as an int64, and a quoted number is a string: both keep their digits.
           values="$(mktemp)"
           printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n      x.huge: 1000000000000000100\n      x.posInside: 9007199254740991\n      x.negInside: -9007199254740991\n      x.posEdge: 9007199254740992\n      x.negEdge: -9007199254740992\n      x.qstr: "001800000"\n      x.qhuge: "9007199254740993"\n' >"$values"
-          out="$(helm template uc helm -f "$values" --set 'server.config.extraProperties.y\.set=1800000' --show-only templates/server/configmap.yaml)"
+          out="$(helm template uc helm -f "$values" --set 'server.config.extraProperties.y\.set=1800000' --set 'server.config.extraProperties.y\.big=9007199254740993' --show-only templates/server/configmap.yaml)"
           grep -qE '^ *x\.int=1800000$' <<<"$out"
           grep -qE '^ *x\.neg=-1800000$' <<<"$out"
           grep -qE '^ *x\.float=2\.5$' <<<"$out"
@@ -77,6 +77,7 @@ jobs:
           grep -qE '^ *x\.qstr=001800000$' <<<"$out"
           grep -qE '^ *x\.qhuge=9007199254740993$' <<<"$out"
           grep -qE '^ *y\.set=1800000$' <<<"$out"
+          grep -qE '^ *y\.big=9007199254740993$' <<<"$out"
 
   helm-chart:
     name: Lint and install the Helm chart (${{ matrix.db }})
