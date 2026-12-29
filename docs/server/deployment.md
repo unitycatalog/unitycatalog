@@ -131,9 +131,10 @@ in [Upgrading the database schema](upgrades.md).
   later. Convert each existing table instead, for example
   `ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;`.
 
-- Do not run MySQL with `binlog_format=STATEMENT` (`ROW` is the MySQL 8 default; `MIXED` also
-  works). Unity Catalog runs several writes at READ COMMITTED, including dropping a table, and
-  MySQL rejects them with error 1665 under `STATEMENT`.
+- With binary logging on (`log_bin`), do not run MySQL with `binlog_format=STATEMENT` (`ROW` is the
+  MySQL 8 default; `MIXED` also works). Unity Catalog runs several writes at READ COMMITTED,
+  including dropping and renaming a table, and MySQL rejects them with error 1665 under
+  `STATEMENT`. To check the settings, run `SELECT @@log_bin, @@binlog_format;`.
 
 - Modify the `etc/conf/hibernate.properties` file with your MySQL connection details:
 
