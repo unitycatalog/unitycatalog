@@ -230,7 +230,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   private SyncedEnforcer createEnforcer(Adapter store) {
     Model model = new Model();
     model.loadModelFromText(modelText);
-    return new SyncedEnforcer(model, store);
+    return new IndexedEnforcer(model, store);
   }
 
   /**
