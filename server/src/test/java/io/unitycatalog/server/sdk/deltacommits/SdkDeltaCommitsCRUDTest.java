@@ -857,7 +857,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
     verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
 
-    // Raw JSON replays cover missing and null columns, which the generated client turns into [].
+    // Raw JSON covers missing and null columns on the wire; a default ColumnInfos sends [].
     ObjectMapper mapper = JsonUtils.getInstance();
     for (String metadata :
         List.of(

@@ -713,8 +713,8 @@ public class DeltaCommitRepository {
    *
    * <ul>
    *   <li>The new version is greater than the current version
-   *   <li>The new version is exactly the next version (no gaps)
    *   <li>If metadata includes a schema, it has at least one column
+   *   <li>The new version is exactly the next version (no gaps)
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
    * </ul>
