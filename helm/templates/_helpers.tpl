@@ -166,10 +166,14 @@ Takes a dict:
 The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an
 earlier entry set, a property name whose UC_ variable the chart sets, or two names of one property: the server reads the
 variable named as the property before the UC_ one. The keys of an extraEnvFrom source are not known at render time, so
-they are not checked.
-Callers strip only the leading line break: trailing ones can belong to a multi-line value.
+they are not checked. Only the leading line break is stripped: trailing ones can belong to a multi-line value, so
+callers must not trim.
 */}}
 {{- define "unitycatalog.server.containerEnv" -}}
+{{- include "unitycatalog.server.containerEnvBody" . | trimPrefix "\n" }}
+{{- end }}
+
+{{- define "unitycatalog.server.containerEnvBody" -}}
 {{- $deployment := .root.Values.server.deployment }}
 {{- $env := list }}
 {{- range .envTemplates }}

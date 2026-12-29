@@ -176,7 +176,7 @@ spec:
           command: {{- toYaml (.Values.server.deployment.command | default (list "./bin/start-uc-server")) | nindent 12 }}
           args:
             - --upgrade-schema
-          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.dbPasswordEnv" "unitycatalog.server.mysqlDriverEnv")) | trimPrefix "\n" }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.dbPasswordEnv" "unitycatalog.server.mysqlDriverEnv")) }}
           {{- . | nindent 10 }}
           {{- end }}
           {{- with .Values.server.deployment.resources }}
@@ -206,7 +206,7 @@ spec:
             - --obs-port
             - {{ . | quote }}
             {{- end }}
-          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.secretEnv" "unitycatalog.server.mysqlDriverEnv")) | trimPrefix "\n" }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.secretEnv" "unitycatalog.server.mysqlDriverEnv")) }}
           {{- . | nindent 10 }}
           {{- end }}
           ports:
