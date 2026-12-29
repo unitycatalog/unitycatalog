@@ -629,8 +629,10 @@ bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
   longer sign in, and can't be marked for another identity provider. It refuses the `admin` user, and a user an
   identity provider created: the principal must be a user the admin owns.
 - With the default H2 file database, stop the server before you run it: H2 lets one process open the file.
-- Mint after `bin/start-uc-server --upgrade-schema`: `bin/uc-admin-token` refuses a database with schema steps not
-  applied yet, one of a newer release, or an in-memory one, and does not change the schema itself.
+- Mint after `bin/start-uc-server --upgrade-schema`: `bin/uc-admin-token` refuses the databases that server start
+  refuses (schema steps not applied yet, one of a newer release, a failed or edited step, a schema that differs from the
+  steps, or an H2 file that does not exist), and an in-memory one. It does not change the schema itself. The `--idp`
+  name can have at most 255 characters.
 - To rotate the token, mint a new one, give it to the identity provider, and let the old one expire.
 - To pause the token, disable the user: the token is refused on its next request. Enabling the user again restores
   its tokens that have not expired.
