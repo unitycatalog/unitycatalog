@@ -197,11 +197,16 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
         () -> deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, source),
         DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
         "Table not found");
+
+    // Renames that race a concurrent write, each on its own tables in the same schema.
+    assertRenameLosingToADropIsNotFound();
+    assertRenameLosingToARenameIsNotFound();
+    assertRenameAfterACommitKeepsTheCommittedMetadataLocation();
+    assertRenameSeesTargetCommittedWhileWaitingForSourceLock();
   }
 
   /** A rename that waits for a concurrent drop gets 404, not a 500. */
-  @Test
-  public void renameLosingToADropIsNotFound() throws Exception {
+  private void assertRenameLosingToADropIsNotFound() throws Exception {
     Handle table = createDeltaManaged("renameLoserSource", Map.of());
     AtomicBoolean waited = new AtomicBoolean();
 
@@ -236,8 +241,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
    * and blocks on the table-row lock; the id-and-old-name predicate must then match nothing. A real
    * concurrent rename blocks on the schema lock first and gets 404 from the name lookup.
    */
-  @Test
-  public void renameLosingToARenameIsNotFound() throws Exception {
+  private void assertRenameLosingToARenameIsNotFound() throws Exception {
     Handle table = createDeltaManaged("renameWinnerSource", Map.of());
     AtomicBoolean waited = new AtomicBoolean();
 
@@ -267,8 +271,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
   }
 
   /** A commit that lands while a rename waits keeps the metadata location it wrote. */
-  @Test
-  public void renameAfterACommitKeepsTheCommittedMetadataLocation() throws Exception {
+  private void assertRenameAfterACommitKeepsTheCommittedMetadataLocation() throws Exception {
     Handle table = createDeltaManaged("renameCommitSource", Map.of());
     String committedLocation = "file:///committed/metadata.json";
 
@@ -294,8 +297,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
   }
 
   /** A rename that waits for the source lock must see a target name taken in the meantime. */
-  @Test
-  public void renameSeesTargetCommittedWhileWaitingForSourceLock() throws Exception {
+  private void assertRenameSeesTargetCommittedWhileWaitingForSourceLock() throws Exception {
     Handle source = createDeltaManaged("renameRaceSource", Map.of());
     Handle other = createDeltaManaged("renameRaceOther", Map.of());
     AtomicBoolean waited = new AtomicBoolean();
