@@ -720,7 +720,9 @@ lazy val cli = (project in file("examples") / "cli")
       "com.amazonaws" % "aws-java-sdk-core" % awsSdkV1Version,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
-      "com.google.guava" % "guava" % "31.0.1-jre",
+      // delta-storage writes S3 commits with Guava but does not declare it. Keep it on the version the
+      // server resolves: the tarball ships both projects' jars.
+      "com.google.guava" % "guava" % "33.7.2-jre",
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
