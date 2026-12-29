@@ -389,7 +389,9 @@ jobs:
           override='server.authorization=enable'$'\n''server\.authorization=disable' \
             yq -n '.server.config.override = strenv(override)' \
             >"$authz_dir/escaped.yaml"
-          for values in "$authz_dir/on.yaml" "$authz_dir/escaped.yaml"; do
+          # Storage secrets, the database password and the MySQL driver variable share its one env list.
+          for values in "$authz_dir/on.yaml" "$authz_dir/escaped.yaml" helm/ci/secrets-values.yaml \
+            helm/ci/mysql-values.yaml; do
             out="$(helm template uc helm "${auth[@]}" -f "$values" --show-only templates/server/deployment.yaml)"
             server="$(sed -n '/^        - name: server$/,/^          ports:$/p' <<<"$out")"
             grep -A1 -- '- name: UC_SERVER_AUTHORIZATION$' <<<"$server" | grep -qE '^ +value: enable$'
