@@ -199,47 +199,14 @@ class UserRepositoryTest {
   }
 
   /**
-   * An update that waits for a held write of the same values returns the user as the write left it.
+   * An update that waits for a held write of the same values returns the user as the write left it
+   * and issues no UPDATE of its own.
    */
   @Test
-  void updateUserReturnsCurrentRowAfterWaitingForSameValues() throws Exception {
+  void updateUserAfterWaitingForSameValuesReturnsTheCurrentRowAndWritesNothing() throws Exception {
     var user =
         userRepository.createUser(
             CreateUser.builder().name("Before").email("same-values@example.com").build());
-    UUID id = UUID.fromString(user.getId());
-
-    User returned =
-        testDatabase.runBlockedByHeldWrite(
-            held -> {
-              TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
-              TestDatabase.setColumn(
-                  held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
-              TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "held-external");
-            },
-            () ->
-                userRepository.updateUser(
-                    user.getId(),
-                    UpdateUser.builder()
-                        .name("Same")
-                        .active(false)
-                        .externalId("held-external")
-                        .build()));
-
-    User stored = userRepository.getUser(user.getId());
-    assertThat(stored.getName()).isEqualTo("Same");
-    assertThat(stored.getState()).isEqualTo(User.StateEnum.DISABLED);
-    assertThat(stored.getExternalId()).isEqualTo("held-external");
-    assertThat(returned.getName()).isEqualTo("Same");
-    assertThat(returned.getState()).isEqualTo(User.StateEnum.DISABLED);
-    assertThat(returned.getExternalId()).isEqualTo("held-external");
-  }
-
-  /** An update that waited for a held write of the same values issues no UPDATE of its own. */
-  @Test
-  void updateUserSkipsUpdateAfterWaitingForSameValues() throws Exception {
-    var user =
-        userRepository.createUser(
-            CreateUser.builder().name("Before").email("same-values-skip@example.com").build());
     UUID id = UUID.fromString(user.getId());
     AtomicInteger updates = new AtomicInteger();
     Properties counting = testDatabase.hibernateProperties();
@@ -254,28 +221,37 @@ class UserRepositoryTest {
             });
     SessionFactory countingFactory =
         testDatabase.openHibernateConfigurator(counting).getSessionFactory();
+    User returned;
     try {
       UserRepository countingRepository = new UserRepository(null, countingFactory);
 
-      testDatabase.runBlockedByHeldWrite(
-          held -> {
-            TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
-            TestDatabase.setColumn(
-                held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
-            TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "skip-external");
-          },
-          () ->
-              countingRepository.updateUser(
-                  user.getId(),
-                  UpdateUser.builder()
-                      .name("Same")
-                      .active(false)
-                      .externalId("skip-external")
-                      .build()));
+      returned =
+          testDatabase.runBlockedByHeldWrite(
+              held -> {
+                TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
+                TestDatabase.setColumn(
+                    held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
+                TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "held-external");
+              },
+              () ->
+                  countingRepository.updateUser(
+                      user.getId(),
+                      UpdateUser.builder()
+                          .name("Same")
+                          .active(false)
+                          .externalId("held-external")
+                          .build()));
     } finally {
       countingFactory.close();
     }
 
+    User stored = userRepository.getUser(user.getId());
+    assertThat(stored.getName()).isEqualTo("Same");
+    assertThat(stored.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(stored.getExternalId()).isEqualTo("held-external");
+    assertThat(returned.getName()).isEqualTo("Same");
+    assertThat(returned.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(returned.getExternalId()).isEqualTo("held-external");
     assertThat(updates.get()).isZero();
   }
 
