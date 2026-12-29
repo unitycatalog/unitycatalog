@@ -50,6 +50,7 @@ import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.delta.DeltaBaseTableCRUDTestEnv;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.persist.MutablePropertyMap;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
@@ -61,6 +62,7 @@ import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.TestUtils;
+import jakarta.persistence.LockModeType;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -315,12 +317,23 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
             DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
             "last-commit-version 7 is lower than the stored version 42");
       }
+      TestUtils.assertDeltaApiException(
+          () -> updateTable(current.withEtag("wrong-etag"), older),
+          DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
+          "assert-etag failed");
       assertThat(
               deltaTablesApi.loadTable(
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, external.name()))
           .isEqualTo(r);
-      assertThat(updateTable(current, snapshot).getMetadata().getLastCommitVersion())
-          .isEqualTo(42L);
+      DeltaLoadTableResponse retry = updateTable(current, snapshot);
+      assertThat(retry.getMetadata().getLastCommitVersion()).isEqualTo(42L);
+      DeltaUpdateSnapshotVersionUpdate newer =
+          new DeltaUpdateSnapshotVersionUpdate()
+              .lastCommitVersion(43L)
+              .lastCommitTimestampMs(1700000000002L);
+      DeltaLoadTableResponse advanced =
+          updateTable(current.withEtag(retry.getMetadata().getEtag()), newer);
+      assertThat(advanced.getMetadata().getLastCommitVersion()).isEqualTo(43L);
 
       // MANAGED rejection.
       Handle managed = createDeltaManaged("tbl_snapshot_managed", Map.of());
@@ -1729,6 +1742,36 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                 .getMetadata()
                 .getProperties())
         .doesNotContainKeys(protectedValues.keySet().toArray(String[]::new));
+  }
+
+  @Test
+  public void testExternalSnapshotVersionAfterLockWait() throws Exception {
+    Handle h = createDeltaExternal("tbl_snapshot_lock_wait");
+    DeltaUpdateTableRequest version7 =
+        requestWith(
+            h.tableId(),
+            new DeltaUpdateSnapshotVersionUpdate()
+                .lastCommitVersion(7L)
+                .lastCommitTimestampMs(7000L));
+    updateTable(h.name(), version7);
+
+    // Retry version 7 without an etag so only the version check can reject it after the wait.
+    TestUtils.assertDeltaApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  held.find(TableInfoDAO.class, h.tableId(), LockModeType.PESSIMISTIC_WRITE);
+                  MutablePropertyMap properties = MutablePropertyMap.load(held, h.tableId());
+                  properties.put(TableProperties.LAST_UPDATE_VERSION, "10");
+                  properties.put(TableProperties.LAST_COMMIT_TIMESTAMP, "10000");
+                  properties.flush(held, h.tableId());
+                },
+                () -> updateTable(h.name(), version7)),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "last-commit-version 7 is lower than the stored version 10");
+    assertThat(loadProperties(h.name()))
+        .containsEntry(TableProperties.LAST_UPDATE_VERSION, "10")
+        .containsEntry(TableProperties.LAST_COMMIT_TIMESTAMP, "10000");
   }
 
   @Test

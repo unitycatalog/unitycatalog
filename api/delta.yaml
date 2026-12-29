@@ -1215,8 +1215,8 @@ components:
           type: integer
           format: int64
           description: |
-            Last commit version (delta.lastUpdateVersion). If this version is lower than the
-            stored version, the server rejects the entire request with a 400 InvalidParameterValueException.
+            Last commit version (delta.lastUpdateVersion). Must not be lower than the current
+            last-commit-version of the table.
         last-commit-timestamp-ms:
           type: integer
           format: int64
