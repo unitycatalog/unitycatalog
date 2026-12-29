@@ -8,17 +8,22 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
 import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.Oauth2CliExchange;
+import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.auth.TokenProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -208,7 +213,8 @@ public class UnityCatalogCliTest {
         // From the server, through each client and through an error of the CLI that wraps it.
         Arguments.of("table get --full_name c.s.t", error, "No x (NOT_FOUND)"),
         Arguments.of("user get --id u", error, "No x (NOT_FOUND)"),
-        Arguments.of("auth login --identity_token t", error, "No x (NOT_FOUND)"),
+        // The login does not send the auth token, so an invalid one must not stop it.
+        Arguments.of("auth login --identity_token t --auth_token x\n", error, "No x (NOT_FOUND)"),
         Arguments.of("function call --full_name c.s.f --input_params 1", error, "No x (NOT_FOUND)"),
         // A SCIM error, and an answer from a proxy in front of the server.
         Arguments.of("user get --id u", "{\"detail\":\"No user\"}", "No user"),
@@ -258,6 +264,25 @@ public class UnityCatalogCliTest {
   public void testFailureReasonWithoutMessage() {
     assertThat(UnityCatalogCli.getReason(new IllegalStateException()))
         .isEqualTo("java.lang.IllegalStateException");
+    assertThat(UnityCatalogCli.getReason(new CliException("outer", new ClosedChannelException())))
+        .isEqualTo("outer\nCaused by: java.nio.channels.ClosedChannelException");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"read", "write"})
+  public void testServerStopsBeforeTableCredentials(String operation) {
+    responseBody = "{\"data_source_format\":\"DELTA\",\"storage_location\":\"/tmp/t\"}";
+    try (MockedConstruction<TemporaryCredentialsApi> credentialsApi =
+        Mockito.mockConstruction(
+            TemporaryCredentialsApi.class,
+            (mock, context) ->
+                Mockito.when(mock.generateTemporaryTableCredentials(any()))
+                    .thenThrow(new ApiException(new ConnectException())))) {
+      assertThatThrownBy(() -> runCli("", "table", operation, "--full_name", "c.s.t"))
+          .extracting(UnityCatalogCli::getReason)
+          .asString()
+          .startsWith("Cannot connect to http://127.0.0.1:");
+    }
   }
 
   /** Runs {@code main} in a child JVM, because it exits, and outside the Unity Catalog folder. */
@@ -282,7 +307,16 @@ public class UnityCatalogCliTest {
             .redirectError(err.toFile());
     cli.environment().compute("UC_DEBUG", (name, value) -> isDebug ? "1" : null);
 
-    assertThat(cli.start().waitFor()).isEqualTo(1);
+    Process child = cli.start();
+    try {
+      assertThat(child.waitFor(30, TimeUnit.SECONDS)).as("CLI process exited").isTrue();
+      assertThat(child.exitValue()).isEqualTo(1);
+    } finally {
+      if (child.isAlive()) {
+        child.destroyForcibly();
+        child.waitFor(5, TimeUnit.SECONDS);
+      }
+    }
     assertThat(out).isEmptyFile();
     assertThat(err)
         .content()

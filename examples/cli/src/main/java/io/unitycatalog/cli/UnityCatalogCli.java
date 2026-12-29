@@ -12,6 +12,7 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.internal.ApiClientUtils;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.http.HttpRequest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -30,6 +31,7 @@ import org.json.JSONObject;
 public class UnityCatalogCli {
   private static final String UC_BASE_PATH = "/api/2.1/unity-catalog";
   private static final String CONTROL_BASE_PATH = "/api/1.0/unity-control";
+  private static final String CANNOT_CONNECT = "Cannot connect to ";
   private static final Pattern SERVER_PATH_SUFFIX =
       Pattern.compile(
           "/*(" + Pattern.quote(UC_BASE_PATH) + "|" + Pattern.quote(CONTROL_BASE_PATH) + ")?/*$");
@@ -137,11 +139,6 @@ public class UnityCatalogCli {
         return;
       }
 
-      if (!loadProperty(CliUtils.AUTH_TOKEN, cmd).chars().allMatch(c -> c >= ' ' && c <= '~')) {
-        // The JDK would reject it with an error that repeats the token.
-        throw new CliException("The auth token contains an invalid character");
-      }
-
       // Build API client based on the options provided
       ApiClient apiClient = getApiClient(cmd);
 
@@ -209,7 +206,7 @@ public class UnityCatalogCli {
     } catch (ApiException | io.unitycatalog.control.ApiException e) {
       throw new CliException(
           Throwables.getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)
-              ? "Cannot connect to " + getBaseUri(cmd, "") + ". Is the server running?"
+              ? CANNOT_CONNECT + getBaseUri(cmd, "") + ". Is the server running?"
               : e.getMessage(),
           e);
     }
@@ -232,8 +229,11 @@ public class UnityCatalogCli {
           : error.getString("message") + " (" + error.getString("error_code") + ")";
     } catch (JSONException notFromTheServer) {
       String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());
-      String cause = Objects.requireNonNullElse(rootCause.getMessage(), "");
-      return message.contains(cause) ? message : message + "\nCaused by: " + cause;
+      String cause = Objects.requireNonNullElse(rootCause.getMessage(), rootCause.toString());
+      // "Cannot connect to ..." already explains its cause.
+      return message.contains(cause) || message.startsWith(CANNOT_CONNECT)
+          ? message
+          : message + "\nCaused by: " + cause;
     }
   }
 
@@ -308,10 +308,7 @@ public class UnityCatalogCli {
     apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      apiClient.setRequestInterceptor(
-          request -> {
-            request.header("Authorization", "Bearer " + customAuthToken);
-          });
+      apiClient.setRequestInterceptor(request -> addAuthToken(request, customAuthToken));
     }
     return apiClient;
   }
@@ -323,12 +320,18 @@ public class UnityCatalogCli {
     controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      controlClient.setRequestInterceptor(
-          request -> {
-            request.header("Authorization", "Bearer " + customAuthToken);
-          });
+      controlClient.setRequestInterceptor(request -> addAuthToken(request, customAuthToken));
     }
     return controlClient;
+  }
+
+  private static void addAuthToken(HttpRequest.Builder request, String authToken) {
+    try {
+      request.header("Authorization", "Bearer " + authToken);
+    } catch (IllegalArgumentException e) {
+      // Without the cause, because its message repeats the token.
+      throw new CliException("The auth token contains an invalid character");
+    }
   }
 
   /**

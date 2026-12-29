@@ -252,12 +252,10 @@ public class TableCli {
     if (json.has(CliParams.MAX_RESULTS.getServerParam())) {
       maxResults = json.getInt(CliParams.MAX_RESULTS.getServerParam());
     }
+    TemporaryCredentials temporaryCredentials =
+        temporaryCredentialsApi.generateTemporaryTableCredentials(
+            new GenerateTemporaryTableCredential().tableId(tableId).operation(TableOperation.READ));
     try {
-      TemporaryCredentials temporaryCredentials =
-          temporaryCredentialsApi.generateTemporaryTableCredentials(
-              new GenerateTemporaryTableCredential()
-                  .tableId(tableId)
-                  .operation(TableOperation.READ));
       return DeltaKernelUtils.readDeltaTable(
           info, temporaryCredentials, maxResults, serverUrl, authToken);
     } catch (Exception e) {
@@ -284,12 +282,12 @@ public class TableCli {
     }
     DeltaKernelUtils.checkNoLogAtEncodedLocation(info);
     String tableId = info.getTableId();
+    TemporaryCredentials temporaryCredentials =
+        temporaryCredentialsApi.generateTemporaryTableCredentials(
+            new GenerateTemporaryTableCredential()
+                .tableId(tableId)
+                .operation(TableOperation.READ_WRITE));
     try {
-      TemporaryCredentials temporaryCredentials =
-          temporaryCredentialsApi.generateTemporaryTableCredentials(
-              new GenerateTemporaryTableCredential()
-                  .tableId(tableId)
-                  .operation(TableOperation.READ_WRITE));
       DeltaKernelWriteUtils.writeSampleDataToDeltaTable(
           info, temporaryCredentials, serverUrl, authToken);
     } catch (Exception e) {
