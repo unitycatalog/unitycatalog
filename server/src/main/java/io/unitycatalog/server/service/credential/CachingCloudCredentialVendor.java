@@ -79,6 +79,23 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
         metrics);
   }
 
+  /** Vends through the given cloud-specific vendors with the default clock and expiry margin. */
+  public CachingCloudCredentialVendor(
+      AwsCredentialVendor awsCredentialVendor,
+      AzureCredentialVendor azureCredentialVendor,
+      GcpCredentialVendor gcpCredentialVendor,
+      ServerProperties serverProperties,
+      UnityCatalogMetrics metrics) {
+    this(
+        awsCredentialVendor,
+        azureCredentialVendor,
+        gcpCredentialVendor,
+        serverProperties,
+        Clock.systemUTC(),
+        DEFAULT_EXPIRY_MARGIN,
+        metrics);
+  }
+
   /** Vends through the given cloud-specific vendors; unit tests pass mocks. */
   CachingCloudCredentialVendor(
       AwsCredentialVendor awsCredentialVendor,

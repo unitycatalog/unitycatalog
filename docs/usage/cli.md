@@ -114,8 +114,16 @@ The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
-locations the stored key takes precedence over the `gcs.*` server settings. To replace a key, create
-a new credential and update each affected external location's `credential_name` to use it.
+locations the stored key takes precedence over the `gcs.*` server settings. To replace the key,
+pass the complete new JSON key file to `credential update`:
+
+```sh
+bin/uc credential update --name my_credential --gcp_service_account_key_file /path/to/new-key.json
+```
+
+The credential keeps its ID, owner, grants and external locations. You cannot change its type.
+Replacing the key also needs `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`, as creating one does. The server
+checks the key file's fields and that the private key parses, but not that Google accepts the key.
 
 When a client asks for access to a path under such a location, the server signs in with the stored
 key and returns a short-lived access token limited to that path. The service account needs
@@ -544,6 +552,11 @@ bin/uc table create \
    the REST API too. To fix an existing table that uses a bare key as a reader option, delete it with
    `bin/uc table delete` and create it again with the same storage location and the `option.`-prefixed key. Deleting
    an external table does not delete its data files.
+   For a new external `DELTA` table, the CLI also writes the properties to the table's Delta log, where engines read
+   them. A `delta.*` key must be one Delta Kernel supports, and a `delta.feature.<name>` key set to `supported` enables
+   that table feature. `io.unitycatalog.tableId` and `delta.feature.catalogManaged` mark a catalog-managed table and
+   cannot be set on an external table. A key that is refused makes the command fail without creating the table. A
+   Delta table already at the storage location is only registered, and its Delta log is left unchanged.
 
 Here's an example to create an external DELTA table with columns `id` and `name` in the schema `my_schema` of catalog `my_catalog` with storage location `/path/to/storage`:
 
