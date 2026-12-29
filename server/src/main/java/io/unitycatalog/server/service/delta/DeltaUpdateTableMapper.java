@@ -156,21 +156,21 @@ public final class DeltaUpdateTableMapper {
     return out;
   }
 
-  /**
-   * One slot per requirement subtype; enforces at-most-one per request. A filled slot always
-   * carries its value, which the two {@code check*Requirement} methods rely on.
-   */
+  /** One slot per requirement subtype; enforces at-most-one per request. */
   public static final class CollectedRequirements {
-    private Optional<DeltaAssertTableUUID> assertTableUuid = Optional.empty();
-    private Optional<DeltaAssertEtag> assertEtag = Optional.empty();
+    private Optional<UUID> assertTableUuid = Optional.empty();
+    private Optional<String> assertEtag = Optional.empty();
 
     void putOnce(DeltaTableRequirement req) {
       if (req instanceof DeltaAssertTableUUID u) {
-        ValidationUtils.checkNotNull(u.getUuid(), "assert-table-uuid requirement requires uuid.");
-        assertTableUuid = fillOnce(assertTableUuid, u, DeltaTableRequirement::getType);
+        UUID uuid =
+            ValidationUtils.checkNotNull(
+                u.getUuid(), "assert-table-uuid requirement requires uuid.");
+        assertTableUuid = fillOnce(assertTableUuid, uuid, ignored -> u.getType());
       } else if (req instanceof DeltaAssertEtag e) {
-        ValidationUtils.checkNotEmpty(e.getEtag(), "assert-etag requirement requires etag.");
-        assertEtag = fillOnce(assertEtag, e, DeltaTableRequirement::getType);
+        String etag =
+            ValidationUtils.checkNotEmpty(e.getEtag(), "assert-etag requirement requires etag.");
+        assertEtag = fillOnce(assertEtag, etag, ignored -> e.getType());
       } else {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
@@ -318,8 +318,7 @@ public final class DeltaUpdateTableMapper {
    * ErrorCode#UPDATE_REQUIREMENT_CONFLICT} on mismatch.
    */
   public static void checkTableUuidRequirement(TableInfoDAO dao, CollectedRequest collected) {
-    Optional<UUID> assertUuid =
-        collected.requirements().assertTableUuid.map(DeltaAssertTableUUID::getUuid);
+    Optional<UUID> assertUuid = collected.requirements().assertTableUuid;
     UUID tableUuid = dao.getId();
     if (assertUuid.isPresent() && !Objects.equals(assertUuid.get(), tableUuid)) {
       throw new BaseException(
@@ -335,7 +334,7 @@ public final class DeltaUpdateTableMapper {
    * would compare against post-mutation state.
    */
   public static void checkEtagRequirement(String preApplyEtag, CollectedRequest collected) {
-    Optional<String> assertEtag = collected.requirements().assertEtag.map(DeltaAssertEtag::getEtag);
+    Optional<String> assertEtag = collected.requirements().assertEtag;
     if (assertEtag.isPresent() && !Objects.equals(preApplyEtag, assertEtag.get())) {
       throw new BaseException(
           ErrorCode.UPDATE_REQUIREMENT_CONFLICT,

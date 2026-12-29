@@ -311,6 +311,27 @@ public class DeltaUpdateTableMapperTest {
         .hasMessageContaining("assert-etag failed");
   }
 
+  @Test
+  public void collectedRequirementsIgnorePostCollectionMutation() {
+    DeltaAssertTableUUID uuidReq =
+        new DeltaAssertTableUUID().uuid(UUID.randomUUID()).type("assert-table-uuid");
+    DeltaAssertEtag etagReq = new DeltaAssertEtag().etag("etag-stale").type("assert-etag");
+    CollectedRequest collected = collectRequestFor(uuidReq, etagReq);
+    uuidReq.uuid(null);
+    etagReq.etag(null);
+
+    TableInfoDAO dao = new TableInfoDAO();
+    dao.setId(UUID.randomUUID());
+    assertThatThrownBy(() -> DeltaUpdateTableMapper.checkTableUuidRequirement(dao, collected))
+        .isInstanceOf(BaseException.class)
+        .extracting("errorCode")
+        .isEqualTo(ErrorCode.UPDATE_REQUIREMENT_CONFLICT);
+    assertThatThrownBy(() -> DeltaUpdateTableMapper.checkEtagRequirement("etag-current", collected))
+        .isInstanceOf(BaseException.class)
+        .extracting("errorCode")
+        .isEqualTo(ErrorCode.UPDATE_REQUIREMENT_CONFLICT);
+  }
+
   // ---------- applyUpdates: skipDeletionVectorRequirement flag ----------
 
   @Test
