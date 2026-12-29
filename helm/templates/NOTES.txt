@@ -11,8 +11,5 @@ NOTE: The server signs its tokens with the key in the Secret
 {{- if .Values.server.jwtKeypairSecret.create }}, even with
 server.jwtKeypairSecret.create=true, since server.jwtKeypairSecret.name is set{{ end }}.
 If it is missing, the server pods cannot start: check their events for FailedMount.
-{{- if and .Values.auth.enabled .Values.auth.users }}
-The create-users job also waits for it, so the install or upgrade fails at the Helm timeout.
-{{- end }}
 {{- end }}
 {{- end }}

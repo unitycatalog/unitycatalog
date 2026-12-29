@@ -1360,8 +1360,10 @@ kubectl create secret generic <name> --from-file=private_key.pem
 ```
 
 The chart never generates a Secret it is given the name of, even with `create: true`, so it
-must exist before the install. Without it the server pods do not start, and with `auth.users`
-set the install or upgrade times out waiting for the create-users job.
+must exist before the install. Without it the server pods do not start. With `--wait`, the
+install or upgrade then times out waiting for the server Deployment. Without `--wait`, it
+times out waiting for the create-users job if `auth.enabled` is true and `auth.users` is not
+empty.
 </td>
 		</tr>
 		<tr>
