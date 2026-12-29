@@ -962,26 +962,42 @@ Rename Table
 
 Rename Column
 
+Use connector 0.9.0 or later for `RENAME COLUMN`; the 0.8.0 connector used in the setup commands
+above rejects every column rename. The examples create their own table with column mapping enabled.
+
 === "Spark SQL"
 
     ```sql
+    -- Create a table with column mapping, which Delta requires for a rename
+    CREATE TABLE demo.rename_demo (name STRING, info STRUCT<first: STRING, last: STRING>)
+    USING delta
+    TBLPROPERTIES ('delta.columnMapping.mode' = 'name');
+
     -- Rename a top-level column
-    ALTER TABLE demo.mytable RENAME COLUMN name TO full_name;
+    ALTER TABLE demo.rename_demo RENAME COLUMN name TO full_name;
 
     -- Rename a field inside a struct column
-    ALTER TABLE demo.mytable RENAME COLUMN info.first TO given;
+    ALTER TABLE demo.rename_demo RENAME COLUMN info.first TO given;
     ```
 
 === "PySpark"
 
     ```python
-    spark.sql("ALTER TABLE demo.mytable RENAME COLUMN name TO full_name")
+    # Create a table with column mapping, which Delta requires for a rename
+    spark.sql("""
+        CREATE TABLE demo.rename_demo (name STRING, info STRUCT<first: STRING, last: STRING>)
+        USING delta
+        TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+    """)
+
+    # Rename a top-level column
+    spark.sql("ALTER TABLE demo.rename_demo RENAME COLUMN name TO full_name")
+
+    # Rename a field inside a struct column
+    spark.sql("ALTER TABLE demo.rename_demo RENAME COLUMN info.first TO given")
     ```
 
 !!! note
-    - `RENAME COLUMN` requires a connector build that includes rename support (Unity Catalog
-      0.9.0 or later). The 0.8.0 connector used in the setup commands above rejects every
-      column rename.
     - Issue `RENAME COLUMN` as its own `ALTER TABLE` statement. A rename combined with any other
       change in one call is rejected before anything is committed.
     - The Delta table must have column mapping enabled (`delta.columnMapping.mode` set to `name`);
@@ -989,7 +1005,14 @@ Rename Column
     - On a managed Delta table the new column names are also stored in UC, but only when the
       connector uses the Delta REST API (`deltaRestApi.enabled` is `true`, the default, with
       Delta 4.3.0 or later). Without it, the rename is rejected because it would leave the
-      column names stored in UC out of step with the Delta log.
+      column names stored in UC out of step with the Delta log. The setting is read from the
+      session when the rename runs, so changing it during a session takes effect for the next
+      rename.
+    - A managed table that got column mapping through the legacy path, before the Delta REST API
+      was turned on, cannot be renamed through the Delta REST API: UC has no column mapping
+      information for it, so the server rejects the rename as enabling column mapping and
+      renaming in one request, and repeating `SET TBLPROPERTIES` does not change that. Create such
+      a table with column mapping enabled while the Delta REST API is on.
     - A managed-table rename also fails while the table has a column of type `VOID`, because the
       server cannot read a schema that contains it.
     - External Delta tables do not store their columns in UC, so a rename changes the Delta log

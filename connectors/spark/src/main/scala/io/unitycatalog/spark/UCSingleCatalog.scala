@@ -141,6 +141,20 @@ class UCSingleCatalog
   private def shouldUseDeltaAPI: Boolean =
     DeltaVersionUtils.isDeltaRestApiReady(deltaCatalogLoaded, deltaRestApiEnabled)
 
+  /**
+   * Like [[shouldUseDeltaAPI]], but reads `deltaRestApi.enabled` from the live session conf
+   * (`spark.sql.catalog.<name>.deltaRestApi.enabled`), the same place Delta's commit client reads
+   * it when it commits, and falls back to the value captured in `initialize` when the session
+   * does not set it. A change of the setting after the catalog is initialized is honored.
+   */
+  private def shouldUseDeltaAPIAtCommit: Boolean = {
+    val liveEnabled = SparkSession.getActiveSession.flatMap(
+      _.conf.getOption(s"spark.sql.catalog.${name()}.${OptionsUtil.DELTA_API_ENABLED}"))
+      .map(_.trim.toBoolean)
+      .getOrElse(deltaRestApiEnabled)
+    DeltaVersionUtils.isDeltaRestApiReady(deltaCatalogLoaded, liveEnabled)
+  }
+
   /** Session default format (`spark.sql.sources.default`). */
   private def sessionDefaultProvider: String =
     SQLConf.get.getConf(SQLConf.DEFAULT_DATA_SOURCE_NAME)
@@ -615,8 +629,8 @@ class UCSingleCatalog
     }
     // Only the Delta REST API path sends a managed table's new columns to UC. On the legacy commit
     // path Delta would rename the column in the Delta log while UC keeps the old name.
-    if (!shouldUseDeltaAPI &&
-        changes.exists(_.isInstanceOf[TableChange.RenameColumn]) &&
+    if (changes.exists(_.isInstanceOf[TableChange.RenameColumn]) &&
+        !shouldUseDeltaAPIAtCommit &&
         !isDeltaOrIcebergPathTable(ident) &&
         resolveExistingTableForReplace(ident, allowMissingTable = true)
           .exists(_.getTableType == TableType.MANAGED)) {

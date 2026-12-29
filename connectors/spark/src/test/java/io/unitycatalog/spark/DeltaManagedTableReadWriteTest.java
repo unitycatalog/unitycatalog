@@ -392,6 +392,89 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
         .containsExactly("i", "s");
   }
 
+  @Test
+  public void testAlterTableRenameColumnAfterDeltaRestApiTurnedOffMidSessionIsRejected()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    long versionBefore = latestDeltaVersion(fullTableName);
+    // The catalog is initialized with the Delta REST API on; turn it off in the live session.
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("requires the Delta REST API");
+
+    assertThat(latestDeltaVersion(fullTableName)).isEqualTo(versionBefore);
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
+  @Test
+  public void testAlterTableRenameColumnAfterDeltaRestApiTurnedOnMidSessionSucceeds()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    // Created with the Delta REST API on, so UC stores the column mapping ids.
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    // A new session initializes its catalog with the Delta REST API off.
+    session = session.newSession();
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s");
+    long versionBefore = latestDeltaVersion(fullTableName);
+    // Turn it on in the live session, after the catalog captured false.
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "true");
+
+    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
+
+    assertThat(latestDeltaVersion(fullTableName)).isGreaterThan(versionBefore);
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "full_name");
+  }
+
+  @Test
+  public void testAlterTableRenameColumnOnTableUpgradedOnLegacyPathIsRejectedByServer()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    // Column mapping is turned on through the legacy commit path, so UC never learns the column
+    // mapping mode or the column ids.
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    // A new session reads the default, Delta REST API on.
+    session = session.newSession();
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .hasStackTraceContaining("renaming a column while enabling column mapping");
+
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
   protected long latestDeltaVersion(String tableName) {
     return sql("DESCRIBE HISTORY %s", tableName).stream()
         .mapToLong(row -> row.getLong(0))
