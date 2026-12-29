@@ -13,6 +13,7 @@ import io.unitycatalog.client.internal.ApiClientUtils;
 import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpRequest;
+import java.nio.file.FileSystemException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -223,13 +224,22 @@ public class UnityCatalogCli {
     }
     try {
       JSONObject error = new JSONObject(Objects.requireNonNullElse(response, ""));
+      if (error.has("error")) {
+        // The Delta API nests its error, with a "type" instead of an error code.
+        error = error.getJSONObject("error");
+        return error.getString("message") + " (" + error.getString("type") + ")";
+      }
       // A SCIM error has its message in "detail", and no error code.
       return error.has("detail")
           ? error.getString("detail")
           : error.getString("message") + " (" + error.getString("error_code") + ")";
     } catch (JSONException notFromTheServer) {
       String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());
-      String cause = Objects.requireNonNullElse(rootCause.getMessage(), rootCause.toString());
+      // The message of a FileSystemException can be only the path, without what went wrong.
+      String cause =
+          rootCause instanceof FileSystemException || rootCause.getMessage() == null
+              ? rootCause.toString()
+              : rootCause.getMessage();
       // "Cannot connect to ..." already explains its cause.
       return message.contains(cause) || message.startsWith(CANNOT_CONNECT)
           ? message
@@ -343,10 +353,20 @@ public class UnityCatalogCli {
    * @param basePath the base path of the API, such as {@code /api/2.1/unity-catalog}, or empty for
    *     the server URI itself
    * @return the server URL with its port and the base path appended to its path
+   * @throws CliException if the server URL is not valid
    */
   private static String getBaseUri(CommandLine cmd, String basePath) {
     String server = loadProperty(CliUtils.SERVER, cmd);
-    URI uri = URI.create(server.isEmpty() ? "http://localhost:8080" : server);
+    URI uri;
+    try {
+      uri = URI.create(server.isEmpty() ? "http://localhost:8080" : server);
+      HttpRequest.newBuilder(uri); // Throws without an http(s) scheme or a valid host.
+    } catch (IllegalArgumentException e) {
+      throw new CliException(
+          "Invalid server URL: "
+              + server
+              + ". It must start with http:// or https:// and have a valid host name.");
+    }
     int port = uri.getPort();
     if (port == -1 && uri.getScheme().equals("https")) {
       port = 443;

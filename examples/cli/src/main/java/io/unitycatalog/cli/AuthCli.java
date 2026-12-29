@@ -63,7 +63,7 @@ public class AuthCli {
       return doExchange(apiClient, login);
     } catch (NoSuchFileException e) {
       throw new CliException(
-          "Cannot find " + e.getFile() + ". Run the command from the Unity Catalog directory.", e);
+          "Cannot find " + e.getFile() + ". Run the command from the Unity Catalog directory.");
     } catch (IOException e) {
       throw new CliException("Cannot log in with the identity provider", e);
     }

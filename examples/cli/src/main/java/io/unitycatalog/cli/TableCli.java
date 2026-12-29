@@ -259,6 +259,11 @@ public class TableCli {
       return DeltaKernelUtils.readDeltaTable(
           info, temporaryCredentials, maxResults, serverUrl, authToken);
     } catch (Exception e) {
+      for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+        if (cause instanceof ApiException apiException) {
+          throw apiException;
+        }
+      }
       throw new CliException("Failed to read Delta table " + info.getStorageLocation(), e);
     }
   }
@@ -291,6 +296,11 @@ public class TableCli {
       DeltaKernelWriteUtils.writeSampleDataToDeltaTable(
           info, temporaryCredentials, serverUrl, authToken);
     } catch (Exception e) {
+      for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+        if (cause instanceof ApiException apiException) {
+          throw apiException;
+        }
+      }
       throw new CliException(
           "Failed to write sample data to Delta table " + info.getStorageLocation(), e);
     }

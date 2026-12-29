@@ -10,8 +10,6 @@ import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
 import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.Oauth2CliExchange;
-import io.unitycatalog.client.ApiException;
-import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.auth.TokenProvider;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -19,6 +17,7 @@ import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +43,7 @@ public class UnityCatalogCliTest {
   private HttpServer server;
   private int responseStatus = 200;
   private String responseBody;
+  private int requestsUntilStop;
   private final List<String> requestPaths = new CopyOnWriteArrayList<>();
   private final List<String> authorizationHeaders = new CopyOnWriteArrayList<>();
   private final List<String> upgradeHeaders = new CopyOnWriteArrayList<>();
@@ -60,9 +60,14 @@ public class UnityCatalogCliTest {
           upgradeHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Upgrade")));
           byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
           exchange.getResponseHeaders().set("Content-Type", "application/json");
+          // The next request needs a new connection, which a stopped server refuses.
+          exchange.getResponseHeaders().set("Connection", "close");
           exchange.sendResponseHeaders(responseStatus, body.length);
           try (OutputStream out = exchange.getResponseBody()) {
             out.write(body);
+          }
+          if (requestPaths.size() == requestsUntilStop) {
+            server.stop(0);
           }
         });
     server.start();
@@ -216,7 +221,11 @@ public class UnityCatalogCliTest {
         // The login does not send the auth token, so an invalid one must not stop it.
         Arguments.of("auth login --identity_token t --auth_token x\n", error, "No x (NOT_FOUND)"),
         Arguments.of("function call --full_name c.s.f --input_params 1", error, "No x (NOT_FOUND)"),
-        // A SCIM error, and an answer from a proxy in front of the server.
+        // A Delta API error, a SCIM error, and an answer from a proxy in front of the server.
+        Arguments.of(
+            "table read --full_name c.s.t",
+            "{\"error\":{\"message\":\"No t\",\"type\":\"NoSuchTableException\"}}",
+            "No t (NoSuchTableException)"),
         Arguments.of("user get --id u", "{\"detail\":\"No user\"}", "No user"),
         Arguments.of("catalog list", "<html>", "listCatalogs call failed with: 404 - <html>"),
         // From the CLI itself.
@@ -228,6 +237,16 @@ public class UnityCatalogCliTest {
             "function call --full_name c.s.f --input_params 1 --server http://127.0.0.1:1",
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
+        Arguments.of(
+            "catalog list --server http://my_host:80",
+            "",
+            "Invalid server URL: http://my_host:80. It must start with http:// or https:// and have"
+                + " a valid host name."),
+        Arguments.of(
+            "catalog list --server 127.0.0.1:8080",
+            "",
+            "Invalid server URL: 127.0.0.1:8080. It must start with http:// or https:// and have a"
+                + " valid host name."),
         Arguments.of(
             "catalog list --auth_token x\n", "", "The auth token contains an invalid character"),
         Arguments.of(
@@ -266,23 +285,27 @@ public class UnityCatalogCliTest {
         .isEqualTo("java.lang.IllegalStateException");
     assertThat(UnityCatalogCli.getReason(new CliException("outer", new ClosedChannelException())))
         .isEqualTo("outer\nCaused by: java.nio.channels.ClosedChannelException");
+    // The message of this one is only the path.
+    assertThat(UnityCatalogCli.getReason(new CliException("outer", new AccessDeniedException("f"))))
+        .isEqualTo("outer\nCaused by: java.nio.file.AccessDeniedException: f");
   }
 
+  /** The server stops once it has sent the table, or the table and its credentials. */
   @ParameterizedTest
-  @ValueSource(strings = {"read", "write"})
-  public void testServerStopsBeforeTableCredentials(String operation) {
-    responseBody = "{\"data_source_format\":\"DELTA\",\"storage_location\":\"/tmp/t\"}";
-    try (MockedConstruction<TemporaryCredentialsApi> credentialsApi =
-        Mockito.mockConstruction(
-            TemporaryCredentialsApi.class,
-            (mock, context) ->
-                Mockito.when(mock.generateTemporaryTableCredentials(any()))
-                    .thenThrow(new ApiException(new ConnectException())))) {
-      assertThatThrownBy(() -> runCli("", "table", operation, "--full_name", "c.s.t"))
-          .extracting(UnityCatalogCli::getReason)
-          .asString()
-          .startsWith("Cannot connect to http://127.0.0.1:");
-    }
+  @CsvSource({"read, 1", "read, 2", "write, 1", "write, 2"})
+  public void testServerStopsDuringTableOperation(String operation, int requests) {
+    responseBody =
+        """
+        {"catalog_name":"c","schema_name":"s","name":"t","table_id":"id","table_type":"MANAGED",
+         "data_source_format":"DELTA","storage_location":"file:///tmp/t",
+         "properties":{"delta.feature.catalogManaged":"supported"}}
+        """;
+    requestsUntilStop = requests;
+    assertThatThrownBy(() -> runCli("", "table", operation, "--full_name", "c.s.t"))
+        .extracting(UnityCatalogCli::getReason)
+        .asString()
+        .startsWith("Cannot connect to http://127.0.0.1:");
+    assertThat(requestPaths).hasSize(requests);
   }
 
   /** Runs {@code main} in a child JVM, because it exits, and outside the Unity Catalog folder. */
@@ -321,6 +344,7 @@ public class UnityCatalogCliTest {
     assertThat(err)
         .content()
         .contains("Error: Cannot find etc/conf/server.properties. Run the command from the Unity")
+        .doesNotContain("Caused by")
         .matches(text -> text.contains("\tat io.unitycatalog.cli.AuthCli.login(") == isDebug);
   }
 
