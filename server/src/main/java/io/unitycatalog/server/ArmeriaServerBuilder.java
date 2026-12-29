@@ -3,6 +3,7 @@ package io.unitycatalog.server;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -179,7 +180,11 @@ public class ArmeriaServerBuilder {
         new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/"));
     this.authorizationEnabled = serverProperties.isAuthorizationEnabled();
     this.ucMapper =
-        JsonMapper.builder().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
+        JsonMapper.builder()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            // A repeated key in one object is rejected instead of silently keeping the last value.
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .build();
     this.scimResponseConverter =
         new JacksonResponseConverterFunction(
             JsonMapper.builder()
