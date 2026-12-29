@@ -985,7 +985,10 @@ public class ExternalLocationUtils {
    * location is in use.
    */
   public static LocationUse findLocationUse(Session session, NormalizedURL url) {
-    return new LocationUse(hasPendingCleanupOverlap(session, url), findStorageUser(session, url));
+    // Look for users first. A drop removes the user and queues its cleanup in one commit, so the
+    // cleanup query sees the task of any drop that hid its user from the first query.
+    Optional<String> storageUser = findStorageUser(session, url);
+    return new LocationUse(hasPendingCleanupOverlap(session, url), storageUser);
   }
 
   private static Optional<String> findStorageUser(Session session, NormalizedURL url) {
