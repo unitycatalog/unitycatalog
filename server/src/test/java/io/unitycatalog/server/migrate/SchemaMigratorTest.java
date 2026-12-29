@@ -1013,9 +1013,8 @@ public class SchemaMigratorTest {
 
     assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessage(
-            "The database schema needs an upgrade: run bin/start-uc-server --upgrade-schema"
-                + " first.");
+        .hasMessageContaining("schema is at version 2, and this release needs version")
+        .hasMessageContaining("bin/start-uc-server --upgrade-schema");
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 2);
     // On the upgraded database, the mint gets past the schema check to the user.
@@ -1041,6 +1040,40 @@ public class SchemaMigratorTest {
         .hasMessage(
             "The configured database is in memory, so bin/uc-admin-token can't reach the"
                 + " server's users: the server sets up an in-memory database itself.");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"EDITED_STEP", "SCHEMA_DIFFERS"})
+  void scimTokenMintRefusesInvalidCurrentSchema(String problem) {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    if (problem.equals("EDITED_STEP")) {
+      UpgradeTestUtils.execute(
+          db,
+          ("UPDATE %1$suc_schema_history%1$s SET %1$schecksum%1$s = %1$schecksum%1$s + 1"
+                  + " WHERE %1$sversion%1$s = '1'")
+              .formatted(identifierQuote(db.dataSource())));
+    } else {
+      UpgradeTestUtils.execute(db, "ALTER TABLE uc_catalogs ADD extra INT");
+    }
+    String[] args = {"--scim-principal", "okta-scim", "--idp", "okta", "--lifetime", "P90D"};
+
+    assertThatThrownBy(
+            () ->
+                AdminTokenCommand.createScimToken(args, Algorithm.none(), db.hibernateProperties()))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void scimTokenMintDoesNotCreateAMistypedH2Database(@TempDir Path dir) {
+    Properties properties = db.hibernateProperties();
+    properties.remove("hibernate.hikari.dataSourceClassName");
+    properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+    properties.setProperty("hibernate.connection.url", "jdbc:h2:file:" + dir + "/typo");
+    String[] args = {"--scim-principal", "okta-scim", "--idp", "okta", "--lifetime", "P90D"};
+
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, Algorithm.none(), properties))
+        .hasMessageContaining("H2 database file that hibernate.connection.url names is not found");
+    assertThat(dir).isEmptyDirectory();
   }
 
   @Test

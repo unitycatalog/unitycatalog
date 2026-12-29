@@ -802,6 +802,8 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             "--lifetime must be an ISO-8601 duration of at least 1 second, such as P90D: -P1D",
             List.of("--scim-principal", "okta-scim", "--idp"),
             "--idp needs a value. " + usage,
+            List.of("--scim-principal", "okta-scim", "--idp", "a".repeat(256), "--lifetime", "P1D"),
+            "--idp is too long: it is 256 characters, and the limit is 255.",
             List.of("--kid", "x"),
             "Unknown option: --kid. " + usage);
     refusals.forEach(
