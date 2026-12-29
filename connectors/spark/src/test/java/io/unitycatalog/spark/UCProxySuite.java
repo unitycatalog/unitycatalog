@@ -37,6 +37,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -957,7 +958,8 @@ public class UCProxySuite {
       String location1) {
     String prefix = catalogName + ".Mixed_Schema.";
     String createSql = "CREATE TABLE " + prefix + "%s (id INT) USING PARQUET LOCATION '%s'";
-    List<String> names = List.of("Dropped", "Created", "Refreshed", "Refreshed_Other_Case");
+    List<String> names =
+        List.of("Dropped", "Created", "Refreshed", "Refreshed_Other_Case", "Renamed_Target");
     for (String name : names) {
       spark.sql(String.format(createSql, name, location0));
       assertThat(readId(spark, prefix + name)).isEqualTo(0);
@@ -965,9 +967,10 @@ public class UCProxySuite {
 
     spark.sql("DROP TABLE " + prefix + "Dropped");
     tables.remove(prefix + "Created");
-    // Another client recreates `dropped` and moves both `refreshed` tables. `created` stays
-    // absent, so this session creates it.
-    for (String name : List.of("dropped", "refreshed", "refreshed_other_case")) {
+    tables.remove(prefix + "Renamed_Target");
+    // Another client recreates `dropped`, moves both `refreshed` tables, and stages a rename
+    // source. `created` stays absent, so this session creates it.
+    for (String name : List.of("dropped", "refreshed", "refreshed_other_case", "staging")) {
       tables.put(
           prefix + name,
           parquetTable(catalogName.toLowerCase(Locale.ROOT), "mixed_schema", name, location1));
@@ -975,6 +978,7 @@ public class UCProxySuite {
     spark.sql(String.format(createSql, "Created", location1));
     spark.sql("REFRESH TABLE " + prefix + "Refreshed");
     spark.sql("REFRESH TABLE " + prefix + "REFRESHED_OTHER_CASE");
+    spark.sql("ALTER TABLE " + prefix + "Staging RENAME TO Mixed_Schema.Renamed_Target");
 
     SoftAssertions softly = new SoftAssertions();
     for (String name : names) {
@@ -998,19 +1002,16 @@ public class UCProxySuite {
       throws Exception {
     String prefix = catalogName + "." + SCHEMA_NAME + ".";
     String rename = "ALTER TABLE " + prefix + "staging RENAME TO ";
-    Map<String, Runnable> renames =
-        Map.of(
-            // Spark fills in the schema of a bare SQL target, so call the proxy directly.
-            "live_1",
-            () ->
-                ((UCProxy) proxy)
-                    .renameTable(
-                        Identifier.of(NAMESPACE, "staging"),
-                        Identifier.of(new String[0], "live_1")),
-            "live_2",
-            () -> spark.sql(rename + SCHEMA_NAME + ".live_2"),
-            "live_3",
-            () -> spark.sql(rename + prefix + "live_3"));
+    Map<String, Runnable> renames = new LinkedHashMap<>();
+    // Spark fills in the schema of a bare SQL target, so call the proxy directly.
+    renames.put(
+        "live_1",
+        () ->
+            ((UCProxy) proxy)
+                .renameTable(
+                    Identifier.of(NAMESPACE, "staging"), Identifier.of(new String[0], "live_1")));
+    renames.put("live_2", () -> spark.sql(rename + SCHEMA_NAME + ".live_2"));
+    renames.put("live_3", () -> spark.sql(rename + prefix + "live_3"));
     List<String> readNames =
         Stream.concat(renames.keySet().stream(), Stream.of("source")).collect(Collectors.toList());
     for (String name : readNames) {

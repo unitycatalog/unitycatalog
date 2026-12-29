@@ -1538,12 +1538,15 @@ private[spark] class UCProxy(
         case Some(spark) =>
           // Spark keys the relation by the identifier `loadV1Table` builds from the names the
           // server returns: as written here, or lowercased if the server stores them that way.
-          val nameParts = Seq(name(), ident.namespace().head, ident.name())
-          Seq(nameParts, nameParts.map(_.toLowerCase(Locale.ROOT))).distinct.foreach {
-            case Seq(catalog, schema, table) =>
-              spark.sessionState.catalog.invalidateCachedTable(
-                QualifiedTableName(catalog, schema, table))
-          }
+          val catalog = name()
+          val schema = ident.namespace().head
+          val table = ident.name()
+          val exact = QualifiedTableName(catalog, schema, table)
+          val lower = QualifiedTableName(
+            catalog.toLowerCase(Locale.ROOT),
+            schema.toLowerCase(Locale.ROOT),
+            table.toLowerCase(Locale.ROOT))
+          Seq(exact, lower).distinct.foreach(spark.sessionState.catalog.invalidateCachedTable)
         case None =>
           logWarning(
             s"No active SparkSession, so the cached relation of table $ident was not invalidated.")
@@ -1562,6 +1565,7 @@ private[spark] class UCProxy(
       newIdent,
       new NoSuchTableException(oldIdent),
       new TableAlreadyExistsException(_))
+    // SQL ALTER TABLE invalidates the source itself, but a direct catalog call does not.
     invalidateTable(oldIdent)
     // The session may have read another table under the new name before it was dropped elsewhere.
     // The target may be written as `table`, `schema.table` or `catalog.schema.table`, so take the
