@@ -73,7 +73,7 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testFunctionCRUD() throws ApiException {
+  public void testFunctionCRUD() throws Exception {
     assertThatThrownBy(() -> functionOperations.getFunction(FUNCTION_FULL_NAME))
         .isInstanceOf(Exception.class);
     // Create a catalog
@@ -227,38 +227,53 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
     assertThat(functionOperations.listFunctions(CATALOG_NEW_NAME, SCHEMA_NAME, Optional.empty()))
         .as("Function with ID '%s' exists", functionInfo.getFunctionId())
         .noneSatisfy(f -> assertThat(f.getFunctionId()).isEqualTo(functionInfo.getFunctionId()));
+
+    // Deletes that race a concurrent write or cascade, each on its own schema.
+    assertDeleteRacingADropIsNotFound();
+    assertForceSchemaDeleteDeletesItsFunctions();
+  }
+
+  /**
+   * Creates the schema {@code schema} in the catalog the CRUD scenario renamed to {@link
+   * TestUtils#CATALOG_NEW_NAME}, and a function with two input parameters in it for each of {@code
+   * functionNames}.
+   */
+  private void createSchemaWithFunctions(String schema, String... functionNames)
+      throws ApiException {
+    schemaOperations.createSchema(new CreateSchema().name(schema).catalogName(CATALOG_NEW_NAME));
+    for (String name : functionNames) {
+      functionOperations.createFunction(
+          new CreateFunctionRequest()
+              .functionInfo(
+                  new CreateFunction()
+                      .name(name)
+                      .catalogName(CATALOG_NEW_NAME)
+                      .schemaName(schema)
+                      .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+                      .isDeterministic(true)
+                      .externalLanguage("python")
+                      .dataType(ColumnTypeName.INT)
+                      .fullDataType("Integer")
+                      .isNullCall(false)
+                      .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+                      .routineDefinition("def test():\n  return 1")
+                      .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+                      .specificName("test")
+                      .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+                      // The CLI requires at least one input parameter.
+                      .inputParams(
+                          new FunctionParameterInfos()
+                              .parameters(
+                                  List.of(functionParameter("a", 0), functionParameter("b", 1))))));
+    }
   }
 
   /** A delete that waits for a concurrent delete of the function reports it as not found. */
-  @Test
-  public void deleteRacingADropIsNotFound() throws Exception {
-    createCommonResources();
-    UUID id =
-        UUID.fromString(
-            functionOperations
-                .createFunction(
-                    new CreateFunctionRequest()
-                        .functionInfo(
-                            new CreateFunction()
-                                .name(FUNCTION_NAME)
-                                .catalogName(CATALOG_NAME)
-                                .schemaName(SCHEMA_NAME)
-                                .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                                .isDeterministic(true)
-                                .externalLanguage("python")
-                                .dataType(ColumnTypeName.INT)
-                                .fullDataType("Integer")
-                                .isNullCall(false)
-                                .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                                .routineDefinition("def test():\n  return 1")
-                                .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                                .specificName("test")
-                                .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                                // The CLI requires at least one input parameter.
-                                .inputParams(
-                                    new FunctionParameterInfos()
-                                        .parameters(List.of(functionParameter("a", 0))))))
-                .getFunctionId());
+  private void assertDeleteRacingADropIsNotFound() throws Exception {
+    String schema = "drop_race";
+    createSchemaWithFunctions(schema, FUNCTION_NAME);
+    String fullName = CATALOG_NEW_NAME + "." + schema + "." + FUNCTION_NAME;
+    UUID id = UUID.fromString(functionOperations.getFunction(fullName).getFunctionId());
 
     TestUtils.assertApiException(
         () ->
@@ -273,7 +288,7 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
                       .executeUpdate();
                 },
                 () -> {
-                  functionOperations.deleteFunction(FUNCTION_FULL_NAME, true);
+                  functionOperations.deleteFunction(fullName, true);
                   return null;
                 }),
         ErrorCode.NOT_FOUND,
@@ -281,35 +296,11 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
   }
 
   /** A force schema delete deletes every function in the schema, and their parameters. */
-  @Test
-  public void forceSchemaDeleteDeletesItsFunctions() throws Exception {
-    createCommonResources();
+  private void assertForceSchemaDeleteDeletesItsFunctions() throws Exception {
+    String schema = "cascade_schema";
+    createSchemaWithFunctions(schema, "cascade_a", "cascade_b");
     UUID schemaId =
-        UUID.fromString(schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NAME).getSchemaId());
-    for (String name : List.of("cascade_a", "cascade_b")) {
-      functionOperations.createFunction(
-          new CreateFunctionRequest()
-              .functionInfo(
-                  new CreateFunction()
-                      .name(name)
-                      .catalogName(CATALOG_NAME)
-                      .schemaName(SCHEMA_NAME)
-                      .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                      .isDeterministic(true)
-                      .externalLanguage("python")
-                      .dataType(ColumnTypeName.INT)
-                      .fullDataType("Integer")
-                      .isNullCall(false)
-                      .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                      .routineDefinition("def test():\n  return 1")
-                      .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                      .specificName("test")
-                      .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                      .inputParams(
-                          new FunctionParameterInfos()
-                              .parameters(
-                                  List.of(functionParameter("a", 0), functionParameter("b", 1))))));
-    }
+        UUID.fromString(schemaOperations.getSchema(CATALOG_NEW_NAME + "." + schema).getSchemaId());
 
     List<UUID> functionIds;
     try (Session session = testDatabase.sessionFactory().openSession()) {
@@ -322,7 +313,7 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
     }
     assertThat(functionIds).hasSize(2);
 
-    schemaOperations.deleteSchema(CATALOG_NAME + "." + SCHEMA_NAME, Optional.of(true));
+    schemaOperations.deleteSchema(CATALOG_NEW_NAME + "." + schema, Optional.of(true));
 
     try (Session session = testDatabase.sessionFactory().openSession()) {
       assertThat(
