@@ -150,16 +150,33 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
-   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
-   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
-   * fails and Spark reports its "cannot replace a table with a view" error.
+   * `CREATE OR REPLACE VIEW`: replaces the view, or creates it when it is missing, as Spark's
+   * default does. Spark's property changes call [[replaceView]] instead, so the override tells the
+   * two apart when the query text is the same: a replacement always records the tables the text
+   * names now, which can differ with the session's settings and catalogs.
+   */
+  override def createOrReplaceView(ident: Identifier, view: View): View =
+    try {
+      updateExistingView(ident, view, isReplacement = true)
+    } catch {
+      case _: NoSuchViewException => createView(ident, view)
+    }
+
+  /** `ALTER VIEW`: changes properties or schema binding, or the query (`ALTER VIEW ... AS`). */
+  override def replaceView(ident: Identifier, view: View): View =
+    updateExistingView(ident, view, isReplacement = false)
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
+   * view or a non-view at `ident` is reported as `NoSuchViewException`, on which
+   * [[createOrReplaceView]] creates the view: over a table, that `createView` then fails and Spark
+   * reports its "cannot replace a table with a view" error.
    *
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
    */
-  override def replaceView(ident: Identifier, view: View): View = {
+  private def updateExistingView(ident: Identifier, view: View, isReplacement: Boolean): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
       .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -175,26 +192,20 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
       .foreach(update.comment)
-    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and passes no dependencies
-    // (Spark 4.2) or the stored ones (Spark 4.3). Leave the stored definition and dependencies
-    // alone then, since the server re-checks the dependencies it is sent: a metric view's YAML has
-    // none to derive, and a plain view's may name a dropped source table.
-    // So with the same query text, the dependencies are sent in two cases only:
-    //  - Spark passes others than the stored ones (a metric view was replaced). Its list is compared
-    //    before the tables of other catalogs are left out, so the stored list passed back always
-    //    counts as unchanged, whatever this session's catalogs are.
-    //  - Spark passes none and the view's catalog or schema changed, so the text names other tables.
-    //    Otherwise the derived list is not used: this session's catalogs can differ from the ones
-    //    the view was created with, for example when `spark_catalog` was a UC catalog then.
-    // Null means the lineage could not be derived, and then the stored lineage stays too.
+    // The server replaces the stored dependencies whenever it is sent a definition or dependencies,
+    // and re-checks the ones it is sent. So:
+    //  - New query text: send both. If the lineage is unknown (null), this clears the stored list,
+    //    which describes the old text; the view then has no lineage, as after a create.
+    //  - Same text, but it may name other tables now (a replacement, or an `ALTER VIEW ... AS`
+    //    under another catalog, schema or SQL config): send both if the dependencies differ. If
+    //    the lineage is unknown, send neither, which keeps the stored list.
+    //  - A property change: send neither. The list derived in this session can differ from the
+    //    stored one though the view did not change, for example when `spark_catalog` was a UC
+    //    catalog at creation, and a stored dependency may have been dropped since.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    val storedDependencies = dependencyNames(existing.getViewDependencies)
-    val lineageMayChange = Option(view.viewDependencies()) match {
-      case Some(deps) => dependencyNames(toUcDependencyList(tableNames(deps))) != storedDependencies
-      case None => creationContextChanged(existing, ct)
-    }
-    val dependenciesChanged = lineageMayChange && ct.getViewDependencies != null &&
-      dependencyNames(ct.getViewDependencies) != storedDependencies
+    val dependenciesChanged = (isReplacement || resolutionChanged(existing, ct)) &&
+      ct.getViewDependencies != null &&
+      dependencyNames(ct.getViewDependencies) != dependencyNames(existing.getViewDependencies)
     if (definitionChanged || dependenciesChanged) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }
@@ -395,12 +406,19 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       .flatMap(UCViewProperties.extractCreationContext)
       .getOrElse((t.getCatalogName, Array(t.getSchemaName)))
 
-  /** Whether `ct` has another [[creationContext]] than the stored view. */
-  private def creationContextChanged(existing: UCTableInfo, ct: CreateTable): Boolean = {
+  /**
+   * Whether `ct` resolves its query text in another way than the stored view: in another
+   * [[creationContext]] or with other SQL configs. A property change passes the stored ones back.
+   */
+  private def resolutionChanged(existing: UCTableInfo, ct: CreateTable): Boolean = {
     val (storedCatalog, storedNamespace) = creationContext(existing)
-    UCViewProperties.extractCreationContext(ct.getProperties).exists { case (catalog, namespace) =>
-      catalog != storedCatalog || namespace.toSeq != storedNamespace.toSeq
+    val contextChanged = UCViewProperties.extractCreationContext(ct.getProperties).exists {
+      case (catalog, namespace) =>
+        catalog != storedCatalog || namespace.toSeq != storedNamespace.toSeq
     }
+    val storedConfigs = Option(existing.getProperties).map(UCViewProperties.extractSqlConfigs)
+      .getOrElse(new util.HashMap[String, String]())
+    contextChanged || UCViewProperties.extractSqlConfigs(ct.getProperties) != storedConfigs
   }
 
   /** The table names a UC dependency list names, ignoring order. */

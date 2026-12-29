@@ -20,8 +20,10 @@ import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, Catalog
  * server's `view_dependencies` unset (null) rather than persisting a wrong "no dependencies" list;
  * a successful derivation with no base tables (e.g. `SELECT 1`) yields `Some(Seq.empty)`.
  *
- * Only tables of UC catalogs on the view's own server are listed, since the server rejects a view
- * with a dependency it cannot find; see [[collectTableDependencies]].
+ * Which sources count: the tables of every catalog that is a [[UCSingleCatalog]] with the same
+ * server address as the view's catalog ([[sameServer]]), whatever its name, `spark_catalog`
+ * included. The server rejects a view with a dependency it cannot find, so tables of other
+ * catalogs, tables of a UC catalog on another server, and files read by path are left out.
  */
 private[spark] object UCViewDependencies extends Logging {
 
@@ -77,7 +79,7 @@ private[spark] object UCViewDependencies extends Logging {
       case NonFatal(e) =>
         logWarning(
           "A catalog named in the view's query cannot be loaded, so its dependencies are unknown; " +
-            "leaving them unset (null) so the stored lineage stays",
+            "leaving them unset (null)",
           e)
         None
     }
@@ -86,6 +88,10 @@ private[spark] object UCViewDependencies extends Logging {
    * The dependencies Spark supplied (it does for metric views, from the analyzed query, so every
    * name starts with its catalog) without the tables of catalogs that are not UC ones on the view's
    * server. When a catalog cannot be checked, all names are kept.
+   *
+   * The result can be empty, and the server requires at least one dependency for a metric view: one
+   * that reads no UC table of its own server is rejected on create, and a replace with such a
+   * definition fails and leaves the stored view as it was.
    */
   def keepTablesOnServer(names: Seq[Seq[String]], serverUri: URI): Seq[Seq[String]] =
     try {
@@ -104,7 +110,7 @@ private[spark] object UCViewDependencies extends Logging {
    * of that name. Spark's session catalog and a UC catalog of another server are not, so only that
    * name is left out of the dependencies, not the whole list. A catalog that is configured but fails
    * to load throws: its tables cannot be ruled out, and [[derive]] then reports the lineage as
-   * unknown (`None`) so the stored lineage stays.
+   * unknown (`None`).
    */
   private[spark] def isUCCatalogOnServer(
       loadCatalog: String => CatalogPlugin,

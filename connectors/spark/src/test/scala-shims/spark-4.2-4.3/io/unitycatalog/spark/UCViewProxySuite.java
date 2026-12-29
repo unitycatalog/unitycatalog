@@ -782,9 +782,7 @@ public class UCViewProxySuite {
     assertThat(unchanged.getViewDefinition()).isNull();
     assertThat(unchanged.getViewDependencies()).isNull();
 
-    org.mockito.Mockito.clearInvocations(mockTablesApi);
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("orders"));
-    UpdateTable changed = captureUpdate("mv1");
+    UpdateTable changed = createOrReplace(existing, metricViewDependingOn("orders"));
     assertThat(changed.getViewDefinition()).isEqualTo(existing.getViewDefinition());
     assertThat(changed.getViewDependencies().getDependencies())
         .extracting(dependency -> dependency.getTable().getTableFullName())
@@ -851,6 +849,63 @@ public class UCViewProxySuite {
       assertThat(update.getViewDependencies().getDependencies())
           .extracting(dependency -> dependency.getTable().getTableFullName())
           .containsExactly("test_catalog.test_schema.t");
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * With the same text and schema, only `createOrReplaceView` or other SQL configs show that the
+   * view was replaced; both then send the lineage derived now, unlike a property change.
+   */
+  @Test
+  public void testReplacementWithTheSameTextSendsDerivedLineage() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      TableInfo existing =
+          plainViewRow()
+              .viewDefinition("SELECT * FROM t")
+              .viewDependencies(tableDependencies("test_catalog.test_schema.old"))
+              .properties(creationContext(CATALOG_NAME, SCHEMA_NAME));
+      DependencyList derived = tableDependencies("test_catalog.test_schema.t");
+      View sameView = plainViewBuilder().withQueryText("SELECT * FROM t").build();
+      assertThat(replace(existing, sameView).getViewDependencies()).isNull();
+
+      View otherConfigs =
+          plainViewBuilder()
+              .withQueryText("SELECT * FROM t")
+              .withSqlConfigs(Map.of("spark.sql.caseSensitive", "true"))
+              .build();
+      assertThat(replace(existing, otherConfigs).getViewDependencies()).isEqualTo(derived);
+
+      assertThat(createOrReplace(existing, sameView).getViewDependencies()).isEqualTo(derived);
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * When the lineage is unknown, a new definition is sent without dependencies, which clears the
+   * stored list on the server. With the same text nothing is sent and the stored list stays.
+   */
+  @Test
+  public void testUnknownLineageClearsStoredLineageOnlyForANewDefinition() throws Exception {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      String query = "SELECT * FROM not_configured.s.t";
+      View view = plainViewBuilder().withQueryText(query).build();
+      TableInfo existing =
+          plainViewRow()
+              .viewDependencies(tableDependencies("test_catalog.test_schema.old"))
+              .properties(creationContext(CATALOG_NAME, SCHEMA_NAME));
+
+      UpdateTable newDefinition = createOrReplace(existing.viewDefinition("SELECT 1"), view);
+      assertThat(newDefinition.getViewDefinition()).isEqualTo(query);
+      assertThat(newDefinition.getViewDependencies()).isNull();
+
+      UpdateTable sameDefinition = createOrReplace(existing.viewDefinition(query), view);
+      assertThat(sameDefinition.getViewDefinition()).isNull();
+      assertThat(sameDefinition.getViewDependencies()).isNull();
     } finally {
       spark.stop();
     }
@@ -985,15 +1040,26 @@ public class UCViewProxySuite {
     }
   }
 
-  /** Replaces the view stored as {@code existing} and returns the update the proxy sends. */
+  /** The update {@code replaceView} (`ALTER VIEW`) sends for the view stored as `existing`. */
   private UpdateTable replace(TableInfo existing, View view) throws Exception {
+    stubUpdate(existing);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, existing.getName()), view);
+    return captureUpdate(existing.getName());
+  }
+
+  /** The update `CREATE OR REPLACE VIEW` sends for the view stored as `existing`. */
+  private UpdateTable createOrReplace(TableInfo existing, View view) throws Exception {
+    stubUpdate(existing);
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, existing.getName()), view);
+    return captureUpdate(existing.getName());
+  }
+
+  private void stubUpdate(TableInfo existing) throws Exception {
     org.mockito.Mockito.clearInvocations(mockTablesApi);
     stubGetTable(existing.getName(), existing);
     when(mockTablesApi.updateTable(
             eq("test_catalog.test_schema." + existing.getName()), any(UpdateTable.class)))
         .thenReturn(existing);
-    proxyViews.replaceView(Identifier.of(NAMESPACE, existing.getName()), view);
-    return captureUpdate(existing.getName());
   }
 
   private static DependencyList tableDependencies(String... fullNames) {
