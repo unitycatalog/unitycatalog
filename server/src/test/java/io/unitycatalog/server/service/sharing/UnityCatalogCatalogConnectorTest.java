@@ -24,6 +24,7 @@ import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
+import io.opensharing.catalog.TableProperties;
 import io.opensharing.exception.AssetAccessDeniedException;
 import io.opensharing.exception.AssetNotFoundException;
 import io.opensharing.exception.CatalogAuthorizationException;
@@ -46,19 +47,33 @@ import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
+import io.unitycatalog.server.persist.TableRepository.IcebergTableState;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -79,6 +94,7 @@ public class UnityCatalogCatalogConnectorTest {
   private static final Asset FILES = new Asset(AssetType.VOLUME, "main.sales.files");
   private static final String FILES_LOCATION = "s3://bucket/files";
   private static final UUID VOLUME_ID = UUID.randomUUID();
+  private static final String ORDERS_METADATA = ORDERS_LOCATION + "/metadata/v1.metadata.json";
   private static final Instant EXPIRATION = Instant.ofEpochMilli(1_800_000_000_000L);
 
   private final UserRepository users = mock(UserRepository.class);
@@ -91,6 +107,8 @@ public class UnityCatalogCatalogConnectorTest {
   private final StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
   // Mocked because discovery calls S3 HeadBucket, which a unit test must not reach.
   private final S3BucketRegions regions = mock(S3BucketRegions.class);
+  // Mocked to read Iceberg metadata from memory rather than from cloud storage.
+  private final FileOperations fileOperations = mock(FileOperations.class);
   private final UnityCatalogCatalogConnector connector;
 
   public UnityCatalogCatalogConnectorTest() {
@@ -102,6 +120,8 @@ public class UnityCatalogCatalogConnectorTest {
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
     when(repositories.getS3BucketRegions()).thenReturn(regions);
+    when(repositories.getFileOperations()).thenReturn(fileOperations);
+    when(fileOperations.getFileIO(any())).thenAnswer(invocation -> new InMemoryFileIO());
     ServerProperties properties = mock(ServerProperties.class);
     connector = new UnityCatalogCatalogConnector(repositories, authorizer, properties);
   }
@@ -240,6 +260,148 @@ public class UnityCatalogCatalogConnectorTest {
                 connector.getStorageCredentials(read(TABLE_ID.toString(), ORDERS_LOCATION), auth()))
         .isExactlyInstanceOf(AssetNotFoundException.class);
     verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  @Test
+  public void icebergTableResolvesWithItsCurrentMetadata() {
+    TableMetadata written = icebergOrders(TABLE_ID);
+    TableProperties properties =
+        (TableProperties)
+            connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+    assertThat(properties.dataSourceFormat())
+        .isEqualTo(io.opensharing.catalog.DataSourceFormat.ICEBERG);
+    assertThat(properties.metadataLocation()).isEqualTo(ORDERS_METADATA);
+    assertThat(TableMetadataParser.fromJson(properties.metadata()).uuid())
+        .isEqualTo(written.uuid());
+    // Credentials come only when asked for.
+    assertThat(properties.readCredentials()).isEmpty();
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  @Test
+  public void icebergTableComesWithReadCredentialsWhenAskedFor() {
+    icebergOrders(TABLE_ID);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    TableProperties properties =
+        (TableProperties)
+            connector
+                .resolveAsset(ORDERS, ResolveOptions.WITH_READ_CREDENTIALS, auth())
+                .additionalProperties();
+    assertThat(properties.readCredentials())
+        .singleElement()
+        .satisfies(
+            credentials -> {
+              assertThat(credentials.provider()).isEqualTo(CloudProvider.AWS);
+              assertThat(credentials.prefix()).isEqualTo(ORDERS_LOCATION);
+            });
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(ORDERS_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+  }
+
+  @Test
+  public void icebergMetadataListsOnlyReferencedSnapshotsWhenAllowed() throws IOException {
+    icebergOrders(TABLE_ID);
+    // Two snapshots, of which only the second is the current one of a branch.
+    String twoSnapshots;
+    try (InputStream resource =
+        getClass().getResourceAsStream("/iceberg.metadata.two-snapshots.json")) {
+      twoSnapshots = new String(resource.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    TableMetadata written =
+        TableMetadata.buildFrom(TableMetadataParser.fromJson(twoSnapshots))
+            .setLocation(ORDERS_LOCATION)
+            .build();
+    TableMetadataParser.overwrite(written, new InMemoryFileIO().newOutputFile(ORDERS_METADATA));
+
+    assertThat(resolvedSnapshotIds(ResolveOptions.DEFAULT)).hasSize(2);
+    assertThat(resolvedSnapshotIds(new ResolveOptions(false, true)))
+        .containsExactly(written.currentSnapshot().snapshotId());
+  }
+
+  private List<Long> resolvedSnapshotIds(ResolveOptions options) {
+    TableProperties properties =
+        (TableProperties) connector.resolveAsset(ORDERS, options, auth()).additionalProperties();
+    return TableMetadataParser.fromJson(properties.metadata()).snapshots().stream()
+        .map(Snapshot::snapshotId)
+        .toList();
+  }
+
+  /** What loadCredentials asks for: the same read-only credentials as for a Delta table. */
+  @Test
+  public void icebergTableCredentialsAreReadOnlyForItsLocation() {
+    icebergOrders(TABLE_ID);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    assertThat(readCredentials(ORDERS_LOCATION).prefix()).isEqualTo(ORDERS_LOCATION);
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(ORDERS_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+  }
+
+  @Test
+  public void icebergTableReplacedSinceItWasReadIsAssetNotFound() {
+    icebergOrders(UUID.randomUUID());
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+  }
+
+  /**
+   * Unreadable metadata is left out, so that only reading the table fails: OpenSharing refuses
+   * loadTable without it.
+   */
+  @Test
+  public void unreadableIcebergMetadataIsLeftOut() {
+    icebergOrders(TABLE_ID);
+    for (String metadataLocation :
+        Arrays.asList(ORDERS_LOCATION + "/metadata/missing.metadata.json", null)) {
+      when(tables.getIcebergTableState("main", "sales", "orders"))
+          .thenReturn(
+              new IcebergTableState(
+                  TABLE_ID, DataSourceFormat.ICEBERG, metadataLocation, ORDERS_LOCATION));
+      TableProperties properties =
+          (TableProperties)
+              connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+      assertThat(properties.dataSourceFormat())
+          .isEqualTo(io.opensharing.catalog.DataSourceFormat.ICEBERG);
+      assertThat(properties.metadata()).as(metadataLocation).isNull();
+    }
+  }
+
+  /** Without the metadata, missing or unreadable, loading the table fails, so nothing is vended. */
+  @Test
+  public void icebergTableWithoutMetadataGetsNoCredentials() {
+    icebergOrders(TABLE_ID);
+    for (String metadataLocation :
+        Arrays.asList(ORDERS_LOCATION + "/metadata/missing.metadata.json", null)) {
+      when(tables.getIcebergTableState("main", "sales", "orders"))
+          .thenReturn(
+              new IcebergTableState(
+                  TABLE_ID, DataSourceFormat.ICEBERG, metadataLocation, ORDERS_LOCATION));
+      TableProperties properties =
+          (TableProperties)
+              connector
+                  .resolveAsset(ORDERS, ResolveOptions.WITH_READ_CREDENTIALS, auth())
+                  .additionalProperties();
+      assertThat(properties.metadata()).as(metadataLocation).isNull();
+      assertThat(properties.readCredentials()).as(metadataLocation).isEmpty();
+    }
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  /** A Delta table with UniForm metadata is shared as Delta: its Iceberg metadata isn't read. */
+  @Test
+  public void uniformTableIsSharedAsDelta() {
+    ordersTable(
+        /* maySelect= */ true,
+        ORDERS_LOCATION,
+        Map.of("delta.universalFormat.enabledFormats", "iceberg"));
+    TableProperties properties =
+        (TableProperties)
+            connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+    assertThat(properties.dataSourceFormat())
+        .isEqualTo(io.opensharing.catalog.DataSourceFormat.DELTA);
+    assertThat(properties.metadata()).isNull();
+    verify(tables, never()).getIcebergTableState(any(), any(), any());
   }
 
   @Test
@@ -430,27 +592,76 @@ public class UnityCatalogCatalogConnectorTest {
         .hasMessageContaining("expiration");
   }
 
-  /** Whether the vend carries keys or, in endpoint-only mode, only the location's settings. */
+  /** An STS session, with the endpoint, region and path style of the external location. */
   @Test
-  public void s3CompatibleCredentialsAreRefused() {
+  public void s3CompatibleSessionsCarryTheLocationSettings() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(s3CompatibleSession(s3CompatibleSettings("eu-central-1")));
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsExactlyInAnyOrderEntriesOf(
+            Map.of(
+                StorageCredentials.ACCESS_KEY_ID, "AKIA123",
+                StorageCredentials.SECRET_ACCESS_KEY, "secret",
+                StorageCredentials.SESSION_TOKEN, "token",
+                StorageCredentials.REGION, "eu-central-1",
+                StorageCredentials.ENDPOINT, "https://storage.example.com",
+                StorageCredentials.PATH_STYLE_ACCESS, "true"));
+    // The region is the one UC reports with the vend, not one looked up from AWS.
+    verify(regions, never()).getAwsRegion(any());
+    // OpenSharing hands them to a recipient as an S3-compatible store's.
+    io.opensharing.asset.table.TemporaryCredentials.AwsTempCredentials sent =
+        io.opensharing.asset.table.TemporaryCredentials.mint(
+                connector, read(TABLE_ID.toString(), ORDERS_LOCATION), auth())
+            .awsTempCredentials();
+    assertThat(sent.s3Endpoint()).isEqualTo("https://storage.example.com");
+    assertThat(sent.s3Region()).isEqualTo("eu-central-1");
+    assertThat(sent.s3PathStyleAccess()).isTrue();
+  }
+
+  /** UC reports a region with each vend; a vend without one gets UC's default. */
+  @Test
+  public void s3CompatibleStorageWithoutARegionGetsTheDefaultOne() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(s3CompatibleSession(s3CompatibleSettings(null)));
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsEntry(StorageCredentials.REGION, S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION);
+  }
+
+  /**
+   * A credential without a role vends its key pair, which never expires whatever lifetime it comes
+   * with, and in endpoint-only mode only the location's settings: neither reaches a recipient.
+   */
+  @Test
+  public void s3CompatibleKeyPairsAndSettingsWithoutKeysAreRefused() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
             .awsTempCredentials(
                 new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
-            .externalLocationSettings(s3CompatibleSettings())
+            .externalLocationSettings(s3CompatibleSettings("eu-central-1"))
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("does not support the storage");
+        .hasMessageContaining("key pair");
 
     vend(
         new TemporaryCredentials()
-            .externalLocationSettings(s3CompatibleSettings())
+            .externalLocationSettings(s3CompatibleSettings("eu-central-1"))
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("does not support the storage");
+        .hasMessageContaining("vended no credentials");
+  }
+
+  private static TemporaryCredentials s3CompatibleSession(ExternalLocationSettings settings) {
+    return new TemporaryCredentials()
+        .awsTempCredentials(
+            new AwsCredentials()
+                .accessKeyId("AKIA123")
+                .secretAccessKey("secret")
+                .sessionToken("token"))
+        .externalLocationSettings(settings)
+        .expirationTime(EXPIRATION.toEpochMilli());
   }
 
   /** Settings of a kind added after this connector are refused too. */
@@ -468,12 +679,12 @@ public class UnityCatalogCatalogConnectorTest {
         .hasMessageContaining("does not support the storage");
   }
 
-  private static ExternalLocationSettings s3CompatibleSettings() {
+  private static ExternalLocationSettings s3CompatibleSettings(String region) {
     return new ExternalLocationSettings()
         .s3Compatible(
             new S3CompatibleSettings()
                 .endpoint("https://storage.example.com")
-                .region("us-east-1")
+                .region(region)
                 .pathStyleAccess(true));
   }
 
@@ -628,6 +839,28 @@ public class UnityCatalogCatalogConnectorTest {
   private static CredentialRequest readVolume(String catalogAssetId, String location) {
     return new CredentialRequest(
         AssetType.VOLUME, FILES.fullName(), catalogAssetId, location, StorageOperation.READ, null);
+  }
+
+  /**
+   * Orders as an Iceberg table the user may read, whose current metadata UC records as {@code
+   * ORDERS_METADATA} for the table with id {@code stateId}.
+   */
+  private TableMetadata icebergOrders(UUID stateId) {
+    ordersTable(/* maySelect= */ true);
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.ICEBERG));
+    when(tables.getIcebergTableState("main", "sales", "orders"))
+        .thenReturn(
+            new IcebergTableState(
+                stateId, DataSourceFormat.ICEBERG, ORDERS_METADATA, ORDERS_LOCATION));
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            ORDERS_LOCATION,
+            Map.of());
+    TableMetadataParser.overwrite(metadata, new InMemoryFileIO().newOutputFile(ORDERS_METADATA));
+    return metadata;
   }
 
   /** Files is a volume in a catalog and schema the user may use. */
