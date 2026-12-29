@@ -150,14 +150,27 @@ public class DeltaCommitRepositoryTest {
             new DeltaMetadata()
                 .properties(
                     new DeltaCommitMetadataProperties()
-                        .properties(Map.of(TableProperties.UC_TABLE_ID, tableId.toString()))),
-            new DeltaMetadata());
+                        .properties(Map.of(TableProperties.UC_TABLE_ID, tableId.toString()))));
     for (DeltaMetadata metadata : metadataCases) {
       DeltaCommit replay = commit(1L, metadata.schema(emptySchema));
       replay.getCommitInfo().setFileName(first.getCommitInfo().getFileName());
       commits.postCommit(replay);
       assertThat(columns()).isEqualTo(before);
     }
+
+    // Schema-only empty metadata is rejected before replay handling or table lookup.
+    DeltaCommit schemaOnlyReplay = commit(1L, new DeltaMetadata().schema(emptySchema));
+    schemaOnlyReplay.getCommitInfo().setFileName(first.getCommitInfo().getFileName());
+    assertThatThrownBy(() -> commits.postCommit(schemaOnlyReplay))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("metadata.schema must contain at least one column");
+    DeltaCommit schemaOnlyMissingTable =
+        commit(1L, new DeltaMetadata().schema(emptySchema)).tableId(UUID.randomUUID().toString());
+    assertThatThrownBy(() -> commits.postCommit(schemaOnlyMissingTable))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("metadata.schema must contain at least one column");
 
     DeltaCommit conflict =
         commit(1L, new DeltaMetadata().description("conflict").schema(emptySchema));
