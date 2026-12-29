@@ -204,12 +204,18 @@ public class UnityCatalogCli {
               + "Please check the command and try again. "
               + e.getMessage());
       CliUtils.printHelp();
-    } catch (ApiException | io.unitycatalog.control.ApiException e) {
-      throw new CliException(
-          Throwables.getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)
-              ? CANNOT_CONNECT + getBaseUri(cmd, "") + ". Is the server running?"
-              : e.getMessage(),
-          e);
+    } catch (ApiException | io.unitycatalog.control.ApiException | CliException e) {
+      List<Throwable> chain = Throwables.getCausalChain(e);
+      // Without an ApiException, the connection was not to the server, but for example to the
+      // identity provider.
+      if (chain.stream().anyMatch(ConnectException.class::isInstance)
+          && (chain.stream().anyMatch(ApiException.class::isInstance)
+              || chain.stream().anyMatch(io.unitycatalog.control.ApiException.class::isInstance))) {
+        throw new CliException(
+            CANNOT_CONNECT + getBaseUri(cmd, "") + ". Is the server running?", e);
+      }
+      Throwables.throwIfInstanceOf(e, CliException.class);
+      throw new CliException(e.getMessage(), e);
     }
   }
 

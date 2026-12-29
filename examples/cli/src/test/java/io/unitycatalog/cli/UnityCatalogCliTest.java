@@ -6,11 +6,15 @@ import static org.mockito.ArgumentMatchers.any;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
+import io.unitycatalog.cli.delta.DeltaKernelWriteUtils;
 import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.Oauth2CliExchange;
+import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.auth.TokenProvider;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.ConnectException;
@@ -234,6 +238,10 @@ public class UnityCatalogCliTest {
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
         Arguments.of(
+            "user get --id u --server http://127.0.0.1:1",
+            "",
+            "Cannot connect to http://127.0.0.1:1. Is the server running?"),
+        Arguments.of(
             "function call --full_name c.s.f --input_params 1 --server http://127.0.0.1:1",
             "",
             "Cannot connect to http://127.0.0.1:1. Is the server running?"),
@@ -306,6 +314,26 @@ public class UnityCatalogCliTest {
         .asString()
         .startsWith("Cannot connect to http://127.0.0.1:");
     assertThat(requestPaths).hasSize(requests);
+  }
+
+  /** Delta gives up on a commit, because all its retries got no answer or were refused. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testLostCommitReplyKeepsVersionInStackTrace(boolean isServerDown) {
+    responseBody = "{\"data_source_format\":\"DELTA\",\"storage_location\":\"s3://bucket/t\"}";
+    IOException lostReply = isServerDown ? new ConnectException() : new EOFException();
+    try (MockedStatic<DeltaKernelWriteUtils> deltaKernelWriteUtils =
+        Mockito.mockStatic(DeltaKernelWriteUtils.class)) {
+      deltaKernelWriteUtils
+          .when(() -> DeltaKernelWriteUtils.writeSampleDataToDeltaTable(any(), any(), any(), any()))
+          .thenThrow(new MaxCommitRetryLimitReachedException(1, 200, new ApiException(lostReply)));
+      assertThatThrownBy(() -> runCli("", "table", "write", "--full_name", "c.s.t"))
+          .hasMessageStartingWith(
+              isServerDown
+                  ? "Cannot connect to http://127.0.0.1:"
+                  : "Failed to write sample data to Delta table s3://bucket/t")
+          .hasStackTraceContaining("Commit attempt for version 1 failed");
+    }
   }
 
   /** Runs {@code main} in a child JVM, because it exits, and outside the Unity Catalog folder. */
