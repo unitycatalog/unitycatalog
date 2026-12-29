@@ -889,6 +889,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
                 new DeltaMetadata()
                     .description("conflict")
                     .schema(new ColumnInfos().columns(List.of())));
+    conflict.getCommitInfo().setFileName("file1_other");
     assertApiException(
         () -> deltaCommitsApi.commit(conflict),
         ErrorCode.COMMIT_VERSION_CONFLICT,
