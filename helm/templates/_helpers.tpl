@@ -164,8 +164,9 @@ Takes a dict:
 - root: the chart's root context.
 - envTemplates: the names of the templates that render the chart's entries for this container, in order.
 The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an
-earlier entry set, or a property name whose UC_ variable the chart sets: the server reads the variable named as the
-property before the UC_ one. The keys of an extraEnvFrom source are not known at render time, so they are not checked.
+earlier entry set, a property name whose UC_ variable the chart sets, or two names of one property: the server reads the
+variable named as the property before the UC_ one. The keys of an extraEnvFrom source are not known at render time, so
+they are not checked.
 Callers strip only the leading line break: trailing ones can belong to a multi-line value.
 */}}
 {{- define "unitycatalog.server.containerEnv" -}}
@@ -180,6 +181,7 @@ Callers strip only the leading line break: trailing ones can belong to a multi-l
 {{- $chartNames = append $chartNames .name }}
 {{- end }}
 {{- $names := $chartNames }}
+{{- $propertyNames := dict }}
 {{- range $field := list "extraEnv" "extraEnvFrom" }}
 {{- $entries := index $deployment $field }}
 {{- if not (or (kindIs "invalid" $entries) (kindIs "slice" $entries)) }}
@@ -205,6 +207,11 @@ Callers strip only the leading line break: trailing ones can belong to a multi-l
 {{- if and (regexMatch "[a-z]" $name) (has $ucName $chartNames) }}
 {{- fail (printf "server.deployment.extraEnv sets %s, which maps to %s, which the chart sets from its other values" $name $ucName) }}
 {{- end }}
+{{- $variable := ternary $ucName $name (regexMatch "[a-z]" $name) }}
+{{- with get $propertyNames $variable }}
+{{- fail (printf "server.deployment.extraEnv sets both %s and %s, which are the same server property" . $name) }}
+{{- end }}
+{{- $_ := set $propertyNames $variable $name }}
 {{- $names = append $names $name }}
 {{- end }}
 {{- if or $env $deployment.extraEnv }}

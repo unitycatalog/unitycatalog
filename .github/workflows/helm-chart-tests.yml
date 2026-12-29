@@ -453,8 +453,8 @@ jobs:
             [ "$(yq -o=json --indent 0 '[.spec.template.spec | (.initContainers[], .containers[]) | .env[]
               | select(.name == "MULTI") | .value]' <<<"$out")" = '["first\nsecond\n\n","first\nsecond\n\n"]' ]
           done
-          # An entry cannot set a variable the chart sets, a property name the server reads in place of one, or a name
-          # twice, and must be a map with a name in a list. UC_S3_ACCESSKEY_0 and s3.accessKey.0 clash only in the
+          # An entry cannot set a variable the chart sets, a property name the server reads in place of one, or a name or
+          # property twice, and must be a map with a name in a list. UC_S3_ACCESSKEY_0 and s3.accessKey.0 clash only in the
           # server container. Each line: a values file under helm/ci, the extraEnv list, then | and a fragment of the
           # message it must fail with.
           env_file="$(mktemp)"
@@ -471,6 +471,8 @@ jobs:
           secrets-values.yaml|[{name: hibernate.connection.password, value: x}]|which maps to UC_HIBERNATE_CONNECTION_PASSWORD
           secrets-values.yaml|[{name: s3.accessKey.0, value: x}]|which maps to UC_S3_ACCESSKEY_0
           default-values.yaml|[{name: FOO, value: x}, {name: FOO, value: y}]|extraEnv sets FOO more than once
+          default-values.yaml|[{name: aws.secretKey, value: x}, {name: UC_AWS_SECRETKEY, value: z}]|extraEnv sets both aws.secretKey and UC_AWS_SECRETKEY
+          default-values.yaml|[{name: UC_AWS_SECRETKEY, value: z}, {name: aws.secretKey, value: x}]|extraEnv sets both UC_AWS_SECRETKEY and aws.secretKey
           default-values.yaml|[FOO]|each server.deployment.extraEnv entry must be a map
           default-values.yaml|[{value: x}]|each server.deployment.extraEnv entry needs a name
           default-values.yaml|[{name: 123, value: x}]|extraEnv has the name 123, which must be a string

@@ -967,7 +967,7 @@ case, with `_` for each character that is not a letter or digit (`aws.secretKey`
 `UC_AWS_SECRETKEY`), so a secret the chart has no value for can come from a Secret this way.
 The server reads a variable named exactly as the property first, so an entry cannot set a
 variable the chart sets from its other values, such as `UC_HIBERNATE_CONNECTION_PASSWORD`,
-or the property name for one (`hibernate.connection.password`), or the same name twice.
+or the property name for one (`hibernate.connection.password`), or the same name or property twice.
 
 A `value` must be a string: Kubernetes rejects a number or a boolean, so quote it in a
 values file, or use `--set-string`.
