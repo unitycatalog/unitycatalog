@@ -1089,7 +1089,10 @@ def get_execute_function_sql_command(
                 if use_named_args:
                     arg_clause += f"{param_info.name} => "
                 param_value = parameters[param_info.name]
-                if param_info.type_name in (
+                if param_value is None:
+                    # The branches below format a value by its type and have no form for None.
+                    arg_clause += "NULL"
+                elif param_info.type_name in (
                     ColumnTypeName.ARRAY,
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
@@ -1184,7 +1187,10 @@ def get_execute_function_sql_stmt(
                 if use_named_args:
                     arg_clause += f"{param_info.name} => "
                 param_value = parameters[param_info.name]
-                if param_info.type_name in (
+                if param_value is None:
+                    # The branches below format a value by its type and have no form for None.
+                    arg_clause += "NULL"
+                elif param_info.type_name in (
                     ColumnTypeName.ARRAY,
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
