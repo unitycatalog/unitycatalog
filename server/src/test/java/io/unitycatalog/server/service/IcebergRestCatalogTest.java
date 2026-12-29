@@ -2395,17 +2395,20 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   /**
    * A native properties update that deadlocks with a namespace property update, which deletes the
-   * property rows before it writes the schema row, is a retryable 503, never a 500.
+   * property rows before it writes the schema row, is a retryable 503, never a 500. It runs on its
+   * own catalog.
    */
-  @Test
-  public void nativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
+  private void assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal()
+      throws Exception {
+    String catalog = "lock_cycle";
+    String fullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
     UUID id =
         UUID.fromString(
             schemaOperations
                 .createSchema(
                     new CreateSchema()
-                        .catalogName(TestUtils.CATALOG_NAME)
+                        .catalogName(catalog)
                         .name(TestUtils.SCHEMA_NAME)
                         .properties(Map.of("a", "1")))
                 .getSchemaId());
@@ -2427,7 +2430,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                   namespaceUpdate.get(), SchemaInfoDAO.class, id, "updatedBy", "namespace"),
           () ->
               schemaOperations.updateSchema(
-                  TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().properties(Map.of("c", "3"))));
+                  fullName, new UpdateSchema().properties(Map.of("c", "3"))));
     } catch (ApiException e) {
       assertThat(e.getCode()).isEqualTo(503);
     }
@@ -2484,6 +2487,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             TEST_BASE_PREFIX + "/namespaces/noSuchSchema/properties",
             "{\"removals\": [], \"updates\": {\"a\": \"b\"}}");
     assertThat(resp.status().code()).isEqualTo(404);
+
+    assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal();
   }
 
   /**
