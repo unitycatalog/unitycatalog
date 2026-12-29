@@ -133,7 +133,8 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
   /**
    * Creates entries the UC Delta API must reject: a Parquet table at {@code parquetLocation}, a
    * view of it with no {@code data_source_format}, and a view and a metric view of it with format
-   * DELTA, which the UC REST {@code POST /tables} accepts.
+   * DELTA, which the UC REST {@code POST /tables} accepts. Uses fixed entry names, so call it at
+   * most once per schema.
    */
   public static List<TableInfo> createNonDeltaEntries(
       String parquetLocation, TableOperations tableOperations) {

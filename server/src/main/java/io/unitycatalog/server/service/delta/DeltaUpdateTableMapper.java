@@ -1323,7 +1323,8 @@ public final class DeltaUpdateTableMapper {
    *
    * <ul>
    *   <li>require MANAGED -- both actions are only legal on UC catalog-managed Delta tables (DELTA
-   *       format is guaranteed by the caller's prior {@code requireDeltaTable});
+   *       format and MANAGED or EXTERNAL type are guaranteed by the caller's prior {@code
+   *       requireDeltaTable});
    *   <li>extract and shape-validate uniform fields when {@code add-commit} carries them;
    *   <li>pin uniform.iceberg.converted-delta-version equal to commit.version (the commit-time
    *       check that the create-time uniform validator can't run because there is no commit version
@@ -1393,8 +1394,9 @@ public final class DeltaUpdateTableMapper {
   }
 
   /**
-   * Reject non-MANAGED tables at the commit/backfill entry. DELTA format is guaranteed by the
-   * caller's prior {@code requireDeltaTable}, so we only check the type here.
+   * Reject non-MANAGED tables at the commit/backfill entry. DELTA format and MANAGED or EXTERNAL
+   * type are guaranteed by the caller's prior {@code requireDeltaTable}, so we only distinguish
+   * MANAGED from EXTERNAL here.
    */
   private static void requireManaged(TableInfoDAO dao) {
     if (!TableType.MANAGED.toString().equals(dao.getType())) {
