@@ -64,8 +64,14 @@ def uc_server(etc_conf_before_server):
         # The tests talk to this port, so another listener on it would be taken for our server.
         if port_is_taken(SERVER_PORT):
             raise Exception(f"Port {SERVER_PORT} is already in use by another process")
-        # An exact-name server.configuration-folder entry would win over the prefixed variable.
-        env = {k: v for k, v in os.environ.items() if k != "server.configuration-folder"}
+        # An exact-name entry wins over the prefixed variable, so drop the folder entry. The fixture
+        # needs generated-key mode to write keys into conf_dir. The server reads a signing key file
+        # setting from the environment before server.properties, and an empty exact-name entry wins
+        # over both the prefixed variable and the file and counts as unset, so it forces that mode
+        # whatever the developer's shell or etc/conf/server.properties names.
+        inherited = {"server.configuration-folder", "UC_SERVER_TOKEN_SIGNING_PRIVATE_KEY_FILE"}
+        env = {k: v for k, v in os.environ.items() if k not in inherited}
+        env["server.token-signing-private-key-file"] = ""
         env["UC_SERVER_CONFIGURATION_FOLDER"] = conf_dir
         # Our JVM serves /readyz on this port in the same start() that binds SERVER_PORT, so a 200
         # there comes from our server and not from whatever else may answer on SERVER_PORT.
@@ -79,11 +85,6 @@ def uc_server(etc_conf_before_server):
                                            stdout=fp, stderr=fp,
                                            env=env, start_new_session=True)
             print(f">> Started server with PID {os.getpgid(process.pid)}")
-            return_code = process.poll()
-            if return_code is not None:
-                with open(log_file, 'r') as lf:
-                    print(f"Error starting process:\n{lf.read()}")
-                raise Exception(f"Failed to start server. Return code: {return_code}")
             print(">> Waiting for server to accept connections ...")
             for _ in range(90):
                 return_code = process.poll()

@@ -4,8 +4,10 @@ import importlib
 import inspect
 import json
 import pkgutil
+import signal
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -356,7 +358,7 @@ def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
     # uc_server already holds the port, so a second launch must fail instead of reporting the
     # first server as its own.
     fixture = inspect.unwrap(conftest.uc_server)
-    with pytest.raises(Exception, match="already in use"):
+    with pytest.raises(Exception, match="^Port 8080 is already in use by another process$"):
         next(fixture(etc_conf_before_server={}))
 
 
@@ -380,3 +382,67 @@ def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
         next(fixture(etc_conf_before_server={}))
 
     assert log_path.stat().st_size >= size_before
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["UC_SERVER_TOKEN_SIGNING_PRIVATE_KEY_FILE", "server.token-signing-private-key-file"],
+)
+def test_uc_server_fixture_forces_generated_key_mode(monkeypatch, name):
+    # A signing key file named in the developer's shell or in server.properties would make the
+    # server sign with that key and write no private_key.der into the fixture's own folder. The
+    # launched environment sets the exact-name entry to an empty string, which wins over both.
+    monkeypatch.setenv(name, "/keys/developer-key.pem")
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    launched_env = {}
+    real_popen = subprocess.Popen
+
+    def fake_popen(args, **kwargs):
+        launched_env.update(kwargs["env"])
+        return real_popen([sys.executable, "-c", "import time\ntime.sleep(60)\n"], **kwargs)
+
+    monkeypatch.setattr(conftest.subprocess, "Popen", fake_popen)
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match="took too long"):
+        next(fixture(etc_conf_before_server={}))
+
+    assert launched_env["server.token-signing-private-key-file"] == ""
+    assert "UC_SERVER_TOKEN_SIGNING_PRIVATE_KEY_FILE" not in launched_env
+
+
+def test_uc_server_fixture_reports_early_exit(monkeypatch):
+    # A child that exits at once makes the fixture fail with the child's output in the message.
+    child = "import sys\nprint('startup failed')\nsys.exit(3)\n"
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        conftest.subprocess, "Popen",
+        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match=r"^Server exited with code 3\. Log:\nstartup failed\n$"):
+        next(fixture(etc_conf_before_server={}))
+
+
+def test_uc_server_fixture_stops_and_reaps_its_server_on_teardown(monkeypatch):
+    # Closing the fixture sends SIGTERM to the server's process group and waits for it before the
+    # configuration folder is removed.
+    children = []
+    real_popen = subprocess.Popen
+
+    def fake_popen(args, **kwargs):
+        children.append(real_popen([sys.executable, "-c", "import time\ntime.sleep(60)\n"], **kwargs))
+        return children[0]
+
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(conftest.requests, "get", lambda url, timeout: Mock(status_code=200))
+    generator = inspect.unwrap(conftest.uc_server)(etc_conf_before_server={})
+    conf_dir = next(generator)
+    assert conf_dir.is_dir()
+
+    generator.close()
+
+    assert children[0].returncode == -signal.SIGTERM
+    assert not conf_dir.exists()

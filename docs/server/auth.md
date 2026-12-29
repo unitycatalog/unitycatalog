@@ -310,10 +310,13 @@ the setting keeps signing with the key it generated in `etc/conf`, which is depr
 [Configuration](configuration.md#configuration)).
 
 The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
-logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
+logs a warning, so delete the file yourself. It looks only in the configuration folder in use, which is the folder
+named by `UC_SERVER_CONFIGURATION_FOLDER` when that variable is set, so an `etc/conf/token.txt` from before stays and
+you must delete it yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
 Authentication](#testing-user-and-admin-authentication)). Copies of the old token stay valid until the signing key
 changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
-key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
+key, delete `private_key.der` and `public_key.der` from the configuration folder (`etc/conf` unless
+`UC_SERVER_CONFIGURATION_FOLDER` is set). A server reads its key only at startup, so restart
 every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
 
 When the server uses the deprecated `etc/conf` key folder, it derives the public key from
@@ -568,8 +571,8 @@ The following steps allow you to test user and admin authentication to your loca
 
 `bin/uc-admin-token` prints an admin token signed with the server's key. Like the server, it reads `etc/conf` in
 the current directory and the `UC_` environment variables, so run it from the directory you start the server in, with
-the same environment; the server does not write the token to a file. The token does not expire, so treat it like the
-key itself. The following command uses it to view the user list.
+the same environment, including `UC_SERVER_CONFIGURATION_FOLDER` if you set it; the server does not write the token
+to a file. The token does not expire, so treat it like the key itself. The following command uses it to view the user list.
 
 ```sh
 bin/uc --auth_token "$(bin/uc-admin-token)" user list
