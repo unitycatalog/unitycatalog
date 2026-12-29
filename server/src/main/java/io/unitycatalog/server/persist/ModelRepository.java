@@ -244,17 +244,13 @@ public class ModelRepository {
           String schemaName = registeredModelInfo.getSchemaName();
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
-          NormalizedURL parentStorageLocation =
-              ExternalLocationUtils.getManagedStorageLocation(
+          ExternalLocationUtils.ManagedStorageRoot storageRoot =
+              ExternalLocationUtils.resolveManagedStorageRoot(
                   catalogAndSchemaDao, this::getDefaultModelsStorageRoot);
           NormalizedURL storageLocation =
-              ExternalLocationUtils.getManagedLocationForModel(parentStorageLocation, modelId);
-          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
-          ExternalLocationUtils.validateDefaultLocationNotInDataSecurable(
-              session, catalogAndSchemaDao, storageLocation);
-          repositories
-              .getStorageLocationValidator()
-              .validateModelLocation(session, storageLocation);
+              ExternalLocationUtils.getManagedLocationForModel(storageRoot.location(), modelId);
+          // The name comes first, so that a repeated create reports the existing model and not an
+          // overlap of the new location.
           SchemaInfoDAO schemaInfoDAO = catalogAndSchemaDao.schemaInfoDAO();
           RegisteredModelInfoDAO existingRegisteredModel =
               getRegisteredModelDao(session, schemaInfoDAO.getId(), registeredModelInfo.getName());
@@ -262,6 +258,12 @@ public class ModelRepository {
             throw new BaseException(
                 ErrorCode.ALREADY_EXISTS, "Registered model already exists: " + fullName);
           }
+          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+          ExternalLocationUtils.validateDefaultLocationNotInDataSecurable(
+              session, storageRoot, storageLocation);
+          repositories
+              .getStorageLocationValidator()
+              .validateModelLocation(session, storageLocation);
           registeredModelInfo.setStorageLocation(storageLocation.toString());
           RegisteredModelInfoDAO registeredModelInfoDAO =
               RegisteredModelInfoDAO.from(registeredModelInfo);

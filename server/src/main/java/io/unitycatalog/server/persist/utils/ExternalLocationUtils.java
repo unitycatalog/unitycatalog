@@ -73,10 +73,6 @@ public class ExternalLocationUtils {
   private final SessionFactory sessionFactory;
   private final List<NormalizedURL> defaultManagedStorage;
 
-  public ExternalLocationUtils(SessionFactory sessionFactory) {
-    this(sessionFactory, List.of());
-  }
-
   /**
    * @param defaultStorageRoots the server's default storage roots for managed tables and models,
    *     which no catalog or schema row records
@@ -85,9 +81,7 @@ public class ExternalLocationUtils {
       SessionFactory sessionFactory, List<NormalizedURL> defaultStorageRoots) {
     this.sessionFactory = sessionFactory;
     this.defaultManagedStorage =
-        defaultStorageRoots.stream()
-            .map(root -> NormalizedURL.from(root + "/" + Constants.MANAGED_STORAGE_PREFIX))
-            .toList();
+        defaultStorageRoots.stream().map(ExternalLocationUtils::managedStorageUnder).toList();
   }
 
   /** Refuses equal or nested stored Azure locations, including same-scheme and alias pairs. */
@@ -354,15 +348,16 @@ public class ExternalLocationUtils {
    *       securable's decoded location, and only if an external one does not reach managed storage
    *       through a different spelling.
    *   <li>Any other path is denied when either form has a {@code __unitystorage} segment, is above
-   *       a catalog or schema managed location, is at, under, or above an uncommitted staging
-   *       location, or decodes to a path above a registered model. Older uncommitted staging
-   *       locations were stored outside {@code __unitystorage}. Dropped managed tables stay covered
-   *       by their cleanup reservation.
+   *       a catalog or schema managed location, is a different spelling of a path that overlaps the
+   *       managed storage under a default storage root, is at, under, or above an uncommitted
+   *       staging location, or decodes to a path above a registered model. Older uncommitted
+   *       staging locations were stored outside {@code __unitystorage}. Dropped managed tables stay
+   *       covered by their cleanup reservation.
    * </ul>
    *
    * <p>The message names only the requested path, so it does not reveal what lies beneath it.
    */
-  private static void validateNotUnownedManagedStorage(Session session, NormalizedURL url) {
+  private void validateNotUnownedManagedStorage(Session session, NormalizedURL url) {
     NormalizedURL identity = storageIdentity(url);
     Optional<Pair<SecurableType, IdentifiableDAO>> owner =
         getAllEntityDAOsWithURLOverlap(
@@ -389,10 +384,11 @@ public class ExternalLocationUtils {
    * requested path: a path under an external table or volume can have a {@code __unitystorage}
    * segment too.
    */
-  private static boolean isExternalPathInManagedStorage(
+  private boolean isExternalPathInManagedStorage(
       Session session, NormalizedURL ownerLocation, NormalizedURL url) {
     return !ownerLocation.toString().contains(Constants.MANAGED_STORAGE_PREFIX)
-        && hasCloudStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true);
+        && (hasCloudStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true)
+            || isDefaultManagedStorageAlias(url));
   }
 
   private static NormalizedURL getStorageLocation(Pair<SecurableType, IdentifiableDAO> securable) {
@@ -412,11 +408,12 @@ public class ExternalLocationUtils {
    * Whether the path reaches managed storage as written or decoded. A stored location spelled
    * differently from the request is found through its decoded path.
    */
-  private static boolean overlapsManagedStorage(Session session, NormalizedURL url) {
+  private boolean overlapsManagedStorage(Session session, NormalizedURL url) {
     return hasManagedStorageSegment(url)
         || isAboveManagedStorageContainer(session, url)
         || hasOverlap(session, url, UNCOMMITTED_STAGING_TABLE_DAO_INFO, /* includeSubdir= */ true)
-        || hasStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true);
+        || hasStorageAlias(session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true)
+        || isDefaultManagedStorageAlias(url);
   }
 
   /** Whether a catalog or schema keeps its managed storage under {@code url}. */
@@ -681,8 +678,8 @@ public class ExternalLocationUtils {
    *
    * <p>The server allocates managed storage by adding plain segments to a catalog, schema or
    * default storage location. So only those can be a different spelling of a location without an
-   * escape, and tables, staging tables and models, which can be many, are read only for a location
-   * with one.
+   * escape, a query or a fragment, and tables, staging tables and models, which can be many, are
+   * read only for a location with one.
    *
    * @throws BaseException with PERMISSION_DENIED if the location overlaps managed storage
    */
@@ -691,12 +688,11 @@ public class ExternalLocationUtils {
         sessionFactory,
         session -> {
           if (hasManagedStorageAlias(
-                  session,
-                  url,
-                  isPlainLocation(url)
-                      ? MANAGED_STORAGE_CONTAINER_DAO_INFOS
-                      : MANAGED_STORAGE_AND_TABLE_DAO_INFOS)
-              || isDefaultManagedStorageAlias(url)) {
+              session,
+              url,
+              isPlainLocation(url)
+                  ? MANAGED_STORAGE_CONTAINER_DAO_INFOS
+                  : MANAGED_STORAGE_AND_TABLE_DAO_INFOS)) {
             throw new BaseException(
                 ErrorCode.PERMISSION_DENIED,
                 "Input path '" + url + "' overlaps with managed storage.");
@@ -708,8 +704,13 @@ public class ExternalLocationUtils {
         Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
+  /**
+   * Whether a cloud URL is a different spelling of a path that overlaps the managed storage under a
+   * default storage root. No catalog or schema row records those, so they are compared even when
+   * nothing is stored there yet.
+   */
   private boolean isDefaultManagedStorageAlias(NormalizedURL url) {
-    return !url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)
+    return UriScheme.fromURI(url.toUri()) != UriScheme.FILE
         && defaultManagedStorage.stream()
             .anyMatch(root -> hasStorageAlias(url, root.toString(), /* includeSubdir= */ true));
   }
@@ -1063,7 +1064,7 @@ public class ExternalLocationUtils {
    * @param url the URL to validate
    * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the URL overlaps with managed storage
    */
-  private static void validateNotOverlapWithManagedStorage(Session session, NormalizedURL url) {
+  private void validateNotOverlapWithManagedStorage(Session session, NormalizedURL url) {
     validateNotSameOrUnderManagedStoragePrefix(url);
     validateNotAboveManagedStorage(session, url);
     if (hasManagedStorageAlias(session, url, MANAGED_STORAGE_AND_TABLE_DAO_INFOS)) {
@@ -1073,13 +1074,16 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Whether a cloud URL overlaps managed storage that is stored in a different spelling. A location
-   * that is in managed storage as written was allocated by the server, so it is not checked.
+   * Whether a cloud URL overlaps managed storage that is stored in a different spelling, or that a
+   * default storage root holds. A location that is in managed storage as written was allocated by
+   * the server, so it is not checked. A new external table or volume and a client credential both
+   * use this check, so that no location is accepted and then refused credentials.
    */
-  private static boolean hasManagedStorageAlias(
+  private boolean hasManagedStorageAlias(
       Session session, NormalizedURL url, List<DaoClassInfo> managedStorage) {
     return !url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)
-        && hasCloudStorageAlias(session, url, managedStorage, /* includeSubdir= */ true);
+        && (hasCloudStorageAlias(session, url, managedStorage, /* includeSubdir= */ true)
+            || isDefaultManagedStorageAlias(url));
   }
 
   /**
@@ -1316,7 +1320,7 @@ public class ExternalLocationUtils {
     // Default roots have no namespace row. Keep their allocation directories reserved after
     // cleanup.
     if (Stream.concat(defaultRoot.stream(), defaultModelRoot.stream())
-        .map(root -> NormalizedURL.from(root + "/" + Constants.MANAGED_STORAGE_PREFIX))
+        .map(ExternalLocationUtils::managedStorageUnder)
         .anyMatch(
             root -> stillCovers(path, root) || hasStorageAlias(path, root.toString(), true))) {
       throw new BaseException(
@@ -1349,7 +1353,10 @@ public class ExternalLocationUtils {
         Stream.of(
                 parents.schemaInfoDAO().getStorageLocation(),
                 parents.catalogInfoDAO().getStorageLocation(),
-                defaultRoot.map(root -> root + "/" + Constants.MANAGED_STORAGE_PREFIX).orElse(null))
+                defaultRoot
+                    .map(ExternalLocationUtils::managedStorageUnder)
+                    .map(NormalizedURL::toString)
+                    .orElse(null))
             .filter(java.util.Objects::nonNull)
             .map(NormalizedURL::from)
             .filter(root -> isStrictSubpath(path, root))
@@ -1685,7 +1692,7 @@ public class ExternalLocationUtils {
    * @param url the storage location to claim
    * @throws BaseException with INVALID_ARGUMENT if the URL overlaps any of them
    */
-  public static void validateExternalStorageAvailable(Session session, NormalizedURL url) {
+  public void validateExternalStorageAvailable(Session session, NormalizedURL url) {
     validateNotOverlapWithManagedStorage(session, url);
     validateNotOverlapWithRegisteredTables(session, url);
     validateNoDataSecurableOverlap(session, url, /* includeSubdir= */ true);
@@ -1725,14 +1732,13 @@ public class ExternalLocationUtils {
    * and {@link #validateExternalStorageAvailable} makes it for each later table or volume.
    *
    * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
-   * @param parents the catalog and schema of the new table or model
-   * @param location the managed location allocated for it
+   * @param root the managed storage the location is allocated in
+   * @param location the managed location allocated for the new table or model
    * @throws BaseException with INVALID_ARGUMENT if the location overlaps any of them
    */
   public static void validateDefaultLocationNotInDataSecurable(
-      Session session, RepositoryUtils.CatalogAndSchemaDao parents, NormalizedURL location) {
-    if (parents.schemaInfoDAO().getStorageLocation() == null
-        && parents.catalogInfoDAO().getStorageLocation() == null
+      Session session, ManagedStorageRoot root, NormalizedURL location) {
+    if (root.isServerDefault()
         && hasCloudStorageAlias(
             session, location, DATA_OUTSIDE_MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true)) {
       throw overlapsDataSecurableAlias(location);
@@ -1795,6 +1801,20 @@ public class ExternalLocationUtils {
     return stillCovers(root, path) && !stillCovers(path, root);
   }
 
+  /** The managed storage under a server default storage root. */
+  private static NormalizedURL managedStorageUnder(NormalizedURL defaultStorageRoot) {
+    return NormalizedURL.from(defaultStorageRoot + "/" + Constants.MANAGED_STORAGE_PREFIX);
+  }
+
+  /**
+   * The managed storage that new child entities of a schema are allocated in.
+   *
+   * @param location the storage location to use as root for child entity storage
+   * @param isServerDefault whether it comes from a server default storage root, because neither the
+   *     schema nor the catalog has a storage location
+   */
+  public record ManagedStorageRoot(NormalizedURL location, boolean isServerDefault) {}
+
   /**
    * Gets the managed storage location for creating child entities (tables, volumes, models) within
    * a catalog/schema.
@@ -1809,7 +1829,7 @@ public class ExternalLocationUtils {
    */
   public static NormalizedURL getManagedStorageLocation(
       RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao) {
-    return getManagedStorageLocation(catalogAndSchemaDao, Optional::empty);
+    return resolveManagedStorageRoot(catalogAndSchemaDao, Optional::empty).location();
   }
 
   /**
@@ -1828,22 +1848,27 @@ public class ExternalLocationUtils {
    * @param catalogAndSchemaDao the catalog and schema DAOs
    * @param fallbackStorageRoot supplier that provides an optional fallback storage root from server
    *     properties
-   * @return the storage location to use as root for child entity storage
+   * @return the managed storage to allocate child entities in, and whether it is the fallback
    * @throws BaseException with ErrorCode.FAILED_PRECONDITION if no storage root is available
    */
-  public static NormalizedURL getManagedStorageLocation(
+  public static ManagedStorageRoot resolveManagedStorageRoot(
       RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao,
       Supplier<Optional<NormalizedURL>> fallbackStorageRoot) {
     CatalogInfoDAO catalogInfoDAO = catalogAndSchemaDao.catalogInfoDAO();
     SchemaInfoDAO schemaInfoDAO = catalogAndSchemaDao.schemaInfoDAO();
     if (schemaInfoDAO.getStorageLocation() != null) {
-      return NormalizedURL.from(schemaInfoDAO.getStorageLocation());
+      return new ManagedStorageRoot(
+          NormalizedURL.from(schemaInfoDAO.getStorageLocation()), /* isServerDefault= */ false);
     } else if (catalogInfoDAO.getStorageLocation() != null) {
-      return NormalizedURL.from(catalogInfoDAO.getStorageLocation());
+      return new ManagedStorageRoot(
+          NormalizedURL.from(catalogInfoDAO.getStorageLocation()), /* isServerDefault= */ false);
     } else {
       return fallbackStorageRoot
           .get()
-          .map(fallback -> NormalizedURL.from(fallback + "/" + Constants.MANAGED_STORAGE_PREFIX))
+          .map(
+              fallback ->
+                  new ManagedStorageRoot(
+                      managedStorageUnder(fallback), /* isServerDefault= */ true))
           .orElseThrow(
               () ->
                   new BaseException(

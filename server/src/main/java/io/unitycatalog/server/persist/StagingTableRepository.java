@@ -106,21 +106,23 @@ public class StagingTableRepository {
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(
                   session, createStagingTable.getCatalogName(), createStagingTable.getSchemaName());
-          NormalizedURL parentStorageLocation =
-              ExternalLocationUtils.getManagedStorageLocation(
+          ExternalLocationUtils.ManagedStorageRoot storageRoot =
+              ExternalLocationUtils.resolveManagedStorageRoot(
                   catalogAndSchemaDao, this::getDefaultManagedTablesStorageRoot);
           NormalizedURL stagingLocation =
               ExternalLocationUtils.getManagedLocationForTable(
-                  parentStorageLocation, stagingTableId);
+                  storageRoot.location(), stagingTableId);
+          // The name comes first, so that a repeated create reports the existing table and not an
+          // overlap of the new location.
+          UUID schemaId = catalogAndSchemaDao.schemaInfoDAO().getId();
+          validateIfAlreadyExists(session, schemaId, createStagingTable.getName(), stagingLocation);
           repositories
               .getStorageLocationValidator()
               .validateManagedLocation(
                   session, stagingLocation, Constants.MAX_STORAGE_LOCATION_LENGTH, extent);
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, stagingLocation);
           ExternalLocationUtils.validateDefaultLocationNotInDataSecurable(
-              session, catalogAndSchemaDao, stagingLocation);
-          UUID schemaId = catalogAndSchemaDao.schemaInfoDAO().getId();
-          validateIfAlreadyExists(session, schemaId, createStagingTable.getName(), stagingLocation);
+              session, storageRoot, stagingLocation);
 
           StagingTableDAO stagingTableDAO = new StagingTableDAO();
           stagingTableDAO.setDefaultFields();

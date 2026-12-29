@@ -90,7 +90,7 @@ public class ExternalLocationUtilsTest {
     properties.setProperty("hibernate.connection.pool_size", "1");
     sessionFactory = testDatabase.openHibernateConfigurator(properties).getSessionFactory();
     session = sessionFactory.openSession();
-    externalLocationUtils = new ExternalLocationUtils(sessionFactory);
+    externalLocationUtils = new ExternalLocationUtils(sessionFactory, List.of());
   }
 
   @AfterEach
@@ -979,8 +979,8 @@ public class ExternalLocationUtilsTest {
             .storageLocation(catalogLocation)
             .createdAt(new Date())
             .build());
-    // Only the authority check keeps this catalog apart: its bucket name extends the requested
-    // one, so the prefix query also returns it, and its literal key is under external/c.
+    // The candidate query leaves this catalog out, because its bucket is not the requested one. Its
+    // literal key is under external/c.
     session.persist(
         CatalogInfoDAO.builder()
             .id(UUID.randomUUID())
@@ -1061,10 +1061,10 @@ public class ExternalLocationUtilsTest {
       assertManagedStorageOverlap(
           url,
           ErrorCode.INVALID_ARGUMENT,
-          () -> ExternalLocationUtils.validateExternalStorageAvailable(session, url));
+          () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
     }
     for (String path : disjoint) {
-      ExternalLocationUtils.validateExternalStorageAvailable(
+      externalLocationUtils.validateExternalStorageAvailable(
           session, NormalizedURL.from(external + path));
     }
     session.getTransaction().commit();
@@ -1121,7 +1121,7 @@ public class ExternalLocationUtilsTest {
         assertManagedStorageOverlap(
             url,
             ErrorCode.INVALID_ARGUMENT,
-            () -> ExternalLocationUtils.validateExternalStorageAvailable(session, url));
+            () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
         session.getTransaction().commit();
         assertManagedStorageOverlap(
             url,
@@ -1157,7 +1157,7 @@ public class ExternalLocationUtilsTest {
     NormalizedURL url = NormalizedURL.from(root + "/external/" + path);
 
     session.beginTransaction();
-    ExternalLocationUtils.validateExternalStorageAvailable(session, url);
+    externalLocationUtils.validateExternalStorageAvailable(session, url);
     session.getTransaction().commit();
     assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
   }
@@ -1296,9 +1296,9 @@ public class ExternalLocationUtilsTest {
         assertManagedStorageOverlap(
             url,
             ErrorCode.INVALID_ARGUMENT,
-            () -> ExternalLocationUtils.validateExternalStorageAvailable(session, url));
+            () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
       }
-      ExternalLocationUtils.validateExternalStorageAvailable(
+      externalLocationUtils.validateExternalStorageAvailable(
           session, NormalizedURL.from(bucket + "/data/ab"));
       session.getTransaction().commit();
     }

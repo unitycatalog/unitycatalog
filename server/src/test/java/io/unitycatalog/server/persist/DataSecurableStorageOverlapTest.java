@@ -20,6 +20,7 @@ import io.unitycatalog.server.model.CreateVolumeRequestContent;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.VolumeType;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -201,9 +202,63 @@ class DataSecurableStorageOverlapTest {
   })
   void defaultManagedStorageCannotBeInsideAnAliasOfADataSecurable(
       String external, String managed, String location) {
-    create(external).accept(location);
+    createStoredAt(external, location);
 
     assertInvalidArgument(() -> createManaged(managed));
+  }
+
+  // Credentials for such a table or volume are refused, so it can't be created either, even while
+  // no managed table or model is stored under the default root.
+  @ParameterizedTest
+  @CsvSource({
+    "volume, s3://bucket/%6Dodels",
+    "table, s3://bucket/%6Dodels/%5F%5Funitystorage",
+    "table, s3://bucket/%74ables",
+    "volume, s3://bucket/%74ables/%5F%5Funitystorage/files"
+  })
+  void dataSecurableCannotBeAnAliasOfUnusedDefaultManagedStorage(String external, String location) {
+    assertManagedStorageOverlap(() -> create(external).accept(location));
+
+    // One that an earlier release stored gets no credentials, as itself or as a path.
+    createStoredAt(external, location);
+    NormalizedURL url = NormalizedURL.from(location);
+    ExternalLocationUtils utils = repositories.getExternalLocationUtils();
+    assertPermissionDenied(() -> utils.getClientCredentialForPath(url));
+    assertPermissionDenied(() -> utils.validatePathAccess(url));
+  }
+
+  @Test
+  void pathAboveUnusedDefaultManagedStorageIsRefusedInAnotherSpelling() {
+    ExternalLocationUtils utils = repositories.getExternalLocationUtils();
+    assertPermissionDenied(
+        () -> utils.validatePathAccess(NormalizedURL.from("s3://bucket/%74ables")));
+
+    utils.validatePathAccess(NormalizedURL.from("s3://bucket/%74ables2"));
+    utils.validatePathAccess(NormalizedURL.from("s3://bucket/%74ables/files"));
+  }
+
+  // A repeated create gets a new location, which a table or volume that an earlier release stored
+  // in another spelling can overlap, so the name must be checked first.
+  @Test
+  void duplicateModelIsReportedBeforeAnAliasOfTheDefaultRoot() {
+    createModel();
+    createStoredAt("volume", "s3://bucket/%6Dodels");
+
+    assertThatThrownBy(this::createModel)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void duplicateStagingTableIsReportedBeforeAnAliasOfTheDefaultRoot() {
+    create("table").accept(LOCATION);
+    createStoredAt("volume", "s3://bucket/%74ables");
+
+    assertThatThrownBy(() -> createStagingTable("t1"))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_ALREADY_EXISTS));
   }
 
   @ParameterizedTest
@@ -217,11 +272,7 @@ class DataSecurableStorageOverlapTest {
       String external, String managed, String location) {
     createManaged(managed);
 
-    assertThatThrownBy(() -> create(external).accept(location))
-        .isInstanceOfSatisfying(
-            BaseException.class,
-            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-        .hasMessageContaining("overlaps with managed storage.");
+    assertManagedStorageOverlap(() -> create(external).accept(location));
   }
 
   @Test
@@ -400,12 +451,38 @@ class DataSecurableStorageOverlapTest {
     if (kind.equals("model")) {
       createModel();
     } else {
-      repositories
-          .getStagingTableRepository()
-          .createStagingTable(
-              new CreateStagingTable().catalogName(CATALOG).schemaName(SCHEMA).name("staged"),
-              StorageLimits.Extent.MANAGED_DELTA_TABLE);
+      createStagingTable("staged");
     }
+  }
+
+  private void createStagingTable(String name) {
+    repositories
+        .getStagingTableRepository()
+        .createStagingTable(
+            new CreateStagingTable().catalogName(CATALOG).schemaName(SCHEMA).name(name),
+            StorageLimits.Extent.MANAGED_DELTA_TABLE);
+  }
+
+  /** Stores an external table or volume at a location that a new one can't claim any more. */
+  private void createStoredAt(String kind, String location) {
+    String original = "s3://bucket/stored_before";
+    create(kind).accept(original);
+    String update =
+        kind.equals("volume")
+            ? "UPDATE VolumeInfoDAO SET storageLocation = :location WHERE storageLocation ="
+                  + " :original"
+            : "UPDATE TableInfoDAO SET url = :location WHERE url = :original";
+    int updated =
+        testDatabase
+            .sessionFactory()
+            .fromTransaction(
+                session ->
+                    session
+                        .createMutationQuery(update)
+                        .setParameter("location", location)
+                        .setParameter("original", original)
+                        .executeUpdate());
+    assertThat(updated).isEqualTo(1);
   }
 
   private void createModel() {
@@ -432,6 +509,21 @@ class DataSecurableStorageOverlapTest {
                     .typeJson(
                         "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
                     .position(0)));
+  }
+
+  private static void assertManagedStorageOverlap(Runnable action) {
+    assertThatThrownBy(action::run)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("overlaps with managed storage.");
+  }
+
+  private static void assertPermissionDenied(Runnable action) {
+    assertThatThrownBy(action::run)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
   }
 
   private static void assertInvalidArgument(Runnable action) {
