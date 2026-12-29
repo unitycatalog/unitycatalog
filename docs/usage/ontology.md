@@ -128,7 +128,7 @@ A `tools/list` request returns each tool's parameters. The tool descriptions ask
 When `partial` is `true`, keep two things in mind:
 
 - **The best match can be missing.** The server cuts each kind to the limit in record ID order, before it ranks the matches.
-- **The list can be short or empty even when readable matches exist.** Read permission on snippets is checked after the cut, so snippets that the caller cannot read can use up the limit. Read permission on pages is checked before the cut.
+- **The list can be short or empty even when readable matches exist.** Unreadable snippets can use up slots. So can pages that stop matching after search removes terms from hidden tables or columns. The server checks permission to open the page itself before applying the limit.
 
 More specific keywords can bring the matches under the limit.
 
