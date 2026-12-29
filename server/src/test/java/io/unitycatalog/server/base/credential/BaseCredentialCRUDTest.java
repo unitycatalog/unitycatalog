@@ -32,9 +32,7 @@ import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.CredentialRepository;
-import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
@@ -42,9 +40,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.UUID;
-import java.util.function.Consumer;
 import org.hibernate.Session;
 import org.hibernate.Transaction;
 import org.junit.jupiter.api.BeforeEach;
@@ -85,7 +81,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testStorageCredentialCRUD() throws ApiException {
+  public void testStorageCredentialCRUD() throws Exception {
     // Create a storage credential
     CreateCredentialRequest createCredentialRequest =
         new CreateCredentialRequest()
@@ -142,6 +138,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
     assertThatThrownBy(() -> credentialOperations.getCredential(NEW_CREDENTIAL_NAME))
         .isInstanceOf(ApiException.class);
+
+    // Writes that race a concurrent write, each on its own credential.
+    assertDropRacingARenameDoesNotDeleteTheRenamedCredential();
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertUpdateRacingARenameIsNotFound();
+    assertDropAndUpdateBlockedPastTheLockTimeoutAreUnavailable();
   }
 
   @Test
@@ -571,8 +573,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed credential. */
-  @Test
-  public void dropRacingARenameDoesNotDeleteTheRenamedCredential() throws Exception {
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedCredential() throws Exception {
     UUID id = UUID.fromString(createCredential("drop_race").getId());
 
     TestUtils.assertApiException(
@@ -593,8 +594,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
-  @Test
-  public void renameKeepsAConcurrentCommentEdit() throws Exception {
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(createCredential("edit_race").getId());
 
     CredentialInfo renameReply =
@@ -621,8 +621,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   }
 
   /** An update that waits for a concurrent rename of the credential misses it, changing nothing. */
-  @Test
-  public void updateRacingARenameIsNotFound() throws Exception {
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
     UUID id = UUID.fromString(createCredential("update_race").getId());
 
     TestUtils.assertApiException(
@@ -646,20 +645,14 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
    * A drop or update that cannot get the credential row lock before the lock timeout fails as
    * UNAVAILABLE (503, retryable), not INTERNAL.
    */
-  @Test
-  public void dropAndUpdateBlockedPastTheLockTimeoutAreUnavailable() throws Exception {
+  private void assertDropAndUpdateBlockedPastTheLockTimeoutAreUnavailable() throws Exception {
     UUID id = UUID.fromString(createCredential("lock_timeout").getId());
     CredentialRepository impatient =
-        repositoriesWith(
-                properties ->
-                    properties.setProperty(
-                        "hibernate.connection.url",
-                        testDatabase.jdbcUrl()
-                            + switch (SupportedDatabase.selected()) {
-                              case H2 -> ";LOCK_TIMEOUT=50";
-                              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-                              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-                            }))
+        StorageCleanupTestSupport.auditedRepositories(
+                testDatabase
+                    .openHibernateConfigurator(testDatabase.hibernatePropertiesWithLockTimeout(50))
+                    .getSessionFactory(),
+                new ServerProperties(serverProperties))
             .getCredentialRepository();
     List<String> codes = new ArrayList<>();
     try (Session held = testDatabase.sessionFactory().openSession()) {
@@ -680,15 +673,11 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
       transaction.rollback();
     }
     assertThat(codes).containsExactly("drop=UNAVAILABLE", "update=UNAVAILABLE");
-  }
 
-  private Repositories repositoriesWith(Consumer<Properties> settings) {
-    Properties properties = testDatabase.hibernateProperties();
-    properties.setProperty("hibernate.hbm2ddl.auto", "none");
-    settings.accept(properties);
-    return StorageCleanupTestSupport.auditedRepositories(
-        testDatabase.openHibernateConfigurator(properties).getSessionFactory(),
-        new ServerProperties(serverProperties));
+    // Neither write took effect, and the rolled-back hold left the credential as created.
+    CredentialInfo unchanged = credentialOperations.getCredential("lock_timeout");
+    assertThat(unchanged.getId()).isEqualTo(id.toString());
+    assertThat(unchanged.getComment()).isEqualTo(COMMENT);
   }
 
   private static SafeCloseable requestContext() {
