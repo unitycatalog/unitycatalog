@@ -99,11 +99,12 @@ public interface CredId {
       // Case 3: Delta table — keyed by cred context + catalog.schema.table + operation + location.
       String credContextId = readCredContextId(conf);
       String tableOp = conf.get(UC_TABLE_OPERATION_KEY);
+      // getRaw, because a name may contain "${...}", which get would expand.
       UCDeltaTableIdentifier identifier =
           UCDeltaTableIdentifier.of(
-              conf.get(UC_DELTA_CATALOG_KEY),
-              conf.get(UC_DELTA_SCHEMA_KEY),
-              conf.get(UC_DELTA_TABLE_NAME_KEY));
+              conf.getRaw(UC_DELTA_CATALOG_KEY),
+              conf.getRaw(UC_DELTA_SCHEMA_KEY),
+              conf.getRaw(UC_DELTA_TABLE_NAME_KEY));
       String location = conf.get(UC_DELTA_LOCATION_KEY);
       return new DeltaTableCredId(credContextId, identifier, tableOp, location);
 

@@ -8,6 +8,7 @@ import io.unitycatalog.hadoop.internal.UCDeltaTableIdentifier;
 import io.unitycatalog.hadoop.internal.UCHadoopConfConstants;
 import io.unitycatalog.hadoop.internal.util.MapIdGenerator;
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
@@ -333,6 +334,30 @@ public class CredIdTest {
             entry(UCHadoopConfConstants.UC_DELTA_LOCATION_KEY, "s3://b/tbl"),
             entry(UCHadoopConfConstants.UC_TABLE_OPERATION_KEY, "READ_WRITE"));
     assertPropsRoundTrip(key);
+  }
+
+  @Test
+  void deltaTableNamesAreNotExpanded() {
+    // Hadoop's Configuration.get would replace "${user.name}" with the JVM property.
+    String literal = "${user.name}";
+    String expanded = System.getProperty("user.name");
+    for (UCDeltaTableIdentifier id :
+        List.of(
+            UCDeltaTableIdentifier.of(literal, "sch", "tbl"),
+            UCDeltaTableIdentifier.of("cat", literal, "tbl"),
+            UCDeltaTableIdentifier.of("cat", "sch", literal))) {
+      assertPropsRoundTrip(new DeltaTableCredId(CONTEXT_A, id, "READ", "s3://b/tbl"));
+    }
+    assertThat(createDeltaTableCredId(literal)).isNotEqualTo(createDeltaTableCredId(expanded));
+  }
+
+  private static CredId createDeltaTableCredId(String table) {
+    Configuration conf = new Configuration();
+    new DeltaTableCredId(
+            CONTEXT_A, UCDeltaTableIdentifier.of("cat", "sch", table), "READ", "s3://b/tbl")
+        .props()
+        .forEach(conf::set);
+    return CredId.create(conf);
   }
 
   @Test
