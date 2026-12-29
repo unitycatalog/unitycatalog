@@ -128,7 +128,9 @@ final class OntologyTools {
           "Returns ranked snippets with body, source and links where available, and page summaries,"
               + " kind, id, title, rank and domains, plus a partial flag; every term must match."
               + " Send 1 to 3 keywords (the key nouns, not a sentence). If nothing matches, retry"
-              + " with fewer or broader keywords. Results are permission-checked. Page summaries"
+              + " with fewer or broader keywords; if partial is true, even with no results, use"
+              + " more specific ones: a server limit may have cut off matches. max_results alone"
+              + " does not set partial. Results are permission-checked. Page summaries"
               + " may be drafts: read them with ontology_get_asset_info before relying on them and"
               + " cite sources. Prefer published pages when sources disagree. Call"
               + " ontology_submit_feedback once after using results.";

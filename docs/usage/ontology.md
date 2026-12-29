@@ -125,6 +125,13 @@ A `tools/list` request returns each tool's parameters. The tool descriptions ask
 
 `ontology_search` returns at most `max_results` pages and snippets together, 5 by default and 10 at most. `partial` is a separate signal: `true` means that the search reached the server's limit on matching pages or on matching snippets, so it may have missed some. `partial` stays `false` when only `max_results` shortens the list, so a list with `max_results` entries may still leave out matches. The limit is `server.knowledge.search-candidate-cap` in [Server configuration](../server/configuration.md).
 
+When `partial` is `true`, keep two things in mind:
+
+- **The best match can be missing.** The server cuts each kind to the limit in record ID order, before it ranks the matches.
+- **The list can be short or empty even when readable matches exist.** Read permission on snippets is checked after the cut, so snippets that the caller cannot read can use up the limit. Read permission on pages is checked before the cut, but a page that matches only through the name of a linked table the caller cannot read is dropped after it.
+
+More specific keywords can bring the matches under the limit.
+
 ## A worked agent session
 
 Suppose a user asks an agent, "How many customers churned last month?" With the demo loaded, the agent can work like this:

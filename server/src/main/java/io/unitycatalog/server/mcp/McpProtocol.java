@@ -185,7 +185,11 @@ final class McpProtocol {
     if (rows.isEmpty()) {
       result.put(
           "hint",
-          "No results. Every term must match; retry with fewer or broader keywords (1 to 3).");
+          page.partial()
+              ? "No results, but the search reached a server limit and may have missed matches."
+                  + " Every term must match; retry with more specific keywords (1 to 3)."
+              : "No results. Every term must match; retry with fewer or broader keywords"
+                  + " (1 to 3).");
     }
     return result;
   }
