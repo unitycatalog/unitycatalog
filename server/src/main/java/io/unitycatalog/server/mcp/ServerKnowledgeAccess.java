@@ -34,6 +34,7 @@ import io.unitycatalog.server.service.knowledge.KeywordRanker;
 import io.unitycatalog.server.service.knowledge.KnowledgeTokenizer;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -425,7 +426,9 @@ public final class ServerKnowledgeAccess extends AuthorizedService implements Kn
   }
 
   private static String normalizeTitle(String value) {
-    return value == null ? "" : value.strip().toLowerCase(Locale.ROOT);
+    if (value == null) return "";
+    // The same form as KnowledgeTokenizer, so a title that matches as terms also compares equal.
+    return Normalizer.normalize(value, Normalizer.Form.NFKC).strip().toLowerCase(Locale.ROOT);
   }
 
   /** Batch-renders pages under the full read rule, including indexed readable drafts. */
