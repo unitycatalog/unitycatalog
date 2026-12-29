@@ -419,6 +419,18 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
         .isInstanceOf(Exception.class);
     assertThatThrownBy(() -> modelOperations.getRegisteredModel(MODEL_FULL_NAME))
         .isInstanceOf(Exception.class);
+
+    // Writes that race a concurrent write, each on its own model in the catalog and schema above.
+    assertDropRacingARenameDoesNotDeleteTheRenamedModel();
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertCreateVersionKeepsAConcurrentModelWrite();
+    assertFinalizeRacingAnAlreadyFinalizedVersionIsRejected();
+    assertUpdateVersionKeepsAConcurrentFinalize();
+    assertDeleteVersionRacingADeleteIsNotFound();
+    assertUpdateRacingARenameIsNotFound();
+    assertCreateVersionRacingAModelRenameIsNotFound();
+    assertDropRacingAVersionCreateSeesTheVersion();
+    assertForceCascadeRacingAVersionCreateSeesTheVersion();
   }
 
   /**
@@ -437,8 +449,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed model. */
-  @Test
-  public void dropRacingARenameDoesNotDeleteTheRenamedModel() throws Exception {
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedModel() throws Exception {
     UUID id = UUID.fromString(createModel("drop_race").getId());
 
     TestUtils.assertApiException(
@@ -462,8 +473,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
-  @Test
-  public void renameKeepsAConcurrentCommentEdit() throws Exception {
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(createModel("edit_race").getId());
 
     runBlockedByHeldWrite(
@@ -480,8 +490,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   /**
    * A version created while waiting for a concurrent model write keeps it and is numbered after.
    */
-  @Test
-  public void createVersionKeepsAConcurrentModelWrite() throws Exception {
+  private void assertCreateVersionKeepsAConcurrentModelWrite() throws Exception {
     UUID id = UUID.fromString(createModel("create_race").getId());
 
     ModelVersionInfo version =
@@ -506,6 +515,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   /** A force delete that cannot lock a version fails as UNAVAILABLE and deletes nothing. */
   @Test
   public void forceDeleteBlockedByAVersionWriteIsUnavailable() throws Exception {
+    createCatalogAndSchema();
     UUID id = UUID.fromString(createModel("locked_version").getId());
     UUID versionId =
         UUID.fromString(
@@ -546,6 +556,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
    */
   @Test
   public void forceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked() throws Exception {
+    createCatalogAndSchema();
     UUID id = UUID.fromString(createModel("vanished_version").getId());
     List<UUID> versionIds = new ArrayList<>();
     for (int i = 0; i < 2; i++) {
@@ -586,8 +597,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** Finalizing a version that a concurrent writer already made READY is rejected. */
-  @Test
-  public void finalizeRacingAnAlreadyFinalizedVersionIsRejected() throws Exception {
+  private void assertFinalizeRacingAnAlreadyFinalizedVersionIsRejected() throws Exception {
     createModel("finalize_race");
     ModelVersionInfo version =
         modelOperations.createModelVersion(
@@ -647,9 +657,14 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
     assertThat(countChildren(RegisteredModelInfoDAO.class, "schemaId", id)).isZero();
   }
 
-  private RegisteredModelInfo createModel(String name) throws ApiException {
+  /** Creates the catalog and schema for a test that does not run inside {@link #testModelCRUD}. */
+  private void createCatalogAndSchema() throws ApiException {
     catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
     schemaOperations.createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME));
+  }
+
+  /** Creates a model in the catalog and schema that {@link #testModelCRUD} leaves in place. */
+  private RegisteredModelInfo createModel(String name) throws ApiException {
     return modelOperations.createRegisteredModel(
         new CreateRegisteredModel()
             .name(name)
@@ -663,8 +678,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** A comment update that waits for a concurrent finalize keeps the version READY. */
-  @Test
-  public void updateVersionKeepsAConcurrentFinalize() throws Exception {
+  private void assertUpdateVersionKeepsAConcurrentFinalize() throws Exception {
     createModel("update_race");
     ModelVersionInfo version =
         modelOperations.createModelVersion(
@@ -693,8 +707,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
    * A version delete that waits for a concurrent delete of the same version finds no row, and
    * queues no cleanup of the version's storage.
    */
-  @Test
-  public void deleteVersionRacingADeleteIsNotFound() throws Exception {
+  private void assertDeleteVersionRacingADeleteIsNotFound() throws Exception {
     createModel("delete_version_race");
     ModelVersionInfo version =
         modelOperations.createModelVersion(
@@ -725,8 +738,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** An update that waits for a concurrent rename of the model misses it and changes nothing. */
-  @Test
-  public void updateRacingARenameIsNotFound() throws Exception {
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
     RegisteredModelInfo model = createModel("update_model_race");
     UUID id = UUID.fromString(model.getId());
 
@@ -756,8 +768,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   /**
    * A version create that waits for a concurrent rename of its model misses it and adds nothing.
    */
-  @Test
-  public void createVersionRacingAModelRenameIsNotFound() throws Exception {
+  private void assertCreateVersionRacingAModelRenameIsNotFound() throws Exception {
     UUID id = UUID.fromString(createModel("create_version_race").getId());
 
     TestUtils.assertApiException(
@@ -795,9 +806,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   /**
    * A drop that waits for the model row lock while a version create commits must see that version.
    */
-  @Test
-  public void dropRacingAVersionCreateSeesTheVersion() throws Exception {
-    createModel("drop_version_race_first");
+  private void assertDropRacingAVersionCreateSeesTheVersion() throws Exception {
     for (boolean force : new boolean[] {false, true}) {
       String name = "drop_version_race_" + force;
       UUID id =
@@ -864,8 +873,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
    * A forced schema or catalog delete that waits for a model's row lock while a version create
    * commits must see that version, so no version row is left behind.
    */
-  @Test
-  public void forceCascadeRacingAVersionCreateSeesTheVersion() throws Exception {
+  private void assertForceCascadeRacingAVersionCreateSeesTheVersion() throws Exception {
     for (boolean catalogDelete : new boolean[] {false, true}) {
       String catalog = "cascade_race_catalog_" + catalogDelete;
       String schema = "cascade_race_schema";
