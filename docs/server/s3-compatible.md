@@ -74,9 +74,9 @@ Every instance must run a server version with `server.credential-encryption-prev
 starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll
 back to an older version only once step 5 has passed, and give it the new key as
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`; until then a secret may still be stored with the old key, which it cannot
-read. If step 5 does not pass, keep this version and its previous keys. With the Helm chart, read
-[Rotate the key with the Helm chart](#rotate-the-key-with-the-helm-chart) first. Keep every previous key that a stored
-secret may still use: the commands below add to the list rather than replace it.
+read. If step 5 does not pass, keep this version and its previous keys. The Helm chart does not yet pass
+`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as written. Keep
+every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
 To rotate:
 
 1. Finish step 6 of any earlier rotation first, so that its new key is not overwritten.
@@ -87,14 +87,17 @@ To rotate:
    instance and restart them all, so each one can read secrets stored with it:
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
+    new_key="$(cat uc-credential-encryption.new.key)" &&
+      export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="${new_key:?is empty},${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
     ```
 
-3. On every instance, make the new key current and move the old key into the previous keys, then restart them:
+3. On every instance, make the new key current and move the old key into the previous keys, then restart them. If the
+   commands here or in step 2 fail, they change neither variable: fix the cause and run them again before you go on.
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.new.key)"
+    old_key="$(cat uc-credential-encryption.key)" && new_key="$(cat uc-credential-encryption.new.key)" &&
+      export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="${old_key:?is empty},${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}" \
+        UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="${new_key:?is empty}"
     ```
 
    The first instance to restart re-encrypts the stored secrets with the new key. An instance that skipped step 2
@@ -124,60 +127,6 @@ previous keys and restart, which re-encrypts its values. To print the id of each
 ```sh
 for f in uc-credential-encryption*.key; do echo "$f $(openssl base64 -d -A -in "$f" | openssl dgst -sha256 -r | cut -c1-8)"; done
 ```
-
-### Rotate the key with the Helm chart
-
-The steps above apply with these changes. The examples use the release and Secret names of the [Helm](helm.md) page
-and the chart's README.
-
-Keep both variables in the Secret that `server.credentialEncryptionKeySecret` names. The chart sets
-`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` from it, so `server.deployment.extraEnv` rejects that name; use `extraEnv` for the
-previous keys only:
-
-```yaml
-server:
-  credentialEncryptionKeySecret:
-    name: uc-credential-encryption
-  deployment:
-    extraEnv:
-      - name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS
-        valueFrom:
-          secretKeyRef:
-            name: uc-credential-encryption
-            key: previousKeys
-```
-
-Before step 1, load the current values from the Secret. The first command fails if the key file already exists:
-
-```sh
-(umask 077; set -o noclobber; kubectl get secret uc-credential-encryption --namespace unitycatalog \
-  -o jsonpath='{.data.encryptionKey}' | base64 -d > uc-credential-encryption.key)
-export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
-export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(kubectl get secret uc-credential-encryption \
-  --namespace unitycatalog -o jsonpath='{.data.previousKeys}' | base64 -d)"
-```
-
-The `export` commands in the steps change only your shell. After each step that changes the variables, write them to
-the Secret; `previousKeys` may be empty:
-
-```sh
-kubectl create secret generic uc-credential-encryption --namespace unitycatalog \
-  --from-literal=encryptionKey="$UC_SERVER_CREDENTIAL_ENCRYPTION_KEY" \
-  --from-literal=previousKeys="$UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS" \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-
-After the first of these updates, run `helm upgrade` with the values above. Then, wherever a step restarts the server,
-restart the Deployment and wait for it to finish. `helm upgrade` alone does not do that: it starts new pods only when
-the pod template changes, and a changed Secret does not change it.
-
-```sh
-kubectl rollout restart deployment/unitycatalog-server --namespace unitycatalog
-kubectl rollout status deployment/unitycatalog-server --namespace unitycatalog
-```
-
-If `server.deployment.updateStrategy.type` is `RollingUpdate`, do step 2 even with one replica: a rolling update runs the
-old and the new pod together for a while.
 
 # Create a storage credential
 
