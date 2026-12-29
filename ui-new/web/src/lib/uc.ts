@@ -1,5 +1,6 @@
 import { proxyClient } from "@/lib/transport";
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
+import type { GenEnum } from "@bufbuild/protobuf/codegenv2";
 
 // Native Unity Catalog REST surface prefixes. Mirrors the current ui's constants.
 export const UC_API_PREFIX = "/api/2.1/unity-catalog";
@@ -111,9 +112,11 @@ export function formatTimestamp(value?: Timestamp): string {
   ).toLocaleString();
 }
 
-export function enumLabel(
-  labels: Record<number, string>,
-  value?: number,
+// enumLabel returns the protobuf enum member name, or undefined for 0
+// (UNSPECIFIED), undefined, or unknown values.
+export function enumLabel<T extends number>(
+  schema: GenEnum<T>,
+  value?: NoInfer<T>,
 ): string | undefined {
-  return value ? labels[value] : undefined;
+  return value ? schema.value[value]?.localName : undefined;
 }

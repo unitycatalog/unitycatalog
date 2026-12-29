@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { create } from "@bufbuild/protobuf";
 import { Table as TableIcon } from "lucide-react";
 
 vi.mock("@tanstack/react-router", () => import("@/test/tanstack-router-mock"));
+
+import { ColumnInfoSchema, ColumnTypeName } from "@/gen/uc/v1/common_pb";
+import ColumnsTable from "@/components/ColumnsTable";
 
 import MetaGrid from "@/components/MetaGrid";
 import PropertiesCard from "@/components/PropertiesCard";
@@ -135,5 +139,37 @@ describe("ThemeSwitcher", () => {
       "aria-pressed",
       "true",
     );
+  });
+});
+
+describe("ColumnsTable", () => {
+  it("falls back to enumLabel when typeText is empty and omits UNSPECIFIED", () => {
+    render(
+      <ColumnsTable
+        columns={[
+          create(ColumnInfoSchema, {
+            name: "a",
+            typeText: "varchar(10)",
+            typeName: ColumnTypeName.STRING,
+          }),
+          create(ColumnInfoSchema, {
+            name: "b",
+            typeText: "",
+            typeName: ColumnTypeName.INT,
+          }),
+          create(ColumnInfoSchema, {
+            name: "c",
+            typeText: "",
+            typeName: ColumnTypeName.UNSPECIFIED,
+          }),
+        ]}
+      />,
+    );
+    const typeCell = (name: string) =>
+      within(screen.getByText(name).closest("tr")!).getAllByRole("cell")[2];
+    expect(typeCell("a")).toHaveTextContent(/^varchar\(10\)$/);
+    expect(typeCell("b")).toHaveTextContent(/^INT$/);
+    expect(typeCell("c")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
   });
 });

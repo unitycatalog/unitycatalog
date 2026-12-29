@@ -1,4 +1,4 @@
-import { ColumnTypeName, type ColumnInfo } from "@/gen/uc/v1/common_pb";
+import { ColumnTypeNameSchema, type ColumnInfo } from "@/gen/uc/v1/common_pb";
 import { enumLabel } from "@/lib/uc";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/table";
 
 function columnType(c: ColumnInfo): string {
-  return c.typeText || enumLabel(ColumnTypeName, c.typeName) || "—";
+  return c.typeText || enumLabel(ColumnTypeNameSchema, c.typeName) || "—";
 }
 
 // ColumnsTable lists the columns of a table or metric view.

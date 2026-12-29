@@ -6,7 +6,7 @@ import {
   useUpdateVolume,
 } from "@/hooks/volumes";
 import { enumLabel, formatTimestamp } from "@/lib/uc";
-import { VolumeType } from "@/gen/uc/v1/volume_pb";
+import { VolumeTypeSchema } from "@/gen/uc/v1/volume_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
 import DescriptionCard from "@/components/DescriptionCard";
@@ -40,7 +40,7 @@ export default function VolumeDetails({
         catalog={catalog}
         schema={schema}
         badges={
-          [enumLabel(VolumeType, data?.volumeType), "VOLUME"].filter(
+          [enumLabel(VolumeTypeSchema, data?.volumeType), "VOLUME"].filter(
             Boolean,
           ) as string[]
         }
@@ -110,7 +110,8 @@ export default function VolumeDetails({
                       { label: "Full name", value: data?.fullName || fullName },
                       {
                         label: "Type",
-                        value: enumLabel(VolumeType, data?.volumeType) || "—",
+                        value:
+                          enumLabel(VolumeTypeSchema, data?.volumeType) || "—",
                       },
                       { label: "Owner", value: data?.audit?.owner || "—" },
                       {

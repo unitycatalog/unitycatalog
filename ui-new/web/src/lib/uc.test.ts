@@ -14,6 +14,7 @@ import {
   UCError,
 } from "@/lib/uc";
 import { setToken } from "@/lib/session";
+import { TableType, TableTypeSchema } from "@/gen/uc/v1/table_pb";
 
 const call = proxyClient.call as unknown as Mock;
 
@@ -109,15 +110,10 @@ describe("helpers", () => {
   });
 
   it("enumLabel omits UNSPECIFIED (0), undefined, and unknown values", () => {
-    const labels: Record<number, string> = {
-      0: "UNSPECIFIED",
-      1: "MANAGED",
-      6: "VIEW",
-    };
-    expect(enumLabel(labels, 0)).toBeUndefined();
-    expect(enumLabel(labels, undefined)).toBeUndefined();
-    expect(enumLabel(labels, 1)).toBe("MANAGED");
-    expect(enumLabel(labels, 6)).toBe("VIEW");
-    expect(enumLabel(labels, 99)).toBeUndefined();
+    expect(enumLabel(TableTypeSchema, TableType.UNSPECIFIED)).toBeUndefined();
+    expect(enumLabel(TableTypeSchema, undefined)).toBeUndefined();
+    expect(enumLabel(TableTypeSchema, TableType.MANAGED)).toBe("MANAGED");
+    expect(enumLabel(TableTypeSchema, TableType.VIEW)).toBe("VIEW");
+    expect(enumLabel(TableTypeSchema, 99 as TableType)).toBeUndefined();
   });
 });

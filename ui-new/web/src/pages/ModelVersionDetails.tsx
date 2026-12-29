@@ -10,7 +10,10 @@ import {
   useUpdateModelVersion,
 } from "@/hooks/models";
 import { enumLabel, formatTimestamp } from "@/lib/uc";
-import { ModelVersionStatus } from "@/gen/uc/v1/model_pb";
+import {
+  ModelVersionStatus,
+  ModelVersionStatusSchema,
+} from "@/gen/uc/v1/model_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
 import DescriptionCard from "@/components/DescriptionCard";
@@ -40,7 +43,7 @@ export default function ModelVersionDetails({
   const updateVersion = useUpdateModelVersion();
   const finalizeVersion = useFinalizeModelVersion();
   const parsedVersion = parseModelVersion(version);
-  const status = enumLabel(ModelVersionStatus, data?.status);
+  const status = enumLabel(ModelVersionStatusSchema, data?.status);
   // This UI hint trusts bridge /config; UC remains authoritative if its auth
   // settings disagree with the bridge's.
   const auth = useOptionalAuth();
