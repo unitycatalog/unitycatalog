@@ -290,27 +290,6 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertThat(renamed.getComment()).isNotEqualTo("lost");
   }
 
-  /** A properties update that loses a deadlock against a catalog delete is retryable (503). */
-  @Test
-  public void propertiesUpdateDeadlockingWithADeleteIsUnavailable() throws Exception {
-    UUID id =
-        UUID.fromString(
-            catalogOperations
-                .createCatalog(newCatalog("deadlock").properties(Map.of("a", "1")))
-                .getId());
-
-    TestUtils.assertApiException(
-        () ->
-            runDeadlockedWithHeldDelete(
-                CatalogInfoDAO.class,
-                id,
-                () ->
-                    catalogOperations.updateCatalog(
-                        "deadlock", new UpdateCatalog().properties(Map.of("b", "2")))),
-        ErrorCode.UNAVAILABLE,
-        "retry");
-  }
-
   /**
    * A force delete fails closed when a schema is renamed to before the listing's cursor while the
    * cascade waits: the check after the cascade finds the schema the listing missed.

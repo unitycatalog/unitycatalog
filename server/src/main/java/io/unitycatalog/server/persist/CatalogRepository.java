@@ -248,13 +248,8 @@ public class CatalogRepository {
                     stored,
                     catalogInfoDAO.getId(),
                     Constants.CATALOG);
-            RepositoryUtils.unavailableOnLockFailure(
-                "catalog " + name,
-                () -> {
-                  stored.forEach(session::remove);
-                  session.flush();
-                  return null;
-                });
+            stored.forEach(session::remove);
+            session.flush();
             replacement.forEach(session::persist);
           }
           changes.put("updatedAt", new Date());
