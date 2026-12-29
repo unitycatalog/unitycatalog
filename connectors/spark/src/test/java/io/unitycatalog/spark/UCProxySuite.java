@@ -875,47 +875,73 @@ public class UCProxySuite {
   // -- relation cache tests --
 
   /**
-   * Spark caches the relation it resolves for a non-Delta table under the table's name, so DROP and
-   * CREATE in this session, and REFRESH TABLE after another client moved the table, must clear that
-   * entry, or the session keeps reading the files at the table's previous location. UC is faked by
-   * a map that the test edits directly to stand for another client. The mixed-case name checks the
-   * entry is found under the name as UC spells it, not a lowercased one.
+   * Spark caches the relation it resolves for a non-Delta table under the table's name, so DROP,
+   * CREATE, REFRESH TABLE, and RENAME must clear that entry, or the session keeps reading the files
+   * at the table's previous location. Each catalog reuses one Spark session across the exact-case,
+   * rename, and lowercasing-server scenarios. UC is faked by a map that the test edits directly to
+   * stand for another client.
    */
   @ParameterizedTest
-  @CsvSource({
-    "spark_catalog, t",
-    "spark_catalog, MixedCase_T",
-    CATALOG_NAME + ", t",
-    CATALOG_NAME + ", MixedCase_T"
-  })
-  public void testReadFollowsTableRecreatedAtAnotherLocation(
-      String catalogName, String table, @TempDir Path dir) throws Exception {
-    UCProxyTestFixture fixture = new UCProxyTestFixture().build(catalogName);
-    Map<String, TableInfo> tables = new HashMap<>();
-    fakeTableStore(fixture.mockTablesApi, tables);
-    String tableName = String.join(".", catalogName, SCHEMA_NAME, table);
+  @ValueSource(strings = {"spark_catalog", CATALOG_NAME, "Mixed_Catalog"})
+  public void testReadFollowsTableRecreatedAtAnotherLocation(String catalogName, @TempDir Path dir)
+      throws Exception {
     SparkSession spark = sessionWithCatalog(catalogName);
     try {
-      routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
-      String createSql = "CREATE TABLE " + tableName + " (id INT) USING PARQUET LOCATION '%s'";
+      String location0 = writeId(spark, dir, 0);
+      String location1 = writeId(spark, dir, 1);
+      String location2 = writeId(spark, dir, 2);
+      String location3 = writeId(spark, dir, 3);
 
-      spark.sql(String.format(createSql, writeId(spark, dir, 0)));
-      assertThat(readId(spark, tableName)).isEqualTo(0);
+      UCProxyTestFixture exactFixture = new UCProxyTestFixture().build(catalogName);
+      Map<String, TableInfo> exactTables = new HashMap<>();
+      fakeTableStore(exactFixture.mockTablesApi, exactTables);
+      routeToProxy(spark, catalogName, (UCProxy) exactFixture.proxy);
+      // MixedCase_T checks the cache entry is found under UC's spelling, not a lowercased one.
+      for (String table : List.of("t", "MixedCase_T")) {
+        assertReadFollowsRecreatedTable(
+            spark, exactTables, catalogName, table, location0, location1, location2, location3);
+      }
+      assertReadFollowsRenamedTable(
+          spark, exactFixture.proxy, exactTables, catalogName, location0, location1);
 
-      spark.sql("DROP TABLE " + tableName);
-      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 1)));
-      assertThat(readId(spark, tableName)).isEqualTo(1);
-
-      tables.remove(tableName);
-      spark.sql(String.format(createSql, writeId(spark, dir, 2)));
-      assertThat(readId(spark, tableName)).isEqualTo(2);
-
-      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 3)));
-      spark.sql("REFRESH TABLE " + tableName);
-      assertThat(readId(spark, tableName)).isEqualTo(3);
+      UCProxyTestFixture lowerFixture = new UCProxyTestFixture().build(catalogName);
+      Map<String, TableInfo> lowerTables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      fakeTableStore(
+          lowerFixture.mockTablesApi, lowerTables, name -> name.toLowerCase(Locale.ROOT));
+      routeToProxy(spark, catalogName, (UCProxy) lowerFixture.proxy);
+      assertReadFollowsRecreatedWhenServerLowercasesNames(
+          spark, lowerTables, catalogName, location0, location1);
     } finally {
       spark.stop();
     }
+  }
+
+  private static void assertReadFollowsRecreatedTable(
+      SparkSession spark,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String table,
+      String location0,
+      String location1,
+      String location2,
+      String location3) {
+    String tableName = String.join(".", catalogName, SCHEMA_NAME, table);
+    String createSql = "CREATE TABLE " + tableName + " (id INT) USING PARQUET LOCATION '%s'";
+
+    spark.sql(String.format(createSql, location0));
+    assertThat(readId(spark, tableName)).isEqualTo(0);
+
+    spark.sql("DROP TABLE " + tableName);
+    tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, location1));
+    assertThat(readId(spark, tableName)).isEqualTo(1);
+
+    tables.remove(tableName);
+    spark.sql(String.format(createSql, location2));
+    assertThat(readId(spark, tableName)).isEqualTo(2);
+
+    tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, location3));
+    spark.sql("REFRESH TABLE " + tableName);
+    assertThat(readId(spark, tableName)).isEqualTo(3);
   }
 
   /**
@@ -923,47 +949,38 @@ public class UCProxySuite {
    * cache the relation under the lowercased name, so DROP, CREATE and REFRESH TABLE must clear that
    * entry when the statement spells the name differently.
    */
-  @ParameterizedTest
-  @ValueSource(strings = {"spark_catalog", CATALOG_NAME, "Mixed_Catalog"})
-  public void testReadFollowsTableRecreatedWhenServerLowercasesNames(
-      String catalogName, @TempDir Path dir) throws Exception {
-    UCProxyTestFixture fixture = new UCProxyTestFixture().build(catalogName);
-    Map<String, TableInfo> tables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-    fakeTableStore(fixture.mockTablesApi, tables, name -> name.toLowerCase(Locale.ROOT));
+  private static void assertReadFollowsRecreatedWhenServerLowercasesNames(
+      SparkSession spark,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String location0,
+      String location1) {
     String prefix = catalogName + ".Mixed_Schema.";
     String createSql = "CREATE TABLE " + prefix + "%s (id INT) USING PARQUET LOCATION '%s'";
-    SparkSession spark = sessionWithCatalog(catalogName);
-    try {
-      routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
-      String location0 = writeId(spark, dir, 0);
-      String location1 = writeId(spark, dir, 1);
-      List<String> names = List.of("Dropped", "Created", "Refreshed", "Refreshed_Other_Case");
-      for (String name : names) {
-        spark.sql(String.format(createSql, name, location0));
-        assertThat(readId(spark, prefix + name)).isEqualTo(0);
-      }
-
-      spark.sql("DROP TABLE " + prefix + "Dropped");
-      tables.remove(prefix + "Created");
-      // Another client recreates `dropped` and moves both `refreshed` tables. `created` stays
-      // absent, so this session creates it.
-      for (String name : List.of("dropped", "refreshed", "refreshed_other_case")) {
-        tables.put(
-            prefix + name,
-            parquetTable(catalogName.toLowerCase(Locale.ROOT), "mixed_schema", name, location1));
-      }
-      spark.sql(String.format(createSql, "Created", location1));
-      spark.sql("REFRESH TABLE " + prefix + "Refreshed");
-      spark.sql("REFRESH TABLE " + prefix + "REFRESHED_OTHER_CASE");
-
-      SoftAssertions softly = new SoftAssertions();
-      for (String name : names) {
-        softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
-      }
-      softly.assertAll();
-    } finally {
-      spark.stop();
+    List<String> names = List.of("Dropped", "Created", "Refreshed", "Refreshed_Other_Case");
+    for (String name : names) {
+      spark.sql(String.format(createSql, name, location0));
+      assertThat(readId(spark, prefix + name)).isEqualTo(0);
     }
+
+    spark.sql("DROP TABLE " + prefix + "Dropped");
+    tables.remove(prefix + "Created");
+    // Another client recreates `dropped` and moves both `refreshed` tables. `created` stays
+    // absent, so this session creates it.
+    for (String name : List.of("dropped", "refreshed", "refreshed_other_case")) {
+      tables.put(
+          prefix + name,
+          parquetTable(catalogName.toLowerCase(Locale.ROOT), "mixed_schema", name, location1));
+    }
+    spark.sql(String.format(createSql, "Created", location1));
+    spark.sql("REFRESH TABLE " + prefix + "Refreshed");
+    spark.sql("REFRESH TABLE " + prefix + "REFRESHED_OTHER_CASE");
+
+    SoftAssertions softly = new SoftAssertions();
+    for (String name : names) {
+      softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
+    }
+    softly.assertAll();
   }
 
   /**
@@ -971,58 +988,49 @@ public class UCProxySuite {
    * another client dropped it. Calling the catalog directly covers the source name too, since ALTER
    * TABLE RENAME itself invalidates only the source.
    */
-  @ParameterizedTest
-  @ValueSource(strings = {"spark_catalog", CATALOG_NAME})
-  public void testReadFollowsRenamedTable(String catalogName, @TempDir Path dir) throws Exception {
-    UCProxyTestFixture fixture = new UCProxyTestFixture().build(catalogName);
-    Map<String, TableInfo> tables = new HashMap<>();
-    fakeTableStore(fixture.mockTablesApi, tables);
+  private static void assertReadFollowsRenamedTable(
+      SparkSession spark,
+      TableCatalog proxy,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String location0,
+      String location1)
+      throws Exception {
     String prefix = catalogName + "." + SCHEMA_NAME + ".";
-    SparkSession spark = sessionWithCatalog(catalogName);
-    try {
-      routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
-      String location0 = writeId(spark, dir, 0);
-      String location1 = writeId(spark, dir, 1);
-      String rename = "ALTER TABLE " + prefix + "staging RENAME TO ";
-      Map<String, Runnable> renames =
-          Map.of(
-              // Spark fills in the schema of a bare SQL target, so call the proxy directly.
-              "live_1",
-              () ->
-                  ((UCProxy) fixture.proxy)
-                      .renameTable(
-                          Identifier.of(NAMESPACE, "staging"),
-                          Identifier.of(new String[0], "live_1")),
-              "live_2",
-              () -> spark.sql(rename + SCHEMA_NAME + ".live_2"),
-              "live_3",
-              () -> spark.sql(rename + prefix + "live_3"));
-      List<String> readNames =
-          Stream.concat(renames.keySet().stream(), Stream.of("source"))
-              .collect(Collectors.toList());
-      for (String name : readNames) {
-        tables.put(prefix + name, parquetTable(catalogName, SCHEMA_NAME, name, location0));
-        assertThat(readId(spark, prefix + name)).isEqualTo(0);
-      }
-
-      for (Map.Entry<String, Runnable> target : renames.entrySet()) {
-        tables.put(
-            prefix + "staging", parquetTable(catalogName, SCHEMA_NAME, "staging", location1));
-        tables.remove(prefix + target.getKey());
-        target.getValue().run();
-      }
-      fixture.proxy.renameTable(
-          Identifier.of(NAMESPACE, "source"), Identifier.of(NAMESPACE, "target"));
-      tables.put(prefix + "source", parquetTable(catalogName, SCHEMA_NAME, "source", location1));
-
-      SoftAssertions softly = new SoftAssertions();
-      for (String name : readNames) {
-        softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
-      }
-      softly.assertAll();
-    } finally {
-      spark.stop();
+    String rename = "ALTER TABLE " + prefix + "staging RENAME TO ";
+    Map<String, Runnable> renames =
+        Map.of(
+            // Spark fills in the schema of a bare SQL target, so call the proxy directly.
+            "live_1",
+            () ->
+                ((UCProxy) proxy)
+                    .renameTable(
+                        Identifier.of(NAMESPACE, "staging"),
+                        Identifier.of(new String[0], "live_1")),
+            "live_2",
+            () -> spark.sql(rename + SCHEMA_NAME + ".live_2"),
+            "live_3",
+            () -> spark.sql(rename + prefix + "live_3"));
+    List<String> readNames =
+        Stream.concat(renames.keySet().stream(), Stream.of("source")).collect(Collectors.toList());
+    for (String name : readNames) {
+      tables.put(prefix + name, parquetTable(catalogName, SCHEMA_NAME, name, location0));
+      assertThat(readId(spark, prefix + name)).isEqualTo(0);
     }
+
+    for (Map.Entry<String, Runnable> target : renames.entrySet()) {
+      tables.put(prefix + "staging", parquetTable(catalogName, SCHEMA_NAME, "staging", location1));
+      tables.remove(prefix + target.getKey());
+      target.getValue().run();
+    }
+    proxy.renameTable(Identifier.of(NAMESPACE, "source"), Identifier.of(NAMESPACE, "target"));
+    tables.put(prefix + "source", parquetTable(catalogName, SCHEMA_NAME, "source", location1));
+
+    SoftAssertions softly = new SoftAssertions();
+    for (String name : readNames) {
+      softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
+    }
+    softly.assertAll();
   }
 
   /**
