@@ -8,8 +8,10 @@ import com.linecorp.armeria.server.annotation.ExceptionHandlerFunction;
 import io.opensharing.http.ApiException;
 import io.opensharing.http.ApiExceptionHandler;
 import io.unitycatalog.server.exception.BaseException;
-import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.exception.BaseExceptionHandler;
 import java.util.concurrent.CompletionException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Renders every failure on OpenSharing's provider routes as OpenSharing's {@code {errorCode,
@@ -17,6 +19,8 @@ import java.util.concurrent.CompletionException;
  * keeps its status.
  */
 final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(OpenSharingExceptionHandler.class);
 
   private final ApiExceptionHandler openSharing = new ApiExceptionHandler();
 
@@ -34,8 +38,9 @@ final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
 
   /**
    * UC's failure with its own status and OpenSharing's error code for that status, or UC's code
-   * where OpenSharing has none. A server error other than UNAVAILABLE stays as it is, so
-   * OpenSharing's handler logs it and keeps its message from the caller.
+   * where OpenSharing has none. 5xx messages (except 501) are masked so internal details do not
+   * reach the caller; the original cause is logged for 503 since OpenSharing's handler does not
+   * log it. Other server errors pass through so OpenSharing's handler logs them.
    */
   private static Throwable openSharingFailure(BaseException uc) {
     int status = uc.getErrorCode().getHttpStatus().code();
@@ -47,10 +52,13 @@ final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
       case 404 -> ApiException.notFound(message);
       case 409 -> ApiException.conflict(message);
       case 501 -> ApiException.notImplemented(message);
+      case 503 -> {
+        LOGGER.error("OpenSharing request failed", uc);
+        yield new ApiException(
+            status, uc.getErrorCode().name(), BaseExceptionHandler.INTERNAL_ERROR_MESSAGE);
+      }
       default ->
-          status < 500 || uc.getErrorCode() == ErrorCode.UNAVAILABLE
-              ? new ApiException(status, uc.getErrorCode().name(), message)
-              : uc;
+          status < 500 ? new ApiException(status, uc.getErrorCode().name(), message) : uc;
     };
   }
 }

@@ -954,7 +954,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(failure.getCode()).isEqualTo(500);
     ErrorResponse error = ErrorResponseParser.fromJson(failure.getResponseBody());
     assertThat(error.type()).isEqualTo(ServiceFailureException.class.getSimpleName());
-    assertThat(error.message()).isEqualTo("Could not read this table");
+    assertThat(error.message()).isEqualTo("Internal server error");
     assertThat(
             tableOperations
                 .getTable(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unreadable")
@@ -2778,9 +2778,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     ErrorResponse error = ErrorResponseParser.fromJson(e.getResponseBody());
     assertThat(error.code()).isEqualTo(500);
     assertThat(error.type()).isEqualTo(ServiceFailureException.class.getSimpleName());
-    // The message says the table could not be read, and where the server keeps its files is not the
-    // client's business.
-    assertThat(error.message()).isEqualTo("Could not read this table");
+    // The message is masked so internal details do not reach the caller.
+    assertThat(error.message()).isEqualTo("Internal server error");
     assertThat(error.message()).doesNotContain(icebergTableLocation.toString());
   }
 

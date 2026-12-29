@@ -268,7 +268,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         "ALTER TABLE uc_token_revocations ADD CONSTRAINT logout_db_failure"
             + " CHECK (expires_at IS NULL)");
     try {
-      assertServerErrorWithMessage(logout(accessToken), "Failed to revoke token");
+      assertServerErrorWithMessage(logout(accessToken), "Internal server error");
     } finally {
       runSql("ALTER TABLE uc_token_revocations DROP CONSTRAINT logout_db_failure");
     }
@@ -276,7 +276,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     // Token exchange: the revocation table is gone, so the revocation check fails.
     runSql("ALTER TABLE uc_token_revocations RENAME TO uc_token_revocations_moved");
     try {
-      assertServerErrorWithMessage(exchangeToken(accessToken), "Failed to check token revocation");
+      assertServerErrorWithMessage(exchangeToken(accessToken), "Internal server error");
     } finally {
       runSql("ALTER TABLE uc_token_revocations_moved RENAME TO uc_token_revocations");
     }
@@ -826,7 +826,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
       assertThat(response.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
       JsonNode json = MAPPER.readTree(response.contentUtf8());
       assertThat(json.get("status").asText()).isEqualTo("500");
-      assertThat(json.get("detail").asText()).startsWith("Failed to create user");
+      assertThat(json.get("detail").asText()).isEqualTo("Internal server error");
     } finally {
       runSql("ALTER TABLE uc_users DROP CONSTRAINT scim_db_failure");
     }

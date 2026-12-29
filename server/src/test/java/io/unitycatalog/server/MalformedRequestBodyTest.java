@@ -289,7 +289,7 @@ public class MalformedRequestBodyTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(500);
     assertThat(resp.contentUtf8())
         .contains("\"error_code\":\"INTERNAL\"")
-        .contains("\"message\":\"Failed to create function\"")
+        .contains("\"message\":\"Internal server error\"")
         .doesNotContainIgnoringCase("insert into")
         .doesNotContainIgnoringCase("SQL statement")
         .doesNotContainIgnoringCase("LEAKME123");

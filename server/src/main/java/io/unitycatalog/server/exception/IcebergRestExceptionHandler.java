@@ -60,7 +60,7 @@ public class IcebergRestExceptionHandler extends BaseExceptionHandler {
               new NoSuchTableException(exception, "%s", message));
     }
     logIfServerError(ctx, httpStatus(exception), cause);
-    return createErrorResponse(exception);
+    return createErrorResponse(maskServerError(exception));
   }
 
   /**
