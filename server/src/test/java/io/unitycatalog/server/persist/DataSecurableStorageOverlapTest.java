@@ -470,7 +470,7 @@ class DataSecurableStorageOverlapTest {
     String update =
         kind.equals("volume")
             ? "UPDATE VolumeInfoDAO SET storageLocation = :location WHERE storageLocation ="
-                  + " :original"
+                + " :original"
             : "UPDATE TableInfoDAO SET url = :location WHERE url = :original";
     int updated =
         testDatabase
