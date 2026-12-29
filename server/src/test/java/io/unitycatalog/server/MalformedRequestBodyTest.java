@@ -28,10 +28,12 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
+  private static final String CATALOGS_PATH = "/api/2.1/unity-catalog/catalogs";
   private static final String CREDENTIALS_PATH = "/api/2.1/unity-catalog/credentials";
   private static final String CREDENTIAL_PATCH_PATH = CREDENTIALS_PATH + "/test_cred";
   private static final String AUTH_TOKENS_PATH = "/api/1.0/unity-control/auth/tokens";
   private static final String SCIM_USERS_PATH = "/api/1.0/unity-control/scim2/Users";
+  private static final String DELTA_COMMITS_PATH = "/api/2.1/unity-catalog/delta/preview/commits";
   private static final String FUNCTIONS_PATH = "/api/2.1/unity-catalog/functions";
   private static final String DELTA_TABLES_PATH =
       "/api/2.1/unity-catalog/delta/v1/catalogs/c/schemas/s/tables";
@@ -149,6 +151,39 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 SCIM_USERS_PATH,
                 "{\"userName\":{\"nested\":1}}",
                 MSG_WRONG_STRUCTURE),
+            // Repeated keys in one object, top-level and nested. The /delta/v1 mapper is separate
+            // and keeps the last value, while the legacy delta/preview/commits route is strict.
+            new Case(
+                Surface.UC,
+                HttpMethod.POST,
+                CATALOGS_PATH,
+                "{\"name\":\"first_cat\",\"name\":\"second_cat\"}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.UC,
+                HttpMethod.POST,
+                CATALOGS_PATH,
+                "{\"name\":\"c\",\"properties\":{\"k\":\"v1\",\"k\":\"v2\"}}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.AUTH,
+                HttpMethod.POST,
+                AUTH_TOKENS_PATH,
+                "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\","
+                    + "\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\"}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.SCIM,
+                HttpMethod.POST,
+                SCIM_USERS_PATH,
+                "{\"userName\":\"a\",\"userName\":\"b\"}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.UC,
+                HttpMethod.POST,
+                DELTA_COMMITS_PATH,
+                "{\"table_id\":\"a\",\"table_id\":\"b\"}",
+                MSG_INVALID_JSON),
             // DELTA surface
             new Case(Surface.DELTA, HttpMethod.POST, DELTA_TABLES_PATH, "", MSG_NO_CONTENT),
             new Case(Surface.DELTA, HttpMethod.POST, DELTA_TABLES_PATH, "{", MSG_INVALID_JSON),
@@ -157,6 +192,14 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 HttpMethod.POST,
                 DELTA_TABLES_PATH,
                 "{\"name\":{\"nested\":1}}",
+                MSG_WRONG_STRUCTURE),
+            // A repeated key is not rejected as a duplicate. The last value (an object) is bound
+            // and does not fit the string field.
+            new Case(
+                Surface.DELTA,
+                HttpMethod.POST,
+                DELTA_TABLES_PATH,
+                "{\"name\":\"t\",\"name\":{\"nested\":1}}",
                 MSG_WRONG_STRUCTURE));
 
     for (Case testCase : cases) {
@@ -184,7 +227,9 @@ public class MalformedRequestBodyTest extends BaseServerTest {
       switch (testCase.surface()) {
         case UC, AUTH, SCIM -> {
           assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
-          assertThat(json.get("message").asText()).isEqualTo(testCase.expectedMessage());
+          assertThat(json.get("message").asText())
+              .as("case=%s %s %s", testCase.method(), testCase.path(), testCase.body())
+              .isEqualTo(testCase.expectedMessage());
         }
         case DELTA -> {
           JsonNode error = json.get("error");
@@ -195,6 +240,30 @@ public class MalformedRequestBodyTest extends BaseServerTest {
         }
       }
     }
+
+    // The repeated-key catalog row persisted neither value.
+    for (String name : List.of("first_cat", "second_cat")) {
+      assertThat(client.get(CATALOGS_PATH + "/" + name).aggregate().join().status().code())
+          .as("catalog %s", name)
+          .isEqualTo(404);
+    }
+
+    // The same key in different objects stays valid.
+    RequestHeaders validHeaders =
+        RequestHeaders.builder()
+            .method(HttpMethod.POST)
+            .path(CATALOGS_PATH)
+            .contentType(MediaType.JSON)
+            .build();
+    AggregatedHttpResponse valid =
+        client
+            .execute(
+                validHeaders,
+                HttpData.ofUtf8("{\"name\":\"valid_cat\",\"properties\":{\"name\":\"v\"}}"))
+            .aggregate()
+            .join();
+    assertThat(valid.status().code()).as("body=%s", valid.contentUtf8()).isEqualTo(200);
+
     checkDatabaseErrorDoesNotLeakSqlOrSubmittedValue();
   }
 
