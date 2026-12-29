@@ -1084,6 +1084,32 @@ public class AuthServiceAllowlistTest {
                   .status())
           .isEqualTo(HttpStatus.OK);
     }
+
+    @Test
+    public void testMachineTokenWithoutSubjectExchangesButIsRefusedDirectly() throws IOException {
+      createEnabledUser("machine@example.com", "machine-client");
+      String machineToken = idpToken(Map.of("azp", "machine-client"));
+      String form =
+          "grant_type=urn:ietf:params:oauth:grant-type:token-exchange"
+              + "&requested_token_type=urn:ietf:params:oauth:token-type:access_token"
+              + "&subject_token_type=urn:ietf:params:oauth:token-type:access_token"
+              + "&subject_token="
+              + machineToken;
+      RequestHeaders headers =
+          RequestHeaders.builder()
+              .method(HttpMethod.POST)
+              .path(TOKEN_ENDPOINT)
+              .contentType(MediaType.FORM_DATA)
+              .build();
+      // The exchange resolves the machine by azp, so it works today.
+      assertThat(client.execute(headers, HttpData.ofUtf8(form)).aggregate().join().status())
+          .isEqualTo(HttpStatus.OK);
+      // Sent directly, the same token has no sub for the block's subject-claim, so such a client
+      // keeps the exchange (the docs' deprecation note names this exception).
+      AggregatedHttpResponse direct = listCatalogs(machineToken);
+      assertThat(direct.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      assertThat(direct.contentUtf8()).contains("Access token has no sub claim.");
+    }
   }
 
   /** A block's issuer with {@code *}: one DNS label per {@code *}, as in the allowed issuers. */

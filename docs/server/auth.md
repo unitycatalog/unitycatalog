@@ -1088,7 +1088,11 @@ fetches a new token; the provider logs a warning the first time.
 !!! warning "Deprecated"
     `oauth.exchangeForUcToken` and `catalogUri` are deprecated, and the provider logs a warning when
     the flag is `true`. A server with `server.authentication.type=external` accepts the Identity
-    Provider's token as is, so no exchange is needed. See
+    Provider's token as is, so no exchange is needed. This holds only for a token that carries the claim the
+    block's `subject-claim` reads and whose `aud` contains the block's `audience`. A client whose tokens do not,
+    such as a machine token without `sub` under `subject-claim=SUB`, or one with a per-client or per-tenant `aud`,
+    cannot migrate yet: it keeps `oauth.exchangeForUcToken`, and against an `external`-mode server the server
+    keeps `server.authentication.external.accept-internal-tokens=true`. See
     [Migrating off the exchange](#migrating-off-the-exchange).
 
 By default the OAuth token provider sends the Identity Provider's token to Unity Catalog as is.
@@ -1158,7 +1162,10 @@ To move clients from the exchange to the Identity Provider's token without downt
    (see [External authentication mode](#external-authentication-mode)). The exchange keeps working and the
    Identity Provider's token is accepted too.
 2. Move each engine to plain `type=oauth` (drop `oauth.exchangeForUcToken` and `catalogUri`).
-3. When every client sends the Identity Provider's token, set `accept-internal-tokens` back to `false`.
+3. When every client sends the Identity Provider's token, set `accept-internal-tokens` back to `false`. While a
+   client remains whose tokens the server cannot accept directly (no claim for the block's `subject-claim`, or an
+   `aud` other than the block's `audience`), keep `accept-internal-tokens=true` and the client's
+   `oauth.exchangeForUcToken`.
 
 ### Sharing OAuth tokens across clients
 
