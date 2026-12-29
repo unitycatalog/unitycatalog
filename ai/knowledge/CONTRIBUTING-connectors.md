@@ -132,8 +132,11 @@ instead would let a late replay of the first session overwrite the revision.
 This example syncs a source that holds two rules, `churn` and `renewal`.
 A stale check only protects keys present in the input. If you replay only
 `churn`, finishing the sync can remove `renewal` even when the server rejects
-the stale `churn` update. Send the complete snapshot on every run, including
-unchanged rules.
+the stale `churn` update. Send the current full snapshot on every run,
+including unchanged rules. An older export can still drop rules added since
+then or restore rules deleted since then (both keys survive below only because
+the key set didn't change, and the final partial replay shows what not to
+send).
 
 ```python
 from unitycatalog.knowledge.connectors.framework import Connector, SnippetItem, sync
@@ -176,7 +179,7 @@ def test_decision_replay():
     assert set(stored) == {"churn", "renewal"}
     assert stored["churn"]["snippet"]["body"] == "Exclude trials.\n\nEvidence: review-9"
 
-    # Even a stale replay can remove an omitted key when the run finishes.
+    # What not to send: a partial replay (even a stale one) removes omitted keys when the run finishes.
     assert publish(first)["STALE"] == 1
     assert set(fake.source_snippets(source)) == {"churn"}
 ```
