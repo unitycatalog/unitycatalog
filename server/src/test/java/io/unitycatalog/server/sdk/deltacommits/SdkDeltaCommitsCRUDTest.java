@@ -840,8 +840,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * Once version 1 is accepted, resending it with an empty schema still resolves as a replay or
-   * conflict, while a new version 2 with an empty schema is rejected.
+   * Once version 1 is accepted, resending it with a description and an empty schema still resolves
+   * as a replay or conflict, while a new version 2 with an empty schema is rejected.
    */
   private void checkEmptySchemaReplayAndRejectAfterCommit(DeltaCommit commit1) throws Exception {
     TableInfo afterCommit1 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);

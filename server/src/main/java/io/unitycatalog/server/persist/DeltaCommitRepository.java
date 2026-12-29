@@ -564,8 +564,8 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, its {@code metadata.schema} has no columns,
-   *     or the commit is not version 1
+   * @throws BaseException if the commit info is null, the commit's {@code metadata.schema} has no
+   *     columns, or the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -1444,7 +1444,7 @@ public class DeltaCommitRepository {
               schema != null
                   ? "metadata.schema must contain at least one column"
                   : "At least one of description, properties, or schema must be set in"
-                        + " commit.metadata");
+                      + " commit.metadata");
         }
         if (metadata.getProperties() != null) {
           UcManagedDeltaContract.validateTableIdProperty(
@@ -1482,7 +1482,7 @@ public class DeltaCommitRepository {
   /**
    * Rejects a new commit whose {@code metadata.schema} has no columns. Any schema replaces the
    * stored columns, so one without columns would delete them all. Runs after taken versions are
-   * settled, so resending an accepted commit still succeeds.
+   * settled, preserving existing replay and conflict handling.
    */
   private static void validateMetadataSchemaForNewCommit(DeltaMetadata metadata) {
     if (metadata != null && metadata.getSchema() != null) {
