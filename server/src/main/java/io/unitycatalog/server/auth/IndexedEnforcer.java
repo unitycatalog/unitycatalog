@@ -28,6 +28,19 @@ import org.casbin.jcasbin.rbac.RoleManager;
  * the role manager. The matcher's {@code g(p.sub, r.sub)} only equals {@code p.sub == r.sub} while
  * there are no {@code g} rules; Unity Catalog writes none, so if any are loaded, or a request has
  * another shape, the matcher is evaluated as before.
+ *
+ * <p>This relies on the following, checked against jCasbin 1.99.0. Check them again when upgrading
+ * jCasbin or changing the model:
+ *
+ * <ul>
+ *   <li>{@link Model#hasPolicy} looks a rule up by its {@code List.toString()} text, so the lookup
+ *       is exact only while no value contains {@code ", "}. Unity Catalog's principals and
+ *       resources are ids and its actions are privilege names.
+ *   <li>jCasbin creates the {@code g2} role manager as {@code DomainManager(10)}, which follows at
+ *       most ten links.
+ *   <li>No matching function is registered on the role managers.
+ *   <li>Enforcement is on: {@code enableEnforce(false)}, which allows every request, is ignored.
+ * </ul>
  */
 class IndexedEnforcer extends SyncedEnforcer {
 
@@ -86,8 +99,8 @@ class IndexedEnforcer extends SyncedEnforcer {
         if (model.hasPolicy(POLICY, POLICY, List.of(principal, candidate, action))) {
           return true;
         }
-        // hasLink synchronizes on the role manager; getUsers adds and removes a role for an
-        // unknown name, so it must not run concurrently with it.
+        // getUsers adds and removes a role for an unknown name, so walks must not run it
+        // concurrently. Every walk takes this monitor; hasLink locks the role manager inside it.
         synchronized (hierarchy) {
           parents.addAll(hierarchy.getUsers(candidate));
         }

@@ -70,9 +70,15 @@ public class IndexedEnforcerTest {
       enforcer.addNamedGroupingPolicies("g2", links);
       enforcer.addPolicies(rules);
     }
-    // Unlinking a schema leaves its tables reachable only from it.
+    // Unlinking a schema leaves its tables reachable only from it. Revoking rules, and clearing
+    // a principal and a resource as dropping them does, must leave nothing behind in the index.
     for (Enforcer enforcer : List.of(matcher, indexed)) {
-      enforcer.removeNamedGroupingPolicy("g2", "catalog1", "catalog1.schema2");
+      assertThat(enforcer.removeNamedGroupingPolicy("g2", "catalog1", "catalog1.schema2")).isTrue();
+      assertThat(enforcer.removePolicies(rules.subList(0, 20))).isTrue();
+      assertThat(enforcer.removeFilteredPolicy(0, "carol")).isTrue();
+      assertThat(enforcer.removeFilteredPolicy(1, "catalog0.schema0")).isTrue();
+      // addPolicies adds nothing if any of the rules is still there, so add only revoked ones.
+      assertThat(enforcer.addPolicies(rules.subList(10, 20))).isTrue();
     }
 
     int allowed = 0;
@@ -89,6 +95,40 @@ public class IndexedEnforcerTest {
     }
     // The rules allow some requests through the hierarchy and deny others.
     assertThat(allowed).isBetween(50, 400);
+  }
+
+  /** IndexedEnforcer restates this model, so a change to it must change IndexedEnforcer too. */
+  @Test
+  void implementsTheModel() throws Exception {
+    Model model = model();
+    assertThat(model.model.get("p").get("p").value).isEqualTo("sub, obj, act");
+    assertThat(model.model.get("e").get("e").value).isEqualTo("some(where (p_eft == allow))");
+    assertThat(model.model.get("m").get("m").value)
+        .isEqualTo(
+            "(r_act != 'OWNER' && p_act == r_act && g(p_sub, r_sub) && g2(p_obj, r_obj))"
+                + " || (r_act == 'OWNER' && p_act == 'OWNER' && g(p_sub, r_sub)"
+                + " && r_obj == p_obj)");
+  }
+
+  /** jCasbin follows at most ten hierarchy links, also around a cycle. */
+  @Test
+  void followsAsManyHierarchyLinksAsTheMatcher() throws Exception {
+    Enforcer matcher = new Enforcer(model());
+    IndexedEnforcer indexed = new IndexedEnforcer(model(), null);
+    String select = Privileges.SELECT.toString();
+    for (Enforcer enforcer : List.of(matcher, indexed)) {
+      for (int i = 0; i < 12; i++) {
+        enforcer.addNamedGroupingPolicy("g2", "r" + i, "r" + (i + 1));
+      }
+      enforcer.addNamedGroupingPolicy("g2", "r6", "r3");
+      enforcer.addPolicy("alice", "r0", select);
+    }
+    for (int i = 0; i <= 12; i++) {
+      assertThat(indexed.enforce("alice", "r" + i, select))
+          .as("r%d", i)
+          .isEqualTo(matcher.enforce("alice", "r" + i, select))
+          .isEqualTo(i <= 10);
+    }
   }
 
   @Test
