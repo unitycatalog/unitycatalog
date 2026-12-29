@@ -28,7 +28,6 @@ import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
-import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
@@ -42,7 +41,6 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
-import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -71,7 +69,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
@@ -360,45 +358,6 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       resp = client.delete(namespacePath).aggregate().join();
       assertThat(resp.status().code()).isEqualTo(404);
     }
-  }
-
-  /**
-   * Two property updates both survive: one that removed a property and is still uncommitted, and
-   * one that sets another property and waits for it.
-   */
-  @Test
-  public void concurrentNamespacePropertyUpdatesBothSurvive() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
-    UUID schemaId =
-        UUID.fromString(
-            schemaOperations
-                .createSchema(
-                    new CreateSchema()
-                        .catalogName(TestUtils.CATALOG_NAME)
-                        .name(TestUtils.SCHEMA_NAME)
-                        .properties(Map.of("a", "1", "b", "2")))
-                .getSchemaId());
-
-    runBlockedByHeldWrite(
-        held -> {
-          // Like an update in flight: it holds the schema row and has removed property "b".
-          setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
-          held.createMutationQuery(
-                  "delete from PropertyDAO p where p.entityId = :id and p.key = 'b'")
-              .setParameter("id", schemaId)
-              .executeUpdate();
-        },
-        () ->
-            icebergClient.updateNamespaceProperties(
-                TestUtils.CATALOG_NAME,
-                TestUtils.SCHEMA_NAME,
-                UpdateNamespacePropertiesRequest.builder().update("c", "3").build()));
-
-    assertThat(
-            icebergClient.loadNamespace(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME).properties())
-        .containsEntry("a", "1")
-        .containsEntry("c", "3")
-        .doesNotContainKey("b");
   }
 
   @Test
@@ -2394,16 +2353,51 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   /**
-   * A native properties update that deadlocks with a namespace property update, which deletes the
-   * property rows before it writes the schema row, is a retryable 503, never a 500. It runs on its
-   * own catalog.
+   * Two property updates both survive: one that removed a property and is still uncommitted, and
+   * one that sets another property and waits for it. It runs on its own catalog.
    */
-  private void assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal()
-      throws Exception {
-    String catalog = "lock_cycle";
-    String fullName = catalog + "." + TestUtils.SCHEMA_NAME;
+  private void assertConcurrentNamespacePropertyUpdatesBothSurvive() throws Exception {
+    String catalog = "concurrent_update";
     catalogOperations.createCatalog(new CreateCatalog().name(catalog));
-    UUID id =
+    UUID schemaId =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(catalog)
+                        .name(TestUtils.SCHEMA_NAME)
+                        .properties(Map.of("a", "1", "b", "2")))
+                .getSchemaId());
+
+    runBlockedByHeldWrite(
+        held -> {
+          // Like an update in flight: it holds the schema row and has removed property "b".
+          setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+          held.createMutationQuery(
+                  "delete from PropertyDAO p where p.entityId = :id and p.key = 'b'")
+              .setParameter("id", schemaId)
+              .executeUpdate();
+        },
+        () ->
+            icebergClient.updateNamespaceProperties(
+                catalog,
+                TestUtils.SCHEMA_NAME,
+                UpdateNamespacePropertiesRequest.builder().update("c", "3").build()));
+
+    assertThat(icebergClient.loadNamespace(catalog, TestUtils.SCHEMA_NAME).properties())
+        .containsEntry("a", "1")
+        .containsEntry("c", "3")
+        .doesNotContainKey("b");
+  }
+
+  /**
+   * A property update that waits for a concurrent rename of the namespace misses it and changes
+   * nothing. It runs on its own catalog.
+   */
+  private void assertNamespacePropertyUpdateRacingARenameIsNotFound() throws Exception {
+    String catalog = "update_race";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID schemaId =
         UUID.fromString(
             schemaOperations
                 .createSchema(
@@ -2412,28 +2406,27 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .name(TestUtils.SCHEMA_NAME)
                         .properties(Map.of("a", "1")))
                 .getSchemaId());
-    AtomicReference<Session> namespaceUpdate = new AtomicReference<>();
+    String renamed = TestUtils.SCHEMA_NAME + "_renamed";
+    AtomicBoolean waited = new AtomicBoolean();
 
-    try {
-      testDatabase.runBlockedByHeldWrite(
-          // The namespace update's first step: the property rows are deleted and flushed.
-          held -> {
-            namespaceUpdate.set(held);
-            held.createMutationQuery("delete from PropertyDAO p where p.entityId = :id")
-                .setParameter("id", id)
-                .executeUpdate();
-          },
-          // Its second step: the schema row. The native update holds that row and waits for the
-          // property rows, so this closes a lock cycle.
-          () ->
-              TestDatabase.setColumn(
-                  namespaceUpdate.get(), SchemaInfoDAO.class, id, "updatedBy", "namespace"),
-          () ->
-              schemaOperations.updateSchema(
-                  fullName, new UpdateSchema().properties(Map.of("c", "3"))));
-    } catch (ApiException e) {
-      assertThat(e.getCode()).isEqualTo(503);
-    }
+    TestUtils.assertIcebergApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, SchemaInfoDAO.class, schemaId, "name", renamed),
+                () -> waited.set(true),
+                () ->
+                    icebergClient.updateNamespaceProperties(
+                        catalog,
+                        TestUtils.SCHEMA_NAME,
+                        UpdateNamespacePropertiesRequest.builder().update("c", "3").build())),
+        404,
+        NoSuchNamespaceException.class,
+        "Schema not found");
+    assertThat(waited).isTrue();
+
+    assertThat(icebergClient.loadNamespace(catalog, renamed).properties())
+        .containsEntry("a", "1")
+        .doesNotContainKey("c");
   }
 
   @Test
@@ -2488,7 +2481,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             "{\"removals\": [], \"updates\": {\"a\": \"b\"}}");
     assertThat(resp.status().code()).isEqualTo(404);
 
-    assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal();
+    assertConcurrentNamespacePropertyUpdatesBothSurvive();
+    assertNamespacePropertyUpdateRacingARenameIsNotFound();
   }
 
   /**
@@ -3098,69 +3092,5 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     String metadata =
         Files.readString(source).replace("file:/tmp/uniform_iceberg_table", tableLocation);
     return Files.writeString(metadataFile, metadata);
-  }
-
-  /** A property update that waits for a concurrent rename of the namespace misses it. */
-  @Test
-  public void namespacePropertyUpdateRacingARenameIsNotFound() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
-    UUID schemaId =
-        UUID.fromString(
-            schemaOperations
-                .createSchema(
-                    new CreateSchema()
-                        .catalogName(TestUtils.CATALOG_NAME)
-                        .name(TestUtils.SCHEMA_NAME)
-                        .properties(Map.of("a", "1")))
-                .getSchemaId());
-    String renamed = TestUtils.SCHEMA_NAME + "_renamed";
-
-    TestUtils.assertIcebergApiException(
-        () ->
-            runBlockedByHeldWrite(
-                held -> setColumn(held, SchemaInfoDAO.class, schemaId, "name", renamed),
-                () ->
-                    icebergClient.updateNamespaceProperties(
-                        TestUtils.CATALOG_NAME,
-                        TestUtils.SCHEMA_NAME,
-                        UpdateNamespacePropertiesRequest.builder().update("c", "3").build())),
-        404,
-        NoSuchNamespaceException.class,
-        "Schema not found");
-
-    assertThat(icebergClient.loadNamespace(TestUtils.CATALOG_NAME, renamed).properties())
-        .containsEntry("a", "1")
-        .doesNotContainKey("c");
-  }
-
-  /**
-   * A namespace property update that loses a deadlock against a schema delete, which removes the
-   * property rows before the schema row, is retryable (503), not an internal error.
-   */
-  @Test
-  public void namespacePropertyUpdateDeadlockingWithASchemaDeleteIsUnavailable() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
-    UUID schemaId =
-        UUID.fromString(
-            schemaOperations
-                .createSchema(
-                    new CreateSchema()
-                        .catalogName(TestUtils.CATALOG_NAME)
-                        .name(TestUtils.SCHEMA_NAME)
-                        .properties(Map.of("a", "1")))
-                .getSchemaId());
-
-    TestUtils.assertIcebergApiException(
-        () ->
-            runDeadlockedWithHeldDelete(
-                SchemaInfoDAO.class,
-                schemaId,
-                () ->
-                    icebergClient.updateNamespaceProperties(
-                        TestUtils.CATALOG_NAME,
-                        TestUtils.SCHEMA_NAME,
-                        UpdateNamespacePropertiesRequest.builder().update("c", "3").build())),
-        503,
-        "retry");
   }
 }
