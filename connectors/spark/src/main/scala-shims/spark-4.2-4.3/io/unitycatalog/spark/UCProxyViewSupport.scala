@@ -477,7 +477,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         case _ => typeJson
       }
       case _ => typeJson
-    } catch { case NonFatal(_) => typeJson }
+    } catch { case NonFatal(e) => logDebug("Cannot parse column type_json", e); typeJson }
 
   private def restoreCharVarcharColumn(col: Column): Column = {
     val metaJson = col.metadataInJSON
@@ -494,7 +494,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       case _ => col
     } catch {
       case NonFatal(e) =>
-        logWarning(s"Keeping ${col.name} as ${col.dataType.catalogString}; cannot restore", e)
+        logWarning(s"Cannot restore CHAR/VARCHAR of ${col.name}; storing ${col.dataType.sql}", e)
         col
     }
   }
@@ -505,6 +505,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     (current, raw) match {
       case (c: StringType, r: CharType) if c == r.toStringType => Some(r)
       case (c: StringType, r: VarcharType) if c == r.toStringType => Some(r)
+      // Under TIMESTAMP_NTZ, the marker's timestamp parses as TimestampNTZType.
       case (TimestampType, TimestampNTZType) if SQLConf.get.timestampType == TimestampNTZType =>
         Some(TimestampType)
       case (ArrayType(ce, containsNull), ArrayType(re, _)) =>
