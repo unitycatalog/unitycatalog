@@ -577,6 +577,7 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
+    validateMetadataSchemaForNewCommit(commit.getMetadata());
     if (commitInfo.getVersion() != 1L) {
       throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
     }
@@ -756,6 +757,7 @@ public class DeltaCommitRepository {
           backfilledThrough,
           lastCommitDAO);
     }
+    validateMetadataSchemaForNewCommit(commit.getMetadata());
     if (newCommitVersion > lastCommitVersion + 1) {
       throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
@@ -1396,8 +1398,9 @@ public class DeltaCommitRepository {
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
-   *   <li>If a schema is present: it has at least one column, and every column passes {@link
-   *       ColumnUtils#validateRequiredFields}
+   *   <li>If a schema is present: every column present passes {@link
+   *       ColumnUtils#validateRequiredFields}; rejecting an empty schema happens after replay
+   *       detection for new commits via {@link #validateMetadataSchemaForNewCommit}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1437,12 +1440,8 @@ public class DeltaCommitRepository {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
         }
-        if (schema != null) {
+        if (schema != null && schema.getColumns() != null) {
           List<ColumnInfo> columns = schema.getColumns();
-          // Any schema replaces the stored columns, so one without columns would delete them all.
-          ValidationUtils.checkArgument(
-              columns != null && !columns.isEmpty(),
-              "metadata.schema must contain at least one column");
           for (int i = 0; i < columns.size(); i++) {
             try {
               ColumnUtils.validateRequiredFields(columns.get(i));
@@ -1467,6 +1466,21 @@ public class DeltaCommitRepository {
       if (commit.getUniform() != null) {
         throw new BaseException(ErrorCode.INVALID_ARGUMENT, UNIFORM_WITHOUT_COMMIT_MESSAGE);
       }
+    }
+  }
+
+  /**
+   * Rejects a new commit whose {@code metadata.schema} has no columns. Runs after already-taken
+   * versions are settled so retries of commits accepted before this check still resolve as
+   * idempotent replays.
+   */
+  private static void validateMetadataSchemaForNewCommit(DeltaMetadata metadata) {
+    if (metadata != null && metadata.getSchema() != null) {
+      List<ColumnInfo> columns = metadata.getSchema().getColumns();
+      // Any schema replaces the stored columns, so one without columns would delete them all.
+      ValidationUtils.checkArgument(
+          columns != null && !columns.isEmpty(),
+          "metadata.schema must contain at least one column");
     }
   }
 

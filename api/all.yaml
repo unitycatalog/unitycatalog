@@ -3596,13 +3596,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ColumnInfo'
-          minItems: 1
           maxItems: 32768
           description: |
-            The columns that replace all existing columns of the table. At least one column is required.
-            Omit `metadata.schema` to leave the columns unchanged.
-      required:
-        - columns
+            The columns that replace all existing columns of the table. New commits must include
+            at least one column. Omit `metadata.schema` to leave the columns unchanged.
     DeltaCommitInfo:
       type: object
       description: Represents a Delta commit version.
