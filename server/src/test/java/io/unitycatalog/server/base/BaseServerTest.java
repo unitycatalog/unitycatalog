@@ -347,4 +347,10 @@ public abstract class BaseServerTest {
       throws Exception {
     return testDatabase.runBlockedByHeldWrite(heldWrite, operation);
   }
+
+  /** As above, running {@code beforeRelease} once the operation waits and before the release. */
+  protected <T> T runBlockedByHeldWrite(
+      Consumer<Session> heldWrite, Runnable beforeRelease, Callable<T> operation) throws Exception {
+    return testDatabase.runBlockedByHeldWrite(heldWrite, beforeRelease, operation);
+  }
 }

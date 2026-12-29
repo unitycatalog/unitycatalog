@@ -2,6 +2,7 @@ package io.unitycatalog.server.auth;
 
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -23,8 +24,10 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.StringWriter;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -609,6 +612,58 @@ public class JCasbinAuthorizerTest {
           }
         }
       };
+    }
+  }
+
+  /**
+   * Every table, volume, function and model has an OWNER rule. A check must look the rules it needs
+   * up rather than evaluate the model's matcher against each of them: a listing filtered for a user
+   * who is not an owner makes several checks per item, so checks that cost time in proportion to
+   * all rules make one page of it take seconds once there are tens of thousands of objects.
+   */
+  @Test
+  void checksDoNotSlowDownWithTheNumberOfRules() throws Exception {
+    UUID owner = UUID.randomUUID();
+    try (Connection connection = hibernateConfigurator.getDataSource().getConnection();
+        PreparedStatement insert =
+            connection.prepareStatement(
+                "INSERT INTO casbin_rule (ptype, v0, v1, v2) VALUES ('p', ?, ?, 'OWNER')")) {
+      for (int i = 0; i < 30_000; i++) {
+        insert.setString(1, owner.toString());
+        insert.setString(2, UUID.randomUUID().toString());
+        insert.addBatch();
+      }
+      insert.executeBatch();
+      connection.commit();
+    }
+    UUID principal = UUID.randomUUID();
+    UUID catalog = UUID.randomUUID();
+    UUID schema = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    try (JCasbinAuthorizer authorizer =
+        new JCasbinAuthorizer(hibernateConfigurator, serverProperties)) {
+      authorizer.addHierarchyChild(catalog, schema);
+      authorizer.addHierarchyChild(schema, table);
+      authorizer.grantAuthorization(principal, catalog, Privileges.USE_CATALOG);
+
+      long start = System.nanoTime();
+      for (int i = 0; i < 200; i++) {
+        assertThat(
+                authorizer.authorizeAny(
+                    principal,
+                    TABLE,
+                    table,
+                    Privileges.OWNER,
+                    Privileges.MANAGE,
+                    Privileges.SELECT,
+                    Privileges.READ_METADATA))
+            .isFalse();
+        assertThat(authorizer.authorize(principal, TABLE, table, Privileges.USE_CATALOG)).isTrue();
+      }
+      Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
+      // Evaluating the matcher against every rule takes more than ten seconds here; looking the
+      // rules up takes milliseconds.
+      assertThat(elapsed).isLessThan(Duration.ofSeconds(2));
     }
   }
 

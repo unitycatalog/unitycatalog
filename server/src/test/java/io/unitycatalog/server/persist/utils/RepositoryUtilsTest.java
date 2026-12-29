@@ -25,6 +25,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -538,13 +539,72 @@ public class RepositoryUtilsTest {
         });
   }
 
-  /** A delete whose key no longer matches changes nothing and reports not found. */
+  /**
+   * The update writes only the given columns, so a column another transaction changed after this
+   * one read the row keeps its committed value, and the entity is refreshed to show it.
+   */
   @Test
-  public void deleteByKeyMatchesNothingWhenTheKeyDiffers() {
-    UUID id = persistCatalog("by_key", "c");
+  public void updateByKeyWritesOnlyTheGivenColumns() {
+    UUID id = persistCatalog("update_by_key", "before");
+    try (Session stale = testDatabase.sessionFactory().openSession()) {
+      stale.beginTransaction();
+      CatalogInfoDAO entity = stale.get(CatalogInfoDAO.class, id);
+      inTransaction(
+          session -> {
+            session
+                .createMutationQuery("update CatalogInfoDAO set comment = 'after' where id = :id")
+                .setParameter("id", id)
+                .executeUpdate();
+            return null;
+          });
+
+      RepositoryUtils.updateByKey(
+          stale, entity, Map.of("name", "update_by_key"), Map.of("name", "updated"), NOT_FOUND);
+      assertThat(entity.getName()).isEqualTo("updated");
+      assertThat(entity.getComment()).isEqualTo("after");
+      stale.getTransaction().commit();
+    }
+
+    CatalogInfoDAO updated = findCatalog(id);
+    assertThat(updated.getName()).isEqualTo("updated");
+    assertThat(updated.getComment()).isEqualTo("after");
+  }
+
+  /** The update writes a null value, as when the audit user is null with authorization off. */
+  @Test
+  public void updateByKeySetsANullValue() {
+    UUID id = persistCatalog("update_null", "before");
     inTransaction(
         session -> {
           CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
+          Map<String, Object> set = new HashMap<>();
+          set.put("comment", null);
+          RepositoryUtils.updateByKey(
+              session, entity, Map.of("name", "update_null"), set, NOT_FOUND);
+          return null;
+        });
+    assertThat(findCatalog(id).getComment()).isNull();
+  }
+
+  /** An update or delete whose key no longer matches changes nothing and reports not found. */
+  @Test
+  public void updateByKeyAndDeleteByKeyMatchNothingWhenTheKeyDiffers() {
+    UUID id = persistCatalog("by_key", "c");
+    UUID otherId = persistCatalog("renamed", "other");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
+          assertThatThrownBy(
+                  () ->
+                      RepositoryUtils.updateByKey(
+                          session,
+                          entity,
+                          Map.of("name", "renamed"),
+                          Map.of("comment", "x"),
+                          NOT_FOUND))
+              .isInstanceOfSatisfying(
+                  BaseException.class,
+                  e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.CATALOG_NOT_FOUND));
           assertThatThrownBy(
                   () ->
                       RepositoryUtils.deleteByKey(
@@ -555,6 +615,9 @@ public class RepositoryUtilsTest {
           return null;
         });
     assertThat(findCatalog(id).getComment()).isEqualTo("c");
+    assertThat(findCatalog(id).getName()).isEqualTo("by_key");
+    assertThat(findCatalog(otherId).getComment()).isEqualTo("other");
+    assertThat(findCatalog(otherId).getName()).isEqualTo("renamed");
 
     inTransaction(
         session -> {

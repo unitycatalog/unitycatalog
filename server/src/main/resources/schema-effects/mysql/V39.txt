@@ -1,2 +1,1 @@
-+ index uc_volumes.uc_volumes_schema_id_name_key unique=true column=name#2
-+ index uc_volumes.uc_volumes_schema_id_name_key unique=true column=schema_id#1
++ index uc_external_locations.uc_external_locations_name_key unique=true column=name#1

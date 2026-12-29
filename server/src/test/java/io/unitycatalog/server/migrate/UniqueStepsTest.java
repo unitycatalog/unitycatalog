@@ -1236,8 +1236,8 @@ class UniqueStepsTest {
   }
 
   /**
-   * V34 to V41, the shipped steps that lower-case and key the object-name lists, on rows that break
-   * all eight keys ({@code db/unique-fixtures/<database>/V34.sql} holds them for every step): the
+   * V37 to V44, the shipped steps that lower-case and key the object-name lists, on rows that break
+   * all eight keys ({@code db/unique-fixtures/<database>/V37.sql} holds them for every step): the
    * upgrade refuses, {@code --fix-duplicates} renames one row of each group, and the upgrade then
    * lower-cases every name and keys the lists. The fixture also holds names that differ in case in
    * different parents, a function and a model with one name, and staging tables with one name; none
@@ -1247,14 +1247,14 @@ class UniqueStepsTest {
   void namesAreLowercasedAndUnique() throws SQLException {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
-    UpgradeTestUtils.migrateTo(db, migrator, "33");
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
     UpgradeTestUtils.executeStatements(
         db,
         UpgradeTestUtils.resource(
             UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
                 + "/"
                 + kind.folder()
-                + "/V34.sql"));
+                + "/V37.sql"));
 
     List<String> keys =
         List.of(
@@ -1378,6 +1378,49 @@ class UniqueStepsTest {
   }
 
   /**
+   * The views listed before a rename are those that name the renamed row, not the row that keeps
+   * the name, even on a MySQL database whose default collation ignores case (the documented
+   * deployment is binary, but an upgraded database may not be).
+   */
+  @Test
+  void dependentViewWarningSkipsViewsOfTheRowThatKeepsTheName() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    if (kind == DatabaseKind.MYSQL) {
+      UpgradeTestUtils.execute(
+          db, "ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    }
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V37.sql"));
+    // The answers rename the catalog 'main'; 'Main' keeps its name. This view names only 'Main'.
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_tables (id, name, schema_id, type) VALUES (%s, 'Unrelated', %s, 'VIEW')"
+            .formatted(fixtureId(kind, 0x45), fixtureId(kind, 0x31)));
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO uc_dependencies (id, dependent_id, dependency_catalog, dependency_schema,"
+                + " dependency_name, dependency_type, dependent_type)"
+                + " VALUES (%s, %s, 'Main', 'x', 'y', 'TABLE', 'TABLE')")
+            .formatted(fixtureId(kind, 0x83), fixtureId(kind, 0x45)));
+
+    String answers = "2\nrenamed\n".repeat(8);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
+        .isZero();
+    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("Unrelated");
+  }
+
+  /**
    * OpenSharing's V9, a lower-casing with no key: the names of the objects in shares, stored in the
    * case a share update sent, are lower-case after the upgrade, as the server now stores them; two
    * of one share that differ only in case are refused and repaired first.
@@ -1424,7 +1467,7 @@ class UniqueStepsTest {
   }
 
   /**
-   * V38 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
+   * V41 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
    * MySQL) has committed, and nothing recorded: the rerun finds the step's after-schema and records
    * it without running. Every lower-casing of the step must therefore come before that key.
    */
@@ -1433,23 +1476,23 @@ class UniqueStepsTest {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     assumeTrue(kind != DatabaseKind.POSTGRESQL, "PostgreSQL rolls the stopped step back");
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
-    UpgradeTestUtils.migrateTo(db, migrator, "33");
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
     UpgradeTestUtils.executeStatements(
         db,
         UpgradeTestUtils.resource(
             UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
                 + "/"
                 + kind.folder()
-                + "/V34.sql"));
+                + "/V37.sql"));
     String answers = "2\nrenamed\n".repeat(8);
     assertThat(
             migrator.fixDuplicates(
                 new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
                 new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
         .isZero();
-    UpgradeTestUtils.migrateTo(db, migrator, "37");
+    UpgradeTestUtils.migrateTo(db, migrator, "40");
 
-    // Run V38 as Flyway does, and stop right after the ALTER of its unique key.
+    // Run V41 as Flyway does, and stop right after the ALTER of its unique key.
     try (Connection real = db.dataSource().getConnection()) {
       Connection stopping =
           (Connection)
@@ -1475,7 +1518,7 @@ class UniqueStepsTest {
                   });
       Context context = mock(Context.class);
       when(context.getConnection()).thenReturn(stopping);
-      assertThatThrownBy(() -> new V38__lowercase_and_unique_table_names().migrate(context))
+      assertThatThrownBy(() -> new V41__lowercase_and_unique_table_names().migrate(context))
           .hasMessage("stopped after the unique key");
     }
 
@@ -1524,7 +1567,7 @@ class UniqueStepsTest {
     }
   }
 
-  /** The id that the V34 fixture gives its row {@code n}. */
+  /** The id that the V37 fixture gives its row {@code n}. */
   private static String fixtureId(DatabaseKind kind, int n) {
     return kind == DatabaseKind.MYSQL
         ? "UNHEX('%08x000000000000000000000000')".formatted(n)

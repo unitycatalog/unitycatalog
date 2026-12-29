@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -387,12 +388,15 @@ final class DuplicateFixer {
   private void warnDependentViews(Connection connection, Key key, Row row) throws SQLException {
     String names;
     String match;
+    // The dependency columns that the match compares, in the order of the row's names.
+    String dependency;
     switch (key.table()) {
       case "uc_tables", "uc_functions" -> {
         names =
             "SELECT c.name, s.name, t.name FROM %s t JOIN uc_schemas s ON s.id = t.schema_id"
                     .formatted(key.table())
                 + " JOIN uc_catalogs c ON c.id = s.catalog_id WHERE t.id = ?";
+        dependency = "d.dependency_catalog, d.dependency_schema, d.dependency_name";
         match =
             "d.dependency_catalog = ? AND d.dependency_schema = ? AND d.dependency_name = ?"
                 + " AND d.dependency_type = '"
@@ -403,10 +407,12 @@ final class DuplicateFixer {
         names =
             "SELECT c.name, s.name FROM uc_schemas s JOIN uc_catalogs c ON c.id = s.catalog_id"
                 + " WHERE s.id = ?";
+        dependency = "d.dependency_catalog, d.dependency_schema";
         match = "d.dependency_catalog = ? AND d.dependency_schema = ?";
       }
       case "uc_catalogs" -> {
         names = "SELECT c.name FROM uc_catalogs c WHERE c.id = ?";
+        dependency = "d.dependency_catalog";
         match = "d.dependency_catalog = ?";
       }
       default -> {
@@ -425,10 +431,15 @@ final class DuplicateFixer {
         }
       }
     }
-    List<String> views = new ArrayList<>();
+    // The SQL only narrows the candidates: on a MySQL database with a case-insensitive default
+    // collation `=` also matches the row that keeps the name in another case, so the dependency
+    // components are compared exactly here, and the views are collected once each.
+    Set<String> views = new LinkedHashSet<>();
     try (PreparedStatement select =
         connection.prepareStatement(
-            "SELECT DISTINCT c.name, s.name, v.name FROM uc_dependencies d"
+            "SELECT c.name, s.name, v.name, "
+                + dependency
+                + " FROM uc_dependencies d"
                 + " JOIN uc_tables v ON v.id = d.dependent_id"
                 + " JOIN uc_schemas s ON s.id = v.schema_id"
                 + " JOIN uc_catalogs c ON c.id = s.catalog_id WHERE "
@@ -439,7 +450,13 @@ final class DuplicateFixer {
       }
       try (ResultSet rs = select.executeQuery()) {
         while (rs.next()) {
-          views.add(rs.getString(1) + "." + rs.getString(2) + "." + rs.getString(3));
+          boolean exact = true;
+          for (int i = 0; i < current.size(); i++) {
+            exact &= current.get(i).equals(rs.getString(4 + i));
+          }
+          if (exact) {
+            views.add(rs.getString(1) + "." + rs.getString(2) + "." + rs.getString(3));
+          }
         }
       }
     }
@@ -447,7 +464,7 @@ final class DuplicateFixer {
       return;
     }
     List<List<String>> cells = new ArrayList<>();
-    for (String view : views.subList(0, Math.min(views.size(), DEPENDENT_VIEWS))) {
+    for (String view : views.stream().limit(DEPENDENT_VIEWS).toList()) {
       cells.add(List.of(view));
     }
     if (views.size() > DEPENDENT_VIEWS) {

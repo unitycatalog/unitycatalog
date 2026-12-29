@@ -1,1 +1,2 @@
-+ index uc_credentials.uc_credentials_name_key unique=true column=name#1
+- column uc_credentials.comment type=varchar size=255 nullable=YES default=null
++ column uc_credentials.comment type=varchar size=65536 nullable=YES default=null

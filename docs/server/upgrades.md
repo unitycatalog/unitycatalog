@@ -74,19 +74,19 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step of a track, and refuse when they find some, changing nothing in that
 track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
 checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
-For example, for a database that is at version 36, where the pending step V37 makes schema names
+For example, for a database that is at version 39, where the pending step V40 makes schema names
 lower-case and unique:
 
 ```
-Schema: version 36 -> 37 (1 pending step)
+Schema: version 39 -> 40 (1 pending step)
 
   +------+-----------------------------------+----------+
   | Step | What it does                      | Status   |
   +------+-----------------------------------+----------+
-  | V37  | lowercase and unique schema names | will run |
+  | V40  | lowercase and unique schema names | will run |
   +------+-----------------------------------+----------+
 
-[x] Step V37 would leave existing rows that break a unique key
+[x] Step V40 would leave existing rows that break a unique key
   +-------------------------------+------------------+---------------+
   | unique key                    | duplicate groups | rows involved |
   +-------------------------------+------------------+---------------+
@@ -190,7 +190,7 @@ every case the renames already made stay.
 
 ### Object names become lower-case and unique
 
-Schema steps V34 to V41 make every object name lower-case and unique, one list per step:
+Schema steps V37 to V44 make every object name lower-case and unique, one list per step:
 
 | Names | Unique within |
 |---|---|
@@ -210,6 +210,13 @@ differ only in case in different catalogs or schemas are not duplicates, and nee
 the upgrade the server stores and returns every name in lower-case, and a request that names an
 object in any case finds it. Column names, function parameter names, comments and storage paths
 keep their case. `owner`, `created_by` and `updated_by` keep the case they were stored with.
+
+Before `--fix-duplicates` renames a catalog, schema, table, view or function, it lists the views
+whose recorded dependencies name that row. It does not rewrite their SQL, and after the upgrade the
+old name means the row that keeps it, so recreate those views with the new name. The shared
+objects of OpenSharing are checked separately, in OpenSharing's track: two objects of one share and
+type whose names differ only in case are duplicates there, and `--fix-duplicates` asks about them in
+that track.
 
 ## The baseline release
 

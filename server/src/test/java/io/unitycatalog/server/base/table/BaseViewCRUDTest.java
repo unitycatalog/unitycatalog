@@ -389,6 +389,8 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
 
     CreateTable createRequest =
         validViewRequest()
+            // A dependency sent in mixed case is stored and returned lower-case.
+            .viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME.toUpperCase()))
             .comment("A simple SQL view")
             .properties(PROPERTIES)
             // Out of position order: reads must still return columns in position order.
@@ -445,17 +447,6 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
     assertThat(createdWithoutDeps.getTableType()).isEqualTo(TableType.VIEW);
     assertThat(tableOperations.getTable(VIEW_FULL_NAME).getName()).isEqualTo(VIEW_NAME);
     tableOperations.deleteTable(VIEW_FULL_NAME);
-  }
-
-  @Test
-  public void testViewDependenciesAreLowercased() throws Exception {
-    createSourceTable();
-    TableInfo created =
-        tableOperations.createTable(
-            validViewRequest()
-                .viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME.toUpperCase())));
-    assertThat(created.getViewDependencies().getDependencies().get(0).getTable().getTableFullName())
-        .isEqualTo(SOURCE_TABLE_FULL_NAME);
   }
 
   /**
