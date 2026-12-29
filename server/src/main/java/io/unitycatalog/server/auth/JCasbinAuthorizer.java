@@ -1,5 +1,6 @@
 package io.unitycatalog.server.auth;
 
+import com.google.common.annotations.VisibleForTesting;
 import dev.failsafe.ExecutionContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -32,6 +33,7 @@ import org.casbin.adapter.JDBCAdapter;
 import org.casbin.jcasbin.main.Enforcer;
 import org.casbin.jcasbin.main.SyncedEnforcer;
 import org.casbin.jcasbin.model.Model;
+import org.casbin.jcasbin.persist.Adapter;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
@@ -90,10 +92,11 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
    * policy refresh never does. After this many removed links (or as many as the live links, if
    * there are more), the role links are rebuilt from the live policy.
    */
-  static final long MIN_REMOVED_LINKS_BEFORE_REBUILD = 10_000;
+  private static final long DEFAULT_MIN_REMOVED_LINKS_BEFORE_REBUILD = 10_000;
 
   private final AtomicLong removedLinks = new AtomicLong();
-  private volatile long rebuildAfterRemovedLinks = MIN_REMOVED_LINKS_BEFORE_REBUILD;
+  private volatile long minRemovedLinksBeforeRebuild = DEFAULT_MIN_REMOVED_LINKS_BEFORE_REBUILD;
+  private volatile long rebuildAfterRemovedLinks = DEFAULT_MIN_REMOVED_LINKS_BEFORE_REBUILD;
 
   public JCasbinAuthorizer(
       HibernateConfigurator hibernateConfigurator, ServerProperties serverProperties)
@@ -215,11 +218,19 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   }
 
   private SyncedEnforcer newEnforcer() {
-    Model model = new Model();
-    model.loadModelFromText(modelText);
-    SyncedEnforcer enforcer = new SyncedEnforcer(model, adapter);
+    SyncedEnforcer enforcer = createEnforcer(adapter);
     enforcer.enableAutoSave(true);
     return enforcer;
+  }
+
+  /**
+   * Creates every enforcer that can become the live one, so they all have the same type. Loads the
+   * policy from the store, or starts empty when it is null.
+   */
+  private SyncedEnforcer createEnforcer(Adapter store) {
+    Model model = new Model();
+    model.loadModelFromText(modelText);
+    return new SyncedEnforcer(model, store);
   }
 
   /**
@@ -360,9 +371,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         reloadRequired = false;
       } catch (RuntimeException | Error e) {
         // A committed transfer must not retain the previous owner's access after a failed reload.
-        Model model = new Model();
-        model.loadModelFromText(modelText);
-        SyncedEnforcer denying = new SyncedEnforcer(model);
+        SyncedEnforcer denying = createEnforcer(null);
         denying.setAdapter(adapter);
         denying.enableAutoSave(true);
         replaceEnforcer(denying);
@@ -441,29 +450,30 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
 
   @Override
   public boolean removeHierarchyChildren(UUID resource) {
-    long removed =
+    // Only feeds countRemovedLinks: a child added between the two calls is removed but not counted.
+    AtomicLong children = new AtomicLong();
+    boolean removed =
         withPolicy(
             e -> {
-              int children =
+              children.set(
                   e.getFilteredNamedGroupingPolicy(
                           HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString())
-                      .size();
+                      .size());
               return e.removeFilteredNamedGroupingPolicy(
-                      HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString())
-                  ? children
-                  : 0L;
+                  HIERARCHY_POLICY, HIERARCHY_PARENT_INDEX, resource.toString());
             });
-    if (removed > 0) {
-      countRemovedLinks(removed);
+    if (removed) {
+      countRemovedLinks(children.get());
     }
-    return removed > 0;
+    return removed;
   }
 
   /**
    * Counts removed grouping links and, once there are enough of them, rebuilds the role links so
    * the roles the removals left in jCasbin's role manager are released. Waiting for at least as
    * many removals as there are live links keeps the cost of the rebuild, which copies the live
-   * policy, proportional to the removals. A failed rebuild keeps the live enforcer.
+   * policy, proportional to the removals. A failed rebuild keeps the live enforcer, and the next
+   * one waits for more removals.
    */
   private void countRemovedLinks(long count) {
     if (removedLinks.addAndGet(count) < rebuildAfterRemovedLinks) {
@@ -475,21 +485,21 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
       if (reloadRequired || removed < rebuildAfterRemovedLinks) {
         return;
       }
-      SyncedEnforcer live = currentEnforcer.get();
-      long liveLinks = 0;
-      for (String ptype : GROUPING_POLICIES) {
-        liveLinks += live.getNamedGroupingPolicy(ptype).size();
-      }
-      if (removed >= liveLinks) {
-        try {
-          replaceEnforcer(rebuiltFrom(live));
-        } catch (RuntimeException e) {
-          LOGGER.warn("Could not rebuild the Casbin role links; keeping the current ones", e);
-          rebuildAfterRemovedLinks = removed + MIN_REMOVED_LINKS_BEFORE_REBUILD;
-          return;
+      try {
+        SyncedEnforcer live = currentEnforcer.get();
+        long liveLinks = 0;
+        for (String ptype : GROUPING_POLICIES) {
+          liveLinks += live.getNamedGroupingPolicy(ptype).size();
         }
+        if (removed >= liveLinks) {
+          replaceEnforcer(rebuiltFrom(live));
+        }
+        rebuildAfterRemovedLinks = Math.max(minRemovedLinksBeforeRebuild, liveLinks);
+      } catch (RuntimeException | Error e) {
+        // The removal is already saved, so running out of memory for the copy must not fail it.
+        LOGGER.warn("Could not rebuild the Casbin role links; keeping the current ones", e);
+        rebuildAfterRemovedLinks = removed + minRemovedLinksBeforeRebuild;
       }
-      rebuildAfterRemovedLinks = Math.max(MIN_REMOVED_LINKS_BEFORE_REBUILD, liveLinks);
     } finally {
       reloadLock.writeLock().unlock();
     }
@@ -500,10 +510,9 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
    * so it reads nothing from the database. Callers hold the reload write lock, so no local change
    * can land on the live enforcer while it is copied.
    */
-  private SyncedEnforcer rebuiltFrom(SyncedEnforcer live) {
-    Model model = new Model();
-    model.loadModelFromText(modelText);
-    SyncedEnforcer rebuilt = new SyncedEnforcer(model);
+  @VisibleForTesting
+  SyncedEnforcer rebuiltFrom(SyncedEnforcer live) {
+    SyncedEnforcer rebuilt = createEnforcer(null);
     List<List<String>> policies = live.getPolicy();
     if (!policies.isEmpty()) {
       rebuilt.addPolicies(policies);
@@ -514,6 +523,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         rebuilt.addNamedGroupingPolicies(ptype, links);
       }
     }
+    // Attached only now: with an adapter, auto-save would write every copied rule to casbin_rule.
     rebuilt.setAdapter(adapter);
     rebuilt.enableAutoSave(true);
     return rebuilt;
@@ -620,6 +630,12 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
 
   CasbinPolicyRefresher getRefresher() {
     return refresher;
+  }
+
+  @VisibleForTesting
+  void setMinRemovedLinksBeforeRebuild(long links) {
+    minRemovedLinksBeforeRebuild = links;
+    rebuildAfterRemovedLinks = links;
   }
 
   SyncedEnforcer getEnforcer() {

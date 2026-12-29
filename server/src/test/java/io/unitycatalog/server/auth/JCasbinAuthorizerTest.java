@@ -40,12 +40,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.WriterAppender;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.casbin.jcasbin.main.SyncedEnforcer;
 import org.casbin.jcasbin.rbac.DefaultRoleManager;
 import org.casbin.jcasbin.rbac.DomainManager;
 import org.h2.api.TableEngine;
@@ -500,6 +503,7 @@ public class JCasbinAuthorizerTest {
   @Test
   void removedHierarchyLinksReleaseTheirRoles() throws Exception {
     JCasbinAuthorizer authorizer = (JCasbinAuthorizer) authenticator;
+    authorizer.setMinRemovedLinksBeforeRebuild(10);
     UUID principal = UUID.randomUUID();
     UUID catalog = UUID.randomUUID();
     UUID schema = UUID.randomUUID();
@@ -508,48 +512,145 @@ public class JCasbinAuthorizerTest {
 
     // Create and drop tables in the schema, as the server does for each table, volume, function
     // or model it creates and drops.
-    long dropped = 3 * JCasbinAuthorizer.MIN_REMOVED_LINKS_BEFORE_REBUILD;
-    for (long i = 0; i < dropped; i++) {
-      UUID table = UUID.randomUUID();
-      authorizer.addHierarchyChild(schema, table);
-      authorizer.removeHierarchyChild(schema, table);
+    for (int i = 0; i < 35; i++) {
+      addAndRemoveChild(authorizer, schema);
     }
 
     // jCasbin keeps a role for each name a removed link held, so without a rebuild the role
-    // manager would hold the catalog, the schema and all dropped tables.
-    assertThat(hierarchyRoles(authorizer))
-        .isLessThanOrEqualTo((int) JCasbinAuthorizer.MIN_REMOVED_LINKS_BEFORE_REBUILD + 2);
+    // manager would hold the catalog, the schema and all 35 dropped tables.
+    assertThat(hierarchyRoles(authorizer)).isEqualTo(2 + 5);
 
     // The rebuilt policy keeps the live hierarchy and grants, and still saves new links.
     UUID table = UUID.randomUUID();
     authorizer.addHierarchyChild(schema, table);
     assertThat(authorizer.getHierarchyParent(schema)).isEqualTo(catalog);
     assertThat(authorizer.authorize(principal, TABLE, table, Privileges.SELECT)).isTrue();
-    Properties properties = new Properties();
-    properties.setProperty(Property.SERVER_ENV.getKey(), "test");
-    properties.setProperty(Property.POLICY_REFRESH_ENABLED.getKey(), "false");
     try (JCasbinAuthorizer restarted =
-        new JCasbinAuthorizer(hibernateConfigurator, new ServerProperties(properties))) {
+        new JCasbinAuthorizer(hibernateConfigurator, serverProperties)) {
       assertThat(restarted.authorize(principal, TABLE, table, Privileges.SELECT)).isTrue();
       assertThat(hierarchyRoles(restarted)).isEqualTo(3);
+      // The copy itself is not saved again.
+      assertThat(restarted.getEnforcer().getNamedGroupingPolicy("g2")).hasSize(2);
+      assertThat(savedRules()).isEqualTo(3);
     }
   }
 
   @Test
   void removedSchemaChildrenReleaseTheirRoles() throws Exception {
     JCasbinAuthorizer authorizer = (JCasbinAuthorizer) authenticator;
-    // Drop schemas of 100 tables each; removing a schema's children removes their links at once.
-    long dropped = 0;
-    while (dropped < 2 * JCasbinAuthorizer.MIN_REMOVED_LINKS_BEFORE_REBUILD) {
+    authorizer.setMinRemovedLinksBeforeRebuild(10);
+    // Drop schemas of 5 tables each; removing a schema's children removes their links at once.
+    for (int schemas = 0; schemas < 5; schemas++) {
       UUID schema = UUID.randomUUID();
-      for (int i = 0; i < 100; i++) {
+      for (int i = 0; i < 5; i++) {
         authorizer.addHierarchyChild(schema, UUID.randomUUID());
       }
-      authorizer.removeHierarchyChildren(schema);
-      dropped += 100;
+      assertThat(authorizer.removeHierarchyChildren(schema)).isTrue();
+      assertThat(authorizer.removeHierarchyChildren(schema)).isFalse();
     }
-    assertThat(hierarchyRoles(authorizer))
-        .isLessThanOrEqualTo((int) JCasbinAuthorizer.MIN_REMOVED_LINKS_BEFORE_REBUILD + 200);
+    // Every second schema triggers a rebuild, so only the fifth one's roles are left.
+    assertThat(hierarchyRoles(authorizer)).isEqualTo(6);
+  }
+
+  /** The drop that triggers the rebuild has committed, so a failed copy must not fail it. */
+  @Test
+  void failedRebuildKeepsTheLiveEnforcer() throws Exception {
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicInteger copies = new AtomicInteger();
+    try (JCasbinAuthorizer authorizer =
+        new JCasbinAuthorizer(hibernateConfigurator, serverProperties) {
+          @Override
+          SyncedEnforcer rebuiltFrom(SyncedEnforcer live) {
+            copies.incrementAndGet();
+            if (failure.get() instanceof Error error) {
+              throw error;
+            }
+            if (failure.get() instanceof RuntimeException exception) {
+              throw exception;
+            }
+            return super.rebuiltFrom(live);
+          }
+        }) {
+      authorizer.setMinRemovedLinksBeforeRebuild(10);
+      UUID principal = UUID.randomUUID();
+      UUID schema = UUID.randomUUID();
+      UUID table = UUID.randomUUID();
+      authorizer.addHierarchyChild(schema, table);
+      authorizer.grantAuthorization(principal, schema, Privileges.SELECT);
+      SyncedEnforcer live = authorizer.getEnforcer();
+
+      int attempts = 0;
+      for (Throwable thrown : List.of(new Error("test"), new IllegalStateException("test"))) {
+        failure.set(thrown);
+        // The tenth removal tries the copy. After it fails, the next try waits for ten more.
+        for (int i = 0; i < 10; i++) {
+          assertThat(copies).hasValue(attempts);
+          assertThat(addAndRemoveChild(authorizer, schema)).isTrue();
+        }
+        assertThat(copies).hasValue(++attempts);
+        assertThat(authorizer.getEnforcer()).isSameAs(live);
+        assertThat(authorizer.authorize(principal, TABLE, table, Privileges.SELECT)).isTrue();
+      }
+
+      failure.set(null);
+      for (int i = 0; i < 10; i++) {
+        addAndRemoveChild(authorizer, schema);
+      }
+      assertThat(authorizer.getEnforcer()).isNotSameAs(live);
+      assertThat(authorizer.authorize(principal, TABLE, table, Privileges.SELECT)).isTrue();
+      assertThat(hierarchyRoles(authorizer)).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void rebuildWaitsForAsManyRemovalsAsLiveLinks() {
+    JCasbinAuthorizer authorizer = (JCasbinAuthorizer) authenticator;
+    authorizer.setMinRemovedLinksBeforeRebuild(10);
+    UUID schema = UUID.randomUUID();
+    for (int i = 0; i < 25; i++) {
+      authorizer.addHierarchyChild(schema, UUID.randomUUID());
+    }
+    SyncedEnforcer live = authorizer.getEnforcer();
+    for (int i = 0; i < 24; i++) {
+      addAndRemoveChild(authorizer, schema);
+    }
+    assertThat(authorizer.getEnforcer()).isSameAs(live);
+    addAndRemoveChild(authorizer, schema);
+    assertThat(authorizer.getEnforcer()).isNotSameAs(live);
+  }
+
+  @Test
+  void reloadResetsTheRemovedLinkCount() {
+    JCasbinAuthorizer authorizer = (JCasbinAuthorizer) authenticator;
+    authorizer.setMinRemovedLinksBeforeRebuild(10);
+    UUID schema = UUID.randomUUID();
+    for (int i = 0; i < 9; i++) {
+      addAndRemoveChild(authorizer, schema);
+    }
+    authorizer.reloadFromStore();
+    SyncedEnforcer reloaded = authorizer.getEnforcer();
+    for (int i = 0; i < 9; i++) {
+      addAndRemoveChild(authorizer, schema);
+    }
+    assertThat(authorizer.getEnforcer()).isSameAs(reloaded);
+    addAndRemoveChild(authorizer, schema);
+    assertThat(authorizer.getEnforcer()).isNotSameAs(reloaded);
+  }
+
+  private static boolean addAndRemoveChild(JCasbinAuthorizer authorizer, UUID parent) {
+    UUID child = UUID.randomUUID();
+    authorizer.addHierarchyChild(parent, child);
+    return authorizer.removeHierarchyChild(parent, child);
+  }
+
+  private long savedRules() {
+    return hibernateConfigurator
+        .getSessionFactory()
+        .fromSession(
+            session ->
+                session
+                    .createNativeQuery("SELECT COUNT(*) FROM casbin_rule", Long.class)
+                    .getSingleResult());
   }
 
   /**
