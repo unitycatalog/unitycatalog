@@ -9,9 +9,9 @@ from unittest import mock
 RELEASING = Path(__file__).resolve().parent.parent / "RELEASING.md"
 
 # Stands in for `gh`. `gh run view ... -q <query>` applies the query to a run described by $GH_WORKFLOW, $GH_EVENT and
-# $GH_CONCLUSION. `gh run download ... --dir <dir>` fails when $GH_DOWNLOAD_FAILS is set, and otherwise lays out two
-# archives built from commit $GH_COMMIT in <dir>, corrupting those listed in $GH_CORRUPT. Every call is logged to
-# $GH_LOG as its subcommand and run id.
+# $GH_CONCLUSION. `gh run download ... --dir <dir>` lays out two archives in <dir>, built from commit $GH_COMMIT (the
+# UI archive from $GH_UI_COMMIT when that is set) and corrupting those listed in $GH_CORRUPT, then exits 1 when
+# $GH_DOWNLOAD_FAILS is set. Every call is logged to $GH_LOG as its subcommand and run id.
 GH_STUB = """#!/bin/sh
 echo "$2 $3" >> "$GH_LOG"
 if [ "$2" = view ]; then
@@ -19,14 +19,16 @@ if [ "$2" = view ]; then
   printf '{"workflowName":"%s","event":"%s","conclusion":"%s"}' "$GH_WORKFLOW" "$GH_EVENT" "$GH_CONCLUSION" | jq -r "$query"
   exit 0
 fi
-[ -z "$GH_DOWNLOAD_FAILS" ] || exit 1
 while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done
 for image in unitycatalog unitycatalog-ui; do
   mkdir -p "$dir/$image-oci"
   (cd "$dir/$image-oci" && printf 'archive' > "$image.oci.tar" && shasum -a 256 "$image.oci.tar" > "$image.oci.tar.sha256")
-  printf '%s\\n' "$GH_COMMIT" > "$dir/$image-oci/$image.commit"
+  commit=$GH_COMMIT
+  if [ "$image" = unitycatalog-ui ] && [ -n "$GH_UI_COMMIT" ]; then commit=$GH_UI_COMMIT; fi
+  printf '%s\\n' "$commit" > "$dir/$image-oci/$image.commit"
 done
 for image in $GH_CORRUPT; do printf 'tampered' > "$dir/$image-oci/$image.oci.tar"; done
+[ -z "$GH_DOWNLOAD_FAILS" ] || exit 1
 """
 
 SKOPEO_STUB = """#!/bin/sh
@@ -41,9 +43,10 @@ class ReleaseImagesTest(unittest.TestCase):
         event="workflow_dispatch",
         conclusion="success",
         commit=None,
+        ui_commit="",
         corrupt="",
         download_fails=False,
-        stale=False,
+        same_name_branch=False,
     ):
         """Runs the publish block of RELEASING.md and returns the process result and the skopeo calls."""
         text = RELEASING.read_text()
@@ -68,23 +71,17 @@ class ReleaseImagesTest(unittest.TestCase):
             ]
             subprocess.run(git + ["init", "-q"], check=True)
             subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "release"], check=True)
-            subprocess.run(git + ["tag", "vX.Y.Z"], check=True)
+            subprocess.run(git + ["tag", "-a", "vX.Y.Z", "-m", "release"], check=True)
             tag_commit = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            if stale:
-                # valid, self-consistent archives left behind by an earlier release
-                for image in ("unitycatalog", "unitycatalog-ui"):
-                    old = Path(work, "release-images", f"{image}-oci")
-                    old.mkdir(parents=True)
-                    (old / f"{image}.oci.tar").write_text("old release")
-                    (old / f"{image}.commit").write_text(tag_commit + "\n")
-                    digest = subprocess.run(
-                        ["shasum", "-a", "256", f"{image}.oci.tar"], cwd=old, check=True, capture_output=True, text=True
-                    ).stdout
-                    (old / f"{image}.oci.tar.sha256").write_text(digest)
+            if same_name_branch:
+                subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "later"], check=True)
+                subprocess.run(git + ["branch", "vX.Y.Z"], check=True)
             log = Path(tmp, "skopeo.log")
             log.touch()
             gh_log = Path(tmp, "gh.log")
             gh_log.touch()
+            downloads = Path(tmp, "downloads")
+            downloads.mkdir()
             env = dict(
                 os.environ,
                 PATH=f"{bin_dir}:{os.environ['PATH']}",
@@ -94,11 +91,14 @@ class ReleaseImagesTest(unittest.TestCase):
                 GH_EVENT=event,
                 GH_CONCLUSION=conclusion,
                 GH_COMMIT=commit or tag_commit,
+                GH_UI_COMMIT=ui_commit,
+                TMPDIR=str(downloads),
                 GH_CORRUPT=corrupt,
                 GH_DOWNLOAD_FAILS="1" if download_fails else "",
             )
             result = subprocess.run(["bash", "-c", block], cwd=work, env=env, capture_output=True, text=True)
             self.gh_calls = gh_log.read_text().splitlines()
+            self.leftover_downloads = list(downloads.iterdir())
             return result, log.read_text()
 
     def test_passing_run_of_the_tag_is_published(self):
@@ -114,9 +114,16 @@ class ReleaseImagesTest(unittest.TestCase):
         text = RELEASING.read_text()
         block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "skopeo copy" in b)
         self.assertEqual(1, block.count("<run-id>"))
+        self.assertEqual(1, block.count("vX.Y.Z"))
         result, _ = self.publish()
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["view 123", "download 123"], self.gh_calls)
+        self.assertEqual([], self.leftover_downloads)
+
+    def test_local_branch_named_like_the_tag_does_not_shadow_it(self):
+        result, published = self.publish(same_name_branch=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(2, len(published.splitlines()), published)
 
     def test_checksum_failure_prevents_publishing_archive(self):
         result, published = self.publish(corrupt="unitycatalog")
@@ -130,8 +137,8 @@ class ReleaseImagesTest(unittest.TestCase):
         self.assertIn("FAILED", result.stdout + result.stderr)
         self.assertEqual("", published)
 
-    def test_failed_download_does_not_publish_stale_archives(self):
-        result, published = self.publish(download_fails=True, stale=True)
+    def test_failed_download_does_not_publish_archives(self):
+        result, published = self.publish(download_fails=True)
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
 
@@ -139,16 +146,19 @@ class ReleaseImagesTest(unittest.TestCase):
         result, published = self.publish(conclusion="failure")
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
+        self.assertEqual(["view 123"], self.gh_calls)
 
     def test_run_of_another_workflow_is_not_published(self):
         result, published = self.publish(workflow="Other workflow")
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
+        self.assertEqual(["view 123"], self.gh_calls)
 
     def test_run_started_by_a_pull_request_is_not_published(self):
         result, published = self.publish(event="pull_request")
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
+        self.assertEqual(["view 123"], self.gh_calls)
 
     def test_publish_when_git_signs_commits_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,6 +171,11 @@ class ReleaseImagesTest(unittest.TestCase):
 
     def test_run_of_another_commit_is_not_published(self):
         result, published = self.publish(commit="0" * 40)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", published)
+
+    def test_wrong_commit_on_the_second_archive_publishes_neither_image(self):
+        result, published = self.publish(ui_commit="0" * 40)
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
 

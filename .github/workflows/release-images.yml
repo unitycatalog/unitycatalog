@@ -1,5 +1,7 @@
 name: Release images
 
+run-name: Release images for ${{ inputs.tag }}
+
 # Run by hand for a release tag. Builds the server and UI images for linux/amd64 and linux/arm64,
 # tests them, and uploads them as OCI archives with their digests. It pushes to no registry and
 # uses no secrets: a release manager publishes the tested archives (see helm/RELEASING.md).
@@ -43,7 +45,7 @@ jobs:
       - name: Check the tag name
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::The tag must look like vX.Y.Z, got: $TAG"
+            echo "::error::The tag must look like vX.Y.Z or vX.Y.Z-rc1, got: $TAG"
             exit 1
           fi
 
@@ -156,8 +158,9 @@ jobs:
                   'any(.manifests[]; .platform.os == $os and .platform.architecture == $arch)' > /dev/null \
               || { echo "::error::$image has no $PLATFORM image"; exit 1; }
             docker pull -q --platform "$PLATFORM" "$ref"
-            # The history records the build args each RUN saw (|N NAME=value ... /bin/sh -c). A URL
-            # there, such as a mirror, would be published with the image.
+            # This checks the build args recorded in the final image's layer history (|N NAME=value ...
+            # /bin/sh -c). The server's Maven mirror is set in a separate build stage, so the server's
+            # jar hosts are checked below.
             history="$(docker history --no-trunc --format '{{.CreatedBy}}' "$ref")"
             if grep -oE '\|[0-9]+ .* /bin/sh -c' <<< "$history" | grep -E '=[a-z]+://'; then
               echo "::error::$image records a URL build arg in its history"

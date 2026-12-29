@@ -24,37 +24,41 @@ The chart needs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI i
 `unitycatalog/unitycatalog-ui:vX.Y.Z`, each for `linux/amd64` and `linux/arm64`, pushed before the chart. Publish the UI
 image with every release, even when `ui/` didn't change.
 
-Build and test both images with the [Release images](../.github/workflows/release-images.yml) workflow. It runs only
-by hand, builds the images from the release tag with no build args, runs them on both platforms, installs the chart
-with them on `linux/amd64`, and uploads them as OCI archives, kept for 7 days. It pushes nothing. A new run builds new
-images with new digests, so publish from the run you checked.
+Build and test both images with the [Release images](../.github/workflows/release-images.yml) workflow. Run it by
+hand from the `main` branch. It builds the images from the release tag with no build args, runs them on both
+platforms, installs the chart with them on `linux/amd64`, and uploads them as OCI archives, kept for 7 days. It pushes
+nothing. A new run builds new images with new digests, so publish from the run you checked. To resume after a partial
+publish, rerun the block below with the same run id.
 
 ```sh
-gh workflow run release-images.yml --repo unitycatalog/unitycatalog -f tag=vX.Y.Z
+gh workflow run release-images.yml --repo unitycatalog/unitycatalog --ref main -f tag=vX.Y.Z
 ```
 
-When the run passes, download the archives and push them unchanged, so Docker Hub serves the images the run tested.
-Before publishing, authenticate with `skopeo login docker.io`, and run the block from a checkout that has the tag
-`vX.Y.Z`. The block stops before it pushes anything unless the run is a successful `Release images` run started by
-hand, both images were built from the tag's commit, and both checksums match. It downloads into a new temporary
-directory, so archives from an earlier release are never reused.
+When the run passes, take its id from `gh run list --repo unitycatalog/unitycatalog --workflow release-images.yml`,
+download the archives and push them unchanged, so Docker Hub serves the images the run tested. The block uses `gh`,
+`shasum` and `skopeo`. Before publishing, authenticate with `skopeo login docker.io`, and run the block from a checkout
+that has the tag `vX.Y.Z`. The block stops before it pushes anything unless the run is a successful `Release images`
+run started by hand, both images were built from the tag's commit, and both checksums match. It downloads into a new
+temporary directory, so archives from an earlier release are never reused, and removes the directory when it ends.
 
 ```sh
 (
   set -e
+  tag=vX.Y.Z
   run_id=<run-id>
   dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
   [ "$(gh run view "$run_id" --repo unitycatalog/unitycatalog --json workflowName,event,conclusion \
     -q '.workflowName + " " + .event + " " + .conclusion')" = "Release images workflow_dispatch success" ]
   gh run download "$run_id" --repo unitycatalog/unitycatalog --dir "$dir"
-  want=$(git rev-parse 'vX.Y.Z^{commit}')
+  want=$(git rev-parse --verify "refs/tags/$tag^{commit}")
   for image in unitycatalog unitycatalog-ui; do
     [ "$(cat "$dir/$image-oci/$image.commit")" = "$want" ]
     (cd "$dir/$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
   done
   for image in unitycatalog unitycatalog-ui; do
     skopeo copy --all --preserve-digests "oci-archive:$dir/$image-oci/$image.oci.tar" \
-      "docker://docker.io/unitycatalog/$image:vX.Y.Z"
+      "docker://docker.io/unitycatalog/$image:$tag"
   done
 )
 ```
