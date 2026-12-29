@@ -920,9 +920,11 @@ public class UCProxySuite {
    * table comment key. All three tables read the same file. Only the second one has a table
    * comment, set by {@code COMMENT}. The third sets {@code COMMENT} to the same value as the
    * option, which Spark passes exactly like the option alone, so it gets no table comment either.
+   * The same session then checks CHAR and VARCHAR columns in each file format, partitioned and not,
+   * with {@link #assertCharAndVarcharColumnsWork}.
    */
   @Test
-  public void testCsvCommentOptionSkipsCommentLines(@TempDir Path dir) throws Exception {
+  public void testFileSourceTableOptionsAndCharColumns(@TempDir Path dir) throws Exception {
     Files.writeString(dir.resolve("data.csv"), "# exported by tool\nx,1\ny,2\n");
     fakeTableStore(mockTablesApi, new HashMap<>());
     String optionOnly = String.join(".", CATALOG_NAME, SCHEMA_NAME, "option_only");
@@ -953,9 +955,45 @@ public class UCProxySuite {
       assertThat(spark.catalog().getTable(optionOnly).description()).isNull();
       assertThat(spark.catalog().getTable(withComment).description()).isEqualTo("Exported rows");
       assertThat(spark.catalog().getTable(withEqualComment).description()).isNull();
+
+      for (String format : List.of("csv", "json", "orc", "parquet")) {
+        assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ false, dir);
+        assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ true, dir);
+      }
     } finally {
       spark.stop();
     }
+  }
+
+  /**
+   * CHAR and VARCHAR columns of a file-source table, partitioned by the CHAR column or not, can be
+   * written, read and filtered, with CHAR padded to its length, and DESCRIBE shows the declared
+   * types.
+   */
+  private static void assertCharAndVarcharColumnsWork(
+      SparkSession spark, String format, boolean isPartitioned, Path dir) {
+    String name = "chars_" + format + (isPartitioned ? "_partitioned" : "");
+    String table = String.join(".", CATALOG_NAME, SCHEMA_NAME, name);
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, v VARCHAR(3), c CHAR(5)) USING %s %s LOCATION '%s'",
+            table, format, isPartitioned ? "PARTITIONED BY (c)" : "", dir.resolve(name).toUri()));
+    spark.sql("INSERT INTO " + table + " VALUES (1, 'xyz', 'ab')");
+
+    assertThat(spark.sql("SELECT * FROM " + table).collectAsList())
+        .containsExactly(RowFactory.create(1, "xyz", "ab   "));
+    assertThat(spark.sql("SELECT id FROM " + table + " WHERE c = 'ab'").collectAsList())
+        .containsExactly(RowFactory.create(1));
+    assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (2, 'long', 'ab')"))
+        .hasStackTraceContaining("char/varchar type length limitation");
+    assertThat(
+            spark
+                .sql("DESCRIBE TABLE " + table)
+                .select("data_type")
+                .as(Encoders.STRING())
+                .limit(3)
+                .collectAsList())
+        .containsExactly("int", "varchar(3)", "char(5)");
   }
 
   /**
