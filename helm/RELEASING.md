@@ -28,7 +28,7 @@ Build and test both images with the [Release images](../.github/workflows/releas
 hand from the `main` branch. It builds the images from the release tag with no build args, runs them on both
 platforms, installs the chart with them on `linux/amd64`, and uploads them as OCI archives, kept for 7 days. It pushes
 nothing. A new run builds new images with new digests, so publish from the run you checked. To resume after a partial
-publish, rerun the block below with the same run id.
+publish, rerun the publish block with the same run id while its archives are still available.
 
 ```sh
 gh workflow run release-images.yml --repo unitycatalog/unitycatalog --ref main -f tag=vX.Y.Z

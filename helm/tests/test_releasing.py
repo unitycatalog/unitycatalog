@@ -179,6 +179,12 @@ class ReleaseImagesTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", published)
 
+    def test_resume_sentence_points_at_the_block_that_takes_a_run_id(self):
+        text = RELEASING.read_text()
+        match = re.search(r"To resume after a partial\s+publish,(.*?)```sh\n(.*?)```", text, re.S)
+        if "block below" in match.group(1):
+            self.assertIn("<run-id>", match.group(2))
+
     def test_packaged_chart_excludes_maintainer_tests(self):
         chart = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:
