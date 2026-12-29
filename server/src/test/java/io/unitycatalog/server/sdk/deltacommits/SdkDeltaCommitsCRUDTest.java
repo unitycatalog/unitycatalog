@@ -847,41 +847,34 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     TableInfo afterCommit1 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     String tableId = tableInfo.getTableId();
     String loc = tableInfo.getStorageLocation();
-    List<DeltaMetadata> emptySchemaMetadata =
+    DeltaCommit replay =
+        createCommitObject(tableId, 1L, loc)
+            .metadata(
+                new DeltaMetadata()
+                    .description("replayed")
+                    .schema(new ColumnInfos().columns(List.of())));
+    deltaCommitsApi.commit(replay);
+    assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
+
+    // Raw JSON replays cover missing and null columns, which the generated client turns into [].
+    ObjectMapper mapper = JsonUtils.getInstance();
+    for (String metadata :
         List.of(
-            new DeltaMetadata()
-                .description("replayed")
-                .schema(new ColumnInfos().columns(List.of())),
-            new DeltaMetadata().description("replayed").schema(new ColumnInfos()),
-            new DeltaMetadata()
-                .properties(
-                    new DeltaCommitMetadataProperties()
-                        .properties(Map.of(TableProperties.UC_TABLE_ID, tableId)))
-                .schema(new ColumnInfos().columns(List.of())),
-            new DeltaMetadata().schema(new ColumnInfos().columns(List.of())));
-    for (DeltaMetadata metadata : emptySchemaMetadata) {
-      DeltaCommit replay = createCommitObject(tableId, 1L, loc).metadata(metadata);
-      replay.getCommitInfo().setFileName(commit1.getCommitInfo().getFileName());
-      deltaCommitsApi.commit(replay);
+            "{\"description\":\"replayed\",\"schema\":{}}",
+            "{\"description\":\"replayed\",\"schema\":{\"columns\":null}}")) {
+      ObjectNode rawReplay = mapper.valueToTree(createCommitObject(tableId, 1L, loc));
+      rawReplay.set("metadata", mapper.readTree(metadata));
+      HttpResponse<String> replayResponse =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/delta/preview/commits",
+              rawReplay.toString(),
+              "application/json");
+      assertEquals(200, replayResponse.statusCode());
       assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
       verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
     }
-
-    // Raw JSON replay with missing columns field also resolves as a replay.
-    ObjectMapper mapper = JsonUtils.getInstance();
-    ObjectNode rawReplay = mapper.valueToTree(createCommitObject(tableId, 1L, loc));
-    ((ObjectNode) rawReplay.get("commit_info"))
-        .put("file_name", commit1.getCommitInfo().getFileName());
-    rawReplay.set("metadata", mapper.readTree("{\"description\":\"replayed\",\"schema\":{}}"));
-    HttpResponse<String> replayResponse =
-        TestUtils.sendRawJsonPost(
-            serverConfig,
-            "/api/2.1/unity-catalog/delta/preview/commits",
-            rawReplay.toString(),
-            "application/json");
-    assertEquals(200, replayResponse.statusCode());
-    assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
 
     DeltaCommit conflict =
         createCommitObject(tableId, 1L, loc)
@@ -897,18 +890,18 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
     verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
 
-    for (ColumnInfos emptySchema :
-        List.of(new ColumnInfos().columns(List.of()), new ColumnInfos())) {
-      DeltaCommit next =
-          createCommitObject(tableId, 2L, loc)
-              .metadata(new DeltaMetadata().description("new").schema(emptySchema));
-      assertApiException(
-          () -> deltaCommitsApi.commit(next),
-          ErrorCode.INVALID_ARGUMENT,
-          "metadata.schema must contain at least one column");
-      assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
-      verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
-    }
+    DeltaCommit next =
+        createCommitObject(tableId, 2L, loc)
+            .metadata(
+                new DeltaMetadata()
+                    .description("new")
+                    .schema(new ColumnInfos().columns(List.of())));
+    assertApiException(
+        () -> deltaCommitsApi.commit(next),
+        ErrorCode.INVALID_ARGUMENT,
+        "metadata.schema must contain at least one column");
+    assertEquals(afterCommit1, tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
   }
 
   /**

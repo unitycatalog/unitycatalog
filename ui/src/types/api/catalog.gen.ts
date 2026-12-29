@@ -2113,8 +2113,8 @@ export interface components {
     /** @description The schema of the table. */
     ColumnInfos: {
       /**
-       * @description The columns that replace all existing columns of the table. New commits must include
-       *     at least one column. Omit `metadata.schema` to leave the columns unchanged.
+       * @description The columns that replace all existing columns of the table. A schema in a new commit must
+       *     have at least one column. Omit `metadata.schema` to leave the columns unchanged.
        */
       columns?: components['schemas']['ColumnInfo'][];
     };

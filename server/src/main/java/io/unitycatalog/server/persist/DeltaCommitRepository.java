@@ -564,7 +564,8 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, or the commit is not version 1
+   * @throws BaseException if the commit info is null, its schema has no columns, or the commit is
+   *     not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -713,6 +714,7 @@ public class DeltaCommitRepository {
    * <ul>
    *   <li>The new version is greater than the current version
    *   <li>The new version is exactly the next version (no gaps)
+   *   <li>If metadata includes a schema, it has at least one column
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
    * </ul>
@@ -1470,9 +1472,8 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Rejects a new commit whose {@code metadata.schema} has no columns. Runs after already-taken
-   * versions are settled so retries of commits accepted before this check still resolve as
-   * idempotent replays.
+   * Rejects a new commit whose {@code metadata.schema} has no columns. Runs after taken versions
+   * are settled, so resending an accepted commit still succeeds.
    */
   private static void validateMetadataSchemaForNewCommit(DeltaMetadata metadata) {
     if (metadata != null && metadata.getSchema() != null) {

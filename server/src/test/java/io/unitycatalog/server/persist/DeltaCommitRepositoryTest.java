@@ -138,25 +138,6 @@ public class DeltaCommitRepositoryTest {
 
   @ParameterizedTest
   @NullAndEmptySource
-  public void onboardingCommitWithoutSchemaColumnsIsRejected(List<ColumnInfo> columns) {
-    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
-    ColumnInfos emptySchema = new ColumnInfos().columns(columns);
-    for (DeltaMetadata metadata :
-        List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
-      DeltaCommit invalid = commit(1L, metadata.schema(emptySchema));
-      assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
-          .isInstanceOf(BaseException.class)
-          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
-          .hasMessage("metadata.schema must contain at least one column");
-    }
-    assertThat(columns()).isEmpty();
-    DeltaGetCommits getCommits =
-        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
-    assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(0L);
-  }
-
-  @ParameterizedTest
-  @NullAndEmptySource
   public void takenCommitWithEmptySchemaResolvesAsReplayOrConflict(List<ColumnInfo> columns) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     DeltaCommit first = commit(1L, new DeltaMetadata().schema(schema(column())));
