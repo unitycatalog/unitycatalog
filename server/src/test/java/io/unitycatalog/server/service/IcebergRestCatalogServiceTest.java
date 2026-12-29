@@ -668,7 +668,7 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
-  public void catalogNameIsEncodedInThePrefixAndCredentialsEndpoint() {
+  public void catalogNameIsEncodedInThePrefixAndCredentialsEndpoints() {
     // Unencoded, a catalog named "a%41" would be reached as "aA", and "#" or "?" would end the
     // path.
     assertThat(service.config(Optional.of("a%41#?")).overrides())
@@ -695,6 +695,15 @@ public class IcebergRestCatalogServiceTest {
             NormalizedURL.from("s3://bucket/table"),
             READ_WRITE,
             "v1/catalogs/a%2541%23%3F/namespaces/ns/tables/tbl/credentials");
+
+    service.loadExternalStagedTableCredentials("a%41#?", "ns", "staged", "s3://bucket/staged");
+
+    verify(tableConfigService)
+        .getTableConfig(
+            NormalizedURL.from("s3://bucket/staged"),
+            READ_WRITE,
+            "v1/catalogs/a%2541%23%3F/namespaces/ns/tables/staged/staged-credentials"
+                + "?location=s3%3A%2F%2Fbucket%2Fstaged");
   }
 
   @Test

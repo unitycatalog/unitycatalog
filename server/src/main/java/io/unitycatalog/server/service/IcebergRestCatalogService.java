@@ -667,7 +667,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     return "v1/%s%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
         .formatted(
             PREFIX_BASE,
-            catalog,
+            RESTUtil.encodeString(catalog),
             RESTUtil.encodeString(namespace),
             RESTUtil.encodeString(table),
             RESTUtil.encodeString(location.toString()));
