@@ -42,6 +42,9 @@ public final class AdminTokenCommand {
       "Usage: bin/uc-admin-token [--scim-principal <email> --idp <name> --lifetime <ISO-8601"
           + " duration>]";
 
+  // The width of the users table's idp_name column.
+  private static final int MAX_IDP_NAME_LENGTH = 255;
+
   private AdminTokenCommand() {}
 
   public static void main(String[] args) throws Exception {
@@ -132,8 +135,9 @@ public final class AdminTokenCommand {
    * The same, on the database of {@code hibernateProperties}, which it opens without changing its
    * schema.
    *
-   * @throws IllegalStateException when the database is in memory, has schema steps to apply first,
-   *     or belongs to a newer release
+   * @throws IllegalStateException when the database is in memory, is a missing H2 file, or is one
+   *     that server start would refuse: it has schema steps to apply first, belongs to a newer
+   *     release, or has an invalid schema history or a schema that differs from the steps
    */
   public static String createScimToken(
       String[] args, Algorithm algorithm, Properties hibernateProperties) {
@@ -143,13 +147,16 @@ public final class AdminTokenCommand {
     // Hibernate's update would add the columns of steps not applied yet, which then make the
     // upgrade's steps fail.
     properties.setProperty("hibernate.hbm2ddl.auto", "none");
+    // Before the database is opened: H2 creates a missing database file when it connects.
+    SchemaMigrator.requireH2DatabaseExists(properties);
     try (SchemaMigrator migrator = SchemaMigrator.fromHibernateProperties(properties)) {
       if (migrator.isInMemory()) {
         throw new IllegalStateException(
             "The configured database is in memory, so bin/uc-admin-token can't reach the server's"
                 + " users: the server sets up an in-memory database itself.");
       }
-      migrator.refuseIfNotCurrent();
+      // The check that server start makes, so a database the server refuses gets no principal.
+      migrator.requireCurrentSchema();
     }
     try (HibernateConfigurator database = new HibernateConfigurator(properties)) {
       return createScimToken(
@@ -203,6 +210,14 @@ public final class AdminTokenCommand {
       if (lifetime == null) {
         throw new IllegalArgumentException(
             "--lifetime is required with --scim-principal. " + USAGE);
+      }
+      if (idpName.length() > MAX_IDP_NAME_LENGTH) {
+        throw new IllegalArgumentException(
+            "--idp is too long: it is "
+                + idpName.length()
+                + " characters, and the limit is "
+                + MAX_IDP_NAME_LENGTH
+                + ".");
       }
       return new ScimTokenOptions(email, idpName, expiryAfter(lifetime));
     }
