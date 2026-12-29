@@ -471,6 +471,7 @@ public class TableRepository {
           // Non-replay only (a replay already threw out): enforce assert-etag against pre-apply
           // state, rolling back the applied changes on mismatch.
           DeltaUpdateTableMapper.checkEtagRequirement(preApplyEtag, collected);
+          // Let the snapshot update replace a missing or malformed stored version.
           if (requestedVersion.isPresent() && storedVersion.isPresent()) {
             ValidationUtils.checkArgument(
                 requestedVersion.get() >= storedVersion.get(),
