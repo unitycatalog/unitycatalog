@@ -33,6 +33,7 @@ import org.casbin.adapter.JDBCAdapter;
 import org.casbin.jcasbin.main.Enforcer;
 import org.casbin.jcasbin.main.SyncedEnforcer;
 import org.casbin.jcasbin.model.Model;
+import org.casbin.jcasbin.persist.Adapter;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
@@ -203,11 +204,19 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   }
 
   private SyncedEnforcer newEnforcer() {
-    Model model = new Model();
-    model.loadModelFromText(modelText);
-    SyncedEnforcer enforcer = new SyncedEnforcer(model, adapter);
+    SyncedEnforcer enforcer = createEnforcer(adapter);
     enforcer.enableAutoSave(true);
     return enforcer;
+  }
+
+  /**
+   * Creates every enforcer that can become the live one, so they all have the same type. Loads the
+   * policy from the store, or starts empty when it is null.
+   */
+  private SyncedEnforcer createEnforcer(Adapter store) {
+    Model model = new Model();
+    model.loadModelFromText(modelText);
+    return new IndexedEnforcer(model, store);
   }
 
   /**
@@ -398,9 +407,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         reloadRequired = false;
       } catch (RuntimeException | Error e) {
         // A committed transfer must not retain the previous owner's access after a failed reload.
-        Model model = new Model();
-        model.loadModelFromText(modelText);
-        SyncedEnforcer denying = new SyncedEnforcer(model);
+        SyncedEnforcer denying = createEnforcer(null);
         denying.setAdapter(adapter);
         denying.enableAutoSave(true);
         currentEnforcer.set(denying);
