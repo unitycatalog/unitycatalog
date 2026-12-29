@@ -441,6 +441,7 @@ jobs:
           # Without envsubst, the script tries to install it and stops before it writes any configuration.
           if out="$(run_init "$image" "$dir/conf-plain" 2>&1)"; then exit 1; fi
           grep -qF 'ERROR: The init container has no envsubst' <<<"$out"
+          grep -qF 'server.deployment.initContainer.image.repository and .tag' <<<"$out"
           grep -qxF 'add --no-cache envsubst' "$dir/bin/apk.log"
           [ -z "$(ls -A "$dir/conf-plain")" ]
           # An image with envsubst writes the configuration without apk.
