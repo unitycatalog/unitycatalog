@@ -307,8 +307,9 @@ public class SchemaRepository {
    * other. The check runs on the schema read in this transaction, so a missing schema is reported
    * first.
    *
-   * <p>The property rows are deleted before the schema row is written, whether or not the comment
-   * changes, so two patches of one schema take their row locks in the same order.
+   * <p>The schema row is locked first, by catalog id and name, so two patches of one schema apply
+   * one after the other. A schema renamed or dropped while this one waits for the lock is reported
+   * as not found.
    *
    * @param commentKey the key that is the schema's comment rather than a property
    * @param locationKey the key that is the schema's storage root rather than a property
@@ -367,9 +368,9 @@ public class SchemaRepository {
           // Only the properties this request sets are checked; the others are kept as stored.
           List<PropertyDAO> replacement =
               PropertyDAO.from(properties, stored, schemaInfoDAO.getId(), Constants.SCHEMA);
-          removePropertyRows(session, stored, fullName);
+          stored.forEach(session::remove);
+          session.flush();
           replacement.forEach(session::persist);
-          // Changed only after the flush above, so the property rows are always locked first.
           Map<String, Object> changes = new HashMap<>();
           if (setsComment || removesComment) {
             changes.put("comment", comment);
@@ -387,20 +388,6 @@ public class SchemaRepository {
         "Failed to update schema properties",
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
-  }
-
-  /**
-   * Removes the schema's property rows and flushes. The rows can be locked by a concurrent delete
-   * of the schema, so a deadlock or lock timeout here is reported as a retryable 503.
-   */
-  private void removePropertyRows(Session session, List<PropertyDAO> stored, String fullName) {
-    RepositoryUtils.unavailableOnLockFailure(
-        "schema " + fullName,
-        () -> {
-          stored.forEach(session::remove);
-          session.flush();
-          return null;
-        });
   }
 
   public SchemaInfo updateSchema(String fullName, UpdateSchema updateSchema) {
@@ -459,9 +446,8 @@ public class SchemaRepository {
             List<PropertyDAO> replacement =
                 PropertyDAO.from(
                     updateSchema.getProperties(), stored, schemaInfoDAO.getId(), Constants.SCHEMA);
-            // A concurrent write of the same property rows, such as a namespace property update
-            // that deletes them before it writes the schema row, can deadlock with this one.
-            removePropertyRows(session, stored, fullName);
+            stored.forEach(session::remove);
+            session.flush();
             replacement.forEach(session::persist);
           }
           changes.put("updatedAt", new Date());
