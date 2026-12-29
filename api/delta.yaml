@@ -999,8 +999,7 @@ components:
           const: "assert-etag"
         etag:
           type: string
-          minLength: 1
-          description: Expected etag value. Must not be empty.
+          description: Expected etag value
       required:
         - etag
 
