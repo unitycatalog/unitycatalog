@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.Transaction;
@@ -64,7 +65,7 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testCatalogCRUD() throws ApiException {
+  public void testCatalogCRUD() throws Exception {
     // Create a catalog
     System.out.println("Testing create catalog..");
     CreateCatalog createCatalog =
@@ -146,6 +147,12 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertThat(catalogList).isNotNull();
     assertCatalogNotExists(catalogList, CATALOG_NEW_NAME);
     assertCatalogNotExists(catalogList, COMMON_ENTITY_NAME);
+
+    // Updates that race a concurrent write, each on its own catalogs.
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
+    assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock();
+    assertUpdateRacingARenameIsNotFound();
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed catalog. */
@@ -168,8 +175,7 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
-  @Test
-  public void renameKeepsAConcurrentCommentEdit() throws Exception {
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
     UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("edit_race")).getId());
 
     CatalogInfo response =
@@ -189,8 +195,7 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
    * A properties update that waits for a concurrent one replaces the committed properties, not the
    * ones it saw before the wait (stale under MySQL's REPEATABLE READ).
    */
-  @Test
-  public void propertiesUpdateReplacesConcurrentlyCommittedProperties() throws Exception {
+  private void assertPropertiesUpdateReplacesConcurrentlyCommittedProperties() throws Exception {
     CreateCatalog create = newCatalog("props_race").properties(Map.of("a", "1"));
     UUID id = UUID.fromString(catalogOperations.createCatalog(create).getId());
 
@@ -221,11 +226,10 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
    * <p>The test can only go red on MySQL, and only if the update both goes back to REPEATABLE READ
    * and reads the properties with a locking read: a plain read takes no locks, and a locking read
    * at READ COMMITTED takes no gap locks. Reverting only the isolation level is caught by {@link
-   * #propertiesUpdateReplacesConcurrentlyCommittedProperties}. On H2 and PostgreSQL, which have no
-   * gap locks, this test only checks that the update completes.
+   * #assertPropertiesUpdateReplacesConcurrentlyCommittedProperties}. On H2 and PostgreSQL, which
+   * have no gap locks, this only checks that the update completes.
    */
-  @Test
-  public void propertiesUpdatesOfPropertylessCatalogsDoNotDeadlock() throws Exception {
+  private void assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock() throws Exception {
     UUID first = UUID.fromString(catalogOperations.createCatalog(newCatalog("gap_a")).getId());
     catalogOperations.createCatalog(newCatalog("gap_b"));
     ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -265,19 +269,21 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   }
 
   /** An update that waits for a concurrent rename of the catalog misses it and changes nothing. */
-  @Test
-  public void updateRacingARenameIsNotFound() throws Exception {
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
     UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("update_race")).getId());
+    AtomicBoolean waited = new AtomicBoolean();
 
     TestUtils.assertApiException(
         () ->
             runBlockedByHeldWrite(
                 held -> setColumn(held, CatalogInfoDAO.class, id, "name", "update_race_renamed"),
+                () -> waited.set(true),
                 () ->
                     catalogOperations.updateCatalog(
                         "update_race", new UpdateCatalog().comment("lost"))),
         ErrorCode.CATALOG_NOT_FOUND,
         "Catalog not found");
+    assertThat(waited).isTrue();
 
     CatalogInfo renamed = catalogOperations.getCatalog("update_race_renamed");
     assertThat(renamed.getId()).isEqualTo(id.toString());
