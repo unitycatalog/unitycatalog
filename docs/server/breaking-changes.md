@@ -15,6 +15,13 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   without a value are omitted.
 - A duplicate user answers 409 with `scimType` `uniqueness`, and a user id that is not a UUID answers 404.
 
+**Repeated JSON keys are rejected.**
+
+- The Unity Catalog, auth and SCIM APIs, and the `delta/preview/commits` route, now return HTTP 400
+  `INVALID_ARGUMENT` when a request body repeats a JSON key inside one object. Before, the server kept the last value.
+  Fix clients that send the same key twice in one object. The same key in different objects is still accepted.
+- The Iceberg REST and `/delta/v1` APIs are unchanged and do not reject repeated keys.
+
 ## 0.8.0
 
 ### Breaking changes
