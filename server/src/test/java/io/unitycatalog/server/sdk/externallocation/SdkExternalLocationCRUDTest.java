@@ -194,10 +194,26 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     }
   }
 
-  /** A drop that waits for a concurrent rename must not delete the renamed external location. */
+  /**
+   * Runs the base scenario, then the races between a write and an operation that waits for it. Each
+   * case has its own location at its own URL, so none overlaps another or the scenario's.
+   */
   @Test
-  public void dropRacingARenameDoesNotDeleteTheRenamedExternalLocation() throws Exception {
-    UUID id = UUID.fromString(create("drop_race", testUrl()).getId());
+  @Override
+  public void testExternalLocationCRUD() throws Exception {
+    super.testExternalLocationCRUD();
+
+    assertDropRacingARenameDoesNotDeleteTheRenamedExternalLocation();
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertCommentUpdateReturnsTheConcurrentlyChangedCredentialName();
+    assertCommentUpdateReturnsTheNameOfAConcurrentlyCreatedCredential();
+    assertUpdateRacingARenameIsNotFound();
+    assertDeleteWaitingBehindAWriteSeesATableItCreated();
+  }
+
+  /** A drop that waits for a concurrent rename must not delete the renamed external location. */
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedExternalLocation() throws Exception {
+    UUID id = UUID.fromString(create("drop_race", raceUrl("drop_race")).getId());
     externalLocationsToDelete.remove("drop_race");
     externalLocationsToDelete.add("drop_race_renamed");
 
@@ -219,9 +235,8 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
-  @Test
-  public void renameKeepsAConcurrentCommentEdit() throws Exception {
-    UUID id = UUID.fromString(create("edit_race", testUrl()).getId());
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
+    UUID id = UUID.fromString(create("edit_race", raceUrl("edit_race")).getId());
     externalLocationsToDelete.remove("edit_race");
     externalLocationsToDelete.add("edited");
 
@@ -238,9 +253,8 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /** A comment-only update that waits for a concurrent credential change names that credential. */
-  @Test
-  public void commentUpdateReturnsTheConcurrentlyChangedCredentialName() throws Exception {
-    UUID id = UUID.fromString(create("cred_race", testUrl()).getId());
+  private void assertCommentUpdateReturnsTheConcurrentlyChangedCredentialName() throws Exception {
+    UUID id = UUID.fromString(create("cred_race", raceUrl("cred_race")).getId());
     UUID anotherCredentialId = UUID.fromString(anotherCredentialInfo.getId());
 
     ExternalLocationInfo updated =
@@ -261,9 +275,9 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /** A comment-only update that waits for a credential created after it started names that one. */
-  @Test
-  public void commentUpdateReturnsTheNameOfAConcurrentlyCreatedCredential() throws Exception {
-    UUID id = UUID.fromString(create("new_cred_race", testUrl()).getId());
+  private void assertCommentUpdateReturnsTheNameOfAConcurrentlyCreatedCredential()
+      throws Exception {
+    UUID id = UUID.fromString(create("new_cred_race", raceUrl("new_cred_race")).getId());
     CredentialDAO newCredential =
         CredentialDAO.from(
             new io.unitycatalog.server.model.CreateCredentialRequest()
@@ -295,9 +309,8 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /** An update that waits for a concurrent rename of the location misses it, changing nothing. */
-  @Test
-  public void updateRacingARenameIsNotFound() throws Exception {
-    UUID id = UUID.fromString(create("update_race", testUrl()).getId());
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
+    UUID id = UUID.fromString(create("update_race", raceUrl("update_race")).getId());
     externalLocationsToDelete.remove("update_race");
     externalLocationsToDelete.add("update_race_renamed");
 
@@ -319,11 +332,11 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     assertThat(renamed.getComment()).isNull();
   }
 
-  /** A delete that waits behind a write sees a table that write created under the location. */
-  @Test
-  public void deleteWaitingBehindAWriteSeesATableItCreated() throws Exception {
-    String url = testUrl() + "/race";
+  /** A delete sees the table inserted by a transaction that simulates a writer holding the row. */
+  private void assertDeleteWaitingBehindAWriteSeesATableItCreated() throws Exception {
+    String url = raceUrl("delete_race");
     UUID id = UUID.fromString(create("delete_race", url).getId());
+    UUID tableId = UUID.randomUUID();
     UUID schemaId =
         UUID.fromString(schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NAME).getSchemaId());
 
@@ -335,7 +348,7 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
                   TestDatabase.setColumn(held, ExternalLocationDAO.class, id, "comment", "held");
                   held.persist(
                       TableInfoDAO.builder()
-                          .id(UUID.randomUUID())
+                          .id(tableId)
                           .name("race_table")
                           .schemaId(schemaId)
                           .type(TableType.EXTERNAL.getValue())
@@ -350,10 +363,18 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
                   return null;
                 }),
         ErrorCode.INVALID_ARGUMENT,
-        "External location still used by");
+        "External location still used by table '" + tableId + "'");
 
     assertThat(externalLocationOperations.getExternalLocation("delete_race").getId())
         .isEqualTo(id.toString());
+    assertThat(
+            tableOperations.getTable(CATALOG_NAME + "." + SCHEMA_NAME + ".race_table").getTableId())
+        .isEqualTo(tableId.toString());
+  }
+
+  /** A URL of its own for a race case, outside every other location's. */
+  private String raceUrl(String name) {
+    return testUrl() + "/" + name;
   }
 
   /** The S3 endpoint vended for a path. */

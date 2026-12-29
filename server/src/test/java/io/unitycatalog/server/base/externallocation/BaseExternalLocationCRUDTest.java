@@ -177,7 +177,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testExternalLocationCRUD() throws ApiException {
+  public void testExternalLocationCRUD() throws Exception {
     // Create an external location
     CreateExternalLocation createExternalLocation =
         new CreateExternalLocation()
