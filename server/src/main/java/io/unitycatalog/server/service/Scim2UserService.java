@@ -214,8 +214,9 @@ public class Scim2UserService implements ScimService {
   }
 
   private static Email primaryEmail(UserResource userResource) {
+    // An omitted emails field is null, and has no primary email like an empty list.
     Email primary =
-        userResource.getEmails().stream()
+        Optional.ofNullable(userResource.getEmails()).orElse(List.of()).stream()
             .filter(email -> Boolean.TRUE.equals(email.getPrimary()))
             .findFirst()
             .orElseThrow(

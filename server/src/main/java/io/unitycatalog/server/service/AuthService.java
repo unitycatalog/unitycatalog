@@ -32,6 +32,7 @@ import io.unitycatalog.control.model.OAuthTokenExchangeForm;
 import io.unitycatalog.control.model.OAuthTokenExchangeInfo;
 import io.unitycatalog.control.model.TokenEndpointExtensionType;
 import io.unitycatalog.control.model.TokenType;
+import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandler;
@@ -39,6 +40,7 @@ import io.unitycatalog.server.exception.OAuthInvalidRequestException;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
@@ -51,6 +53,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -208,16 +211,6 @@ public class AuthService implements RegisteredService {
         // The token may have expired, and its revocation row been purged, during the lookup above,
         // so check the expiry again. A purged row has expired, so this rejects it.
         jwtVerifier.verify(decodedJWT);
-        // As on API calls: a token issued before its email's user was created or took the email
-        // was issued for someone else, and must not be exchanged for a fresh one.
-        Optional<Long> notBefore =
-            userRepository.tokenNotBeforeEpochSecond(decodedJWT.getSubject());
-        if (notBefore.isPresent()
-            && AuthDecorator.isAccessTokenIssuedBefore(decodedJWT, notBefore.get())) {
-          throw new OAuthInvalidRequestException(
-              ErrorCode.UNAUTHENTICATED,
-              "Token was issued before its user was created or changed email");
-        }
       }
     } catch (JWTVerificationException e) {
       LOGGER.error("Token rejected: verification failed", e);
@@ -227,14 +220,25 @@ public class AuthService implements RegisteredService {
 
     validateAudience(decodedJWT);
 
-    String principalEmail =
-        tokenExchangeSubjectTokenHandler.resolvePrincipalEmail(
-            form.getSubjectTokenType(), decodedJWT);
+    User principal =
+        tokenExchangeSubjectTokenHandler.resolvePrincipal(form.getSubjectTokenType(), decodedJWT);
+    // As on API calls, a token issued for the email's earlier holder must not be exchanged for a
+    // fresh one. It is checked once, against the user the fresh token is issued for.
+    if (INTERNAL.equals(issuer)) {
+      Optional<UserDAO> holder = userRepository.findUser(UUID.fromString(principal.getId()));
+      if (holder.isEmpty() || AuthDecorator.isTokenForAnotherUser(decodedJWT, holder.get())) {
+        throw new OAuthInvalidRequestException(
+            ErrorCode.UNAUTHENTICATED,
+            "Token was issued before its user was created or changed email");
+      }
+    }
 
-    LOGGER.debug("Validated. Creating access token for principal {}.", principalEmail);
+    LOGGER.debug("Validated. Creating access token for principal {}.", principal.getEmail());
 
     Duration accessTokenTimeout = serverProperties.getAccessTokenTimeout();
-    String accessToken = securityContext.createAccessToken(principalEmail, accessTokenTimeout);
+    String accessToken =
+        securityContext.createAccessToken(
+            principal.getEmail(), UUID.fromString(principal.getId()), accessTokenTimeout);
 
     OAuthTokenExchangeInfo tokenExchangeInfo =
         new OAuthTokenExchangeInfo()

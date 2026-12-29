@@ -9,6 +9,8 @@ public enum JwtClaim {
   ISSUED_AT("iat"),
   JWT_ID("jti"),
   KEY_ID("kid"),
+  /** The id of the user an access token was issued for. */
+  USER_ID("uid"),
 
   TOKEN_TYPE("type");
 

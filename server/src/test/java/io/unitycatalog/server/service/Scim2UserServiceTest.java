@@ -30,7 +30,7 @@ class Scim2UserServiceTest {
 
   @BeforeAll
   static void setUp() {
-    UserRepository userRepository = new UserRepository(null, testDatabase.sessionFactory());
+    UserRepository userRepository = new UserRepository(null, testDatabase.sessionFactory(), false);
     Repositories repositories = mock();
     when(repositories.getUserRepository()).thenReturn(userRepository);
     service = new Scim2UserService(mock(UnityCatalogAuthorizer.class), repositories, mock());

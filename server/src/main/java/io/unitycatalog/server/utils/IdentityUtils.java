@@ -5,10 +5,20 @@ import com.auth0.jwt.interfaces.DecodedJWT;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.service.AuthDecorator;
+import java.util.UUID;
 
 public class IdentityUtils {
   public static String findPrincipalEmailAddress() {
     return principalEmailAddress(ServiceRequestContext.current());
+  }
+
+  /**
+   * The id of the user row that admitted the current request, or null when the request did not pass
+   * through the authentication decorator.
+   */
+  public static UUID findAdmittedPrincipalId() {
+    ServiceRequestContext ctx = ServiceRequestContext.currentOrNull();
+    return ctx == null ? null : ctx.attr(AuthDecorator.PRINCIPAL_ID_ATTR);
   }
 
   /** The caller of {@code ctx}, lower-cased as emails are stored, or null without a token. */

@@ -14,24 +14,39 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.control.model.User;
+import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.persist.utils.UniqueViolations;
+import io.unitycatalog.server.service.AuthDecorator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.exception.ConstraintViolationException;
@@ -47,9 +62,15 @@ class UserRepositoryTest {
   @TempDatabase private static TestDatabase testDatabase;
 
   @BeforeAll
-  static void setUp() {
+  static void setUp() throws Exception {
     sessionFactory = testDatabase.sessionFactory();
-    userRepository = new UserRepository(null, sessionFactory);
+    // The policy table exists once an authorizer has started, as it has on a server that enforces
+    // authorization.
+    try (JCasbinAuthorizer ignored =
+        new JCasbinAuthorizer(
+            testDatabase.hibernateConfigurator(), new ServerProperties(new Properties()))) {
+      userRepository = new UserRepository(null, sessionFactory, true);
+    }
   }
 
   @Test
@@ -110,21 +131,121 @@ class UserRepositoryTest {
   }
 
   @Test
-  void updateUserCarriesTheEmailOverToWhatTheUserOwnsCreatedOrUpdated() {
+  void updateUserCarriesTheEmailOverToWhatIsTiedToTheUsersId() {
     var user =
         userRepository.createUser(
             CreateUser.builder().name("Carried").email("carried@example.com").build());
+    var other =
+        userRepository.createUser(
+            CreateUser.builder().name("Other").email("other@example.com").build());
     sessionFactory.inTransaction(
         session -> {
-          session.persist(catalog("theirs", "carried@example.com"));
-          session.persist(catalog("other", "other@example.com"));
+          // The owner is tied to the user by the OWNER grant on the object, the creator of a
+          // staging table by its creator id. Another user's objects carry other ids.
+          persistCatalog(session, "theirs", "carried@example.com", user.getId());
+          persistCatalog(session, "other", "other@example.com", other.getId());
+          persistStagingTable(session, "theirs-stage", "carried@example.com", user.getId());
+          persistStagingTable(session, "other-stage", "carried@example.com", other.getId());
         });
 
     userRepository.updateUser(
         user.getId(), UpdateUser.builder().email("moved@example.com").build());
 
-    assertThat(catalogEmails("theirs")).containsOnly("moved@example.com");
+    // Nothing ties created_by or updated_by of a catalog to a user id, so they stay.
+    assertThat(catalogEmails("theirs"))
+        .containsExactly("moved@example.com", "carried@example.com", "carried@example.com");
     assertThat(catalogEmails("other")).containsOnly("other@example.com");
+    assertThat(stagingTableCreator("theirs-stage")).isEqualTo("moved@example.com");
+    assertThat(stagingTableCreator("other-stage")).isEqualTo("carried@example.com");
+  }
+
+  @Test
+  void secondEmailChangeMovesTheOwnerTheFirstChangeMoved() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Twice").email("twice-x@example.com").build());
+    sessionFactory.inTransaction(
+        session -> {
+          persistCatalog(session, "twice", "twice-x@example.com", user.getId());
+          // The user and the catalog are an hour old, so a rename now is long after both.
+          Date anHourAgo = new Date(System.currentTimeMillis() - 3_600_000);
+          session
+              .createMutationQuery("UPDATE UserDAO SET createdAt = :t WHERE id = :id")
+              .setParameter("t", anHourAgo)
+              .setParameter("id", UUID.fromString(user.getId()))
+              .executeUpdate();
+          session
+              .createMutationQuery(
+                  "UPDATE CatalogInfoDAO SET createdAt = :t, updatedAt = :t WHERE name = :n")
+              .setParameter("t", anHourAgo)
+              .setParameter("n", "twice")
+              .executeUpdate();
+        });
+
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().email("twice-y@example.com").build());
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().email("twice-z@example.com").build());
+
+    assertThat(catalogOwner("twice")).isEqualTo("twice-z@example.com");
+  }
+
+  @Test
+  void renamingAUserWhoReusedADeletedUsersEmailLeavesTheDeletedUsersLabels() {
+    var first =
+        userRepository.createUser(
+            CreateUser.builder().name("First").email("reused@example.com").build());
+    sessionFactory.inTransaction(
+        session -> persistCatalog(session, "formerly", "reused@example.com", first.getId()));
+    userRepository.deleteUser(first.getId());
+    var second =
+        userRepository.createUser(
+            CreateUser.builder().name("Second").email("reused@example.com").build());
+    // An edit by someone else writes updated_at, which says nothing about who owns the object.
+    sessionFactory.inTransaction(
+        session ->
+            session
+                .createMutationQuery("UPDATE CatalogInfoDAO SET updatedAt = :now WHERE name = :n")
+                .setParameter("now", new Date())
+                .setParameter("n", "formerly")
+                .executeUpdate());
+
+    userRepository.updateUser(
+        second.getId(), UpdateUser.builder().email("next@example.com").build());
+
+    assertThat(catalogEmails("formerly")).containsOnly("reused@example.com");
+  }
+
+  private static void persistCatalog(Session session, String name, String email, String ownerId) {
+    CatalogInfoDAO catalog = catalog(name, email);
+    session.persist(catalog);
+    JCasbinAuthorizer.addOwner(session, catalog.getId(), UUID.fromString(ownerId));
+  }
+
+  private static void persistStagingTable(
+      Session session, String name, String createdBy, String createdById) {
+    StagingTableDAO staging = new StagingTableDAO();
+    staging.setDefaultFields();
+    staging.setId(UUID.randomUUID());
+    staging.setName(name);
+    staging.setStagingLocation("file:///tmp/" + name);
+    staging.setCreatedBy(createdBy);
+    staging.setCreatedById(UUID.fromString(createdById));
+    session.persist(staging);
+  }
+
+  private static String stagingTableCreator(String name) {
+    return sessionFactory.fromTransaction(
+        session ->
+            session
+                .createQuery("FROM StagingTableDAO WHERE name = :name", StagingTableDAO.class)
+                .setParameter("name", name)
+                .uniqueResult()
+                .getCreatedBy());
+  }
+
+  private static String catalogOwner(String name) {
+    return catalogEmails(name).get(0);
   }
 
   private static CatalogInfoDAO catalog(String name, String email) {
@@ -135,6 +256,7 @@ class UserRepositoryTest {
         .createdBy(email)
         .updatedBy(email)
         .createdAt(new Date())
+        .updatedAt(new Date())
         .build();
   }
 
@@ -149,6 +271,81 @@ class UserRepositoryTest {
                   .uniqueResult();
           return List.of(catalog.getOwner(), catalog.getCreatedBy(), catalog.getUpdatedBy());
         });
+  }
+
+  @Test
+  void findPrincipalIdIsTheAdmittedUserNotTheTokenEmailsHolder() {
+    var admitted =
+        userRepository.createUser(
+            CreateUser.builder().name("Admitted").email("admitted-a@example.com").build());
+    userRepository.createUser(
+        CreateUser.builder().name("Holder").email("admitted-b@example.com").build());
+
+    // The token names the second user's email, as it does when the first user's email moved.
+    try (SafeCloseable ignored = admittedRequest("admitted-b@example.com", admitted).push()) {
+      assertThat(userRepository.findPrincipalId()).isEqualTo(UUID.fromString(admitted.getId()));
+    }
+  }
+
+  @Test
+  void creatorIsTheAdmittedUserWhoseEmailMovedAfterAdmission() {
+    var admitted =
+        userRepository.createUser(
+            CreateUser.builder().name("Mover").email("creator-old@example.com").build());
+    try (SafeCloseable ignored = admittedRequest("creator-old@example.com", admitted).push()) {
+      userRepository.updateUser(
+          admitted.getId(), UpdateUser.builder().email("creator-new@example.com").build());
+      var holder =
+          userRepository.createUser(
+              CreateUser.builder().name("Holder").email("creator-old@example.com").build());
+      UUID admittedId = UUID.fromString(admitted.getId());
+      UUID holderId = UUID.fromString(holder.getId());
+
+      String email = "creator-old@example.com";
+      sessionFactory.inTransaction(
+          session -> {
+            assertThat(userRepository.findCreatorId(session, email)).isEqualTo(admittedId);
+            assertThat(userRepository.isCreator(session, admittedId, null, email)).isTrue();
+            assertThat(userRepository.isCreator(session, holderId, null, email)).isFalse();
+          });
+    }
+  }
+
+  @Test
+  void noCreatorIdWhenTheAdmittedUserIsGoneAndTheEmailPassedOn() {
+    var admitted =
+        userRepository.createUser(
+            CreateUser.builder().name("Gone").email("creator-gone@example.com").build());
+    try (SafeCloseable ignored = admittedRequest("creator-gone@example.com", admitted).push()) {
+      userRepository.deleteUser(admitted.getId());
+      userRepository.createUser(
+          CreateUser.builder().name("Next").email("creator-gone@example.com").build());
+
+      assertThat(creatorId("creator-gone@example.com")).isNull();
+    }
+  }
+
+  @Test
+  void creatorOfARequestThatWasNotAdmittedIsFoundByEmail() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Direct").email("creator-direct@example.com").build());
+
+    assertThat(creatorId("creator-direct@example.com")).isEqualTo(UUID.fromString(user.getId()));
+  }
+
+  private static UUID creatorId(String email) {
+    return sessionFactory.fromTransaction(session -> userRepository.findCreatorId(session, email));
+  }
+
+  /** A request whose token names {@code tokenEmail}, admitted as {@code user}. */
+  private static ServiceRequestContext admittedRequest(String tokenEmail, User user) {
+    ServiceRequestContext request = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(tokenEmail).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, UUID.fromString(user.getId()));
+    return request;
   }
 
   @Test
@@ -271,6 +468,43 @@ class UserRepositoryTest {
               assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS);
               assertThat(e).hasMessageContaining("User already exists: race-b@example.com");
             });
+  }
+
+  @Test
+  void profileUpdateRacingARenameKeepsTheNewEmail() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Lost").email("lost-a@example.com").build());
+    // A rename commits after the profile update read the row and before it writes it.
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      UserRepository racing = spy(userRepository);
+      Future<?>[] rename = new Future<?>[1];
+      doAnswer(
+              invocation -> {
+                rename[0] =
+                    executor.submit(
+                        () ->
+                            userRepository.updateUser(
+                                user.getId(),
+                                UpdateUser.builder().email("lost-b@example.com").build()));
+                testDatabase.awaitLockWaitOrDone(rename[0]);
+                return invocation.callRealMethod();
+              })
+          .when(racing)
+          .getUserByEmail(any(Session.class), eq("lost-a@example.com"));
+
+      racing.updateUser(
+          user.getId(), UpdateUser.builder().name("Profile").email("lost-a@example.com").build());
+      rename[0].get(30, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+
+    var updated =
+        sessionFactory.fromSession(session -> userRepository.getUserById(session, user.getId()));
+    assertThat(updated.getName()).isEqualTo("Profile");
+    assertThat(updated.getEmail()).isEqualTo("lost-b@example.com");
   }
 
   private long tokenNotBefore(String email) {

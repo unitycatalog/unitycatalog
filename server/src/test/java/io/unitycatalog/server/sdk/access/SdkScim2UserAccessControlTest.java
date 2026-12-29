@@ -324,6 +324,16 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
         .isEqualTo(OTHER_USER);
   }
 
+  @Test
+  @SneakyThrows
+  public void testPostWithoutEmailsIsPreconditionFailed() {
+    HttpResponse<String> response =
+        TestUtils.sendRaw(
+            adminConfig, "POST", SCIM_USERS_PATH, Optional.of("{\"displayName\":\"No Email\"}"));
+    assertThat(response.statusCode()).isEqualTo(412);
+    assertThat(response.body()).contains("User does not have a primary email.");
+  }
+
   private static Email primaryEmail(String value) {
     return new Email().value(value).primary(true);
   }

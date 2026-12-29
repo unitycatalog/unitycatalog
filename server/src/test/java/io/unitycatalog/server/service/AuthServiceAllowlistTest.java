@@ -234,6 +234,46 @@ public class AuthServiceAllowlistTest {
       assertThat(refused.contentUtf8()).doesNotContain("access_token");
     }
 
+    @Test
+    public void testExchangeIssuesTheUsersIdAndRefusesTheTokenOfAnotherUser() throws Exception {
+      String email = "ided@example.com";
+      createEnabledUser(email);
+      String id = userId(email);
+      String idToken =
+          securityContext.createAccessToken(email, UUID.fromString(id), Duration.ofHours(1));
+
+      AggregatedHttpResponse issued = exchangeToken(idToken);
+      assertThat(issued.status()).isEqualTo(HttpStatus.OK);
+      String exchanged = MAPPER.readTree(issued.contentUtf8()).get("access_token").asText();
+      assertThat(JWT.decode(exchanged).getClaim("uid").asString()).isEqualTo(id);
+
+      // Someone else is created with the email at once, in the second the token was issued, so
+      // only the user id tells the token's user from the email's new holder.
+      scim(HttpMethod.DELETE, "/" + id);
+      createEnabledUser(email);
+
+      AggregatedHttpResponse refused = exchangeToken(idToken);
+      assertThat(refused.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      assertThat(refused.contentUtf8()).doesNotContain("access_token");
+      RequestHeaders catalogs =
+          RequestHeaders.builder()
+              .method(HttpMethod.GET)
+              .path("/api/2.1/unity-catalog/catalogs")
+              .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + idToken)
+              .build();
+      assertThat(client.execute(catalogs).aggregate().join().status())
+          .isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    private String userId(String email) throws IOException {
+      return MAPPER
+          .readTree(scim(HttpMethod.GET, "?filter=userName%20eq%20%22" + email + "%22"))
+          .get("Resources")
+          .get(0)
+          .get("id")
+          .asText();
+    }
+
     private String scim(HttpMethod method, String pathSuffix) {
       RequestHeaders headers =
           RequestHeaders.builder()

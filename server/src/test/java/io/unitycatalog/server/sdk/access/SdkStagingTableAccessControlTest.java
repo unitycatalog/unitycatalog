@@ -11,10 +11,12 @@ import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.control.model.Email;
 import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -277,6 +279,13 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
             TestUtils.CATALOG_NAME,
             TestUtils.SCHEMA_NAME,
             TestUtils.TABLE_NAME);
+    if (record == CreatorRecord.WITH_ID) {
+      // A new staging table stores its creator's user id.
+      assertThat(
+              CreatorRecord.storedCreatorIds(
+                  hibernateConfigurator.getSessionFactory(), StagingTableDAO.class))
+          .containsExactly(UUID.fromString(userId));
+    }
     record.apply(hibernateConfigurator.getSessionFactory(), "uc_staging_tables");
     usersApi.deleteUser(userId);
     createUserWithStagingRights(email);

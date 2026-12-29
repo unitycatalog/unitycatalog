@@ -1,1 +1,2 @@
-+ column uc_users.email_changed_epoch_second type=bigint size=19 nullable=YES default=null
+- column uc_catalogs.comment type=varchar size=255 nullable=YES default=null
++ column uc_catalogs.comment type=mediumtext size=16777215 nullable=YES default=null

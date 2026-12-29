@@ -194,6 +194,47 @@ class AuthDecoratorTest {
     }
   }
 
+  @Test
+  void tokenIssuedInTheSecondTheUserWasCreatedIsRefused() throws Exception {
+    // The token was issued for the email's earlier holder, then this user was created later in the
+    // same second. The token's iat is whole seconds, so it ties with the row's creation second, and
+    // only the user id the token carries tells the two users apart.
+    token = securityContext.createAccessToken(EMAIL, UUID.randomUUID(), Duration.ofMinutes(5));
+    long issuedAtSecond = JWT.decode(token).getIssuedAt().toInstant().getEpochSecond();
+    UserDAO userDAO = user(EMAIL, User.StateEnum.ENABLED);
+    userDAO.setCreatedAt(new Date(issuedAtSecond * 1000 + 999));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(userDAO);
+    when(delegate.serve(any(), any())).thenReturn(HttpResponse.of(200));
+
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAUTHENTICATED);
+    verifyNotDelegated();
+  }
+
+  @Test
+  void tokenForTheUserIsServedInTheSecondTheUserWasCreatedAndAuthorizesAsThatUser()
+      throws Exception {
+    UserDAO userDAO = user(EMAIL, User.StateEnum.ENABLED);
+    token = securityContext.createAccessToken(EMAIL, userDAO.getId(), Duration.ofMinutes(5));
+    long issuedAtSecond = JWT.decode(token).getIssuedAt().toInstant().getEpochSecond();
+    userDAO.setCreatedAt(new Date(issuedAtSecond * 1000 + 999));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(userDAO);
+    UUID[] authorizedAs = new UUID[1];
+    when(delegate.serve(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              ServiceRequestContext ctx = invocation.getArgument(0);
+              authorizedAs[0] = ctx.attr(AuthDecorator.PRINCIPAL_ID_ATTR);
+              return HttpResponse.of(200);
+            });
+
+    assertThat(serve().aggregate().join().status().code()).isEqualTo(200);
+    // Authorization acts for the user row that admitted the request, with no second lookup.
+    assertThat(authorizedAs[0]).isEqualTo(userDAO.getId());
+  }
+
   static Stream<Arguments> tokenNotBeforeCases() {
     return Stream.of(
         // The user row is older than the token.

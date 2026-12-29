@@ -37,6 +37,15 @@ public class TokenExchangeSubjectTokenHandler {
    * tried before {@code sub}.
    */
   public String resolvePrincipalEmail(TokenType subjectTokenType, DecodedJWT decodedJWT) {
+    return resolvePrincipal(subjectTokenType, decodedJWT).getEmail();
+  }
+
+  /**
+   * Returns the enabled UC user the issued access token is for, as {@link #resolvePrincipalEmail}
+   * resolves it. The token is issued for that user's id, so it stays that user's even if another
+   * user takes the email afterwards.
+   */
+  public User resolvePrincipal(TokenType subjectTokenType, DecodedJWT decodedJWT) {
     PrincipalResolutionOrder order;
     if (subjectTokenType == TokenType.ACCESS_TOKEN) {
       order =
@@ -50,25 +59,25 @@ public class TokenExchangeSubjectTokenHandler {
     return resolveInOrder(decodedJWT, order);
   }
 
-  private String resolveInOrder(DecodedJWT decodedJWT, PrincipalResolutionOrder order) {
+  private User resolveInOrder(DecodedJWT decodedJWT, PrincipalResolutionOrder order) {
     for (ResolutionStep step : order.steps()) {
-      Optional<String> email =
+      Optional<User> user =
           step == ResolutionStep.CLAIMS
-              ? tryResolvePrincipalEmailFromTokenClaims(decodedJWT)
-              : tryResolvePrincipalEmailForClient(decodedJWT);
-      if (email.isPresent()) {
-        return email.get();
+              ? tryResolvePrincipalFromTokenClaims(decodedJWT)
+              : tryResolvePrincipalForClient(decodedJWT);
+      if (user.isPresent()) {
+        return user.get();
       }
     }
     throw new OAuthInvalidRequestException(ErrorCode.INVALID_ARGUMENT, "User not allowed");
   }
 
-  private Optional<String> tryResolvePrincipalEmailForClient(DecodedJWT decodedJWT) {
+  private Optional<User> tryResolvePrincipalForClient(DecodedJWT decodedJWT) {
     Optional<String> clientId = extractOAuthClientId(decodedJWT);
     if (clientId.isEmpty()) {
       return Optional.empty();
     }
-    return tryResolvePrincipalEmailForClient(clientId.get());
+    return tryResolvePrincipalForClient(clientId.get());
   }
 
   static boolean hasEmailClaim(DecodedJWT decodedJWT) {
@@ -130,18 +139,18 @@ public class TokenExchangeSubjectTokenHandler {
     return !UnityAccessUtil.BOOTSTRAP_ADMIN_EMAIL.equals(user.getEmail());
   }
 
-  private Optional<String> tryResolvePrincipalEmailForClient(String clientId) {
+  private Optional<User> tryResolvePrincipalForClient(String clientId) {
     LOGGER.debug("Resolving principal for OAuth client id {}", clientId);
-    Optional<String> email =
-        findEnabledUser(() -> userRepository.getUserByExternalId(clientId), "external id", clientId)
-            .map(User::getEmail);
-    email.ifPresent(
-        resolvedEmail ->
-            LOGGER.debug("Principal for client {} resolved to {}", clientId, resolvedEmail));
-    return email;
+    Optional<User> user =
+        findEnabledUser(
+            () -> userRepository.getUserByExternalId(clientId), "external id", clientId);
+    user.ifPresent(
+        resolved ->
+            LOGGER.debug("Principal for client {} resolved to {}", clientId, resolved.getEmail()));
+    return user;
   }
 
-  private Optional<String> tryResolvePrincipalEmailFromTokenClaims(DecodedJWT decodedJWT) {
+  private Optional<User> tryResolvePrincipalFromTokenClaims(DecodedJWT decodedJWT) {
     String subject =
         decodedJWT
             .getClaims()
@@ -158,9 +167,8 @@ public class TokenExchangeSubjectTokenHandler {
         findEnabledUser(() -> userRepository.getUserByEmail(subject), "email", subject);
     if (user.isPresent()) {
       LOGGER.debug("Principal {} resolved from token email", subject);
-      return user.map(User::getEmail);
     }
-    return Optional.empty();
+    return user;
   }
 
   private enum ResolutionStep {

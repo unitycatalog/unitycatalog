@@ -623,8 +623,14 @@ public class ModelRepository {
         modelVersionInfo.setStorageLocation(storageLocation.toString());
         ModelVersionInfoDAO modelVersionInfoDAO = ModelVersionInfoDAO.from(modelVersionInfo);
         modelVersionInfoDAO.setRegisteredModelId(modelId);
-        modelVersionInfoDAO.setCreatedById(
-            repositories.getUserRepository().findUserId(session, callerId));
+        UUID creatorId = repositories.getUserRepository().findCreatorId(session, callerId);
+        if (creatorId == null && serverProperties.isAuthorizationEnabled()) {
+          // The user the request was admitted as has been deleted since. A version with no creator
+          // id would be matched to its creator by email, which a user created later with that
+          // email could take.
+          throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + callerId);
+        }
+        modelVersionInfoDAO.setCreatedById(creatorId);
         session.persist(modelVersionInfoDAO);
         FileOperations.createStorageLocationDir(storageLocation);
         // update the registered model

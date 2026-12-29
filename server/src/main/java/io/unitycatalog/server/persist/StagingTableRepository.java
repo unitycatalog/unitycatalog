@@ -126,8 +126,13 @@ public class StagingTableRepository {
           stagingTableDAO.setName(createStagingTable.getName());
           stagingTableDAO.setStagingLocation(stagingLocation.toString());
           stagingTableDAO.setCreatedBy(callerId);
-          stagingTableDAO.setCreatedById(
-              repositories.getUserRepository().findUserId(session, callerId));
+          UUID creatorId = repositories.getUserRepository().findCreatorId(session, callerId);
+          if (creatorId == null && serverProperties.isAuthorizationEnabled()) {
+            // The user the request was admitted as has been deleted since, and the email may have
+            // passed to a user created later.
+            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + callerId);
+          }
+          stagingTableDAO.setCreatedById(creatorId);
           session.persist(stagingTableDAO);
           repositories
               .getOwnershipRepository()

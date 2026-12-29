@@ -1,1 +1,2 @@
-+ column uc_staging_tables.created_by_id type=binary size=16 nullable=YES default=null
+- column uc_external_locations.comment type=varchar size=255 nullable=YES default=null
++ column uc_external_locations.comment type=mediumtext size=16777215 nullable=YES default=null

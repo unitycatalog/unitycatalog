@@ -594,7 +594,7 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
 
   /**
    * How a row records its creator: with the creator's user id, or as a row from before ids were
-   * stored (steps V35 and V36), which has only the email, as sent or upper-case.
+   * stored (steps V38 and V39), which has only the email, as sent or upper-case.
    */
   enum CreatorRecord {
     WITH_ID(null),
@@ -605,6 +605,17 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
 
     CreatorRecord(String createdBy) {
       this.createdBy = createdBy;
+    }
+
+    /** The creator ids that the rows of the entity {@code dao} store. */
+    static List<UUID> storedCreatorIds(SessionFactory sessionFactory, Class<?> dao) {
+      List<UUID> ids =
+          sessionFactory.fromTransaction(
+              session ->
+                  session
+                      .createQuery("SELECT createdById FROM " + dao.getSimpleName(), UUID.class)
+                      .getResultList());
+      return ids;
     }
 
     /** Makes every row of {@code table} record its creator this way. */

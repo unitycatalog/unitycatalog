@@ -9,6 +9,7 @@ import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
+import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -24,6 +25,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -32,12 +34,16 @@ import org.slf4j.LoggerFactory;
 
 public class UserRepository {
   private static final Logger LOGGER = LoggerFactory.getLogger(UserRepository.class);
+  private static final int OWNED_CHUNK = 500;
   private final SessionFactory sessionFactory;
+  private final boolean authorizationEnabled;
   private static final PagedListingHelper<UserDAO> LISTING_HELPER =
       new PagedListingHelper<>(UserDAO.class);
 
-  public UserRepository(Repositories repositories, SessionFactory sessionFactory) {
+  public UserRepository(
+      Repositories repositories, SessionFactory sessionFactory, boolean authorizationEnabled) {
     this.sessionFactory = sessionFactory;
+    this.authorizationEnabled = authorizationEnabled;
   }
 
   public User createUser(CreateUser createUser) {
@@ -142,9 +148,37 @@ public class UserRepository {
     return query.uniqueResult();
   }
 
+  /**
+   * Loads the user with a write lock, held to the end of the transaction. A change that reads the
+   * row and writes it back whole, as {@code updateUser} and {@code deleteUser} do, locks it first,
+   * so a concurrent change commits before it reads and the row it writes keeps that change.
+   */
+  private UserDAO lockUserById(Session session, String id) {
+    return session
+        .createQuery("FROM UserDAO WHERE id = :id", UserDAO.class)
+        .setParameter("id", UUID.fromString(id))
+        .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+        .uniqueResult();
+  }
+
   UUID findUserId(Session session, String email) {
     UserDAO userDAO = email == null ? null : getUserByEmail(session, email);
     return userDAO == null ? null : userDAO.getId();
+  }
+
+  /**
+   * The id of the caller for a row that the caller creates or finalizes in {@code session}: the
+   * user the request was admitted as, if that user's row still exists, and otherwise null. The
+   * caller's email is not looked up again, because it may have moved to another user since the
+   * request was admitted. A request that did not pass through {@code AuthDecorator} has only the
+   * token's email, which is looked up.
+   */
+  UUID findCreatorId(Session session, String callerEmail) {
+    UUID admittedAs = IdentityUtils.findAdmittedPrincipalId();
+    if (admittedAs == null) {
+      return findUserId(session, callerEmail);
+    }
+    return getUserById(session, admittedAs.toString()) == null ? null : admittedAs;
   }
 
   /**
@@ -156,19 +190,14 @@ public class UserRepository {
     if (createdById == null) {
       return Objects.equals(Names.lower(createdBy), Names.lower(callerEmail));
     }
-    return createdById.equals(findUserId(session, callerEmail));
+    return createdById.equals(findCreatorId(session, callerEmail));
   }
 
-  /**
-   * The earliest issue time, in epoch seconds, of a token that may act as the user with {@code
-   * email} (see {@link UserDAO#tokenNotBeforeEpochSecond}), or empty when no user has it.
-   */
-  public Optional<Long> tokenNotBeforeEpochSecond(String email) {
+  /** The user with {@code id}, or empty when there is none. */
+  public Optional<UserDAO> findUser(UUID id) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
-        session ->
-            Optional.ofNullable(getUserByEmail(session, email))
-                .map(UserDAO::tokenNotBeforeEpochSecond),
+        session -> Optional.ofNullable(getUserById(session, id.toString())),
         "Failed to get user",
         /* readOnly= */ true);
   }
@@ -221,7 +250,7 @@ public class UserRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
+          UserDAO userDAO = lockUserById(session, id);
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
           }
@@ -247,7 +276,7 @@ public class UserRepository {
           }
           if (email != null && !email.equals(userDAO.getEmail())) {
             pinCreatorIds(session, userDAO);
-            carryOverEmail(session, userDAO.getEmail(), email);
+            carryOverEmail(session, userDAO, email);
           }
           if (updateUser.getName() != null) {
             userDAO.setName(updateUser.getName());
@@ -277,7 +306,7 @@ public class UserRepository {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
+          UserDAO userDAO = lockUserById(session, id);
           if (userDAO != null) {
             pinCreatorIds(session, userDAO);
             session.remove(userDAO);
@@ -292,7 +321,7 @@ public class UserRepository {
   }
 
   /**
-   * Gives the user's rows from before creator ids were stored (steps V35 and V36) the user's id,
+   * Gives the user's rows from before creator ids were stored (steps V38 and V39) the user's id,
    * before the user's email changes or the user is deleted. Such a row matches its creator by
    * email, which another user may take next. Only rows whose creator still matters are read:
    * staging tables, and model versions still pending, which only their creator may commit or
@@ -321,23 +350,64 @@ public class UserRepository {
   }
 
   /**
-   * Moves the user's old email to the new one in every column that names a user by email ({@code
-   * owner}, {@code created_by}, {@code updated_by}), as {@code --fix-duplicates} does on a rename,
-   * so the user's objects still show them and whoever takes the old email later is not shown on
-   * them. Only exact matches move: emails are stored lower-case, as the server records callers. The
-   * pinned creator ids are written first, because a later flush of those rows would write back
-   * their old {@code created_by}.
+   * Moves the user's old email to the new one in the labels that the user's id ties to the user, as
+   * {@code --fix-duplicates} does on a rename, so the user's objects still show it and whoever
+   * takes the old email later is not shown on them. A label holds only an email, which a deleted
+   * user's successor may hold too, so a label moves only where the row names the user by id:
+   *
+   * <ul>
+   *   <li>{@code owner} of an object the user holds the OWNER grant on, when authorization is
+   *       enabled, which is the only time grants exist;
+   *   <li>{@code created_by} of a model version or staging table whose creator id is the user.
+   * </ul>
+   *
+   * Other labels, such as {@code updated_by}, name no id and stay. A label moves only if it equals
+   * the old email exactly: emails are stored lower-case, as the server records callers. The pinned
+   * creator ids are written first, because a later flush of those rows would write back their old
+   * {@code created_by}.
    */
-  private static void carryOverEmail(Session session, String oldEmail, String newEmail) {
+  private void carryOverEmail(Session session, UserDAO user, String newEmail) {
     session.flush();
-    for (UniqueKeys.Reference reference : UniqueKeys.EMAIL_REFERENCES) {
-      // Table and column names come from the constant list, never from the request.
+    if (authorizationEnabled) {
+      List<UUID> owned =
+          session
+              .createNativeQuery(
+                  "SELECT v1 FROM casbin_rule"
+                      + " WHERE ptype = 'p' AND v0 = :principal AND v2 = :owner",
+                  String.class)
+              .setParameter("principal", user.getId().toString())
+              .setParameter("owner", Privileges.OWNER.getValue())
+              .getResultList()
+              .stream()
+              .map(UUID::fromString)
+              .toList();
+      for (UniqueKeys.Reference reference : UniqueKeys.EMAIL_REFERENCES) {
+        if (!reference.column().equals("owner")) {
+          continue;
+        }
+        for (int from = 0; from < owned.size(); from += OWNED_CHUNK) {
+          // Table and column names come from the constant list, never from the request.
+          session
+              .createNativeMutationQuery(
+                  "UPDATE %s SET owner = :newEmail WHERE owner = :oldEmail AND id IN (:ids)"
+                      .formatted(reference.table()))
+              .setParameter("newEmail", newEmail)
+              .setParameter("oldEmail", user.getEmail())
+              .setParameterList(
+                  "ids", owned.subList(from, Math.min(owned.size(), from + OWNED_CHUNK)))
+              .executeUpdate();
+        }
+      }
+    }
+    for (String table : List.of("uc_model_versions", "uc_staging_tables")) {
       session
           .createNativeMutationQuery(
-              "UPDATE %s SET %s = :newEmail WHERE %s = :oldEmail"
-                  .formatted(reference.table(), reference.column(), reference.column()))
+              ("UPDATE %s SET created_by = :newEmail WHERE created_by = :oldEmail AND"
+                      + " created_by_id = :id")
+                  .formatted(table))
           .setParameter("newEmail", newEmail)
-          .setParameter("oldEmail", oldEmail)
+          .setParameter("oldEmail", user.getEmail())
+          .setParameter("id", user.getId())
           .executeUpdate();
     }
   }
@@ -358,7 +428,16 @@ public class UserRepository {
                 ErrorCode.ALREADY_EXISTS, "User already exists with external id: " + externalId)));
   }
 
+  /**
+   * The id of the user the current request was admitted as. It is the user row {@code
+   * AuthDecorator} loaded, so authorization acts for the same user as the check that admitted the
+   * request. A request that did not pass through it has only the token's email, which is looked up.
+   */
   public UUID findPrincipalId() {
+    UUID admittedAs = IdentityUtils.findAdmittedPrincipalId();
+    if (admittedAs != null) {
+      return admittedAs;
+    }
     String principalEmailAddress = IdentityUtils.findPrincipalEmailAddress();
     if (principalEmailAddress != null) {
       return UUID.fromString(getUserByEmail(principalEmailAddress).getId());
