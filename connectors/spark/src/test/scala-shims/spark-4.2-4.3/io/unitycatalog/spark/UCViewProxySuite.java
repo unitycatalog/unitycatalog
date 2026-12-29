@@ -911,6 +911,22 @@ public class UCViewProxySuite {
     }
   }
 
+  /** The update carries the `updated_at` that was read, or `created_at` for a row without one. */
+  @Test
+  public void testReplaceViewSendsTheUpdatedAtItRead() throws Exception {
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+
+    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(2L));
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isEqualTo(2L);
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    stubGetTable("v1", plainViewRow().createdAt(1L));
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isEqualTo(1L);
+  }
+
   /** A FAILED_PRECONDITION on an object that is still a view is not a missing view. */
   @Test
   public void testReplaceViewRethrowsFailedPreconditionWhenStillAView() throws Exception {

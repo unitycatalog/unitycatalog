@@ -222,6 +222,7 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
       @AuthorizeKey(key = "new_name") UpdateTable updateTable) {
     if (updateTable.getOwner() == null
         && updateTable.getNewName() == null
+        && updateTable.getExpectedUpdatedAt() == null
         && !TableRepository.isViewUpdate(updateTable)) {
       return HttpResponse.ofJson(tableRepository.getTable(fullName));
     }

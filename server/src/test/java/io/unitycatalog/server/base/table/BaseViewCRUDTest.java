@@ -246,6 +246,49 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
         .containsExactly(SOURCE_TABLE_FULL_NAME);
   }
 
+  /** Back-to-back updates get distinct times, so each one makes the time read before it stale. */
+  @Test
+  public void testUpdateViewWithExpectedUpdatedAt() throws Exception {
+    createSourceTable();
+    TableInfo current = tableOperations.createTable(validViewRequest());
+    for (int i = 0; i < 5; i++) {
+      TableInfo updated =
+          viewOperations.updateTable(
+              VIEW_FULL_NAME,
+              new UpdateTable().comment("c" + i).expectedUpdatedAt(current.getUpdatedAt()));
+      assertThat(updated.getComment()).isEqualTo("c" + i);
+      assertThat(updated.getUpdatedAt()).isGreaterThan(current.getUpdatedAt());
+      current = updated;
+    }
+  }
+
+  /**
+   * A stale expected_updated_at fails the update, also one that sets nothing else, and leaves the
+   * view unchanged.
+   */
+  @Test
+  public void testUpdateViewRejectsStaleExpectedUpdatedAt() throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validViewRequest());
+    TableInfo current =
+        viewOperations.updateTable(VIEW_FULL_NAME, new UpdateTable().comment("concurrent"));
+
+    for (UpdateTable stale :
+        List.of(
+            new UpdateTable().properties(Map.of("k", "v")),
+            new UpdateTable().viewDefinition("SELECT 1"),
+            new UpdateTable().newName(RENAMED_VIEW_NAME),
+            new UpdateTable())) {
+      assertApiException(
+          () ->
+              viewOperations.updateTable(
+                  VIEW_FULL_NAME, stale.expectedUpdatedAt(created.getUpdatedAt())),
+          ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+          VIEW_FULL_NAME + " changed concurrently");
+      assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(current);
+    }
+  }
+
   @Test
   public void testUpdateMissingViewIsNotFound() {
     assertApiException(

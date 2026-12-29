@@ -179,6 +179,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
+   *
+   * The update is conditional on the `updated_at` read here, since what it sends depends on that
+   * read. A conflict is not retried: Spark built `view` from its own earlier load.
    */
   override def replaceView(ident: Identifier, view: View): View = {
     val ct = buildCreateViewRequest(ident, view)
@@ -191,7 +194,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
           "drop it and create it again")
     }
-    val update = new UpdateTable().properties(ct.getProperties)
+    val update = new UpdateTable()
+      .properties(ct.getProperties)
+      .expectedUpdatedAt(Option(existing.getUpdatedAt).getOrElse(existing.getCreatedAt))
     // An empty comment clears the old one; a view that has none keeps none.
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
@@ -222,6 +227,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       // The view was dropped after the read above.
       case e: ApiException if UCSingleCatalog.hasErrorCode(e, "TABLE_NOT_FOUND") =>
         throw new NoSuchViewException(ident)
+      case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UPDATE_REQUIREMENT_CONFLICT") =>
+        throw new util.ConcurrentModificationException(
+          s"The view $ident was changed concurrently; run the statement again", e)
       // FAILED_PRECONDITION and UNIMPLEMENTED also come back when a table replaced the view after
       // the read above, so re-read to tell that apart from another precondition or an older server.
       case e: ApiException

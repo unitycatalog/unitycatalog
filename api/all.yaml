@@ -441,6 +441,8 @@ paths:
         An empty properties map or columns list counts as omitted.
         Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
         Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
+        Setting expected_updated_at makes the update conditional: it fails with
+        UPDATE_REQUIREMENT_CONFLICT (409) if the table or view changed since it was read.
       requestBody:
         required: true
         content:
@@ -2386,6 +2388,14 @@ components:
         owner:
           description: Username of the new owner. Only a metastore admin can transfer a view to another user.
           type: string
+        expected_updated_at:
+          description: >-
+            The __updated_at__ of the table or view that this update is based on, in epoch
+            milliseconds, or its __created_at__ if it has no __updated_at__. If the stored value
+            differs, the update fails with UPDATE_REQUIREMENT_CONFLICT and changes nothing. If
+            omitted, the update is applied unconditionally.
+          type: integer
+          format: int64
     FunctionDependency:
       description: A function that is dependent on a SQL object.
       type: object

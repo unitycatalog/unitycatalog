@@ -6,18 +6,30 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
+import java.util.ConcurrentModificationException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Spark 4.2 exposes the v2 {@code ViewCatalog}, so view create/drop route to Unity Catalog through
@@ -377,6 +389,61 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
                 "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":true,\"metadata\":{}}", name, type))
         .nullable(true)
         .position(position);
+  }
+
+  /**
+   * Another client replaces the view after {@code replaceView} reads it and before it sends the
+   * update. The statement must then fail and leave the other client's view as it is, not store
+   * fields computed from the old one (issue 2522).
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "CREATE OR REPLACE VIEW %s (id COMMENT 'x') AS SELECT id FROM employees"
+      })
+  public void testReplaceViewFailsWhenViewIsReplacedAfterTheRead(String staleStatement) {
+    createSessionAndView();
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM employees", VIEW_FULL_NAME);
+    AtomicReference<TableInfo> concurrent = new AtomicReference<>();
+    runBeforeNextViewUpdate(
+        () -> {
+          sql(
+              "CREATE OR REPLACE VIEW %s AS SELECT name AS person, dept_id FROM employees",
+              VIEW_FULL_NAME);
+          concurrent.set(getServerTable(VIEW_FULL_NAME));
+        });
+
+    Throwable failure = catchThrowable(() -> sql(staleStatement, VIEW_FULL_NAME));
+
+    assertThat(concurrent.get()).as("the concurrent replace ran").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(concurrent.get());
+    assertThat(failure)
+        .isInstanceOf(ConcurrentModificationException.class)
+        .hasMessageContaining("was changed concurrently");
+  }
+
+  /** Runs {@code action} once, between the connector's read of the view and its update. */
+  @SneakyThrows
+  private void runBeforeNextViewUpdate(Runnable action) {
+    UCSingleCatalog catalog =
+        (UCSingleCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+    UCProxy proxy = spy(catalog.ucProxy());
+    TablesApi tablesApi = spy(proxy.tablesApi());
+    AtomicReference<Runnable> pending = new AtomicReference<>(action);
+    doAnswer(
+            invocation -> {
+              // Cleared first, since the action updates the view through this catalog too.
+              Runnable next = pending.getAndSet(null);
+              if (next != null) {
+                next.run();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(tablesApi)
+        .updateTable(eq(VIEW_FULL_NAME), any(UpdateTable.class));
+    doReturn(tablesApi).when(proxy).tablesApi();
+    catalog.ucProxy_$eq(proxy);
   }
 
   @SneakyThrows

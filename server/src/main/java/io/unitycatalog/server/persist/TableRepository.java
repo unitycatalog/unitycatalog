@@ -1589,7 +1589,8 @@ public class TableRepository {
    * @throws BaseException TABLE_NOT_FOUND if no table has the name; FAILED_PRECONDITION if
    *     view_definition or view_dependencies is set on a table that is not a view; UNIMPLEMENTED if
    *     comment, properties, or columns is set on one; INVALID_ARGUMENT if the updated view is
-   *     invalid
+   *     invalid; UPDATE_REQUIREMENT_CONFLICT if expected_updated_at is set and the table changed
+   *     since
    */
   public TableInfo updateTable(
       String fullName,
@@ -1632,7 +1633,7 @@ public class TableRepository {
           if (dao == null) {
             throw notFound.get();
           }
-          if (updatesView) {
+          if (updatesView || updateTable.getExpectedUpdatedAt() != null) {
             // Lock by name too, so a concurrent rename or delete makes this miss the row.
             dao =
                 RepositoryUtils.lockByKey(
@@ -1644,8 +1645,11 @@ public class TableRepository {
                     () ->
                         new BaseException(
                             ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName));
+          }
+          if (updatesView) {
             requireViewForUpdate(dao, fullName, updateTable);
           }
+          requireExpectedUpdatedAt(dao, fullName, updateTable.getExpectedUpdatedAt());
           if (updateTable.getOwner() != null) {
             String owner =
                 repositories
@@ -1670,7 +1674,7 @@ public class TableRepository {
             updateView(session, dao, targetParts, updateTable);
           }
           if (updateTable.getOwner() != null || isRename || updatesView) {
-            dao.setUpdatedAt(new Date());
+            dao.setUpdatedAt(nextUpdatedAt(dao));
             dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
             session.flush();
           }
@@ -1683,6 +1687,32 @@ public class TableRepository {
         "Failed to update table " + fullName,
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /** The update time in ms, else the creation time, else 0, since both columns are nullable. */
+  private static long lastChangedAt(TableInfoDAO dao) {
+    return Optional.ofNullable(dao.getUpdatedAt())
+        .or(() -> Optional.ofNullable(dao.getCreatedAt()))
+        .map(Date::getTime)
+        .orElse(0L);
+  }
+
+  /** Now, but always after the stored time, so two updates in one millisecond differ. */
+  private static Date nextUpdatedAt(TableInfoDAO dao) {
+    return new Date(Math.max(System.currentTimeMillis(), lastChangedAt(dao) + 1));
+  }
+
+  /** Checks the caller's expected_updated_at, if set, against the locked row {@code dao}. */
+  private static void requireExpectedUpdatedAt(TableInfoDAO dao, String fullName, Long expected) {
+    if (expected != null && expected != lastChangedAt(dao)) {
+      throw new BaseException(
+          ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+          fullName
+              + " changed concurrently: expected updated_at "
+              + expected
+              + " but found "
+              + lastChangedAt(dao));
+    }
   }
 
   /** An empty map or list counts as not set, as in the other update RPCs. */
@@ -2040,7 +2070,7 @@ public class TableRepository {
           // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
           Map<String, Object> changes = new HashMap<>();
           changes.put("name", newName);
-          changes.put("updatedAt", new Date());
+          changes.put("updatedAt", nextUpdatedAt(tableInfoDAO));
           changes.put("updatedBy", callerId);
           RepositoryUtils.updateByKey(
               session, tableInfoDAO, Map.of("name", table), changes, () -> tableNotFound(table));
