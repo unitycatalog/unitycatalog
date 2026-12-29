@@ -361,59 +361,6 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
-  /**
-   * The Iceberg drop and rename check the table's format on the row they lock: a drop or rename
-   * that waits for a write that leaves the row non-Iceberg is rejected and the table is intact.
-   */
-  @Test
-  public void dropAndRenameCheckTheFormatOfTheLockedRow() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
-    schemaOperations.createSchema(
-        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
-    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
-    for (String table : List.of("dropped", "renamed")) {
-      icebergClient.createTable(
-          TestUtils.CATALOG_NAME,
-          TestUtils.SCHEMA_NAME,
-          CreateTableRequest.builder()
-              .withName(table)
-              .withSchema(schema)
-              .withLocation(Files.createTempDirectory(testDirectoryRoot, table).toUri().toString())
-              .build());
-      String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + table;
-      UUID tableId = UUID.fromString(tableOperations.getTable(fullName).getTableId());
-      Callable<Void> operation =
-          () -> {
-            if (table.equals("dropped")) {
-              icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, table);
-            } else {
-              icebergClient.renameTable(
-                  TestUtils.CATALOG_NAME,
-                  TestUtils.SCHEMA_NAME,
-                  table,
-                  TestUtils.SCHEMA_NAME,
-                  "other");
-            }
-            return null;
-          };
-
-      TestUtils.assertIcebergApiException(
-          () ->
-              runBlockedByHeldWrite(
-                  held ->
-                      setColumn(
-                          held,
-                          TableInfoDAO.class,
-                          tableId,
-                          "dataSourceFormat",
-                          DataSourceFormat.DELTA.getValue()),
-                  operation),
-          400,
-          "was not created through the Iceberg REST catalog");
-      assertThat(tableOperations.getTable(fullName).getTableId()).isEqualTo(tableId.toString());
-    }
-  }
-
   @Test
   public void testTable() throws ApiException, IOException {
     CreateCatalog createCatalog =
@@ -878,6 +825,49 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           404,
           NoSuchTableException.class,
           "Table not found: " + droppedName);
+    }
+
+    // The drop and rename check the table's format on the row they lock: one that waits for a write
+    // that leaves the row non-Iceberg is rejected, and the table is intact.
+    for (String table : List.of("race_dropped", "race_renamed")) {
+      icebergClient.createTable(
+          TestUtils.CATALOG_NAME,
+          TestUtils.SCHEMA_NAME,
+          CreateTableRequest.builder()
+              .withName(table)
+              .withSchema(schema)
+              .withLocation(Files.createTempDirectory(testDirectoryRoot, table).toUri().toString())
+              .build());
+      String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + table;
+      UUID tableId = UUID.fromString(tableOperations.getTable(fullName).getTableId());
+      Callable<Void> operation =
+          () -> {
+            if (table.equals("race_dropped")) {
+              icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, table);
+            } else {
+              icebergClient.renameTable(
+                  TestUtils.CATALOG_NAME,
+                  TestUtils.SCHEMA_NAME,
+                  table,
+                  TestUtils.SCHEMA_NAME,
+                  "other");
+            }
+            return null;
+          };
+      TestUtils.assertIcebergApiException(
+          () ->
+              runBlockedByHeldWrite(
+                  held ->
+                      setColumn(
+                          held,
+                          TableInfoDAO.class,
+                          tableId,
+                          "dataSourceFormat",
+                          DataSourceFormat.DELTA.getValue()),
+                  operation),
+          400,
+          "was not created through the Iceberg REST catalog");
+      assertThat(tableOperations.getTable(fullName).getTableId()).isEqualTo(tableId.toString());
     }
 
     // A create request without a location gets a server-assigned managed location
