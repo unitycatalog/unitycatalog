@@ -23,7 +23,7 @@ If a comment is purely cosmetic and the code is fine, either label it `nit:` or 
 - Use soft directives: "can we consolidate these?", "please add class docs explaining the purpose".
 - Share the reasoning, not just the verdict: name the future scenario you are worried about.
 - Concede gracefully when the author gives a good reason, and invite pushback on your own comments.
-- Keep review comments on security-sensitive behavior neutral and factual, as "Coding conventions" in `AGENTS.md` asks of comments and test names: describe the mechanism and what should change, not a threat scenario.
+- Keep review comments on security-sensitive behavior neutral and factual, as "Coding conventions" in `AGENTS.md` asks of comments and test names.
 - Call out genuine simplifications and good catches, not only problems.
 - Reserve emphasis for foundational issues; do not treat every comment as urgent.
 - Tag the right owner when something is outside your knowledge, and defer rather than block when you lack context.
@@ -70,7 +70,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Boundary/off-by-one**: "test 1.7.1 and 1.7.2; often there's an off-by-1."
 - **CI cost is finite**: consolidate tests; don't re-test behavior owned by an upstream library rather than your own code.
 - **Server-starting test classes**: check every new test method against "Testing conventions" in `AGENTS.md` (server tests pay a server start per method), and do not ask to split a long scenario method.
-- **A regression test must fail against the base branch** (see "Testing conventions" in `AGENTS.md`): when in doubt, run the PR's tests on the base branch's production code; a test that also passes there is not a regression test.
+- **A regression test must fail against the base branch** (see "Testing conventions" in `AGENTS.md`).
 - **Scope coverage asks to the diff**: one test per changed field or branch is enough; do not ask to test unrelated fields or every `Option` branch of a small mapping fix unless a missing combination hides a real bug.
 - **Do not ask for tests that assert log output** (a warning, a message, log silence) unless the log line is a documented contract; test the behavior, not the logging.
 - **A new test class that duplicates existing coverage is itself a finding**: first look for existing classes that cover the same surface (same table types, same catalog path) and extend one of them.
@@ -85,7 +85,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - A comment that **can't go stale** is fine; one that **will drift** is not.
 - **Document non-obvious API and security behaviors** and their implications (for example, a wildcard JWT issuer lets an unauthenticated caller pick which host the server fetches JWKS from).
 - **Examples must be complete and runnable end-to-end**: don't omit a setup step the reader can't guess ("the page never shows how to create the events source table, and the obvious guess fails").
-- **User documentation assumes authorization is enabled** (see "Coding conventions" in `AGENTS.md`): flag a page whose rules only hold in the disabled mode.
+- **Write user documentation assuming authorization is enabled** (see "Coding conventions" in `AGENTS.md`): flag a page whose rules only hold in the disabled mode.
 - **Review a documentation or CHANGELOG entry as a whole** in the round you comment on it: raise every inaccurate sentence at once rather than one sentence per round.
 
 ### Error handling and failure behavior
@@ -141,7 +141,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Split **refactors/renames into separate PRs** ("can this be pulled out in a PR of its own before this PR?").
 - Strip **unrelated/cosmetic churn** ("these indent changes clutter the PR and hide the real change").
 - Call out a PR mislabeled as a refactor that contains logic changes. Minimize diff/risk near releases.
-- **A refactor carries zero behavior change**: when the label is not obviously true, verify it by running the affected test packages on the base and the head and comparing.
+- **A refactor PR contains zero behavior changes** (see "Operating principles" in `AGENTS.md`): when the label is not obviously true, verify it by running the affected test packages on the base and the head and comparing.
 - **Settle scope and design before line-level review on a feature PR**: state the expected outcome in the first review (what the feature serves, what it must not do, the API surface) and confirm it with the author; design choices are feedback, not blockers, and an unresolved design goes to an issue (see `CONTRIBUTING.md`) rather than more review rounds.
 - **On a stacked PR, read the later stack PRs before raising a finding**: if a later PR in the stack addresses or formalizes it, drop the finding or reword it as an interim-behavior note.
 - **The PR description must match the final diff** (see "Contribution workflow" in `AGENTS.md`); re-check it after each revision.
@@ -158,7 +158,7 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 
 ### Back-compat and runtime robustness (high stakes)
 *Principle: minimize blast radius; a released surface is forever.*
-- **Never rename/change a released or public property**: internal refactor only. "Released" here covers the compatibility surfaces `AGENTS.md` lists (the REST API, the OpenAPI spec, released property and config names, the generated client interfaces, CLI behavior); internal server classes are not public surface, and being in a release tag does not make one public.
+- **Never rename/change a released or public property**: internal refactor only. "Released" here covers the compatibility surfaces `AGENTS.md` lists (the REST API, the OpenAPI spec, released property and config names, and public client interfaces) plus CLI behavior (see "Compatibility and stability" in `AGENTS.md`); internal server classes are not public surface, and being in a release tag does not make one public.
 - **Establish what main does today** for any request the PR newly rejects or changes: the status, error code, message, and stored state, and whether a released client or documented flow depends on it (`git tag --contains` the touched commit, and grep the previous release tag's log for backports before calling something "new"). A fix that breaks more than it needs to is a blocker, not a follow-up; refusing input the current server would itself reject is not an over-break, even if an older release let it in.
 - **A "breaks released clients" claim must name the client path**: the released client or documented flow that sends the field or makes the call, checked against the last release tag's spec and clients; raw echo of a field no released client can send is ordinary feedback at most.
 - Migration/interop ("what happens with UC 0.4 + Delta-Spark 4.0 which has no code to throw this error?").
@@ -174,26 +174,14 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 ### Domain-specific guards (Delta, Iceberg, Unity Catalog)
 - **Authorization is the highest-stakes guard**: a new or changed endpoint carries the right `@AuthorizeExpression` (narrowest privilege, create-checks-parent / mutate-checks-self), a disabled or default path fails closed and never widens access, and auth-sensitive changes (token endpoints, auth exclusions) go to whoever owns server auth. Document what each privilege and enum value means, not just its name.
 - **A check needed for correctness with authorization on runs in both modes**: do not ask to gate it behind the authorization flag; one rule is simpler than branching, and the auth-off behavior change rides along.
-- **Authorization caches hold no per-request values** (see "Authorization idiom" in `AGENTS.md`): check what outlives a request, and that the PR's test fails when per-request state is shared.
-- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope. A step that pushes or publishes a release image is a finding (see "Build, test, format, generate" in `AGENTS.md`).
+- **A cache in the authorization path holds only data derived from annotations or configuration** (see "Authorization idiom" in `AGENTS.md`): check what outlives a request, and that the PR's test fails when per-request state is shared.
+- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope. A step that pushes or publishes a release image is a finding, since "no workflow step pushes or publishes an image" (see "Build, test, format, generate" in `AGENTS.md`).
 - **Protocol/spec is critical-path**: minimize regression risk, cross-check the RFC, annotate required fields,
   check API verbs (POST vs GET) and singular/plural; a distributed-protocol spec must state precedence and actor roles (which party drives each step).
 - **Cover both managed and external table paths**, and don't assume optional dependencies are present (UC-Spark need not always have Delta on the classpath; test the absent-dependency path).
-- **Hold changes to "Table and storage semantics" in `AGENTS.md`** (staging table rows, temporary path credentials, the catalog-managed Delta contract, the two commit surfaces): code that contradicts one of those rules is a finding.
+- **Hold changes to "Table and storage semantics" in `AGENTS.md`**: code that contradicts one of those rules is a finding.
 - **A new endpoint handles its inputs the way existing endpoints do**: location normalization, credential scoping, overlap checks, and error mapping are shared; if they need fixing, fix them for all callers in a separate PR instead of changing them inside a feature PR.
 - Don't trust convenient verification shortcuts ("describe table can hide issues by filling details from the delta log").
-
-### Verifying findings (before you raise them)
-*Principle: a finding rests on facts you checked, not on a belief; a wrong review comment propagates into the PR.*
-- **Verify by running where practical**: a third-party library's behavior from its sources at the pinned version, an OS or container claim from a small local repro, a code-path claim from a debugger or a probe. Never rate a finding on an unverified premise; resolve it first, or raise it as a question with no severity.
-- **Check the PR introduced the code**: `git blame` / the merge-base diff; a pre-existing issue the PR does not touch is out of scope, at most an optional follow-up issue.
-- **Enumerate the states once on a stateful change** (lifecycle, retry, close, fork, concurrency): the first full review walks every state and transition, and every re-review re-walks them, not just the incremental diff. Raise all real findings in one round instead of dripping them.
-- **Before attributing a CI failure to the PR**, name the failing test from the job log and compare with main's latest run of the same area, and read the latest attempt of a check, not an earlier one.
-- **Deduplicate against every open review thread on the current head**, not only your own earlier comments; point to the other thread for the overlapping part.
-- **On a re-review**: disposition prior findings first (addressed as suggested / addressed differently / not addressed / author pushed back), read the whole diff since the reviewed sha, and re-scan the whole touched area for redundancy the revision introduced: a test or helper added to satisfy earlier feedback can subsume an older one, and a newer test that strictly covers an older one is a consolidation ask, not "keep both".
-- **Re-justify carried-over findings when the design changes** and drop the ones it moots.
-- **A suggestion is code**: give it as a GitHub suggestion block that replaces exactly the lines shown (check the anchor by printing the file at the commit), containing code you ran. Before suggesting a change to a public API's behavior, check released tags for documented usage that the change would break; when the code is already correct for released callers, fix the doc instead.
-- **A fork PR's workflow runs wait for a maintainer** (see "Build, test, format, generate" in `AGENTS.md`): approve them once the review finds the change reasonable and safe to execute, and look closely first when the diff touches workflows, build code, or scripts.
 
 ---
 
@@ -206,6 +194,18 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 **A big PR mixing refactor and feature.** A large feature PR also contains a big unrelated refactor. Say: "can the pure refactoring move into a separate PR? this one is large." It names the cost, is not a blocker, and makes the diff reviewable.
 
 **Conceding when answered.** When the author explains why something is needed, accept it and move the conversation forward rather than defending the original comment.
+
+## Verifying findings (before you raise them)
+*Principle: a finding rests on facts you checked, not on a belief; a wrong review comment propagates into the PR.*
+- **Verify by running where practical**: a third-party library's behavior from its sources at the pinned version, an OS or container claim from a small local repro, a code-path claim from a debugger or a probe. Never rate a finding on an unverified premise; resolve it first, or raise it as a question with no severity.
+- **Check the PR introduced the code**: `git blame` / the merge-base diff; a pre-existing issue the PR does not touch is out of scope, at most an optional follow-up issue.
+- **Enumerate the states once on a stateful change** (lifecycle, retry, close, fork, concurrency): the first full review walks every state and transition, and every re-review re-walks them, not just the incremental diff. Raise all real findings in one round instead of dripping them.
+- **Before attributing a CI failure to the PR**, name the failing test from the job log and compare with main's latest run of the same area, and read the latest attempt of a check, not an earlier one.
+- **Deduplicate against every open review thread on the current head**, not only your own earlier comments; point to the other thread for the overlapping part.
+- **On a re-review**: disposition prior findings first (addressed as suggested / addressed differently / not addressed / author pushed back), read the whole diff since the reviewed sha, and re-scan the whole touched area for redundancy the revision introduced: a test or helper added to satisfy earlier feedback can subsume an older one, and a newer test that strictly covers an older one is a consolidation ask, not "keep both".
+- **Re-justify carried-over findings when the design changes** and drop the ones it moots.
+- **A suggestion is code**: give it as a GitHub suggestion block that replaces exactly the lines shown (check the anchor by printing the file at the commit), containing code you ran. Before suggesting a change to a public API's behavior, check released tags for documented usage that the change would break; when the code is already correct for released callers, fix the doc instead.
+- **A fork PR needs a maintainer or reviewer to approve and trigger the workflow runs** (see "Build, test, format, generate" in `AGENTS.md`): approve them once the review finds the change reasonable and safe to execute, and look closely first when the diff touches workflows, build code, or scripts.
 
 ## How to apply this rubric
 
