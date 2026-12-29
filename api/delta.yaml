@@ -247,6 +247,9 @@ paths:
         Load table metadata including columns, properties, unbackfilled commits, and the latest
         table version. Credentials are not included; clients obtain them from the dedicated
         credentials endpoints.
+        Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when
+        their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to
+        the UC API.
       responses:
         '200':
           description: Table loaded successfully
@@ -273,6 +276,9 @@ paths:
         described in the Unity Catalog Managed Tables Specification.
         Replaying an already-accepted add-commit (same version and file-name) is an idempotent
         whole-request no-op that returns 200, so a client that lost the response can safely resend.
+        Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when
+        their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to
+        the UC API.
       requestBody:
         required: true
         content:
@@ -319,6 +325,9 @@ paths:
       summary: Delete a table
       description: |
         Delete a table from the catalog.
+        Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when
+        their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to
+        the UC API.
       responses:
         '204':
           description: Table deleted successfully
@@ -461,6 +470,9 @@ paths:
       description: |
         Rename a table within the same catalog and schema.
         Cross-schema and cross-catalog moves are not supported.
+        Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when
+        their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to
+        the UC API.
       requestBody:
         required: true
         content:
@@ -1597,7 +1609,7 @@ components:
       x-enum-descriptions:
         - 'BadRequestException: (400) Malformed request or invalid action.'
         - 'InvalidParameterValueException: (400) Server-side validation failed (e.g., missing required fields or table features).'
-        - 'UnsupportedTableFormatException: (400) The table is not a Delta table, or a Delta table not yet supported by this endpoint. In any case, clients should fallback to the existing UC API.'
+        - 'UnsupportedTableFormatException: (400) The entry is not a MANAGED or EXTERNAL Delta table (for example, a Parquet table or a view, even with format DELTA), or a Delta table not supported by this endpoint. In any case, clients should fallback to the existing UC API.'
         - 'NotAuthorizedException: (401) Authentication credentials are missing, expired, or invalid.'
         - 'PermissionDeniedException: (403) Authenticated user does not have the necessary permissions.'
         - 'NotFoundException: (404) The requested resource does not exist.'
@@ -1653,8 +1665,10 @@ components:
   responses:
     BadRequestErrorResponse:
       description: |
-        Bad request. The request is malformed or contains invalid parameters.
-        Error type will be BadRequestException or InvalidParameterValueException.
+        Bad request. The request is malformed, contains invalid parameters, or targets an entry
+        that is not a supported MANAGED or EXTERNAL Delta table (views are rejected even when their
+        format is DELTA). Error type will be BadRequestException, InvalidParameterValueException,
+        or UnsupportedTableFormatException (in which case clients should fall back to the UC API).
       content:
         application/json:
           schema:

@@ -669,7 +669,7 @@ Possible Errors on this API are listed below:
 
 Error Type | HTTP Status | Description
 -|-|-
-UnsupportedTableFormatException | 400 | The table is not a Delta table, or a Delta table not yet supported by this endpoint.<br>The client should fall back to the existing UC table API.
+UnsupportedTableFormatException | 400 | The entry is not a MANAGED or EXTERNAL Delta table (for example, a Parquet table or a view, even with format `DELTA`), or is a Delta table not yet supported by this endpoint.<br>The client should fall back to the existing UC table API.
 PermissionDeniedException | 403 | User lacks necessary permissions (`SELECT` on the table; `USE CATALOG` / `USE SCHEMA` on the parents).<br>The client should check with their Unity Catalog Admin to grant them the necessary rights to query the table.
 NoSuchSchemaException | 404 | The specified catalog or schema doesn't exist.<br>The client should check the spelling of the catalog and schema, or create them first.
 NoSuchTableException | 404 | The specified table doesn't exist.<br>The client should check the spelling of the table or create the table first.
@@ -1139,6 +1139,7 @@ Error Type | HTTP Status | Description
 -|-|-
 BadRequestException | 400 | Malformed request or invalid action.<br>The client should check the request body structure and action types.
 InvalidParameterValueException | 400 | Server side check failed. Examples: invalid `uniform.iceberg`; missing `uniform.iceberg` when the post-commit snapshot has UniForm enabled; non-positive version / timestamp / file size; missing required fields.<br>The client should validate the request shape and field values before retrying.
+UnsupportedTableFormatException | 400 | The entry is not a MANAGED or EXTERNAL Delta table (for example, a Parquet table or a view, even with format `DELTA`).<br>The client should fall back to the existing UC table API.
 PermissionDeniedException | 403 | User lacks necessary permissions (`MODIFY` on the table; `USE CATALOG` / `USE SCHEMA` on the parents).<br>Contact the admin for access.
 NoSuchTableException | 404 | The specified table doesn't exist.<br>The client should check if the table ID is correct for this table.
 CommitVersionConflictException | 409 | Commit rejected due to a concurrent conflicting commit. The response carries only this error body, with no information about the winning commit; the client reloads the table and follows [Commit recovery](#commit-recovery) to rebuild the snapshot and retry at the new version.
@@ -1234,9 +1235,9 @@ Besides the managed-table protocol flow, the API exposes generic lifecycle opera
 
 Operation | Endpoint | Behavior
 -|-|-
-Exists | `HEAD .../catalogs/{catalog}/schemas/{schema}/tables/{table}` | Returns `204` if the table exists, `404` otherwise. No response body. The check is format-agnostic: a `204` does not imply the table is loadable through this API (a non-Delta table also returns `204` here while `GET` on the same path returns `UnsupportedTableFormatException`).
-Drop | `DELETE .../catalogs/{catalog}/schemas/{schema}/tables/{table}` | Removes the table from the catalog and returns `204`. A non-Delta table is rejected with `UnsupportedTableFormatException` (400). For managed tables, Unity Catalog owns the storage location: the catalog is responsible for deleting the underlying data, and the location must not be reused by clients after the drop. This protocol version does not specify the cleanup timing (it may be asynchronous), does not support undrop, and does not specify whether already-vended credentials remain valid until their expiry.
-Rename | `POST .../catalogs/{catalog}/schemas/{schema}/tables/{table}/rename` | Renames the table within the same catalog and schema; cross-schema and cross-catalog moves are not supported. A non-Delta table is rejected with `UnsupportedTableFormatException` (400). Renaming to a name that already exists fails with `AlreadyExistsException` (409).
+Exists | `HEAD .../catalogs/{catalog}/schemas/{schema}/tables/{table}` | Returns `204` if the table exists, `404` otherwise. No response body. The check is format-agnostic: a `204` does not imply the table is loadable through this API (a non-Delta table or a view also returns `204` here while `GET` on the same path returns `UnsupportedTableFormatException`).
+Drop | `DELETE .../catalogs/{catalog}/schemas/{schema}/tables/{table}` | Removes the table from the catalog and returns `204`. Anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is `DELTA`) is rejected with `UnsupportedTableFormatException` (400). For managed tables, Unity Catalog owns the storage location: the catalog is responsible for deleting the underlying data, and the location must not be reused by clients after the drop. This protocol version does not specify the cleanup timing (it may be asynchronous), does not support undrop, and does not specify whether already-vended credentials remain valid until their expiry.
+Rename | `POST .../catalogs/{catalog}/schemas/{schema}/tables/{table}/rename` | Renames the table within the same catalog and schema; cross-schema and cross-catalog moves are not supported. Anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is `DELTA`) is rejected with `UnsupportedTableFormatException` (400). Renaming to a name that already exists fails with `AlreadyExistsException` (409).
 
 ## Error Response Body
 

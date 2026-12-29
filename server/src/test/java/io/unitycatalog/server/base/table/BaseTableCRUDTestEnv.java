@@ -131,11 +131,12 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
   }
 
   /**
-   * Creates entries the UC Delta API must reject: a Parquet table at {@code parquetLocation}, a
-   * view of it with no {@code data_source_format}, and a view and a metric view of it with format
-   * DELTA, which the UC REST {@code POST /tables} accepts. Uses fixed entry names, so call it at
-   * most once per schema.
+   * Creates entries the UC Delta API must reject: a Parquet table at {@code parquetLocation}, an
+   * EXTERNAL table at {@code parquetLocation + "_no_format"} with no {@code data_source_format},
+   * and a view and a metric view of the Parquet table with format DELTA, which the UC REST {@code
+   * POST /tables} accepts. Uses fixed entry names, so call it at most once per schema.
    */
+  @SneakyThrows
   public static List<TableInfo> createNonDeltaEntries(
       String parquetLocation, TableOperations tableOperations) {
     TableInfo parquet =
@@ -145,9 +146,19 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
             Optional.of(parquetLocation),
             DataSourceFormat.PARQUET,
             tableOperations);
+    createTestingTable(
+        "no_format_external",
+        TableType.EXTERNAL,
+        Optional.of(parquetLocation + "_no_format"),
+        null,
+        tableOperations);
+    TableInfo storedNoFormat =
+        tableOperations.getTable(TestUtils.SCHEMA_FULL_NAME + ".no_format_external");
+    assertThat(storedNoFormat.getTableType()).isEqualTo(TableType.EXTERNAL);
+    assertThat(storedNoFormat.getDataSourceFormat()).isNull();
     return List.of(
         parquet,
-        createTestingView("no_format_view", TableType.VIEW, null, parquet, tableOperations),
+        storedNoFormat,
         createTestingView(
             "delta_format_view", TableType.VIEW, DataSourceFormat.DELTA, parquet, tableOperations),
         createTestingView(
