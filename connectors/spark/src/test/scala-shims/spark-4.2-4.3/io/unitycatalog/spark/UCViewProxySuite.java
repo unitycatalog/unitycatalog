@@ -9,6 +9,7 @@ import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static io.unitycatalog.spark.UCProxyTestFixture.setCatalogField;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -35,6 +36,7 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateTable;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -54,7 +56,10 @@ import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableSummary;
 import org.apache.spark.sql.connector.catalog.View;
 import org.apache.spark.sql.connector.catalog.ViewCatalog;
+import org.apache.spark.sql.internal.SQLConf;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1582,6 +1587,669 @@ public class UCViewProxySuite {
         .isEqualTo("COMPENSATION");
   }
 
+  @Test
+  public void testLoadViewReplacesCharVarcharInColumnsWhileKeepingSchema() throws Exception {
+    stubGetTable("v1", charVarcharViewRow());
+
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+    assertThat(loaded.columns()).hasSize(3);
+    assertThat(loaded.columns()[0].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[0].comment()).isEqualTo("fixed");
+    assertThat(loaded.columns()[0].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+    assertThat(loaded.columns()[1].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[1].nullable()).isFalse();
+    assertThat(loaded.columns()[1].metadataInJSON())
+        .contains("\"k\":\"x\"", "\"__CHAR_VARCHAR_TYPE_STRING\":\"varchar(10)\"");
+    assertThat(((StructType) loaded.columns()[2].dataType()).fields()[0].dataType())
+        .isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[2].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<s:char(3)>\"");
+
+    assertThat(loaded.schema().fields()[0].dataType()).isEqualTo(DataType.fromDDL("char(5)"));
+    assertThat(loaded.schema().fields()[1].dataType()).isEqualTo(DataType.fromDDL("varchar(10)"));
+    assertThat(((StructType) loaded.schema().fields()[2].dataType()).fields()[0].dataType())
+        .isEqualTo(DataType.fromDDL("char(3)"));
+
+    SQLConf preserveTypes = new SQLConf();
+    preserveTypes.setConfString("spark.sql.preserveCharVarcharTypeInfo", "true");
+    Column[] preserved = SQLConf.withExistingConf(preserveTypes, loaded::columns);
+    assertThat(preserved)
+        .extracting(Column::dataType)
+        .containsExactly(
+            DataType.fromDDL("char(5)"),
+            DataType.fromDDL("varchar(10)"),
+            DataType.fromDDL("struct<s:char(3)>"));
+    assertThat(preserved[1].metadataInJSON())
+        .contains("\"k\":\"x\"")
+        .doesNotContain("__CHAR_VARCHAR_TYPE_STRING");
+
+    // Each type as the only column, so that no other column makes the view need the replacement.
+    for (ColumnInfo column :
+        List.of(
+            new ColumnInfo().typeName(ColumnTypeName.STRING).typeText("varchar(5)"),
+            new ColumnInfo().typeName(ColumnTypeName.MAP).typeText("map<string,varchar(5)>"))) {
+      String type = column.getTypeText();
+      DataType declared = DataType.fromDDL(type);
+      column
+          .name("c")
+          .typeJson(
+              String.format(
+                  "{\"name\":\"c\",\"type\":%s,\"nullable\":true,\"metadata\":{}}",
+                  declared.json()))
+          .nullable(true)
+          .position(0);
+      stubPlainView().columns(List.of(column));
+
+      View single = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+      assertThat(single.columns()[0].dataType())
+          .isEqualTo(DataType.fromDDL(type.replace("varchar(5)", "string")));
+      assertThat(single.columns()[0].metadataInJSON())
+          .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"" + type + "\"");
+      assertThat(single.schema().fields()[0].dataType()).isEqualTo(declared);
+    }
+  }
+
+  /** The requests carry the declared types, not the strings on the loaded view's columns. */
+  @Test
+  public void testWritingLoadedCharVarcharViewSendsDeclaredTypes() throws Exception {
+    TableInfo ucView = charVarcharViewRow();
+    stubGetTable("v1", ucView);
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
+    stubGetTable("v2", ucView);
+    proxyViews.createView(Identifier.of(NAMESPACE, "v2"), loaded);
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    List<ColumnInfo> written = captor.getValue().getColumns();
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(10)", "struct<s:char(3)>");
+    assertThat(written).extracting(ColumnInfo::getNullable).containsExactly(true, false, true);
+    assertThat(written.get(0).getComment()).isEqualTo("fixed");
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeJson)
+        .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+
+    // The stored view has an INT column here, so the replace has to send the columns.
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(ucView);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loaded);
+    assertThat(captureUpdate("v1").getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(10)", "struct<s:char(3)>");
+  }
+
+  /** Rebuilding a View from loaded columns must still write declared types and strip markers. */
+  @Test
+  public void testWritingRebuiltCharVarcharViewRestoresDeclaredTypes() throws Exception {
+    TableInfo ucView = rebuiltCharVarcharViewRow();
+    stubGetTable("v1", ucView);
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    View rebuilt = rebuildView(loaded, loaded.columns(), loaded.properties());
+    assertThat(rebuilt).isNotInstanceOf(CharVarcharView.class);
+
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
+    stubGetTable("v2", ucView);
+    proxyViews.createView(Identifier.of(NAMESPACE, "v2"), rebuilt);
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    List<ColumnInfo> written = captor.getValue().getColumns();
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly(
+            "char(5)",
+            "varchar(10)",
+            "struct<s:char(3),a:array<string>>",
+            "array<char(3)>",
+            "map<char(2),varchar(5)>",
+            "int");
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeName)
+        .containsExactly(
+            ColumnTypeName.CHAR,
+            ColumnTypeName.STRING,
+            ColumnTypeName.STRUCT,
+            ColumnTypeName.ARRAY,
+            ColumnTypeName.MAP,
+            ColumnTypeName.INT);
+    assertThat(written)
+        .extracting(ColumnInfo::getNullable)
+        .containsExactly(true, false, true, true, true, true);
+    assertThat(written.get(0).getComment()).isEqualTo("fixed");
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeJson)
+        .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+    assertThat(written.get(1).getTypeJson()).contains("\"k\":\"x\"");
+    assertThat(written.get(2).getTypeJson())
+        .contains(
+            "\"type\":\"char(3)\"",
+            "\"nullable\":false",
+            "\"comment\":\"inner\"",
+            "\"containsNull\":false");
+    assertThat(written.get(3).getTypeJson())
+        .contains("\"elementType\":\"char(3)\"", "\"containsNull\":false");
+    assertThat(written.get(4).getTypeJson())
+        .contains(
+            "\"keyType\":\"char(2)\"",
+            "\"valueType\":\"varchar(5)\"",
+            "\"valueContainsNull\":false");
+    assertThat(written.get(5).getTypeJson()).contains("\"mixed\":[1,\"a\"]");
+
+    // Replacing a view whose stored schema differs sends the restored columns without markers.
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(ucView);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), rebuilt);
+    List<ColumnInfo> replaced = captureUpdate("v1").getColumns();
+    assertThat(replaced)
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly(
+            "char(5)",
+            "varchar(10)",
+            "struct<s:char(3),a:array<string>>",
+            "array<char(3)>",
+            "map<char(2),varchar(5)>",
+            "int");
+    assertThat(replaced)
+        .extracting(ColumnInfo::getTypeJson)
+        .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+
+    // A catalog `timestamp` marker stays LTZ even when the session default is NTZ.
+    TableInfo timestampView =
+        plainViewRow()
+            .name("v_ts")
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("s")
+                        .typeName(ColumnTypeName.STRUCT)
+                        .typeText("struct<c:char(3),t:timestamp>")
+                        .typeJson(
+                            "{\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":["
+                                + "{\"name\":\"c\",\"type\":\"char(3)\",\"nullable\":true,"
+                                + "\"metadata\":{}},"
+                                + "{\"name\":\"t\",\"type\":\"timestamp\",\"nullable\":true,"
+                                + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
+                        .nullable(true)
+                        .position(0),
+                    new ColumnInfo()
+                        .name("m")
+                        .typeName(ColumnTypeName.MAP)
+                        .typeText("map<char(2),timestamp>")
+                        .typeJson(
+                            "{\"name\":\"m\",\"type\":{\"type\":\"map\","
+                                + "\"keyType\":\"char(2)\",\"valueType\":\"timestamp\","
+                                + "\"valueContainsNull\":true},\"nullable\":true,\"metadata\":{}}")
+                        .nullable(true)
+                        .position(1)));
+    SQLConf ntzConf = new SQLConf();
+    ntzConf.setConfString("spark.sql.timestampType", "TIMESTAMP_NTZ");
+    SQLConf.withExistingConf(
+        ntzConf,
+        () -> {
+          try {
+            stubGetTable("v_ts", timestampView);
+            View tsLoaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v_ts"));
+            View tsRebuilt = rebuildView(tsLoaded, tsLoaded.columns(), tsLoaded.properties());
+            when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(timestampView);
+            stubGetTable("v_ts_new", timestampView);
+            proxyViews.createView(Identifier.of(NAMESPACE, "v_ts_new"), tsRebuilt);
+            ArgumentCaptor<CreateTable> tsCaptor = ArgumentCaptor.forClass(CreateTable.class);
+            verify(mockTablesApi, org.mockito.Mockito.times(2)).createTable(tsCaptor.capture());
+            List<ColumnInfo> tsWritten = tsCaptor.getValue().getColumns();
+            assertThat(tsWritten)
+                .extracting(ColumnInfo::getTypeText)
+                .containsExactly("struct<c:char(3),t:timestamp>", "map<char(2),timestamp>");
+            assertThat(tsWritten)
+                .extracting(ColumnInfo::getTypeJson)
+                .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
+
+            View tsPropOnly = rebuildView(tsLoaded, tsLoaded.columns(), withExtraProp(tsLoaded));
+            when(mockTablesApi.updateTable(
+                    eq("test_catalog.test_schema.v_ts"), any(UpdateTable.class)))
+                .thenReturn(timestampView);
+            proxyViews.replaceView(Identifier.of(NAMESPACE, "v_ts"), tsPropOnly);
+            assertThat(captureUpdate("v_ts").getColumns()).isNullOrEmpty();
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+          return null;
+        });
+  }
+
+  /** Property-only replace skips columns for marker-free, stored-marker, schema, and preserved. */
+  @Test
+  public void testPropertyOnlyReplaceSkipsColumnsForRebuiltCharVarcharViews() throws Exception {
+    TableInfo ucView = rebuiltCharVarcharViewRow();
+    stubGetTable("v1", ucView);
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    TableInfo sparkSqlView =
+        plainViewRow()
+            .name("v4")
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeName(ColumnTypeName.CHAR)
+                        .typeText("char(5)")
+                        .typeJson(
+                            "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+                                + "\"metadata\":{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"}}")
+                        .nullable(true)
+                        .position(0)));
+    stubGetTable("v4", sparkSqlView);
+    View loadedSparkView = proxyViews.loadView(Identifier.of(NAMESPACE, "v4"));
+    SQLConf preserveTypes = new SQLConf();
+    preserveTypes.setConfString("spark.sql.preserveCharVarcharTypeInfo", "true");
+    Column[] preservedCols = SQLConf.withExistingConf(preserveTypes, loaded::columns);
+    Column[] preservedSparkCols = SQLConf.withExistingConf(preserveTypes, loadedSparkView::columns);
+    assertThat(preservedSparkCols[0].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+    View rebuiltFromSchema =
+        new View.Builder()
+            .withSchema(loadedSparkView.schema())
+            .withProperties(withExtraProp(loadedSparkView))
+            .withQueryText(loadedSparkView.queryText())
+            .withCurrentCatalog(loadedSparkView.currentCatalog())
+            .withCurrentNamespace(loadedSparkView.currentNamespace())
+            .withSqlConfigs(loadedSparkView.sqlConfigs())
+            .withSchemaMode(loadedSparkView.schemaMode())
+            .withQueryColumnNames(loadedSparkView.queryColumnNames())
+            .build();
+    for (Object[] row :
+        List.of(
+            new Object[] {
+              "v3", ucView, rebuildView(loaded, loaded.columns(), withExtraProp(loaded))
+            },
+            new Object[] {
+              "v4a",
+              sparkSqlView,
+              rebuildView(
+                  loadedSparkView, loadedSparkView.columns(), withExtraProp(loadedSparkView))
+            },
+            new Object[] {"v4b", sparkSqlView, rebuiltFromSchema},
+            new Object[] {
+              "v4c", ucView, rebuildView(loaded, preservedCols, withExtraProp(loaded))
+            })) {
+      String name = (String) row[0];
+      TableInfo stored = (TableInfo) row[1];
+      when(mockTablesApi.updateTable(
+              eq("test_catalog.test_schema." + name), any(UpdateTable.class)))
+          .thenReturn(stored);
+      stubGetTable(name, stored);
+      proxyViews.replaceView(Identifier.of(NAMESPACE, name), (View) row[2]);
+      assertThat(captureUpdate(name).getColumns()).as(name).isNullOrEmpty();
+    }
+
+    // A marker on STRING is not redundant. Removing it changes the column semantics.
+    Column marked =
+        Column.create(
+            "c", DataTypes.StringType, true, null, "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"}");
+    TableInfo markedView =
+        plainViewRow()
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("string")
+                        .nullable(true)
+                        .typeJson(UCColumnConversions.buildColumnJson(marked))
+                        .position(0)));
+    stubGetTable("v1", markedView);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(markedView);
+    View loadedMarkedView = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    Column plain = Column.create("c", DataTypes.StringType, true);
+    proxyViews.replaceView(
+        Identifier.of(NAMESPACE, "v1"),
+        rebuildView(loadedMarkedView, new Column[] {plain}, withExtraProp(loadedMarkedView)));
+    assertThat(captureUpdate("v1").getColumns())
+        .singleElement()
+        .extracting(ColumnInfo::getTypeJson)
+        .isEqualTo(UCColumnConversions.buildColumnJson(plain));
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.replaceView(
+        Identifier.of(NAMESPACE, "v1"),
+        rebuildView(loadedMarkedView, loadedMarkedView.columns(), withExtraProp(loadedMarkedView)));
+    assertThat(captureUpdate("v1").getColumns()).isNullOrEmpty();
+
+    // A loaded CharVarcharView keeps its raw STRING+marker column, so compare both sides equally.
+    Column charCol = Column.create("a", DataType.fromDDL("char(5)"), true);
+    Column markedB =
+        Column.create(
+            "b", DataTypes.StringType, true, null, "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(3)\"}");
+    TableInfo mixedView =
+        plainViewRow()
+            .name("v_mixed")
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("a")
+                        .typeName(ColumnTypeName.CHAR)
+                        .typeText("char(5)")
+                        .nullable(true)
+                        .typeJson(UCColumnConversions.buildColumnJson(charCol))
+                        .position(0),
+                    new ColumnInfo()
+                        .name("b")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("string")
+                        .nullable(true)
+                        .typeJson(UCColumnConversions.buildColumnJson(markedB))
+                        .position(1)));
+    stubGetTable("v_mixed", mixedView);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v_mixed"), any(UpdateTable.class)))
+        .thenReturn(mixedView);
+    View loadedMixed = proxyViews.loadView(Identifier.of(NAMESPACE, "v_mixed"));
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v_mixed"), loadedMixed);
+    assertThat(captureUpdate("v_mixed").getColumns()).isNullOrEmpty();
+  }
+
+  @Test
+  public void testPropertyOnlyReplacePreservesQuotedCharField() throws Exception {
+    // The quoted Spark field must survive a normal read/replace; reject an ambiguous old marker.
+    Column declared = Column.create("c", DataType.fromDDL("struct<`a b`:char(3)>"), true);
+    TableInfo quoted =
+        plainViewRow()
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeName(ColumnTypeName.STRUCT)
+                        .typeText(declared.dataType().catalogString())
+                        .typeJson(UCColumnConversions.buildColumnJson(declared))
+                        .nullable(true)
+                        .position(0)));
+    stubGetTable("v_quote", quoted);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v_quote"), any(UpdateTable.class)))
+        .thenReturn(quoted);
+    Identifier quotedId = Identifier.of(NAMESPACE, "v_quote");
+    View loadedQuoted = proxyViews.loadView(quotedId);
+    proxyViews.replaceView(
+        quotedId, rebuildView(loadedQuoted, loadedQuoted.columns(), withExtraProp(loadedQuoted)));
+    assertThat(captureUpdate("v_quote").getColumns()).isNullOrEmpty();
+
+    Column malformed =
+        Column.create(
+            "c",
+            DataType.fromDDL("struct<`a b`:string>"),
+            true,
+            null,
+            "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<a b:char(3)>\"}");
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    assertThatThrownBy(
+            () ->
+                proxyViews.replaceView(
+                    quotedId,
+                    rebuildView(
+                        loadedQuoted, new Column[] {malformed}, withExtraProp(loadedQuoted))))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Cannot restore the declared CHAR/VARCHAR type of view column c");
+    verify(mockTablesApi, never()).updateTable(any(), any(UpdateTable.class));
+  }
+
+  private static TableInfo rebuiltCharVarcharViewRow() {
+    return plainViewRow()
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeName(ColumnTypeName.CHAR)
+                    .typeText("char(5)")
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+                            + "\"metadata\":{\"comment\":\"fixed\"}}")
+                    .nullable(true)
+                    .position(0)
+                    .comment("fixed"),
+                charVarcharViewRow().getColumns().get(1),
+                new ColumnInfo()
+                    .name("nested")
+                    .typeName(ColumnTypeName.STRUCT)
+                    .typeText("struct<s:char(3),a:array<string>>")
+                    .typeJson(
+                        "{\"name\":\"nested\",\"type\":{\"type\":\"struct\",\"fields\":["
+                            + "{\"name\":\"s\",\"type\":\"char(3)\",\"nullable\":false,"
+                            + "\"metadata\":{\"comment\":\"inner\"}},"
+                            + "{\"name\":\"a\",\"type\":{\"type\":\"array\","
+                            + "\"elementType\":\"string\",\"containsNull\":false},"
+                            + "\"nullable\":true,\"metadata\":{}}]},"
+                            + "\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(2),
+                new ColumnInfo()
+                    .name("arr")
+                    .typeName(ColumnTypeName.ARRAY)
+                    .typeText("array<char(3)>")
+                    .typeJson(
+                        "{\"name\":\"arr\",\"type\":{\"type\":\"array\","
+                            + "\"elementType\":\"char(3)\",\"containsNull\":false},"
+                            + "\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(3),
+                new ColumnInfo()
+                    .name("mp")
+                    .typeName(ColumnTypeName.MAP)
+                    .typeText("map<char(2),varchar(5)>")
+                    .typeJson(
+                        "{\"name\":\"mp\",\"type\":{\"type\":\"map\","
+                            + "\"keyType\":\"char(2)\",\"valueType\":\"varchar(5)\","
+                            + "\"valueContainsNull\":false},"
+                            + "\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(4),
+                new ColumnInfo()
+                    .name("i")
+                    .typeName(ColumnTypeName.INT)
+                    .typeText("int")
+                    .typeJson(
+                        "{\"name\":\"i\",\"type\":\"integer\",\"nullable\":true,"
+                            + "\"metadata\":{\"mixed\":[1,\"a\"]}}")
+                    .nullable(true)
+                    .position(5)));
+  }
+
+  /** Mismatched, already-CHAR, collated-mismatch, and unreadable markers stay untouched. */
+  @Test
+  public void testRestoreCharVarcharLeavesMismatchedAndUnreadableColumnsUntouched()
+      throws Exception {
+    Column collatedOk =
+        Column.create(
+            "collated_ok",
+            DataType.fromDDL("string collate UTF8_LCASE"),
+            true,
+            null,
+            "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5) collate UTF8_LCASE\"}");
+    List<Column> untouched =
+        List.of(
+            Column.create(
+                "already_char",
+                DataType.fromDDL("char(5)"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(3)\"}"),
+            Column.create(
+                "stale_int",
+                DataTypes.IntegerType,
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"}"),
+            Column.create(
+                "partial_struct",
+                DataType.fromDDL("struct<a:string,b:int>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<a:char(5),b:char(3)>\"}"),
+            Column.create(
+                "partial_map",
+                DataType.fromDDL("map<int,string>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"map<char(3),varchar(5)>\"}"),
+            Column.create(
+                "collated_str",
+                DataType.fromDDL("string collate UTF8_LCASE"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"}"),
+            Column.create(
+                "uncollated_str",
+                DataTypes.StringType,
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5) collate UTF8_LCASE\"}"),
+            Column.create(
+                "non_string_marker",
+                DataTypes.StringType,
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":123}"),
+            Column.create(
+                "malformed_marker",
+                DataTypes.StringType,
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"not a type\"}"),
+            Column.create(
+                "unquoted_field",
+                DataType.fromDDL("struct<`a b`:string>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<a b:char(3)>\"}"),
+            Column.create(
+                "struct_name_mismatch",
+                DataType.fromDDL("struct<a:string>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<b:char(3)>\"}"),
+            Column.create(
+                "struct_len_mismatch",
+                DataType.fromDDL("struct<a:string,b:string>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<a:char(3)>\"}"),
+            Column.create(
+                "nested_substring",
+                DataTypes.IntegerType,
+                true,
+                null,
+                "{\"mixed\":[1,\"a\"],\"nested\":{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"}}"),
+            Column.create(
+                "timestamp_ntz_mismatch",
+                DataType.fromDDL("struct<s:string,t:timestamp>"),
+                true,
+                null,
+                "{\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<s:char(3),t:timestamp_ntz>\"}"));
+    Column[] all = new Column[untouched.size() + 1];
+    all[0] = collatedOk;
+    for (int i = 0; i < untouched.size(); i++) {
+      all[i + 1] = untouched.get(i);
+    }
+    stubGetTable("v5", plainViewRow().name("v5"));
+    for (String timestampType : List.of("TIMESTAMP_LTZ", "TIMESTAMP_NTZ")) {
+      SQLConf conf = new SQLConf();
+      conf.setConfString("spark.sql.timestampType", timestampType);
+      org.mockito.Mockito.clearInvocations(mockTablesApi);
+      SQLConf.withExistingConf(
+          conf,
+          () -> {
+            try {
+              proxyViews.createView(
+                  Identifier.of(NAMESPACE, "v5"), plainViewBuilder().withColumns(all).build());
+            } catch (Exception e) {
+              throw new RuntimeException(e);
+            }
+            return null;
+          });
+      ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+      verify(mockTablesApi).createTable(captor.capture());
+      List<ColumnInfo> written = captor.getValue().getColumns();
+      assertThat(written.get(0).getTypeText())
+          .isEqualTo(DataType.fromDDL("char(5) collate UTF8_LCASE").catalogString());
+      assertThat(written.get(0).getTypeJson()).doesNotContain("__CHAR_VARCHAR_TYPE_STRING");
+      for (int i = 0; i < untouched.size(); i++) {
+        Column col = untouched.get(i);
+        ColumnInfo info = written.get(i + 1);
+        assertThat(info.getTypeText()).as(col.name()).isEqualTo(col.dataType().catalogString());
+        assertThat(info.getTypeJson())
+            .as(col.name())
+            .isEqualTo(UCColumnConversions.buildColumnJson(col));
+      }
+    }
+  }
+
+  /** Normalizing CHAR/VARCHAR preserves raw JSON, even when Spark cannot build a schema. */
+  @Test
+  public void testLoadViewKeepsOtherColumnsOfCharVarcharView() throws Exception {
+    ColumnInfo intColumn =
+        plainViewRow()
+            .getColumns()
+            .get(0)
+            .name("i")
+            .typeJson(
+                "{\"name\":\"i\",\"type\":\"integer\",\"nullable\":true,"
+                    + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
+    ColumnInfo charColumn = charVarcharViewRow().getColumns().get(0);
+    stubPlainView().columns(List.of(intColumn, charColumn));
+
+    Column[] mixed = proxyViews.loadView(Identifier.of(NAMESPACE, "v1")).columns();
+
+    assertThat(mixed[0].dataType()).isEqualTo(DataTypes.IntegerType);
+    assertThat(mixed[0].metadataInJSON()).isEqualTo("{\"mixed\":[1,\"a\"]}");
+    assertThat(mixed[1].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(mixed[1].metadataInJSON()).contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+
+    // The converted column also keeps the original JSON without asking Spark to parse it.
+    charColumn.typeJson(
+        "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+            + "\"metadata\":{\"mixed\":[1,\"a\"]}}");
+    View unreadable = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    Throwable schemaFailure = catchThrowable(unreadable::schema);
+    assertThat(schemaFailure).isNotNull();
+    assertThat(unreadable.columns()[1].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(unreadable.columns()[1].metadataInJSON())
+        .contains("\"mixed\":[1,\"a\"]", "\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+
+    // Writing a loaded CharVarcharView uses declaredColumns instead of calling columns().
+    TableInfo unreadableRow = plainViewRow().name("v2").columns(List.of(intColumn, charColumn));
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(unreadableRow);
+    stubGetTable("v2", unreadableRow);
+    proxyViews.createView(Identifier.of(NAMESPACE, "v2"), unreadable);
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    assertThat(captor.getValue().getColumns())
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("int", "char(5)");
+    assertThat(captor.getValue().getColumns().get(1).getTypeJson()).contains("\"mixed\":[1,\"a\"]");
+  }
+
+  private static View rebuildView(View base, Column[] columns, Map<String, String> properties) {
+    return new View.Builder()
+        .withColumns(columns)
+        .withProperties(properties)
+        .withQueryText(base.queryText())
+        .withCurrentCatalog(base.currentCatalog())
+        .withCurrentNamespace(base.currentNamespace())
+        .withSqlConfigs(base.sqlConfigs())
+        .withSchemaMode(base.schemaMode())
+        .withQueryColumnNames(base.queryColumnNames())
+        .build();
+  }
+
+  private static Map<String, String> withExtraProp(View view) {
+    Map<String, String> props = new HashMap<>(view.properties());
+    props.put("k", "v");
+    return props;
+  }
+
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
 
   /** A plain-view builder matching {@link #stubPlainView()} (single int column {@code c}). */
@@ -1624,4 +2292,39 @@ public class UCViewProxySuite {
                         .position(0)));
   }
 
+  /** Builds a UC {@code VIEW} row named {@code v1} with CHAR, VARCHAR and nested CHAR columns. */
+  private static TableInfo charVarcharViewRow() {
+    return plainViewRow()
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeName(ColumnTypeName.CHAR)
+                    .typeText("char(5)")
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+                            + "\"metadata\":{}}")
+                    .nullable(true)
+                    .position(0)
+                    .comment("fixed"),
+                new ColumnInfo()
+                    .name("v")
+                    .typeName(ColumnTypeName.STRING)
+                    .typeText("varchar(10)")
+                    .typeJson(
+                        "{\"name\":\"v\",\"type\":\"varchar(10)\",\"nullable\":false,"
+                            + "\"metadata\":{\"k\":\"x\"}}")
+                    .nullable(false)
+                    .position(1),
+                new ColumnInfo()
+                    .name("nested")
+                    .typeName(ColumnTypeName.STRUCT)
+                    .typeText("struct<s:char(3)>")
+                    .typeJson(
+                        "{\"name\":\"nested\",\"type\":{\"type\":\"struct\",\"fields\":["
+                            + "{\"name\":\"s\",\"type\":\"char(3)\",\"nullable\":true,"
+                            + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(2)));
+  }
 }
