@@ -70,13 +70,23 @@ record SchemaSnapshot(List<String> entries) {
       where con.contype = 'c' and n.nspname = current_schema()
       """;
 
-  /** MySQL's enum and set values, and each column's collation where it is not the database's. */
+  /**
+   * MySQL's enum and set values, and each column's collation where it is neither its table's
+   * default nor the database's. The steps set no collation, so a column has the default its table
+   * took from the database. Converting the table ({@code ALTER TABLE ... CONVERT TO CHARACTER SET},
+   * which docs/server/deployment.md describes for an existing database) changes both the table's
+   * default and its columns, and {@code ALTER DATABASE} changes neither: both leave the schema the
+   * steps build.
+   */
   private static final String MYSQL_COLUMN_DETAILS =
       """
       select c.table_name, c.column_name,
         case when c.data_type in ('enum', 'set') then c.column_type end,
-        case when c.collation_name <> s.default_collation_name then c.collation_name end
+        case when c.collation_name not in (t.table_collation, s.default_collation_name)
+          then c.collation_name end
       from information_schema.columns c
+      join information_schema.tables t
+        on t.table_schema = c.table_schema and t.table_name = c.table_name
       join information_schema.schemata s on s.schema_name = c.table_schema
       where c.table_schema = database()
       """;
@@ -237,8 +247,8 @@ record SchemaSnapshot(List<String> entries) {
 
   /**
    * What {@link DatabaseMetaData#getColumns} leaves out, by {@code table.column}: MySQL's enum
-   * values, and a column's collation (MySQL: where it is not the database's; PostgreSQL: where one
-   * is set).
+   * values, and a column's collation (MySQL: where it is neither its table's default nor the
+   * database's; PostgreSQL: where one is set).
    */
   private static Map<String, String> columnDetails(Connection connection, DatabaseKind kind)
       throws SQLException {
