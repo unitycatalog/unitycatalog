@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.fail;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
@@ -18,6 +19,7 @@ import io.unitycatalog.server.security.AdminTokenCommand;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
+import java.io.File;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -896,6 +898,13 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     assertThat(group.get("displayName").asText()).isEqualTo("named");
     assertThat(memberIds(group)).containsExactly(alice.getId());
     assertThat(groupNames(list(""))).containsExactly("named");
+
+    // The API spec declares what the server enforces.
+    JsonNode groupSchema =
+        new ObjectMapper(new YAMLFactory())
+            .readTree(new File("../api/control.yaml"))
+            .at("/components/schemas/GroupResource");
+    assertThat(groupSchema.path("required").toString()).contains("displayName");
   }
 
   @Test
@@ -1083,14 +1092,45 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers"))
         .containsExactlyInAnyOrder(a + " oa@localhost", b + " ob@localhost");
 
-    // The admin's remove and replace act on the admin's list only.
+    // The admin's remove acts on the admin's list only.
+    HttpResponse<String> removed =
+        send(
+            adminConfig,
+            "PATCH",
+            path,
+            patchBody(op("remove", "members[value eq \\\"" + b + "\\\"]", null)));
+    assertThat(removed.statusCode()).as(removed.body()).isEqualTo(200);
+    // b stays a member through the IdP's list, so only the admin's own list shows the remove.
+    assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers"))
+        .containsExactly(a + " oa@localhost");
+    assertThat(memberIds(get(id))).containsExactlyInAnyOrder(a, b);
+    // The same remove again, as a client retries one whose answer was lost, changes nothing.
+    HttpResponse<String> retried =
+        send(
+            adminConfig,
+            "PATCH",
+            path,
+            patchBody(op("remove", "members[value eq \\\"" + b + "\\\"]", null)));
+    assertThat(retried.statusCode()).as(retried.body()).isEqualTo(200);
+    assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers"))
+        .containsExactly(a + " oa@localhost");
+    // A list naming a member of both lists twice removes it from the admin's list once.
+    send(adminConfig, "PATCH", path, patchBody(op("add", "members", memberValues(b))));
+    HttpResponse<String> twice =
+        send(
+            adminConfig,
+            "PATCH",
+            path,
+            patchBody(
+                op("remove", "members", "[{\"value\":\"" + b + "\"},{\"value\":\"" + b + "\"}]")));
+    assertThat(twice.statusCode()).as(twice.body()).isEqualTo(200);
+    assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers"))
+        .containsExactly(a + " oa@localhost");
     send(
         adminConfig,
         "PATCH",
         path,
-        patchBody(op("remove", "members[value eq \\\"" + b + "\\\"]", null)));
-    assertThat(memberIds(get(id))).containsExactlyInAnyOrder(a, b);
-    send(adminConfig, "PATCH", path, patchBody(op("replace", "members", "[]")));
+        patchBody(op("remove", "members[value eq \\\"" + a + "\\\"]", null)));
     assertThat(memberIds(get(id))).containsExactly(b);
     assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers")).isEmpty();
 
@@ -1118,6 +1158,23 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     JsonNode unchanged = get(id);
     assertThat(unchanged.get("displayName").asText()).isEqualTo("okta-eng");
     assertThat(memberIds(unchanged)).containsExactly(b);
+
+    // The admin reads the members of both lists as one, so it can't tell whose list an id it read
+    // belongs to. It can't replace the members, and so can't keep b by writing back what it read:
+    // the IdP removing b still removes b. Removing b, which only the IdP added, changes nothing.
+    HttpResponse<String> refused =
+        send(adminConfig, "PATCH", path, patchBody(op("replace", "members", memberValues(b))));
+    assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+    HttpResponse<String> noop =
+        send(
+            adminConfig,
+            "PATCH",
+            path,
+            patchBody(op("remove", "members[value eq \\\"" + b + "\\\"]", null)));
+    assertThat(noop.statusCode()).as(noop.body()).isEqualTo(200);
+    assertThat(sourceMembers(get(id).get(OWNER_SCHEMA), "adminMembers")).isEmpty();
+    assertThat(send(okta, "PUT", path, groupBody("okta-eng", null)).statusCode()).isEqualTo(200);
+    assertThat(memberIds(get(id))).isEmpty();
 
     // The IdP deletes its group, with the admin's rows.
     assertThat(send(okta, "DELETE", path, null).statusCode()).isEqualTo(204);
@@ -1150,18 +1207,7 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
     String id = MAPPER.readTree(created.body()).get("id").asText();
     String path = GROUPS_PATH + "/" + id;
-    for (String other : List.of(alice.getId(), entraUser)) {
-      for (HttpResponse<String> response :
-          List.of(
-              send(okta, "PUT", path, groupBody("okta-eng", null, oktaUser, other)),
-              send(okta, "PATCH", path, patchBody(op("add", "members", memberValues(other)))),
-              send(
-                  okta, "PATCH", path, patchBody(op("replace", "members", memberValues(other)))))) {
-        assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
-        assertThat(MAPPER.readTree(response.body()).get("detail").asText())
-            .isEqualTo("Member is not an existing user: " + other);
-      }
-    }
+    assertOktaCannotNameAsMembers(okta, path, oktaUser, List.of(alice.getId(), entraUser));
     assertThat(memberIds(get(id))).containsExactly(oktaUser);
 
     // The admin can name any user, in its own list.
@@ -1174,9 +1220,30 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
                 .statusCode())
         .isEqualTo(200);
     assertThat(memberIds(get(id))).containsExactlyInAnyOrder(oktaUser, alice.getId(), entraUser);
+    // The users are now members through the admin's list, but still not Okta's to name.
+    assertOktaCannotNameAsMembers(okta, path, oktaUser, List.of(alice.getId(), entraUser));
+    assertThat(memberIds(getAs(okta, id))).containsExactly(oktaUser);
     // Okta's PUT of its own list is not blocked by the admin's members.
     assertThat(send(okta, "PUT", path, groupBody("okta-eng", null, oktaUser)).statusCode())
         .isEqualTo(200);
+  }
+
+  /** Okta's PUT, PATCH add and PATCH replace each name an {@code other} user, and each is a 400. */
+  @SneakyThrows
+  private void assertOktaCannotNameAsMembers(
+      ServerConfig okta, String path, String oktaUser, List<String> others) {
+    for (String other : others) {
+      for (HttpResponse<String> response :
+          List.of(
+              send(okta, "PUT", path, groupBody("okta-eng", null, oktaUser, other)),
+              send(okta, "PATCH", path, patchBody(op("add", "members", memberValues(other)))),
+              send(
+                  okta, "PATCH", path, patchBody(op("replace", "members", memberValues(other)))))) {
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+        assertThat(MAPPER.readTree(response.body()).get("detail").asText())
+            .isEqualTo("Member is not an existing user: " + other);
+      }
+    }
   }
 
   /**

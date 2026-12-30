@@ -58,7 +58,8 @@ paths:
       operationId: listUsers
       summary: List users
       description: |
-        Gets details for all the users.
+        Gets the users the caller owns. The admin sees every user; an identity provider sees only
+        its own.
       responses:
         '200':
           description: The user list was successfully retrieved.
@@ -168,7 +169,8 @@ paths:
       operationId: listGroups
       summary: List groups
       description: |
-        Gets the groups that match the filter, ordered by name.
+        Gets the groups that match the filter, ordered by name. The admin sees every group; an
+        identity provider sees only its own.
       responses:
         '200':
           description: The group list was successfully retrieved.
@@ -204,8 +206,9 @@ paths:
       operationId: updateGroup
       summary: Update a group
       description: |
-        Replaces the displayName, externalId and members of the group; what the request leaves out
-        is cleared.
+        Replaces the displayName, externalId and the caller's member list of the group; what the
+        request leaves out is cleared. The other owner's members stay. The admin can't replace an
+        identity provider's group (403).
       requestBody:
         content:
           application/json:
@@ -226,6 +229,9 @@ paths:
       description: |
         Adds, removes or replaces the members of the group (path `members`, or `members[value eq "<user id>"]`
         for remove), or replaces its displayName. The operations are applied together or not at all.
+        A member change acts on the caller's own member list. On an identity provider's group the
+        admin changes only its own list: it can add and remove members, but a replace of the
+        members is refused (400). Removing a member the admin did not add changes nothing.
       requestBody:
         content:
           application/json:
@@ -540,6 +546,8 @@ components:
     GroupResource:
       description: SCIM provides a resource type for "Group" resources.
       type: object
+      required:
+        - displayName
       properties:
         id:
           description: The id of the group.
