@@ -1,13 +1,16 @@
 import datetime
 import inspect
+import io
 import json
 import logging
 import os
 import pickle
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 from decimal import Decimal
 from pathlib import Path
 
@@ -15,6 +18,7 @@ import cloudpickle
 import pytest
 
 from unitycatalog.ai.core.base import FunctionExecutionResult
+from unitycatalog.ai.core.executor import local_subprocess
 from unitycatalog.ai.core.executor.common import (
     EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
@@ -28,6 +32,8 @@ from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
     _generate_runner_script,
     _read_result,
+    _ResultLimitError,
+    _scan_result,
     run_in_sandbox_subprocess,
 )
 
@@ -686,7 +692,8 @@ def _list_of_empty_lists(count: int) -> bytes:
 _TOO_MANY_CONTAINERS_ERROR = (
     "The function's result holds more lists, tuples, dicts and items in them than "
     "EXECUTOR_MAX_MEMORY_LIMIT ({} MB) allows, counting 64 bytes for each list, tuple, dict or "
-    "set and 8 for each item; return a smaller value or raise EXECUTOR_MAX_MEMORY_LIMIT"
+    "set, 8 for each item and the tables that hold the keys of dicts; return a smaller value or "
+    "raise EXECUTOR_MAX_MEMORY_LIMIT"
 )
 
 
@@ -1330,3 +1337,347 @@ def test_function_can_use_the_modules_the_runner_imported_without_importing_them
 )
 def test_no_result_error_message(exit_code, read_error, memory_limit_scope, detail, expected):
     assert no_result_error_message(exit_code, read_error, memory_limit_scope, detail) == expected
+
+
+def _pickled_long(value: int) -> bytes:
+    data = value.to_bytes((value.bit_length() + 8) // 8, "little", signed=True)
+    return b"\x8a" + bytes([len(data)]) + data
+
+
+def _pickled_decimal(text: str) -> bytes:
+    data = text.encode()
+    return b"\x8c\x07decimal\x8c\x07Decimal\x93\x8c" + bytes([len(data)]) + data + b"\x85R"
+
+
+# 200000 distinct ints, and 200000 distinct Decimals, that all have the hash 1: the multiples of
+# `sys.hash_info.modulus` plus one. Inserting them into one dict or set compares each with all the
+# keys before it, about 20 billion comparisons.
+_EQUAL_HASH_INTS = [k * sys.hash_info.modulus + 1 for k in range(1, 200_001)]
+_EQUAL_HASH_KEYS = {
+    "int": b"".join(_pickled_long(n) for n in _EQUAL_HASH_INTS),
+    "Decimal": b"".join(_pickled_decimal(str(n)) for n in _EQUAL_HASH_INTS),
+}
+
+# An int of 1 MB with the hash 1, which takes minutes to compare with, or convert to, a Decimal.
+_LONG_INT = (1 << (8 * 1024 * 1024)) // sys.hash_info.modulus * sys.hash_info.modulus + 1
+_LONG_INT_DATA = _LONG_INT.to_bytes(_LONG_INT.bit_length() // 8 + 1, "little", signed=True)
+_PICKLED_LONG_INT = b"\x8b" + len(_LONG_INT_DATA).to_bytes(4, "little") + _LONG_INT_DATA
+
+
+def _pickled_probe_chain(length: int, updates: int) -> bytes:
+    """
+    A dict of `length` small ints, each with a hash of its own, then `updates` updates of the key
+    0. A dict of 2**20 slots looks for the key 0 in the slots 0, 1, 6, 31 and so on, 5 * i + 1
+    after i, and the ints take these slots first, so each update passes all of them.
+    """
+    slot, chain = 0, [2**20]
+    for _ in range(length - 1):
+        slot = (slot * 5 + 1) % 2**20
+        chain.append(slot)
+    ints = b"".join(b"J" + n.to_bytes(4, "little") + b"N" for n in chain)
+    return b"}(" + ints + b"K\x00N" * updates + b"u"
+
+
+def _read_result_in_child_process(result_path: Path) -> str:
+    """
+    The repr of what `_read_result` returns with a CPU time limit of 1 second, read with a timeout
+    so that a hang is an error.
+    """
+    reader = (
+        "import sys\n"
+        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
+        "print(repr(_read_result(sys.argv[1], 100, 1)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reader, str(result_path)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return proc.stdout.strip()
+
+
+_NO_JSON_FORM_ERROR = (
+    "The function's result can't be sent as JSON: the result holds a {} of type {}; a result may "
+    "hold only "
+    "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+    "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, with "
+    "dict keys of these types"
+)
+_SLOW_KEYS_ERROR = (
+    "The function's result can't be loaded: inserting the keys of its dicts takes more CPU time "
+    "than EXECUTOR_MAX_CPU_TIME_LIMIT ({} seconds) allows; return a smaller value or raise "
+    "EXECUTOR_MAX_CPU_TIME_LIMIT"
+)
+_LONG_INT_AND_DECIMAL_KEYS_ERROR = (
+    "The function's result can't be loaded: the result holds an int key of more than 4096 bits "
+    "and a Decimal key in one dict"
+)
+
+
+@pytest.mark.parametrize(
+    ("pickled_value", "error"),
+    [
+        (
+            b"}(" + b"".join(_pickled_long(n) + b"N" for n in _EQUAL_HASH_INTS) + b"u",
+            _SLOW_KEYS_ERROR.format(1),
+        ),
+        (
+            b"}(" + _EQUAL_HASH_KEYS["Decimal"].replace(b"\x85R", b"\x85RN") + b"u",
+            _SLOW_KEYS_ERROR.format(1),
+        ),
+        (_pickled_probe_chain(600_000, 2_000_000), _SLOW_KEYS_ERROR.format(1)),
+        (
+            b"\x8f(" + _EQUAL_HASH_KEYS["int"] + b"\x90",
+            _NO_JSON_FORM_ERROR.format("value", "set"),
+        ),
+        (
+            b"(" + _EQUAL_HASH_KEYS["int"] + b"\x91",
+            _NO_JSON_FORM_ERROR.format("value", "frozenset"),
+        ),
+        (
+            # Tuples (0, n) hash differently for each n, but a tuple is never a valid key.
+            b"}("
+            + b"".join(b"K\x00" + _pickled_long(n) + b"\x86N" for n in _EQUAL_HASH_INTS)
+            + b"u",
+            _NO_JSON_FORM_ERROR.format("dict key", "tuple"),
+        ),
+        (
+            b"}(" + _pickled_decimal("1") + b"N" + _PICKLED_LONG_INT + b"Nu",
+            _LONG_INT_AND_DECIMAL_KEYS_ERROR,
+        ),
+        (
+            # The other order, added one at a time.
+            b"}" + _PICKLED_LONG_INT + b"Ns" + _pickled_decimal("1") + b"Ns",
+            _LONG_INT_AND_DECIMAL_KEYS_ERROR,
+        ),
+    ],
+    ids=[
+        "dict of ints",
+        "dict of Decimals",
+        "probe chain",
+        "set",
+        "frozenset",
+        "dict of tuples",
+        "Decimal and long int",
+        "long int and Decimal",
+    ],
+)
+def test_result_with_keys_that_are_slow_to_insert_is_an_error_without_being_loaded(
+    tmp_path, pickled_value, error
+):
+    # The function can write the result file itself. Loading these values would take the calling
+    # process minutes or hours, outside the execution timeout, so the scan refuses them first.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    expected = ({"success": False, "error": error}, None)
+    assert _read_result_in_child_process(result_path) == repr(expected)
+
+
+def test_decimal_built_from_an_int_is_an_error_without_being_built(tmp_path):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(
+        b'{"success": true}\n\x80\x05\x8c\x07decimal\x8c\x07Decimal\x93'
+        + _PICKLED_LONG_INT
+        + b"\x85R."
+    )
+    error = (
+        "UnpicklingError: the result builds a Decimal from something other than one str, which "
+        "the runner never writes"
+    )
+    assert _read_result_in_child_process(result_path) == repr((None, error))
+
+
+def test_value_that_only_the_scan_fails_to_build_is_an_error(tmp_path, monkeypatch):
+    # The scan can run out of memory where the load would not. The load must not go on to the
+    # opcodes after that value, which the scan has not checked.
+    built = []
+
+    def date(data):
+        built.append(data)
+        if len(built) == 1:
+            raise MemoryError()
+        return datetime.date(data)
+
+    monkeypatch.setitem(local_subprocess._RESULT_CLASSES, ("datetime", "date"), date)
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump([datetime.date(2000, 1, 1), datetime.date(2000, 1, 2)])
+    assert _read_result(str(result_path), 100) == (None, "UnpicklingError: MemoryError: ")
+    assert len(built) == 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Distinct keys that share a hash, as a real result might hold.
+        {-1: "a", -2: "b", 0.5: "c", 2**60: "d"},
+        {n: n for n in _EQUAL_HASH_INTS[:1000]},
+        {Decimal(n): n for n in _EQUAL_HASH_INTS[:1000]},
+        # Powers of two repeat their hashes every 61 exponents.
+        {2**n: n for n in range(1100)},
+        {2.0**n: n for n in range(-1000, 1000)},
+        {1.5: 1, Decimal("2.5"): 2, datetime.timedelta(days=1): 3, 2**100: 4},
+        # An int key with the hash of a Decimal key, and a longer one with a hash of its own.
+        {Decimal(1): 1, 2**61: 2, 2**1000: 3},
+        {
+            datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc): 1,
+            datetime.date(2000, 1, 1): 2,
+            "k": [{n: None} for n in _EQUAL_HASH_INTS[:100]],
+        },
+    ],
+    ids=[
+        "small collisions",
+        "1000 ints",
+        "1000 Decimals",
+        "int powers of two",
+        "float powers of two",
+        "numeric keys",
+        "int and Decimal",
+        "nested dicts",
+    ],
+)
+def test_result_with_equal_hash_keys_is_loaded(tmp_path, value):
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        # As the runner writes it.
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump(value)
+    assert _read_result(str(result_path), 100) == ({"success": True, "result": value}, None)
+
+
+def test_result_with_many_decimal_nan_keys_is_loaded(tmp_path):
+    # The hash of a NaN depends on its address, so NaNs share one when an address is used again.
+    # The runner writes 1000 keys at a time, so the scan must keep the keys it has seen.
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump({Decimal(f"NaN{n}"): n for n in range(1, 30_001)})
+    record, error = _read_result(str(result_path), 100)
+    assert error is None
+    assert record["success"], record["error"]
+    # A NaN is not equal to itself, so compare the text of the keys.
+    assert {str(key): value for key, value in record["result"].items()} == {
+        f"NaN{n}": n for n in range(1, 30_001)
+    }
+
+
+def test_scan_of_dict_keys_takes_no_more_memory_than_the_limit():
+    # The keys arrive 1000 at a time, as the runner writes them. The memory of the dict that holds
+    # them counts against the limit. While it grows, its old and new tables both exist, and the
+    # keys themselves are not counted, as in the load.
+    batches = [
+        b"(" + b"".join(b"G" + struct.pack(">d", n + 0.5) + b"N" for n in batch) + b"u"
+        for batch in (range(first, first + 1000) for first in range(0, 50_000, 1000))
+    ]
+    pickled_result = io.BytesIO(b"\x80\x05}" + b"".join(batches) + b".")
+    tracemalloc.start()
+    try:
+        with pytest.raises(_ResultLimitError, match="EXECUTOR_MAX_MEMORY_LIMIT"):
+            _scan_result(pickled_result, 1)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 3 * 1024 * 1024
+
+
+def test_keys_of_finished_dicts_do_not_count_against_the_limit():
+    # 8000 dicts of one key: 80 bytes each for the dict and its item, over 200 with its keys.
+    rows = io.BytesIO()
+    pickler = pickle.Pickler(rows, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump([{"id": n} for n in range(8_000)])
+    rows.seek(0)
+    _scan_result(rows, 1)
+
+
+def test_keys_of_dicts_in_an_unfinished_tuple_count_against_the_limit():
+    # A tuple takes all its items at once, unlike a list, which takes 1000 at a time. Until then
+    # each dict is on the stack, where a later opcode could still add keys to it.
+    rows = io.BytesIO()
+    pickler = pickle.Pickler(rows, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump(tuple({"id": n} for n in range(8_000)))
+    rows.seek(0)
+    with pytest.raises(_ResultLimitError, match="the tables that hold the keys of dicts"):
+        _scan_result(rows, 1)
+    rows.seek(0)
+    _scan_result(rows, 3)
+
+
+@pytest.mark.parametrize(
+    "pickled_values",
+    [b"(" + b"N" * 300_000, b"(N" * 300_000],
+    ids=["values after one mark", "a mark before each value"],
+)
+def test_scan_takes_no_more_memory_than_the_limit(pickled_values):
+    # A file of marks and None values only, which the load would hold on its stack, a pointer
+    # each. The scan keeps no more for each of them than the pointer it counts against the limit,
+    # so it stays within the limit plus the spare room that a growing list keeps, as the load's
+    # stack does.
+    pickled_result = io.BytesIO(b"\x80\x05" + pickled_values + b".")
+    tracemalloc.start()
+    try:
+        with pytest.raises(_ResultLimitError):
+            _scan_result(pickled_result, 1)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1.25 * 1024 * 1024
+
+
+@pytest.mark.parametrize(("key_type", "pickled_key"), [("list", b"]"), ("dict", b"}")])
+def test_list_or_dict_as_a_dict_key_is_an_error_without_being_loaded(
+    tmp_path, key_type, pickled_key
+):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05}' + pickled_key + b"Ns.")
+    error = _NO_JSON_FORM_ERROR.format("dict key", key_type)
+    assert _read_result(str(result_path), 100) == ({"success": False, "error": error}, None)
+
+
+def _scan_dicts_of_one_key(dicts: int, cpu_time_limit: int) -> None:
+    pickled_result = io.BytesIO()
+    pickler = pickle.Pickler(pickled_result, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump([{n: None} for n in range(dicts)])
+    pickled_result.seek(0)
+    _scan_result(pickled_result, 100, cpu_time_limit)
+
+
+@pytest.mark.parametrize(("cpu_time_limit", "seconds"), [(10, 10), (20, 20), (0, 1)])
+def test_time_of_inserting_keys_counts_for_all_dicts_together(monkeypatch, cpu_time_limit, seconds):
+    # Each read of the clock moves it one second, so inserting the key of each dict takes one.
+    monkeypatch.setattr(local_subprocess.time, "thread_time", iter(range(1000)).__next__)
+    _scan_dicts_of_one_key(seconds, cpu_time_limit)
+    with pytest.raises(_ResultLimitError) as e:
+        _scan_dicts_of_one_key(seconds + 1, cpu_time_limit)
+    assert str(e.value) == _SLOW_KEYS_ERROR.format(cpu_time_limit)
+
+
+def test_time_of_inserting_keys_is_not_limited_without_a_cpu_time_limit(monkeypatch):
+    # -1 is `resource.RLIM_INFINITY`, no limit on the CPU time of the subprocess.
+    monkeypatch.setattr(local_subprocess.time, "thread_time", iter(range(1000)).__next__)
+    _scan_dicts_of_one_key(100, -1)
+
+
+def test_cpu_time_limit_bounds_the_time_of_inserting_keys(monkeypatch):
+    monkeypatch.setenv("EXECUTOR_MAX_CPU_TIME_LIMIT", "30")
+    limits = []
+
+    def read_result(result_path, memory_limit, cpu_time_limit):
+        limits.append(cpu_time_limit)
+        return {"success": True, "result": 1}, None
+
+    monkeypatch.setattr(local_subprocess, "_read_result", read_result)
+    assert run_in_sandbox_subprocess("def f():\n    return 1\n", {}) == (True, 1)
+    assert limits == [30]

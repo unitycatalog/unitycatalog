@@ -1,15 +1,18 @@
+import array
 import ast
 import datetime
 import decimal
 import io
 import json
 import logging
+import math
 import os
 import pickle
 import pickletools
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, BinaryIO, Iterator
 
 import cloudpickle
@@ -171,8 +174,55 @@ _MIN_CONTAINER_BYTES = 64
 _MIN_ITEM_BYTES = 8
 
 
+# The number of keys inserted between two checks of the CPU time that inserting the keys of all
+# dicts of a result takes, for a dict without a Decimal key. A key is compared with the keys that
+# share its hash and passes the slots that other keys took, so the function, which can write the
+# result file itself, can choose keys that each take time in proportion to the number of keys
+# before them. Loading those would hang the calling process. Millions of other keys take a second
+# or two.
+_KEYS_PER_CHECK = 16
+
+# The most bits of an int key in a dict that also has a Decimal key. Python converts the int to a
+# Decimal to compare the two, which takes time that grows with the square of its size: about 16
+# microseconds for 4096 bits, but 12 seconds for 256 KB, in a single step that can't be stopped.
+_MAX_INT_BITS_NEXT_TO_DECIMAL = 4096
+
+_LONG_INT_AND_DECIMAL_KEYS_MESSAGE = (
+    f"the result holds an int key of more than {_MAX_INT_BITS_NEXT_TO_DECIMAL} bits and a "
+    "Decimal key in one dict"
+)
+
+# The values that opcodes without an argument push, and the opcodes that push their argument.
+_SCALAR_VALUES = {"NONE": None, "NEWTRUE": True, "NEWFALSE": False}
+_NUMBER_OPCODES = {"BININT", "BININT1", "BININT2", "LONG1", "LONG4", "BINFLOAT"}
+_BYTES_OPCODES = {"SHORT_BINBYTES", "BINBYTES", "BINBYTES8"}
+
+
+class _Container:
+    """
+    A list, tuple, dict or set on the scan's stack. The scan does not build it, except for the
+    keys of a dict.
+    """
+
+    __slots__ = ("type_name", "keys", "has_decimal_key", "has_long_int_key")
+
+    def __init__(self, type_name: str):
+        self.type_name = type_name
+        # For a dict: its keys, until it is added to another list, tuple or dict.
+        self.keys: dict[Any, None] | None = None
+        self.has_decimal_key = False
+        self.has_long_int_key = False
+
+
 class _ResultLimitError(Exception):
     """Raised for a result that the calling process does not load, with the error to report."""
+
+
+def _json_form_error(value_type_name: str, kind: str) -> _ResultLimitError:
+    return _ResultLimitError(
+        f"The function's result can't be sent as JSON: the result holds a {kind} of type "
+        f"{value_type_name}; a result may hold only {_RESULT_TYPES_TEXT}"
+    )
 
 
 def _result_too_large_message(memory_limit: int) -> str:
@@ -180,6 +230,14 @@ def _result_too_large_message(memory_limit: int) -> str:
         f"The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) "
         "when written to the result file; return a smaller value or raise "
         "EXECUTOR_MAX_MEMORY_LIMIT"
+    )
+
+
+def _slow_keys_message(cpu_time_limit: int) -> str:
+    return (
+        "The function's result can't be loaded: inserting the keys of its dicts takes more CPU "
+        f"time than EXECUTOR_MAX_CPU_TIME_LIMIT ({cpu_time_limit} seconds) allows; return a "
+        "smaller value or raise EXECUTOR_MAX_CPU_TIME_LIMIT"
     )
 
 
@@ -209,7 +267,11 @@ def _shortened(name: str) -> str:
     return name[: _MAX_NAME_CHARS_IN_MESSAGE - 3] + "..."
 
 
-def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
+def _scan_result(
+    pickled_result: BinaryIO,
+    memory_limit: int,
+    cpu_time_limit: int = EXECUTOR_MAX_CPU_TIME_LIMIT.default_value,
+) -> None:
     """
     Raises `pickle.UnpicklingError` for a class that `_ResultUnpickler` doesn't load, and for an
     opcode that the runner never writes: one that loads a copyreg extension without
@@ -225,20 +287,115 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     result nested more than `_MAX_RESULT_DEPTH` deep, before the load hashes a deeply nested
     tuple as a dict key or set item, which recurses without a limit.
 
-    It follows the unpickler's stack, holding the nesting depth of each value: 0 for a scalar.
+    Raises `_ResultLimitError` for keys that the load can't insert in bounded time, outside the
+    execution timeout: it inserts the keys of each dict into a dict of its own, in the order that
+    the load does, and stops when that has taken `cpu_time_limit` seconds of CPU time in all, the
+    limit that the function had to build the same dicts. It refuses a
+    long int key next to a Decimal key before it compares them, since that one comparison can take
+    minutes. It also refuses a set or frozenset, and a list, tuple or dict as a dict key, none of
+    which can be sent as JSON.
+
+    It follows the unpickler's stack, holding each value: a scalar or a tuple of them, which it
+    builds the way the load does to hash a dict key, or a `_Container`. It keeps the nesting depth
+    only of the values that are lists, tuples, dicts or sets other than the empty tuple, in arrays
+    next to the stack; any other value has depth 0, or 1 for the empty tuple. So for a value or a
+    mark on the stack the scan keeps a pointer, as the load does and as it counts, plus no more
+    than the `_MIN_CONTAINER_BYTES` it counts for a list, tuple, dict or set. The memory of the
+    dicts that hold the keys counts too, until the scan drops them, when their dict is added to
+    another value. It raises `pickle.UnpicklingError` for a value it fails to build, so the load
+    never reads opcodes that the scan did not check.
     """
     max_bytes = memory_limit * MB_CONVERSION
     max_opcodes = max_bytes // _MIN_ITEM_BYTES
     used_bytes = 0
-    stack: list[int] = []
-    marks: list[int] = []
+    # The memory of the dicts in `_Container.keys`, and the CPU time spent on filling them.
+    key_bytes = 0
+    key_seconds = 0.0
+    # The same values as for RLIMIT_CPU in the subprocess: -1 is no limit, and 0 acts as 1.
+    max_key_seconds = math.inf if cpu_time_limit < 0 else max(cpu_time_limit, 1)
+    values: list[Any] = []
+    # The positions in `values` of the values with a depth of their own, in increasing order, and
+    # those depths.
+    nested_at = array.array("q")
+    nested_depths = bytearray()
+    marks = array.array("q")
     # The strings written by the opcodes just before this one, for STACK_GLOBAL.
     strings: list[str] = []
 
-    def pop() -> int:
-        if len(stack) <= (marks[-1] if marks else 0):
+    def push(depth: int, value: Any) -> None:
+        if depth > _MAX_RESULT_DEPTH:
+            raise _ResultLimitError(
+                f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
+            )
+        if depth and not _is_empty_tuple(value):
+            nested_at.append(len(values))
+            nested_depths.append(depth)
+        values.append(value)
+
+    def take(start: int) -> tuple[int, list[Any]]:
+        """Removes the values from position `start` up, and returns their greatest depth and them."""
+        depth = 0
+        while nested_at and nested_at[-1] >= start:
+            nested_at.pop()
+            depth = max(depth, nested_depths.pop())
+        taken = values[start:]
+        del values[start:]
+        if not depth and any(_is_empty_tuple(value) for value in taken):
+            depth = 1
+        return depth, taken
+
+    def add_keys(container: _Container, keys: list[Any]) -> None:
+        nonlocal key_bytes, key_seconds
+        for key in keys:
+            _check_key(container, key)
+        if container.keys is None:
+            container.keys = {}
+            key_bytes += sys.getsizeof(container.keys)
+        inserted = container.keys
+        size = sys.getsizeof(inserted)
+        start = time.thread_time()
+        # In small groups, so the checks cost little and one group can't take long. One Decimal
+        # can take seconds, when it is compared with many ints that share its hash.
+        group = 1 if container.has_decimal_key else _KEYS_PER_CHECK
+        for first in range(0, len(keys), group):
+            for key in keys[first : first + group]:
+                inserted[key] = None
+            now = time.thread_time()
+            key_seconds += now - start
+            start = now
+            if key_seconds > max_key_seconds:
+                raise _ResultLimitError(_slow_keys_message(cpu_time_limit))
+            new_size = sys.getsizeof(inserted)
+            if new_size != size:
+                key_bytes += new_size - size
+                size = new_size
+                check_memory()
+
+    def drop_keys(items: list[Any]) -> None:
+        """Frees the keys of the dicts in `items`, which are complete and never compared again."""
+        nonlocal key_bytes
+        for item in items:
+            if isinstance(item, _Container) and item.keys is not None:
+                key_bytes -= sys.getsizeof(item.keys)
+                item.keys = None
+
+    def check_memory() -> None:
+        stack_bytes = _MIN_ITEM_BYTES * (len(values) + len(marks))
+        if used_bytes + key_bytes + stack_bytes > max_bytes:
+            raise _ResultLimitError(
+                "The function's result holds more lists, tuples, dicts and items in them "
+                f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
+                f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set, "
+                f"{_MIN_ITEM_BYTES} for each item and the tables that hold the keys of dicts; "
+                "return a smaller value or raise "
+                "EXECUTOR_MAX_MEMORY_LIMIT"
+            )
+
+    def pop() -> tuple[int, Any]:
+        if len(values) <= (marks[-1] if marks else 0):
             raise pickle.UnpicklingError("unpickling stack underflow")
-        return stack.pop()
+        depth, [value] = take(len(values) - 1)
+        return depth, value
 
     try:
         for count, (opcode, arg, _) in enumerate(pickletools.genops(pickled_result), 1):
@@ -265,6 +422,7 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                     )
                 if tuple(strings) not in _RESULT_CLASSES:
                     raise _class_not_allowed_error(*strings)
+                global_class = _RESULT_CLASSES[tuple(strings)]
             if name in _STRING_OPCODES:
                 strings = [*strings[-1:], arg]
             elif name != "FRAME":
@@ -274,46 +432,132 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                     f"the result uses the {name} opcode, which the runner never writes"
                 )
             before = opcode.stack_before
-            marked: list[int] = []
+            # The values above the topmost mark, and their greatest depth, for an opcode that
+            # takes them.
+            marked_depth, marked_values = 0, []
             if before and before[-1] is pickletools.stackslice:
                 if not marks:
                     raise pickle.UnpicklingError("could not find MARK")
-                mark = marks.pop()
-                marked = stack[mark:]
-                del stack[mark:]
+                marked_depth, marked_values = take(marks.pop())
                 before = before[:-2]
             popped = [pop() for _ in before][::-1]
             if name in _CONTAINER_OPCODES:
-                items = popped + marked
-                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(items)
-                stack.append(1 + max(items, default=0))
+                item_values = _item_values(popped, marked_values)
+                max_item_depth = max([marked_depth, *(depth for depth, _ in popped)])
+                used_bytes += _MIN_CONTAINER_BYTES + _MIN_ITEM_BYTES * len(item_values)
+                if name == "FROZENSET":
+                    raise _json_form_error("frozenset", "value")
+                if max_item_depth:
+                    drop_keys(item_values)
+                push(1 + max_item_depth, _container(name, item_values))
             elif name in _IN_PLACE_OPCODES:
-                items = popped[1:] + marked
-                used_bytes += _MIN_ITEM_BYTES * len(items)
-                stack.append(max([popped[0], *(1 + depth for depth in items)]))
+                item_values = _item_values(popped[1:], marked_values)
+                used_bytes += _MIN_ITEM_BYTES * len(item_values)
+                depth, container = popped[0]
+                if name == "ADDITEMS":
+                    raise _json_form_error("set", "value")
+                if (
+                    name in ("SETITEM", "SETITEMS")
+                    and isinstance(container, _Container)
+                    and container.type_name == "dict"
+                ):
+                    add_keys(container, item_values[0::2])
+                if item_values:
+                    item_depth = max([marked_depth, *(d for d, _ in popped[1:])])
+                    if item_depth:
+                        drop_keys(item_values)
+                    depth = max(depth, 1 + item_depth)
+                push(depth, container)
             elif name == "EMPTY_TUPLE":
                 # Shared, so it takes no memory, but it is one level of nesting.
-                stack.append(1)
+                push(1, ())
+            elif name == "REDUCE":
+                (_, cls), (_, args) = popped
+                if type(args) is not tuple:
+                    raise pickle.UnpicklingError(
+                        "the result builds a value from a list, dict or set, which the runner "
+                        "never writes"
+                    )
+                if cls is decimal.Decimal and [type(arg) for arg in args] != [str]:
+                    # Building a Decimal from a long int takes time that grows with the square of
+                    # its size.
+                    raise pickle.UnpicklingError(
+                        "the result builds a Decimal from something other than one str, which "
+                        "the runner never writes"
+                    )
+                try:
+                    value = cls(*args)
+                except Exception as e:
+                    # The load may not fail here too, for example when the scan ran out of memory.
+                    raise pickle.UnpicklingError(f"{type(e).__name__}: {e}") from None
+                push(0, value)
             else:
                 for pushed in opcode.stack_after:
                     if pushed is pickletools.markobject:
-                        marks.append(len(stack))
+                        marks.append(len(values))
+                    elif name == "STACK_GLOBAL":
+                        push(0, global_class)
                     else:
-                        stack.append(0)
-            if stack and stack[-1] > _MAX_RESULT_DEPTH:
-                raise _ResultLimitError(
-                    f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
-                )
-            if used_bytes + _MIN_ITEM_BYTES * (len(stack) + len(marks)) > max_bytes:
-                raise _ResultLimitError(
-                    "The function's result holds more lists, tuples, dicts and items in them "
-                    f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
-                    f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set and "
-                    f"{_MIN_ITEM_BYTES} for each item; return a smaller value or raise "
-                    "EXECUTOR_MAX_MEMORY_LIMIT"
-                )
+                        push(0, _pushed_value(name, arg))
+            check_memory()
     except ValueError as e:
         raise pickle.UnpicklingError(str(e)) from None
+
+
+def _pushed_value(name: str, arg: Any) -> Any:
+    """The value that an opcode other than a container's or REDUCE pushes."""
+    if name in _SCALAR_VALUES:
+        return _SCALAR_VALUES[name]
+    if name in _NUMBER_OPCODES or name in _STRING_OPCODES:
+        return arg
+    if name in _BYTES_OPCODES:
+        return arg
+    if name == "BYTEARRAY8":
+        return bytearray(arg)
+    raise pickle.UnpicklingError(
+        f"the result uses the {name} opcode, which the runner never writes"
+    )
+
+
+def _item_values(popped: list[tuple[int, Any]], marked_values: list[Any]) -> list[Any]:
+    """
+    The values an opcode adds to a list, tuple, dict or set. An opcode takes them either above a
+    mark or one by one, so the marked values, which may be many, are not copied again.
+    """
+    if not popped:
+        return marked_values
+    return [value for _, value in popped] + marked_values
+
+
+def _is_empty_tuple(value: Any) -> bool:
+    return type(value) is tuple and not value
+
+
+def _container(name: str, items: list[Any]) -> Any:
+    """The value that a container opcode pushes: a tuple of scalars, or a `_Container`."""
+    if name.startswith("TUPLE"):
+        values = tuple(items)
+        if not any(isinstance(value, _Container) for value in values):
+            return values
+        return _Container("tuple")
+    return _Container({"EMPTY_LIST": "list", "EMPTY_DICT": "dict", "EMPTY_SET": "set"}[name])
+
+
+def _check_key(container: _Container, key: Any) -> None:
+    """Raises for a dict key that has no JSON form, or that is too slow to compare with another."""
+    if isinstance(key, _Container):
+        raise _json_form_error(key.type_name, "dict key")
+    key_type = type(key)
+    if key_type is tuple:
+        raise _json_form_error("tuple", "dict key")
+    if key_type is decimal.Decimal:
+        container.has_decimal_key = True
+    elif key_type is int and key.bit_length() > _MAX_INT_BITS_NEXT_TO_DECIMAL:
+        container.has_long_int_key = True
+    if container.has_decimal_key and container.has_long_int_key:
+        raise _ResultLimitError(
+            f"The function's result can't be loaded: {_LONG_INT_AND_DECIMAL_KEYS_MESSAGE}"
+        )
 
 
 def _raise_value_without_json_form(result: Any) -> None:
@@ -550,7 +794,11 @@ if __name__ == "__main__":
     return script
 
 
-def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | None, str | None]:
+def _read_result(
+    result_path: str,
+    memory_limit: int,
+    cpu_time_limit: int = EXECUTOR_MAX_CPU_TIME_LIMIT.default_value,
+) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
@@ -569,7 +817,7 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
     items in them. Other values can take about ten times the bytes that write them: a 2-character
     string is written in 4 bytes and takes 43. The scan also rejects nesting deeper than
     `_MAX_RESULT_DEPTH` before the load, since hashing a tuple as a dict key or set item recurses
-    without a limit.
+    without a limit, and dicts whose keys take more than `cpu_time_limit` seconds to insert.
     """
     max_bytes = memory_limit * MB_CONVERSION
     try:
@@ -588,7 +836,7 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
             return _read_error_record(contents)
         with io.BytesIO(contents) as f:
             f.seek(len(_SUCCESS_HEADER))
-            _scan_result(f, memory_limit)
+            _scan_result(f, memory_limit, cpu_time_limit)
             f.seek(len(_SUCCESS_HEADER))
             result = _ResultUnpickler(f).load()
     except _ResultLimitError as e:
@@ -724,7 +972,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             timeout=timeout,
             env=env,
         )
-        result_data, read_error = _read_result(result_path, memory_limit)
+        result_data, read_error = _read_result(result_path, memory_limit, cpu_time_limit)
     except subprocess.TimeoutExpired:
         return False, TIMEOUT_ERROR_MESSAGE
     finally:
