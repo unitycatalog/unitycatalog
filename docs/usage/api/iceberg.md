@@ -140,8 +140,8 @@ storage boundary are reserved for UC allocation. Registration cannot adopt them 
 including directories of resources whose cleanup has completed.
 These local directories are reserved by filesystem identity, including case aliases, even when no
 table, volume, model, or cleanup task remains at the path.
-Legacy Azure percent escapes are compared by their decoded storage identity when checking occupied
-resources and cleanup reservations. A conflicting spelling must be reconciled before registration.
+Azure paths are compared as stored when checking occupied resources and cleanup reservations, so
+`x%20y` and `x y` name different folders. Only `abfs` and `abfss` are aliases of one path.
 Registration also rejects a table directory that contains the default managed table or model
 allocation directory, even when a covering external location grants access to it.
 
@@ -184,8 +184,8 @@ This also applies to external-location create/update, path authorization, creden
 external table and volume overlap checks.
 Registration accepts these Azure scheme aliases in embedded file paths and directory properties too.
 Registration rejects percent escapes in S3 and GCS paths. Iceberg FileIO reads literal percent
-sequences, while the existing shared credential policies decode them. Registration cannot safely
-adopt those layouts until these interpretations agree. Other APIs retain their existing behavior.
+sequences, and the credential policies also scope a stored cloud path literally, but registration
+does not yet accept those layouts. Other APIs retain their existing behavior.
 Azure registration also rejects percent escapes and raw non-ASCII characters in all embedded paths.
 Use canonical local `file:` URLs, or absolute filesystem paths. Decoded local paths in retained
 metadata logs, including paths with spaces, are accepted and checked against the table directory.
@@ -225,7 +225,7 @@ schema can use a parent raw storage root if its generated storage directory is d
 applies when cleanup below the raw root is still pending; the root itself grants no path access. Path
 credentials remain blocked for the retired directory and its ancestors and descendants, because
 credentials for an ancestor could allow writes into the retired directory.
-Credential and allocation checks compare decoded cloud identities for registered storage and cleanup reservations.
+Credential and allocation checks compare the stored cloud paths of registered storage and cleanup reservations.
 Path credentials also reject ancestors and descendants of pending cleanup for every resource type,
 including volumes. These checks apply with authorization enabled or disabled.
 

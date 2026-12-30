@@ -178,20 +178,30 @@ public class ADLSLocationUtilsTest {
         "abfss://bad-@teststorage.dfs.core.windows.net/path",
         "abfss://container@-bad.dfs.core.windows.net/path",
         "abfss://container@bad-.dfs.core.windows.net/path",
-        // Query, fragment, and unnormalized / encoded ambiguous paths
+        // Query, fragment (rejected by NormalizedURL), and unnormalized paths
         "abfss://container@teststorage.dfs.core.windows.net/path?sv=2020-02-10",
         "abfss://container@teststorage.dfs.core.windows.net/path#frag",
         "abfss://container@teststorage.dfs.core.windows.net/../escape",
-        "abfss://container@teststorage.dfs.core.windows.net/dir/%2e%2e/escape",
-        "abfss://container@teststorage.dfs.core.windows.net/dir/%2e/same",
-        "abfss://container@teststorage.dfs.core.windows.net/dir/a%2fb",
         // Non-ABFS schemes
         "s3://bucket/path",
         "gs://bucket/path"
       })
   public void testInvalidDatalakeLocationsRejected(String rawUrl) {
-    NormalizedURL location = NormalizedURL.from(rawUrl);
-    assertInvalidDatalakeArgument(location);
+    assertThatThrownBy(() -> ADLSLocationUtils.parseDatalakeLocation(NormalizedURL.from(rawUrl)))
+        .as("URL: %s", rawUrl)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+  }
+
+  @Test
+  public void testPercentEscapesInPathAreLiteralNameCharacters() {
+    assertThat(
+            ADLSLocationUtils.parseDatalakeLocation(
+                    NormalizedURL.from(
+                        "abfss://c@teststorage.dfs.core.windows.net/dir/%2e%2e/a%2fb"))
+                .path())
+        .isEqualTo("/dir/%2e%2e/a%2fb");
   }
 
   @Test

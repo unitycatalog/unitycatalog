@@ -37,7 +37,7 @@ public class ADLSLocationUtils {
    * @param account host portion of the authority in original case (e.g. {@code
    *     MyAcct.dfs.core.windows.net})
    * @param accountName storage account name in original case (first DNS label of {@code account})
-   * @param path decoded hierarchical path within the container
+   * @param path literal hierarchical path within the container, as storage clients read it
    */
   public record ADLSLocationParts(
       String scheme, String container, String account, String accountName, String path) {
@@ -175,7 +175,7 @@ public class ADLSLocationUtils {
     }
     String accountName = hostMatcher.group(1);
 
-    // Reject queries, fragments, opaque URIs, encoded separators (%2F), and dot segments.
+    // Reject queries, fragments and opaque URIs; a %2F in the literal path is part of a name.
     location.validateCloudStoragePath();
     String path = locationUri.getPath();
     if (path != null && path.indexOf('\0') >= 0) {
