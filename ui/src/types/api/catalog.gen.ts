@@ -654,8 +654,11 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key` and
+     *     `azure_service_principal`; otherwise the request fails with `INVALID_ARGUMENT`.
+     *
+     *     An `azure_service_principal` credential holds a Microsoft Entra ID service principal. Its
+     *     `client_secret` is write-only and never returned.
      *
      *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
      *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
@@ -741,7 +744,9 @@ export interface paths {
      *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
      *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
      *
-     *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
+     *     A credential cannot change to or from `gcp_service_account_key`. An
+     *     `azure_service_principal` credential cannot change its type or client secret through this
+     *     endpoint (its name, comment, and owner can still be updated). Other type changes are
      *     allowed only while no external location uses the credential. A disallowed type change
      *     fails with `INVALID_ARGUMENT`.
      *
@@ -775,8 +780,11 @@ export interface paths {
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. Otherwise the
+     *     request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -829,8 +837,11 @@ export interface paths {
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. An update
+     *     without `endpoint` keeps the stored one. A location keeps its storage
      *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
@@ -1773,6 +1784,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1805,6 +1817,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1974,6 +1987,25 @@ export interface components {
       email: components['schemas']['GcpServiceAccountEmail'];
       private_key_id: components['schemas']['GcpPrivateKeyId'];
     };
+    /** @description The Microsoft Entra ID directory (tenant) ID of the service principal. */
+    AzureServicePrincipalDirectoryId: string;
+    /** @description The Microsoft Entra ID application (client) ID of the service principal. */
+    AzureServicePrincipalApplicationId: string;
+    /** @description A Microsoft Entra ID service principal with access to Azure Data Lake Storage Gen2. */
+    AzureServicePrincipalRequest: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
+      /**
+       * Format: password
+       * @description The client secret of the service principal. Write-only; never returned.
+       */
+      client_secret: string;
+    };
+    /** @description The service principal of an `azure_service_principal` credential, without its write-only `client_secret`. */
+    AzureServicePrincipalResponse: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
+    };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
       credentials?: components['schemas']['CredentialInfo'][];
@@ -2112,7 +2144,10 @@ export interface components {
     };
     /** @description The schema of the table. */
     ColumnInfos: {
-      /** @description The array of column descriptions. */
+      /**
+       * @description The columns that replace all existing columns of the table. A schema in a new commit must
+       *     have at least one column. Omit `metadata.schema` to leave the columns unchanged.
+       */
       columns?: components['schemas']['ColumnInfo'][];
     };
     /** @description Represents a Delta commit version. */
@@ -2180,7 +2215,8 @@ export interface components {
       /**
        * Format: int64
        * @description Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-       *     produce the latest Iceberg metadata at the metadata_location.
+       *     produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+       *     table's current converted Delta version, or the commit is rejected with 409 Conflict.
        *     Example: 1042
        */
       base_converted_delta_version?: number;
@@ -3869,7 +3905,11 @@ export interface operations {
         };
         content?: never;
       };
-      /** @description Conflict. Indicates that a different commit with the same version already exists. */
+      /**
+       * @description Conflict. Either a different commit with the same version already exists, or the uniform
+       *     base_converted_delta_version does not match the table's current converted Delta version.
+       *     For a base mismatch, reload the table and convert again from its current Iceberg metadata.
+       */
       409: {
         headers: {
           [name: string]: unknown;

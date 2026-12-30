@@ -2,6 +2,8 @@ import asyncio
 import base64
 import json
 import os
+import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -589,3 +591,16 @@ async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
     await _call_tool(toolkit.tools[0], method, {"s": {"a": 1}})
 
     assert client.execute_function.call_args.kwargs["parameters"] == {"s": {"a": 1, "b": None}}
+
+
+def test_toolkit_module_imports_before_crewai():
+    # The Databricks setup imports the toolkit before anything that loads importlib.metadata.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    result = subprocess.run(
+        [sys.executable, "-c", "from unitycatalog.ai.crewai.toolkit import UCFunctionToolkit"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
