@@ -867,6 +867,8 @@ Defining and executing functions with parameter defaults behave similarly to sta
 
 With `DatabricksFunctionClient`, a default can also be a SQL expression such as `current_date()` or `concat('v', '2')`. In the `serverless` and SQL warehouse execution modes, Databricks evaluates the expression when the argument is left out. The `local` execution mode runs only the Python body and cannot evaluate it, so it raises a `ValueError` that names the parameter. Pass a value for that parameter or use the `serverless` mode.
 
+A `Decimal` default must be exact as `DECIMAL(38, 18)`, the type of every `Decimal` parameter: finite, with at most 20 integer digits and 18 significant fraction digits. Otherwise, creating the function raises a `ValueError`. Round a finite default to fit. In place of `NaN` or an infinity, use a finite default or a `str` parameter. This check covers only defaults when the function is created, not the arguments of a call.
+
 If using defaults in your function signatures, ensure that the descriptions are accurate and declare what the default value is to ensure that Agentic use of your function is accurate.
 
 ---
