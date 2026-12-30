@@ -47,7 +47,9 @@ import org.slf4j.LoggerFactory;
  * deprecated: a server with {@code server.authentication.type=external} accepts the identity
  * provider's token as is, as long as the token has the claim the server's {@code subject-claim}
  * reads and an {@code aud} that contains the server's {@code audience}. A client whose tokens lack
- * either, such as a machine token without {@code sub}, keeps this option.
+ * either, such as a machine token without {@code sub}, keeps this option. Against a server in
+ * external mode, such a client also needs {@code
+ * server.authentication.external.accept-internal-tokens=true}, which is off by default.
  *
  * <p>A token is cached until it is about to expire. The expiry comes from the response's {@code
  * expires_in}, which OAuth makes optional, or else from the token's own {@code exp} claim when it
