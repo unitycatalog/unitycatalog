@@ -15,6 +15,7 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
 import io.unitycatalog.server.model.CredentialPurpose;
@@ -29,6 +30,7 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.service.credential.azure.ADLSLocationUtils;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -63,13 +65,17 @@ import org.junit.jupiter.params.provider.ValueSource;
 class ExternalLocationRepositoryTest {
   @TempDatabase private TestDatabase testDatabase;
 
+  private static final String AZURE_DATA = "abfss://container@account.dfs.core.windows.net/data";
+
   private Repositories repositories;
   private UUID metastoreId;
 
   @BeforeEach
   void setUp() {
+    Properties properties = new Properties();
+    properties.setProperty("server.credential-encryption-key", TestUtils.CREDENTIAL_ENCRYPTION_KEY);
     repositories =
-        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(properties));
     metastoreId = repositories.getMetastoreRepository().initMetastoreIfNeeded().getId();
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
@@ -85,6 +91,121 @@ class ExternalLocationRepositoryTest {
       }
     }
     create(repositories.getExternalLocationRepository(), "other", "s3://other/path", "other_role");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "abfss://container@ACCOUNT.dfs.core.windows.net/data",
+        "abfss://container@account.dfs.core.windows.net/dat%61",
+        "abfss://container@ACCOUNT.dfs.core.windows.net",
+        "abfs://container@ACCOUNT.dfs.core.windows.net/data/sub",
+        "abfss://container@account.dfs.core.windows.net/data?x",
+        "abfss://container@account.dfs.core.windows.net/data#x"
+      })
+  void addExternalLocationRejectsAzureAliasSpellings(String aliasUrl) {
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    create(locations, "azure", AZURE_DATA, "role");
+
+    assertThatThrownBy(() -> create(locations, "alias", aliasUrl, "role"))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("duplicates or overlaps with existing external location")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+
+    assertThat(
+            new ExternalLocationUtils(testDatabase.sessionFactory())
+                .getExternalLocationCredentialForPath(NormalizedURL.from(AZURE_DATA + "/table")))
+        .isPresent();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "abfss://container@ACCOUNT.dfs.core.windows.net/data",
+        "abfss://container@ACCOUNT.dfs.core.windows.net",
+        "abfs://container@ACCOUNT.dfs.core.windows.net/data/sub"
+      })
+  void updateExternalLocationRejectsAzureAliasOfAnotherLocation(String aliasUrl) {
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    create(locations, "azure", AZURE_DATA, "role");
+    create(
+        locations, "azure_other", "abfss://container@account.dfs.core.windows.net/other", "role");
+
+    assertThatThrownBy(() -> updateUrl(locations, "azure_other", aliasUrl))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("duplicates or overlaps with existing external location")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    assertThat(locations.getExternalLocation("azure_other").getUrl())
+        .isEqualTo("abfss://container@account.dfs.core.windows.net/other");
+  }
+
+  @Test
+  void updateExternalLocationAllowsOwnAzureSpellingAndSiblingPaths() {
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    create(locations, "azure", "abfss://container@ACCOUNT.dfs.core.windows.net/data", "role");
+    assertThat(updateUrl(locations, "azure", AZURE_DATA).getUrl()).isEqualTo(AZURE_DATA);
+
+    create(
+        locations, "azure_scheme", "abfs://container@account.dfs.core.windows.net/scheme", "role");
+    assertThat(
+            updateUrl(
+                    locations,
+                    "azure_scheme",
+                    "abfss://container@account.dfs.core.windows.net/scheme")
+                .getUrl())
+        .isEqualTo("abfss://container@account.dfs.core.windows.net/scheme");
+
+    create(locations, "azure_sibling", AZURE_DATA + "2", "role");
+    assertThat(locations.getExternalLocation("azure").getUrl()).isEqualTo(AZURE_DATA);
+    assertThat(locations.getExternalLocation("azure_sibling").getUrl()).isEqualTo(AZURE_DATA + "2");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "abfss://container@account.dfs.core.windows.net/my%20data",
+        "abfss://container@account.dfs.core.windows.net/dat%61"
+      })
+  void azureServicePrincipalRejectsPercentEscapedPaths(String escapedUrl) {
+    addAzureCredential("azure_sp");
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+
+    assertThatThrownBy(() -> create(locations, "escaped", escapedUrl, "azure_sp"))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("must not contain percent escapes")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+
+    create(locations, "clean", AZURE_DATA, "azure_sp");
+    assertThatThrownBy(() -> updateUrl(locations, "clean", escapedUrl))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("must not contain percent escapes")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    assertThat(locations.getExternalLocation("clean").getUrl()).isEqualTo(AZURE_DATA);
+
+    // A sibling percent-escaped location can still be stored with a non-Azure credential.
+    String legacyUrl = escapedUrl.replace("/dat%61", "/legacy%20data");
+    create(locations, "legacy_escape", legacyUrl, "role");
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+      assertThatThrownBy(
+              () ->
+                  locations.updateExternalLocation(
+                      "legacy_escape", new UpdateExternalLocation().credentialName("azure_sp")))
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain percent escapes")
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    }
+    assertThat(locations.getExternalLocation("legacy_escape").getCredentialName())
+        .isEqualTo("role");
+
+    assertThat(ADLSLocationUtils.parseDatalakeLocation(NormalizedURL.from(escapedUrl)).path())
+        .isEqualTo(NormalizedURL.from(escapedUrl).toUri().getPath());
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath(escapedUrl)).isTrue();
   }
 
   /**
@@ -389,6 +510,23 @@ class ExternalLocationRepositoryTest {
       } finally {
         transaction.rollback();
       }
+    }
+  }
+
+  private void addAzureCredential(String name) {
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      repositories
+          .getCredentialRepository()
+          .addCredential(
+              new CreateCredentialRequest()
+                  .name(name)
+                  .purpose(CredentialPurpose.STORAGE)
+                  .azureServicePrincipal(
+                      new AzureServicePrincipalRequest()
+                          .directoryId("00000000-0000-0000-0000-000000000001")
+                          .applicationId("00000000-0000-0000-0000-000000000002")
+                          .clientSecret("azure-secret")));
     }
   }
 

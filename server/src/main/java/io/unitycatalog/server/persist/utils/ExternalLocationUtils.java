@@ -1272,6 +1272,29 @@ public class ExternalLocationUtils {
         session, parents, NormalizedURL.from(location.getUrl()), Optional.of(location.getId()));
   }
 
+  /**
+   * Whether another stored Azure external location aliases {@code url}, including a parent or child
+   * of the same decoded storage path. {@code abfs}/{@code abfss} scheme-only flips are already
+   * handled by the SQL overlap check.
+   */
+  public static boolean hasAzureExternalLocationAlias(
+      Session session, NormalizedURL url, Optional<UUID> excludedExternalLocationId) {
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    if (scheme != UriScheme.ABFS && scheme != UriScheme.ABFSS) {
+      return false;
+    }
+    Query<String> query =
+        session.createQuery(
+            "SELECT url FROM ExternalLocationDAO WHERE url LIKE :prefix ESCAPE '\\'"
+                + (excludedExternalLocationId.isPresent() ? " AND id <> :excludedId" : ""),
+            String.class);
+    query.setParameter("prefix", "abfs%");
+    excludedExternalLocationId.ifPresent(id -> query.setParameter("excludedId", id));
+    try (Stream<String> locations = query.getResultStream()) {
+      return locations.anyMatch(stored -> hasStorageAlias(url, stored, /* includeSubdir= */ true));
+    }
+  }
+
   /** Filesystem aliases and decoded cloud escapes can hide an occupied storage directory. */
   private static void validateNoRegistrationAliases(Session session, NormalizedURL path) {
     List<DaoClassInfo> types =

@@ -87,8 +87,8 @@ public class ExternalLocationRepository {
    * storage's endpoint; a {@code gcp_service_account_key} credential reaches Google Cloud Storage,
    * so its locations must be {@code gs://} paths; an {@code azure_service_principal} credential
    * reaches Azure Data Lake Storage Gen2, so its locations must be {@code abfss://} paths on a
-   * valid Azure DFS host; and non-S3-compatible credentials' locations have neither an endpoint nor
-   * a path-style setting.
+   * valid Azure DFS host without percent escapes; and non-S3-compatible credentials' locations have
+   * neither an endpoint nor a path-style setting.
    *
    * @param url the location URL
    * @param endpoint the location's endpoint, or null if it has none
@@ -131,6 +131,7 @@ public class ExternalLocationRepository {
                 + " abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path> with a"
                 + " lowercase host and no port, query, or fragment.",
             credentialDAO.getName());
+        NormalizedURL.from(url).validateNewCloudStoragePath();
       }
       return;
     }
@@ -609,6 +610,7 @@ public class ExternalLocationRepository {
    *   <li>Exact match: An existing location has the same URL
    *   <li>Parent match: An existing location's URL is a parent directory of the given URL
    *   <li>Subdirectory match: An existing location's URL is a subdirectory of the given URL
+   *   <li>Azure alias: An existing Azure location names the same storage under another spelling
    * </ol>
    *
    * <p>If any overlap is found, this method throws a BaseException with INVALID_ARGUMENT error
@@ -651,6 +653,17 @@ public class ExternalLocationRepository {
                   "Cannot accept an external location that duplicates or overlaps with existing "
                       + "external location");
             });
+    if (ExternalLocationUtils.hasAzureExternalLocationAlias(
+        session, url, currentExternalLocationId)) {
+      LOGGER.error(
+          "Cannot have external location with a URL {} that duplicates or overlaps with an"
+              + " existing external location through an Azure alias",
+          url);
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Cannot accept an external location that duplicates or overlaps with existing "
+              + "external location");
+    }
   }
 
   /**
