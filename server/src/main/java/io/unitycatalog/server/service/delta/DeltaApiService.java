@@ -158,7 +158,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   /**
    * Delete a table by three-part name. Mirrors {@link
    * io.unitycatalog.server.service.TableService#deleteTable}, but returns 204 No Content per {@code
-   * delta.yaml} (the UC counterpart returns 200) and rejects a non-Delta table with {@code
+   * delta.yaml} (the UC counterpart returns 200) and rejects anything other than a MANAGED or
+   * EXTERNAL Delta table (views are rejected even when their format is DELTA) with {@code
    * UnsupportedTableFormatException} (400). {@code deleteTableForDelta} returns the deleted table's
    * DAO, so the table and schema UUIDs for the authorization cleanup come from the same lookup that
    * removed the table.
@@ -283,7 +284,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
 
   /**
    * Rename a table by three-part name, within the same catalog and schema. Cross-catalog and
-   * cross-schema moves are not supported per {@code delta.yaml}. A non-Delta table is rejected with
+   * cross-schema moves are not supported per {@code delta.yaml}. Rejects anything other than a
+   * MANAGED or EXTERNAL Delta table (views are rejected even when their format is DELTA) with
    * {@code UnsupportedTableFormatException} (400).
    */
   @Post("/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename")

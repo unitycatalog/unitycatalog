@@ -78,7 +78,7 @@ No authorization required
 
 Delete a table
 
-    Delete a table from the catalog. 
+    Delete a table from the catalog. Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to the UC API. 
 
 ### Parameters
 
@@ -107,7 +107,7 @@ No authorization required
 
 Load table metadata
 
-    Load table metadata including columns, properties, unbackfilled commits, and the latest table version. Credentials are not included; clients obtain them from the dedicated credentials endpoints. 
+    Load table metadata including columns, properties, unbackfilled commits, and the latest table version. Credentials are not included; clients obtain them from the dedicated credentials endpoints. Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to the UC API. 
 
 ### Parameters
 
@@ -136,7 +136,7 @@ No authorization required
 
 Rename a table
 
-    Rename a table within the same catalog and schema. Cross-schema and cross-catalog moves are not supported. 
+    Rename a table within the same catalog and schema. Cross-schema and cross-catalog moves are not supported. Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to the UC API. 
 
 ### Parameters
 
@@ -225,7 +225,7 @@ No authorization required
 
 Update table
 
-    Update table properties, columns, or commit Delta changes. Unlike IRC, this endpoint does not support table creation. This endpoint also covers the coordinated commit flow described in the Unity Catalog Managed Tables Specification. Replaying an already-accepted add-commit (same version and file-name) is an idempotent whole-request no-op that returns 200, so a client that lost the response can safely resend. 
+    Update table properties, columns, or commit Delta changes. Unlike IRC, this endpoint does not support table creation. This endpoint also covers the coordinated commit flow described in the Unity Catalog Managed Tables Specification. Replaying an already-accepted add-commit (same version and file-name) is an idempotent whole-request no-op that returns 200, so a client that lost the response can safely resend. Rejects anything other than a MANAGED or EXTERNAL Delta table (views are rejected even when their format is DELTA) with 400 UnsupportedTableFormatException so clients can fall back to the UC API. 
 
 ### Parameters
 

@@ -8,6 +8,7 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.ApiResponse;
 import io.unitycatalog.client.api.DeltaCommitsApi;
 import io.unitycatalog.client.delta.api.DeltaTablesApi;
+import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.client.delta.model.DeltaMaintenanceOperation;
 import io.unitycatalog.client.delta.model.DeltaPrimitiveType;
@@ -434,6 +435,17 @@ public class SdkLoadTableTest extends BaseServerTest {
       DeltaLoadTableResponse response = loadTable(tableName);
       assertThat(response.getMetadata()).isNotNull();
       assertThat(response.getMetadata().getColumns().getFields()).isEmpty();
+    }
+
+    // -------- Non-Delta table or view: exists, but loading it is rejected --------
+    for (TableInfo rejected :
+        BaseTableCRUDTestEnv.createNonDeltaEntries(
+            "file:///tmp/uc_test/tbl_load_parquet", tableOps)) {
+      assertThat(tableExists(rejected.getName()).getStatusCode()).isEqualTo(204);
+      TestUtils.assertDeltaApiException(
+          () -> loadTable(rejected.getName()),
+          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+          "Table is not a Delta table: " + TestUtils.SCHEMA_FULL_NAME + "." + rejected.getName());
     }
   }
 
