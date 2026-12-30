@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
@@ -831,5 +832,39 @@ public class ServerPropertiesTest {
     } finally {
       System.clearProperty("server.allowed-issuers");
     }
+  }
+
+  @Test
+  void emptyExactNameSigningKeyEntryWinsOverServerPropertiesAndGeneratesAKey(
+      @TempDir Path configurationFolder) {
+    // The Python test fixture sets this entry to an empty string so that a signing key file named
+    // in server.properties cannot take the server out of generated-key mode.
+    Properties properties = new Properties();
+    properties.setProperty("server.token-signing-private-key-file", "/no/such/private_key.pem");
+    ServerProperties serverProperties =
+        new ServerProperties(properties, Map.of("server.token-signing-private-key-file", ""));
+
+    SecurityConfiguration.load(serverProperties, configurationFolder);
+
+    assertThat(configurationFolder.resolve("private_key.der")).exists();
+  }
+
+  @Test
+  void configurationFolderTreatsABlankVariableAsUnset() {
+    Path defaultFolder = Path.of("etc", "conf");
+    for (Map<String, String> env :
+        List.<Map<String, String>>of(
+            Map.of(),
+            Map.of("UC_SERVER_CONFIGURATION_FOLDER", " "),
+            Map.of("server.configuration-folder", ""))) {
+      assertThat(new ServerProperties(new Properties(), env).configurationFolder())
+          .as(env.toString())
+          .isEqualTo(defaultFolder);
+    }
+    assertThat(
+            new ServerProperties(
+                    new Properties(), Map.of("UC_SERVER_CONFIGURATION_FOLDER", "/srv/uc"))
+                .configurationFolder())
+        .isEqualTo(Path.of("/srv/uc"));
   }
 }

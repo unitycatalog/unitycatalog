@@ -728,6 +728,17 @@ public class ServerProperties {
   }
 
   /**
+   * The folder that holds the server-kept signing keys: the one named by the environment-only
+   * {@code UC_SERVER_CONFIGURATION_FOLDER} variable, otherwise {@code etc/conf}. The server and
+   * {@code bin/uc-admin-token} both use it, so they read the same keys. It lives here, not on
+   * {@code UnityCatalogServer}, because loading that class reconfigures logging.
+   */
+  public Path configurationFolder() {
+    String folder = getEnv("server.configuration-folder");
+    return folder == null || folder.isBlank() ? Path.of("etc", "conf") : Path.of(folder);
+  }
+
+  /**
    * Get a value set for a key in the environment, or null: the variable named exactly as the key,
    * then the one named by {@link #envName}. System properties are not consulted. Settings kept in
    * other files, such as the database password in hibernate.properties, use this to let the

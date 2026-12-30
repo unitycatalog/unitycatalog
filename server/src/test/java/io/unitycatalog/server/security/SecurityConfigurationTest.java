@@ -245,6 +245,70 @@ class SecurityConfigurationTest {
   }
 
   @Test
+  void adminTokenCommandReadsTheConfigurationFolderFromTheEnvironment(
+      @TempDir Path workingDirectory) throws Exception {
+    new SecurityConfiguration(configurationFolder);
+    ProcessBuilder pb =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                AdminTokenCommand.class.getName())
+            .directory(workingDirectory.toFile())
+            .redirectErrorStream(true);
+    pb.environment().keySet().removeIf(key -> key.startsWith("UC_"));
+    pb.environment().put("UC_SERVER_CONFIGURATION_FOLDER", configurationFolder.toString());
+    Process process = pb.start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(process.exitValue()).as(output).isZero();
+  }
+
+  @Test
+  void adminTokenCommandDoesNotCreateServerLog(@TempDir Path workingDirectory) throws Exception {
+    new SecurityConfiguration(configurationFolder);
+    Path logConfigFolder = Files.createDirectories(workingDirectory.resolve("etc/conf"));
+    Files.writeString(
+        logConfigFolder.resolve("server.log4j2.properties"),
+        String.join(
+            "\n",
+            "appenders = console, file",
+            "appender.console.type = Console",
+            "appender.console.name = Console",
+            "appender.console.target = SYSTEM_OUT",
+            "appender.console.layout.type = PatternLayout",
+            "appender.console.layout.pattern = SERVERLOG %msg%n",
+            "appender.file.type = File",
+            "appender.file.name = File",
+            "appender.file.fileName = etc/logs/server.log",
+            "appender.file.layout.type = PatternLayout",
+            "appender.file.layout.pattern = %msg%n",
+            "rootLogger.level = info",
+            "rootLogger.appenderRefs = console, file",
+            "rootLogger.appenderRef.console.ref = Console",
+            "rootLogger.appenderRef.file.ref = File",
+            ""));
+    ProcessBuilder pb =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                AdminTokenCommand.class.getName())
+            .directory(workingDirectory.toFile())
+            .redirectError(ProcessBuilder.Redirect.DISCARD);
+    pb.environment().keySet().removeIf(key -> key.startsWith("UC_"));
+    pb.environment().put("UC_SERVER_CONFIGURATION_FOLDER", configurationFolder.toString());
+    Process process = pb.start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(process.exitValue()).as(output).isZero();
+
+    // Only the token is printed, and the server's log file is not created.
+    assertThat(output.lines().toList()).as(output).hasSize(1);
+    assertThat(workingDirectory.resolve("etc/logs/server.log")).doesNotExist();
+  }
+
+  @Test
   void createsAGeneratedPrivateKeyReadableByItsOwnerOnly() throws Exception {
     // A blank setting counts as unset, so the server uses the key in the configuration folder.
     SecurityConfiguration generated =

@@ -63,3 +63,7 @@ jobs:
 
     - name: Generate the client library, install it, and run the tests
       run: ./clients/python/run-tests.sh
+
+    - name: Check that tests left etc/conf alone
+      if: always()
+      run: bash project/scripts/check_etc_conf.sh

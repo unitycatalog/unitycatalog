@@ -2,7 +2,8 @@
 
 # Prints an admin token signed with the server's key, for example:
 #   bin/uc --auth_token "$(bin/uc-admin-token)" user list
-# Like the server, it reads etc/conf in the current directory and the UC_ environment variables,
+# Like the server, it reads etc/conf in the current directory and the UC_ environment variables
+# (UC_SERVER_CONFIGURATION_FOLDER names the folder that holds the signing keys),
 # so run it from the directory you start the server in, with the same environment.
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"

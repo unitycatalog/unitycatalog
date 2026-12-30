@@ -7,7 +7,10 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 cd "${SCRIPT_DIR}/../.." || exit 1
 
 # Generate the client library
-build/sbt pythonClient/generate
+# server/package refreshes the server JAR that bin/start-uc-server reuses, so the fixture launches a
+# server that reads UC_SERVER_CONFIGURATION_FOLDER. cli/package builds the CLI jar that bin/uc runs,
+# so the first bin/uc call in the tests does not start an sbt build while the server runs.
+build/sbt pythonClient/generate server/package cli/package || exit 1
 
 # Build the sample database the tests read, which bin/start-uc-server would otherwise build while
 # the tests wait for the server

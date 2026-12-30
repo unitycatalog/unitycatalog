@@ -58,6 +58,11 @@ bin/start-uc-server
 
     If no port is specified, the server defaults to port **8080**.
 
+!!! note "Keeping generated credentials out of `etc/conf`"
+    Set the `UC_SERVER_CONFIGURATION_FOLDER` environment variable to a directory and the server writes the
+    signing keys it generates (`private_key.der`, `public_key.der`) there instead of in `etc/conf`.
+    Property files are still read from `etc/conf`, and a separately configured signing key file is unaffected.
+
 ## Configuration
 
 The server config file is at the location `etc/conf/server.properties` (relative to the project root).
@@ -93,6 +98,10 @@ The server config file is at the location `etc/conf/server.properties` (relative
         the public key and creates `public_key.der` only if missing; an existing non-CRT private key requires its
         matching public key. With authorization enabled it logs a warning at each start. This still works, but is
         deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
+        With `UC_SERVER_CONFIGURATION_FOLDER` set, the keys live in that folder instead of `etc/conf`. A new, empty
+        folder gets a new key, and tokens signed with the old key then fail with 401; to keep them working, copy
+        `private_key.der` and `public_key.der` into the folder first. Startup removes `token.txt` only from the
+        configured folder, so delete an `etc/conf/token.txt` from before yourself.
         A dangling `private_key.der` symlink fails startup; the message names the path and the missing target. No key is generated in its place.
         Generating the folder key uses a hard link. A failed hard link fails startup with the underlying error; set
         `server.token-signing-private-key-file` to an operator-provided key instead.

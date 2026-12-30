@@ -666,6 +666,7 @@ public class UnityCatalogServer implements AutoCloseable {
     if (options.getObservabilityPort() != null) {
       serverBuilder.observabilityPort(options.getObservabilityPort());
     }
+    serverBuilder.configurationFolder(serverProperties.configurationFolder());
     UnityCatalogServer unityCatalogServer = serverBuilder.build();
     unityCatalogServer.printArt();
     // A failed start, such as a port that cannot be bound or a cleanup worker that cannot start
