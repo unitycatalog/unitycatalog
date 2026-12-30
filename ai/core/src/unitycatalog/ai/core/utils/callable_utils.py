@@ -7,7 +7,6 @@ import itertools
 import json
 import math
 import re
-import sys
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal
@@ -419,12 +418,11 @@ def _free_names_of(nodes: Iterable[ast.AST]) -> set[str]:
 def _uses_missing_name(annotation: Optional[ast.expr], names: set[str]) -> bool:
     if annotation is None:
         return False
-    missing = _free_names(annotation) - names
-    if sys.version_info >= (3, 14):
-        # Annotations are evaluated when they are first read, so only a built-in that the body
-        # rebinds (and so would be read from the body) needs quoting.
-        missing &= set(dir(builtins))
-    return bool(missing)
+    # Python 3.14 evaluates annotations only when they are read, but the stored function can run
+    # on an older Python, such as the Python of a Databricks runtime or of another client, that
+    # evaluates them when the helper is defined. So the decision does not depend on the Python
+    # that creates the function.
+    return bool(_free_names(annotation) - names)
 
 
 def _target_names(statement: ast.AnnAssign) -> set[str]:

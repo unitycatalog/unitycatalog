@@ -68,10 +68,6 @@ Thanks.
     )
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 def test_quote_annotations_quotes_names_that_are_not_bound_where_the_annotation_runs():
     source = textwrap.dedent("""\
         class Shape:
@@ -135,10 +131,6 @@ def test_quote_annotations_quotes_names_that_are_not_bound_where_the_annotation_
     )
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Type parameters need Python 3.12")
 def test_quote_annotations_keeps_type_parameters():
     source = textwrap.dedent("""\
@@ -163,10 +155,6 @@ def test_quote_annotations_keeps_type_parameters():
     )
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 def test_quote_annotations_keeps_names_bound_by_block_headers():
     source = textwrap.dedent("""\
         class Converters:
@@ -266,10 +254,6 @@ def test_extract_wrapped_functions_keeps_annotation_of_lambda_assignment():
     assert extract_wrapped_functions([square]) == "square: Callable[[int], int] = lambda x: x * x\n"
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 def test_extract_wrapped_functions_keeps_names_of_earlier_helpers_and_given_names():
     class Point:
         x: int
@@ -505,10 +489,6 @@ def test_async_helper_run_by_regular_primary_is_stored_and_runs():
     assert _run_stored_bodies(run_async_helper, [async_int_func], 1) == [11, 11]
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 def test_helpers_with_annotations_are_stored_after_leading_imports():
     assert generate_wrapped_function_info(
         wrap_typed_helpers, TYPED_HELPERS
@@ -650,10 +630,6 @@ def halve_after_semicolon(a: float, precision: int) -> float:
 # fmt: on
 
 
-@pytest.mark.skipif(
-    sys.version_info >= (3, 14),
-    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
-)
 @pytest.mark.parametrize(
     ("primary", "expected_body"),
     [
@@ -708,6 +684,36 @@ def test_get_type_hints_of_helper_returns_types_imported_at_start_of_primary():
     expected = "{'xs': typing.List[int], 'return': <class 'int'>}"
 
     assert _run_stored_bodies(hints_of_helper, [total], 0) == [expected, expected]
+
+
+def total_twice(a: int) -> int:
+    """
+    Calls a helper annotated with a type that this function does not import.
+
+    Args:
+        a: The number to add twice.
+    """
+    return total([a, a])
+
+
+@pytest.mark.parametrize("version", [(3, 10, 0, "final", 0), (3, 14, 0, "final", 0)])
+def test_helper_annotations_are_stored_the_same_on_every_python_version(version, monkeypatch):
+    # The stored function can run on another Python than the one that creates it, such as the
+    # Python of a Databricks runtime, which evaluates annotations when the helper is defined.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "version_info", version)
+        body = generate_wrapped_function_info(total_twice, [total]).routine_definition
+        sql_statement = generate_wrapped_sql_function_body(
+            total_twice, [total], "test_catalog", "test_schema"
+        )
+
+    expected = "def total(xs: 'List[int]') -> int:\n    return sum(xs)\n\nreturn total([a, a])"
+    assert body == expected
+    assert textwrap.indent(expected, "    ") in sql_statement
+    stored = load_function_from_string(
+        "def total_twice(a):\n" + textwrap.indent(body, "    "), register_function=False
+    )
+    assert stored(2) == 4
 
 
 def converts_to_return_type(func):
@@ -972,19 +978,6 @@ def return_type() -> str:
                 return v
         Kind = int""",
             id="bound_later_in_loop_body",
-        ),
-        # Python 3.14 evaluates the annotation when it is first read, after `Kind` is bound.
-        pytest.param(
-            """\
-    @reads
-    def m(self, v) -> Kind:
-        return v
-
-    Kind = int""",
-            marks=pytest.mark.skipif(
-                sys.version_info < (3, 14), reason="Python 3.14 evaluates annotations lazily"
-            ),
-            id="bound_later_in_class_body",
         ),
     ],
 )
