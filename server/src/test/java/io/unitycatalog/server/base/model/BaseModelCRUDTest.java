@@ -433,6 +433,9 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
     assertForceCascadeRacingAVersionCreateSeesTheVersion();
     assertForceDeleteBlockedByAVersionWriteIsUnavailable();
     assertForceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked();
+
+    // A create that races a delete of its schema, on its own schema.
+    assertCreateRacingASchemaDeleteFindsNoSchema();
   }
 
   /**
@@ -633,13 +636,12 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** A model create that waits for a delete of its schema finds no schema and leaves no orphan. */
-  @Test
-  public void createRacingASchemaDeleteFindsNoSchema() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
+  private void assertCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
+    String schema = "create_race";
     UUID id =
         UUID.fromString(
             schemaOperations
-                .createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME))
+                .createSchema(new CreateSchema().name(schema).catalogName(CATALOG_NAME))
                 .getSchemaId());
 
     TestUtils.assertApiException(
@@ -651,7 +653,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
                         new CreateRegisteredModel()
                             .name("orphan")
                             .catalogName(CATALOG_NAME)
-                            .schemaName(SCHEMA_NAME)
+                            .schemaName(schema)
                             .comment(COMMENT))),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");

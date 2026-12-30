@@ -217,6 +217,12 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertForceDeleteFailsClosedWhenATableWasRenamedWhileItWasBlocked();
     assertForceDeleteFailsClosedWhenATableWasDroppedWhileItWasBlocked();
     assertForceDeleteDoesNotWaitForARowOfAnotherSchema();
+
+    // Creates that race a delete or rename of their parent, each on its own catalog.
+    assertCreateRacingACatalogDeleteFindsNoCatalog();
+    assertCreateRacingACatalogRenameFindsNoCatalog();
+    assertForceDeleteWaitsForATableCreateAndDeletesTheTable();
+    assertDeleteWaitsForATableCreateAndRejectsTheNonEmptySchema();
   }
 
   /** Creates a catalog and its schema {@link TestUtils#SCHEMA_NAME}, and returns the schema id. */
@@ -545,11 +551,10 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   }
 
   /** A schema create that waits for a delete of its catalog finds no catalog, leaving no orphan. */
-  @Test
-  public void createRacingACatalogDeleteFindsNoCatalog() throws Exception {
-    catalogOperations.createCatalog(
-        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
-    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
+  private void assertCreateRacingACatalogDeleteFindsNoCatalog() throws Exception {
+    String catalog = "create_delete_race";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(catalog).getId());
 
     TestUtils.assertApiException(
         () ->
@@ -557,9 +562,7 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                 held -> deleteRow(held, CatalogInfoDAO.class, catalogId),
                 () ->
                     schemaOperations.createSchema(
-                        new CreateSchema()
-                            .name(TestUtils.SCHEMA_NAME)
-                            .catalogName(TestUtils.CATALOG_NAME))),
+                        new CreateSchema().name(TestUtils.SCHEMA_NAME).catalogName(catalog))),
         ErrorCode.CATALOG_NOT_FOUND,
         "Catalog not found");
 
@@ -567,21 +570,19 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   }
 
   /** A schema create that waits for a rename of its catalog finds no catalog, leaving no orphan. */
-  @Test
-  public void createRacingACatalogRenameFindsNoCatalog() throws Exception {
-    catalogOperations.createCatalog(
-        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
-    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
+  private void assertCreateRacingACatalogRenameFindsNoCatalog() throws Exception {
+    String catalog = "create_rename_race";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(catalog).getId());
 
     TestUtils.assertApiException(
         () ->
             runBlockedByHeldWrite(
-                held -> setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_cat"),
+                held ->
+                    setColumn(held, CatalogInfoDAO.class, catalogId, "name", "create_race_renamed"),
                 () ->
                     schemaOperations.createSchema(
-                        new CreateSchema()
-                            .name(TestUtils.SCHEMA_NAME)
-                            .catalogName(TestUtils.CATALOG_NAME))),
+                        new CreateSchema().name(TestUtils.SCHEMA_NAME).catalogName(catalog))),
         ErrorCode.CATALOG_NOT_FOUND,
         "Catalog not found");
 
@@ -589,9 +590,10 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   }
 
   /** A force delete that waits for a table create deletes the new table with the schema. */
-  @Test
-  public void forceDeleteWaitsForATableCreateAndDeletesTheTable() throws Exception {
-    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+  private void assertForceDeleteWaitsForATableCreateAndDeletesTheTable() throws Exception {
+    String catalog = "force_create_race";
+    String schemaFullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    UUID schemaId = createRaceSchema(catalog);
 
     runBlockedByHeldWrite(
         held -> {
@@ -600,13 +602,13 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
           held.persist(newTable(schemaId, "created"));
         },
         () -> {
-          schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+          schemaOperations.deleteSchema(schemaFullName, Optional.of(true));
           return null;
         });
 
     assertThat(countChildren(TableInfoDAO.class, "schemaId", schemaId)).isZero();
     TestUtils.assertApiException(
-        () -> schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME),
+        () -> schemaOperations.getSchema(schemaFullName),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");
   }
@@ -614,9 +616,10 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   /**
    * A delete that waits for a table create sees the new table and rejects the schema as not empty.
    */
-  @Test
-  public void deleteWaitsForATableCreateAndRejectsTheNonEmptySchema() throws Exception {
-    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+  private void assertDeleteWaitsForATableCreateAndRejectsTheNonEmptySchema() throws Exception {
+    String catalog = "delete_create_race";
+    String schemaFullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    UUID schemaId = createRaceSchema(catalog);
 
     TestUtils.assertApiException(
         () ->
@@ -626,13 +629,13 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                   held.persist(newTable(schemaId, "created"));
                 },
                 () -> {
-                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(false));
+                  schemaOperations.deleteSchema(schemaFullName, Optional.of(false));
                   return null;
                 }),
         ErrorCode.FAILED_PRECONDITION,
         "Cannot delete schema with tables");
 
-    assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME).getSchemaId())
+    assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
         .isEqualTo(schemaId.toString());
     assertThat(tableNames(schemaId)).containsExactly("created");
   }

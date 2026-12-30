@@ -233,6 +233,9 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
     // Deletes that race a concurrent write or cascade, each on its own schema.
     assertDeleteRacingADropIsNotFound();
     assertForceSchemaDeleteDeletesItsFunctions();
+
+    // A create that races a delete of its schema, on its own schema.
+    assertCreateRacingASchemaDeleteFindsNoSchema();
   }
 
   /**
@@ -244,30 +247,34 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
       throws ApiException {
     schemaOperations.createSchema(new CreateSchema().name(schema).catalogName(CATALOG_NEW_NAME));
     for (String name : functionNames) {
-      functionOperations.createFunction(
-          new CreateFunctionRequest()
-              .functionInfo(
-                  new CreateFunction()
-                      .name(name)
-                      .catalogName(CATALOG_NEW_NAME)
-                      .schemaName(schema)
-                      .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                      .isDeterministic(true)
-                      .externalLanguage("python")
-                      .dataType(ColumnTypeName.INT)
-                      .fullDataType("Integer")
-                      .isNullCall(false)
-                      .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                      .routineDefinition("def test():\n  return 1")
-                      .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                      .specificName("test")
-                      .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                      // The CLI requires at least one input parameter.
-                      .inputParams(
-                          new FunctionParameterInfos()
-                              .parameters(
-                                  List.of(functionParameter("a", 0), functionParameter("b", 1))))));
+      functionOperations.createFunction(functionRequest(schema, name));
     }
+  }
+
+  /** A request to create the function {@code name} with two input parameters in {@code schema}. */
+  private static CreateFunctionRequest functionRequest(String schema, String name) {
+    return new CreateFunctionRequest()
+        .functionInfo(
+            new CreateFunction()
+                .name(name)
+                .catalogName(CATALOG_NEW_NAME)
+                .schemaName(schema)
+                .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+                .isDeterministic(true)
+                .externalLanguage("python")
+                .dataType(ColumnTypeName.INT)
+                .fullDataType("Integer")
+                .isNullCall(false)
+                .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+                .routineDefinition("def test():\n  return 1")
+                .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+                .specificName("test")
+                .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+                // The CLI requires at least one input parameter.
+                .inputParams(
+                    new FunctionParameterInfos()
+                        .parameters(
+                            List.of(functionParameter("a", 0), functionParameter("b", 1)))));
   }
 
   /** A delete that waits for a concurrent delete of the function reports it as not found. */
@@ -338,42 +345,17 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
   }
 
   /** A function create that waits for a delete of its schema finds no schema, leaving no orphan. */
-  @Test
-  public void createRacingASchemaDeleteFindsNoSchema() throws Exception {
-    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
+  private void assertCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
+    String schema = "create_race";
+    createSchemaWithFunctions(schema);
     UUID id =
-        UUID.fromString(
-            schemaOperations
-                .createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME))
-                .getSchemaId());
+        UUID.fromString(schemaOperations.getSchema(CATALOG_NEW_NAME + "." + schema).getSchemaId());
 
     TestUtils.assertApiException(
         () ->
             runBlockedByHeldWrite(
                 held -> deleteRow(held, SchemaInfoDAO.class, id),
-                () ->
-                    functionOperations.createFunction(
-                        new CreateFunctionRequest()
-                            .functionInfo(
-                                new CreateFunction()
-                                    .name(FUNCTION_NAME)
-                                    .catalogName(CATALOG_NAME)
-                                    .schemaName(SCHEMA_NAME)
-                                    .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                                    .isDeterministic(true)
-                                    .externalLanguage("python")
-                                    .dataType(ColumnTypeName.INT)
-                                    .fullDataType("Integer")
-                                    .isNullCall(false)
-                                    .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                                    .routineDefinition("def test():\n  return 1")
-                                    .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                                    .specificName("test")
-                                    .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                                    // The CLI requires at least one input parameter.
-                                    .inputParams(
-                                        new FunctionParameterInfos()
-                                            .parameters(List.of(functionParameter("a", 0))))))),
+                () -> functionOperations.createFunction(functionRequest(schema, FUNCTION_NAME))),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");
 

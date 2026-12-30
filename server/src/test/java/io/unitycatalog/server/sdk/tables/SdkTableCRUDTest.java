@@ -466,10 +466,22 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .isEqualTo(columns);
   }
 
-  /** A staging table create that waits for a delete of its schema finds no schema. */
+  /** The table CRUD scenario, then a staging table create that races a delete of its schema. */
   @Test
-  public void stagingCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
-    UUID id = UUID.fromString(schemaId);
+  @Override
+  public void testTableCRUD() throws Exception {
+    super.testTableCRUD();
+    assertStagingCreateRacingASchemaDeleteFindsNoSchema();
+  }
+
+  /** A staging table create that waits for a delete of its schema finds no schema. */
+  private void assertStagingCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
+    String schema = "staging_create_race";
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(new CreateSchema().name(schema).catalogName(TestUtils.CATALOG_NAME))
+                .getSchemaId());
 
     TestUtils.assertApiException(
         () ->
@@ -479,7 +491,7 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                     localTablesApi.createStagingTable(
                         new CreateStagingTable()
                             .catalogName(TestUtils.CATALOG_NAME)
-                            .schemaName(TestUtils.SCHEMA_NAME)
+                            .schemaName(schema)
                             .name("orphan"))),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");

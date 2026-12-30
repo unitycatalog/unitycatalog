@@ -158,6 +158,10 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertDropRacingARenameDoesNotDeleteTheRenamedCatalog();
     assertForceDeleteFailsClosedWhenASchemaWasRenamedWhileItWasBlocked();
     assertForceDeleteFailsClosedWhenASchemaWasDroppedWhileItWasBlocked();
+
+    // Deletes that race a schema create, each on its own catalog.
+    assertForceDeleteWaitsForASchemaCreateAndDeletesTheSchema();
+    assertDeleteWaitsForASchemaCreateAndRejectsTheNonEmptyCatalog();
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed catalog. */
@@ -273,9 +277,9 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   }
 
   /** A force delete that waits for a schema create deletes the new schema with the catalog. */
-  @Test
-  public void forceDeleteWaitsForASchemaCreateAndDeletesTheSchema() throws Exception {
-    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("create_race")).getId());
+  private void assertForceDeleteWaitsForASchemaCreateAndDeletesTheSchema() throws Exception {
+    UUID id =
+        UUID.fromString(catalogOperations.createCatalog(newCatalog("force_create_race")).getId());
 
     runBlockedByHeldWrite(
         held -> {
@@ -284,21 +288,21 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
           held.persist(newSchema(id));
         },
         () -> {
-          catalogOperations.deleteCatalog("create_race", Optional.of(true));
+          catalogOperations.deleteCatalog("force_create_race", Optional.of(true));
           return null;
         });
 
     assertThat(countChildren(SchemaInfoDAO.class, "catalogId", id)).isZero();
     TestUtils.assertApiException(
-        () -> catalogOperations.getCatalog("create_race"),
+        () -> catalogOperations.getCatalog("force_create_race"),
         ErrorCode.CATALOG_NOT_FOUND,
         "Catalog not found");
   }
 
   /** A delete that waits for a schema create sees the new schema and rejects the catalog. */
-  @Test
-  public void deleteWaitsForASchemaCreateAndRejectsTheNonEmptyCatalog() throws Exception {
-    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("create_race")).getId());
+  private void assertDeleteWaitsForASchemaCreateAndRejectsTheNonEmptyCatalog() throws Exception {
+    UUID id =
+        UUID.fromString(catalogOperations.createCatalog(newCatalog("delete_create_race")).getId());
 
     TestUtils.assertApiException(
         () ->
@@ -308,13 +312,13 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
                   held.persist(newSchema(id));
                 },
                 () -> {
-                  catalogOperations.deleteCatalog("create_race", Optional.of(false));
+                  catalogOperations.deleteCatalog("delete_create_race", Optional.of(false));
                   return null;
                 }),
         ErrorCode.FAILED_PRECONDITION,
         "Cannot delete catalog with schemas");
 
-    assertThat(catalogOperations.getCatalog("create_race").getId()).isEqualTo(id.toString());
+    assertThat(catalogOperations.getCatalog("delete_create_race").getId()).isEqualTo(id.toString());
     assertThat(countChildren(SchemaInfoDAO.class, "catalogId", id)).isEqualTo(1);
   }
 
