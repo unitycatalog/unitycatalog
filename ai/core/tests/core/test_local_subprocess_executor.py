@@ -931,6 +931,35 @@ def test_long_traceback_keeps_the_exception_line_when_notes_follow_it():
     assert result.endswith("\nValueError: the real cause")
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("raise ValueError('x' * 90_000 + 'end')", "..." + "x" * 79_993 + "end\n"),
+        # `traceback` writes a group's own line before its sub-exceptions.
+        pytest.param(
+            "raise ExceptionGroup('one', [ValueError('x' * 90_000)])",
+            f"...{'x' * 79_917}\n    +{'-' * 36}\nExceptionGroup: one (1 sub-exception)",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="requires Python 3.11"),
+        ),
+    ],
+    ids=["plain exception", "one-member group"],
+)
+def test_long_traceback_text(body, expected):
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
+    assert not succeeded
+    assert result == expected
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires Python 3.11")
+def test_long_group_message_keeps_the_last_sub_exception_type():
+    body = "raise ExceptionGroup('g' * 50_000, [ValueError('the child ' + 'x' * 50_000)])"
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
+    assert not succeeded
+    assert len(result) == 80_000
+    assert "| ValueError: the child xxx" in result
+    assert result.endswith("-\nExceptionGroup: " + "g" * 984)
+
+
 def test_cyclic_result_is_reported_as_an_error():
     src = "def f():\n    x = [1]\n    x.append(x)\n    return x\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
