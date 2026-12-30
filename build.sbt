@@ -722,14 +722,13 @@ lazy val cli = (project in file("examples") / "cli")
       // delta-storage writes S3 commits with Guava but does not declare it. Keep it on the version the
       // server resolves: the tarball ships both projects' jars.
       "com.google.guava" % "guava" % "33.7.2-jre",
+      // A direct dependency, not an override, so a newer version from parquet-hadoop still wins.
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
-    // The server's dependencyOverrides do not reach this project, and its jars ship in the
-    // tarball and the Docker image.
-    dependencyOverrides += "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
   )
 
