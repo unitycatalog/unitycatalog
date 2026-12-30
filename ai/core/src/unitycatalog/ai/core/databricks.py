@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Unio
 
 from typing_extensions import override
 
-from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
+from unitycatalog.ai.core.base import (
+    BaseFunctionClient,
+    FunctionExecutionResult,
+    InvalidFunctionCallError,
+)
 from unitycatalog.ai.core.envs.databricks_env_vars import (
     UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT,
     UCAI_DATABRICKS_WAREHOUSE_EXECUTE_FUNCTION_BYTE_LIMIT,
@@ -688,7 +692,14 @@ class DatabricksFunctionClient(BaseFunctionClient):
         Returns:
             FunctionExecutionResult: The result of executing the function.
         """
-        return super().execute_function(function_name, parameters, **kwargs)
+        from databricks.sdk.errors.platform import NotFound
+
+        # Looked up first, so that a NotFound from running the function is not taken for this one.
+        try:
+            function_info = self.get_function(function_name, **kwargs)
+        except NotFound as e:
+            raise InvalidFunctionCallError(f"Function {function_name} does not exist.") from e
+        return self._execute_function_info(function_name, function_info, parameters, **kwargs)
 
     @override
     def _execute_uc_function(

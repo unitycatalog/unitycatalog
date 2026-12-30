@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from unitycatalog.ai.core.base import (
     BaseFunctionClient,
+    InvalidFunctionCallError,
     get_uc_function_client,
     set_uc_function_client,
 )
@@ -124,6 +125,14 @@ def test_validate_input_params(client):
         match="Function does not have input parameters, but parameters {'param1': 1, 'param2': 'value'} were provided.",
     ):
         client.validate_input_params(None, {"param1": 1, "param2": "value"})
+
+
+def test_execute_function_rejects_function_that_does_not_exist(client):
+    with patch.object(client, "get_function", return_value=None):
+        with pytest.raises(
+            InvalidFunctionCallError, match="^Function cat.sch.missing does not exist.$"
+        ):
+            client.execute_function("cat.sch.missing", {"param1": 1})
 
 
 def test_set_function_info(client):

@@ -12,7 +12,7 @@ from litellm.types.utils import (
     ModelResponse,
 )
 
-from unitycatalog.ai.core.base import FunctionExecutionResult
+from unitycatalog.ai.core.base import FunctionExecutionResult, InvalidFunctionCallError
 from unitycatalog.ai.core.client import BaseFunctionClient
 from unitycatalog.ai.litellm.utils import (
     ConversationMessage,
@@ -553,4 +553,48 @@ def test_generate_tool_call_messages_validate_default_client(
             response=mock_message_single_tool,
             conversation_history=dummy_history,
             client=client,
+        )
+
+
+def test_generate_tool_call_messages_sends_rejected_arguments_to_model(
+    mock_message_multiple_tools, mock_client, dummy_history
+):
+    error = "Parameter location is required but not provided."
+    mock_client.execute_function.side_effect = [
+        FunctionExecutionResult(format="SCALAR", value="65 degrees"),
+        InvalidFunctionCallError(error),
+        FunctionExecutionResult(format="SCALAR", value="40 degrees"),
+    ]
+
+    *_, first, second, third = generate_tool_call_messages(
+        response=mock_message_multiple_tools,
+        conversation_history=dummy_history,
+        client=mock_client,
+    )
+
+    assert mock_client.execute_function.call_count == 3
+    assert (first["tool_call_id"], first["content"]) == (
+        "call_HSQTsZTvFfLySGY250051VQz",
+        "65 degrees",
+    )
+    assert (second["tool_call_id"], second["content"]) == (
+        "call_Ozd6L5vXIuKPlsmomMVPsHFM",
+        json.dumps({"error": error}),
+    )
+    assert (third["tool_call_id"], third["content"]) == (
+        "call_MKQQrCiQhKXM6ZWtGTsASIXd",
+        "40 degrees",
+    )
+
+
+def test_generate_tool_call_messages_raises_errors_the_model_cannot_correct(
+    mock_message_multiple_tools, mock_client, dummy_history
+):
+    mock_client.execute_function.side_effect = ValueError("Use 'serverless' execution mode.")
+
+    with pytest.raises(ValueError, match="Use 'serverless' execution mode."):
+        generate_tool_call_messages(
+            response=mock_message_multiple_tools,
+            conversation_history=dummy_history,
+            client=mock_client,
         )
