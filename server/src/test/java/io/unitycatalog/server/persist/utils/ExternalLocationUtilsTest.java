@@ -1356,6 +1356,86 @@ public class ExternalLocationUtilsTest {
     }
   }
 
+  /** A stored location with a trailing slash is still the resource that its own paths belong to. */
+  @Test
+  public void azurePathUnderLocationStoredWithTrailingSlashIsAccepted() {
+    String root = "abfss://c@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("EXTERNAL")
+            .url(root + "/data/a/")
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("location")
+            .url(root + "/files/")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+    for (String path : List.of("/data/a", "/data/a/t", "/files", "/files/t")) {
+      NormalizedURL url = NormalizedURL.from(root + path);
+      assertThatCode(() -> externalLocationUtils.validatePathAccess(url))
+          .as(path)
+          .doesNotThrowAnyException();
+      assertThatCode(() -> externalLocationUtils.getExternalLocationCredentialForPath(url))
+          .as(path)
+          .doesNotThrowAnyException();
+    }
+    // Another spelling of the same storage is still refused.
+    for (String path : List.of("/data/%61", "/data/%61/t", "/file%73/t")) {
+      NormalizedURL url = NormalizedURL.from(root + path);
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(url))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    }
+  }
+
+  /** Credentials leave out a query or a fragment, so the catalog's files are under data/a. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket,?x=1",
+    "s3://bucket,#x",
+    "gs://bucket,?x=1",
+    "gs://bucket,#x",
+    "abfss://c@account.dfs.core.windows.net,?x=1",
+    "abfss://c@account.dfs.core.windows.net,#x"
+  })
+  public void plainPathCannotReachManagedStorageStoredWithQueryOrFragment(
+      String bucket, String suffix) {
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(
+                bucket + "/data/a" + suffix + "/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+
+    NormalizedURL url = NormalizedURL.from(bucket + "/data/a/t");
+    session.beginTransaction();
+    assertManagedStorageOverlap(
+        url,
+        ErrorCode.INVALID_ARGUMENT,
+        () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+    session.getTransaction().commit();
+    assertManagedStorageOverlap(
+        url,
+        ErrorCode.PERMISSION_DENIED,
+        () -> externalLocationUtils.getClientCredentialForPath(url));
+    assertThat(
+            externalLocationUtils.getClientCredentialForPath(
+                NormalizedURL.from(bucket + "/data/ab")))
+        .isEmpty();
+  }
+
   /**
    * A path under an external volume can have a managed storage segment as written. Whether it is
    * allowed depends on where the volume is stored.
@@ -2287,8 +2367,9 @@ public class ExternalLocationUtilsTest {
   }
 
   /**
-   * The alias scan skips stored S3 and GCS locations without a storage identity marker, so those
-   * must be their own identity. A new fold in storageIdentity fails here until its marker is added.
+   * For a plain path, the alias scan skips stored S3 and GCS locations that match no alias pattern,
+   * so those must be their own identity. A new fold in storageIdentity fails here until its pattern
+   * is added.
    */
   @ParameterizedTest
   @ValueSource(
@@ -2301,13 +2382,13 @@ public class ExternalLocationUtilsTest {
         "gs://bucket/root/gcs-table",
         "gs://bucket/root/a_b/c+d"
       })
-  public void markerFreeLocationIsItsOwnStorageIdentity(String location) {
+  public void locationWithoutAliasSpellingIsItsOwnStorageIdentity(String location) {
     NormalizedURL url = NormalizedURL.from(location);
-    assertThat(ExternalLocationUtils.STORAGE_IDENTITY_MARKERS).noneMatch(url.toString()::contains);
+    assertThat(hasAliasSpelling(url)).isFalse();
     assertThat(ExternalLocationUtils.storageIdentity(url)).isEqualTo(url);
   }
 
-  /** Each marker is needed: a location that contains it can have another identity. */
+  /** A location with an escape, a query or a fragment can have another identity, so it is read. */
   @ParameterizedTest
   @ValueSource(
       strings = {
@@ -2316,9 +2397,17 @@ public class ExternalLocationUtilsTest {
         "s3://bucket/root/orders#x",
         "gs://bucket/root/gcs%2Dtable"
       })
-  public void markedLocationCanDifferFromItsStorageIdentity(String location) {
+  public void locationWithAliasSpellingCanDifferFromItsStorageIdentity(String location) {
     NormalizedURL url = NormalizedURL.from(location);
+    assertThat(hasAliasSpelling(url)).isTrue();
     assertThat(ExternalLocationUtils.storageIdentity(url)).isNotEqualTo(url);
+  }
+
+  /** Matches the SQL LIKE patterns of the alias scan, which use {@code !} as the escape. */
+  private static boolean hasAliasSpelling(NormalizedURL url) {
+    return ExternalLocationUtils.ALIAS_SPELLING_PATTERNS.stream()
+        .map(like -> like.replace("!%", "\0").replace("%", "\\E.*\\Q").replace("\0", "%"))
+        .anyMatch(like -> url.toString().matches("\\Q" + like + "\\E"));
   }
 
   private static boolean fullScanPendingCleanupOverlap(List<String> pending, NormalizedURL path) {

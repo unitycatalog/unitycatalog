@@ -39,6 +39,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -224,7 +225,8 @@ public class ExternalLocationUtils {
    * the same storage as a differently written one: with an escape, a query or a fragment, or not in
    * the form {@link NormalizedURL} writes (a trailing or repeated slash, or a dot segment).
    */
-  private static final List<String> ALIAS_SPELLING_PATTERNS =
+  @VisibleForTesting
+  static final List<String> ALIAS_SPELLING_PATTERNS =
       List.of("%!%%", "%?%", "%#%", "%/", "%/.%", "%://%//%");
 
   private static final String FORCE_HINT = "Set force to true to skip this check.";
@@ -445,7 +447,7 @@ public class ExternalLocationUtils {
     if (scheme != UriScheme.ABFS && scheme != UriScheme.ABFSS) {
       return;
     }
-    if (hasStorageAlias(
+    if (hasAliasOfAnotherLocation(
         session,
         url,
         EXTERNAL_LOCATION_AND_DATA_SECURABLE_TYPES.stream()
@@ -770,7 +772,7 @@ public class ExternalLocationUtils {
     // location covers it under another spelling.
     UriScheme scheme = UriScheme.fromURI(url.toUri());
     if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
-        && hasStorageAlias(
+        && hasAliasOfAnotherLocation(
             session,
             url,
             List.of(SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.EXTERNAL_LOCATION)),
@@ -1444,6 +1446,32 @@ public class ExternalLocationUtils {
 
   private static boolean hasStorageAlias(
       Session session, NormalizedURL path, List<DaoClassInfo> types, boolean includeSubdir) {
+    return anyAliasCandidate(
+        session, path, types, stored -> hasStorageAlias(path, stored, includeSubdir));
+  }
+
+  /**
+   * Like {@link #hasStorageAlias(Session, NormalizedURL, List, boolean)}, for a check that refuses
+   * a path because another resource is stored there in a different spelling. A stored location that
+   * covers the path, or is under it, once it is normalized is not another one, even if an earlier
+   * release stored it with, for example, a trailing slash.
+   */
+  private static boolean hasAliasOfAnotherLocation(
+      Session session, NormalizedURL path, List<DaoClassInfo> types, boolean includeSubdir) {
+    return anyAliasCandidate(
+        session,
+        path,
+        types,
+        stored -> {
+          NormalizedURL storedUrl = NormalizedURL.from(stored);
+          return !stillCovers(path, storedUrl)
+              && !stillCovers(storedUrl, path)
+              && hasStorageAlias(path, stored, includeSubdir);
+        });
+  }
+
+  private static boolean anyAliasCandidate(
+      Session session, NormalizedURL path, List<DaoClassInfo> types, Predicate<String> isAlias) {
     for (DaoClassInfo type : types) {
       Optional<AliasCandidates> candidates = aliasCandidates(path, type.urlFieldName);
       if (candidates.isEmpty()) {
@@ -1465,7 +1493,7 @@ public class ExternalLocationUtils {
       candidates.get().parameters().forEach(query::setParameter);
       candidates.get().listParameters().forEach(query::setParameterList);
       try (Stream<String> locations = query.getResultStream()) {
-        if (locations.anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
+        if (locations.anyMatch(isAlias)) {
           return true;
         }
       }
@@ -1657,12 +1685,6 @@ public class ExternalLocationUtils {
     String subtree = prefix.endsWith("/") ? prefix : prefix + "/";
     return prefix.isEmpty() || key.equals(prefix) || key.startsWith(subtree);
   }
-
-  /**
-   * The characters through which {@link #storageIdentity} can change a normalized location. It also
-   * changes an Azure location whose host has capital letters.
-   */
-  @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
 
   /**
    * Credential policies, Azure prefix cleanup and local file access use the decoded path. An Azure

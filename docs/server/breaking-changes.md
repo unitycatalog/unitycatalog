@@ -15,6 +15,19 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   Fix clients that send the same key twice in one object. The same key in different objects is still accepted.
 - The Iceberg REST and `/delta/v1` APIs are unchanged and do not reject repeated keys.
 
+**Locations that overlap managed storage in a different spelling are refused.**
+
+- On S3, GCS and Azure, two locations can be written differently and still name the same storage, for example
+  `s3://bucket/data/%61` and `s3://bucket/data/a`. An existing external table or volume that overlaps managed storage in
+  this way no longer gets credentials: client requests for table, volume or path credentials return `PERMISSION_DENIED`.
+  Its files and its stored location are not changed. Move its data to a location outside managed storage and create the
+  table or volume again there.
+- Creating such an external table or volume now returns `INVALID_ARGUMENT`. So does creating a catalog, schema, managed
+  table or registered model whose managed storage would overlap an existing table, volume or model stored in a different
+  spelling.
+- Before you upgrade, check stored locations that contain `%`, `?` or `#`, have a trailing slash, a repeated slash or a
+  dot segment, or name an Azure host with capital letters.
+
 ## 0.8.0
 
 ### Breaking changes
