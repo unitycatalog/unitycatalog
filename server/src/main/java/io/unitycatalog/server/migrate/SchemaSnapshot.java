@@ -70,6 +70,14 @@ record SchemaSnapshot(List<String> entries) {
       where con.contype = 'c' and n.nspname = current_schema()
       """;
 
+  /** One value of {@link #POSTGRES_RESTORED_LIST}: a varchar literal cast to text on its own. */
+  private static final Pattern POSTGRES_RESTORED_VALUE =
+      Pattern.compile("\\(('(?:[^']|'')*'::character varying)\\)::text");
+
+  /** A list of values as PostgreSQL prints it once pg_dump and pg_restore have copied it. */
+  private static final Pattern POSTGRES_RESTORED_LIST =
+      Pattern.compile("ARRAY\\[(%1$s(?:, %1$s)*)\\]".formatted(POSTGRES_RESTORED_VALUE.pattern()));
+
   /** MySQL's enum and set values, and each column's collation where it is not the database's. */
   private static final String MYSQL_COLUMN_DETAILS =
       """
@@ -223,6 +231,9 @@ record SchemaSnapshot(List<String> entries) {
         if (track.isSchemaTable(table)) {
           // PostgreSQL's definition starts with "CHECK"; the others give the bare clause.
           String clause = rs.getString(2).replaceAll("\\s+", " ").trim();
+          if (kind == DatabaseKind.POSTGRESQL) {
+            clause = asCreated(clause);
+          }
           String enforced =
               kind == DatabaseKind.MYSQL && "NO".equalsIgnoreCase(rs.getString(3))
                   ? " not enforced"
@@ -233,6 +244,23 @@ record SchemaSnapshot(List<String> entries) {
       }
     }
     return checks;
+  }
+
+  /**
+   * A PostgreSQL CHECK clause as PostgreSQL prints it when the steps created the constraint. For
+   * {@code a IN ('X', 'Y')} on a varchar column that is {@code (ARRAY['X'::character varying,
+   * ...])::text[]}. pg_dump writes that text, and PostgreSQL prints the constraint that pg_restore
+   * creates from it as {@code ARRAY[('X'::character varying)::text, ...]}, which is the same rule.
+   */
+  static String asCreated(String clause) {
+    return POSTGRES_RESTORED_LIST
+        .matcher(clause)
+        .replaceAll(
+            list ->
+                Matcher.quoteReplacement(
+                    "(ARRAY["
+                        + POSTGRES_RESTORED_VALUE.matcher(list.group(1)).replaceAll("$1")
+                        + "])::text[]"));
   }
 
   /**

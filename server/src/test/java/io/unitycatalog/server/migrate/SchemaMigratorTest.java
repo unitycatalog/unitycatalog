@@ -66,6 +66,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SchemaMigratorTest {
 
@@ -1572,6 +1573,37 @@ public class SchemaMigratorTest {
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 25);
     assertThat(SchemaSnapshot.of(db.dataSource()))
         .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  /**
+   * docs/server/upgrades.md backs a PostgreSQL database up with pg_dump, which writes each CHECK as
+   * PostgreSQL prints it. Creating the checks again from that text is what pg_restore does.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"23", "33"})
+  void acceptsAPostgresqlDatabaseRestoredFromADump(String version) throws SQLException {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.POSTGRESQL, "only PostgreSQL");
+    UpgradeTestUtils.migrateTo(db, version);
+    List<String> restore = new ArrayList<>();
+    try (Connection connection = db.dataSource().getConnection();
+        Statement statement = connection.createStatement();
+        ResultSet checks =
+            statement.executeQuery(
+                "SELECT conrelid::regclass, conname, pg_get_constraintdef(oid) FROM pg_constraint"
+                    + " WHERE contype = 'c' AND connamespace = current_schema()::regnamespace")) {
+      while (checks.next()) {
+        restore.add(
+            "ALTER TABLE %1$s DROP CONSTRAINT \"%2$s\", ADD CONSTRAINT \"%2$s\" %3$s"
+                .formatted(checks.getString(1), checks.getString(2), checks.getString(3)));
+      }
+    }
+    assertThat(restore).isNotEmpty();
+    restore.forEach(sql -> UpgradeTestUtils.execute(db, sql));
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    assertThat(migrator.upgradeSchema())
+        .isEqualTo(releaseSteps(migrator) - Integer.parseInt(version));
+    migrator.requireCurrentSchema();
   }
 
   @Test
