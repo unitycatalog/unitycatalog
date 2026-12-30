@@ -107,10 +107,18 @@ public final class MutablePropertyMap {
           }
         });
     // Deletions: loaded keys no longer present in the current view.
+    boolean hasDeletions = false;
     for (Map.Entry<String, PropertyDAO> entry : loadedByKey.entrySet()) {
       if (!current.containsKey(entry.getKey())) {
         session.remove(entry.getValue());
+        hasDeletions = true;
       }
+    }
+    // Hibernate runs inserts before deletes when it flushes. On a database whose key comparison
+    // ignores case, replacing a key with one that differs only in case, such as Tier with tier,
+    // would then break the unique key, so the deletions are flushed first.
+    if (hasDeletions) {
+      session.flush();
     }
     // Inserts and updates.
     for (Map.Entry<String, String> entry : current.entrySet()) {
