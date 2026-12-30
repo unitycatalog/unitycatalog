@@ -56,6 +56,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.stubbing.Answer;
 import org.springframework.expression.spel.SpelEvaluationException;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.expression.spel.support.ReflectivePropertyAccessor;
 
 class UnityAccessEvaluatorTest {
 
@@ -95,7 +96,7 @@ class UnityAccessEvaluatorTest {
   }
 
   @Test
-  void reusesTheParsedExpressionButChecksEachGrant() throws Exception {
+  void reusesTheParsedExpressionAndAccessorButChecksEachGrant() throws Exception {
     UnityCatalogAuthorizer authorizer = mock();
     UUID principal = UUID.randomUUID();
     UUID table = UUID.randomUUID();
@@ -109,9 +110,13 @@ class UnityAccessEvaluatorTest {
         .thenReturn(Optional.of(true));
 
     try (var parsers =
-        mockConstruction(
-            SpelExpressionParser.class,
-            withSettings().defaultAnswer(delegatesTo(new SpelExpressionParser())))) {
+            mockConstruction(
+                SpelExpressionParser.class,
+                withSettings().defaultAnswer(delegatesTo(new SpelExpressionParser())));
+        var accessors =
+            mockConstruction(
+                ReflectivePropertyAccessor.class,
+                withSettings().defaultAnswer(delegatesTo(new ReflectivePropertyAccessor())))) {
       UnityAccessEvaluator evaluator = new UnityAccessEvaluator(authorizer, true);
       assertThat(evaluator.evaluate(principal, expression, resources, Map.of())).isTrue();
       assertThat(evaluator.evaluate(principal, expression, resources, Map.of())).isFalse();
@@ -119,6 +124,7 @@ class UnityAccessEvaluatorTest {
           .isTrue();
       assertThat(parsers.constructed()).hasSize(1);
       verify(parsers.constructed().get(0)).parseExpression(expression);
+      assertThat(accessors.constructed()).hasSize(1);
     }
   }
 
