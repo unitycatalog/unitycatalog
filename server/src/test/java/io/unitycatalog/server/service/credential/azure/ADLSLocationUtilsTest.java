@@ -208,6 +208,34 @@ public class ADLSLocationUtilsTest {
             });
   }
 
+  @Test
+  public void testIsAbfssDatalakePath() {
+    assertThat(
+            ADLSLocationUtils.isAbfssDatalakePath(
+                "abfss://container@teststorage.dfs.core.windows.net/path"))
+        .isTrue();
+    assertThat(
+            ADLSLocationUtils.isAbfssDatalakePath(
+                "abfss://container@teststorage.z01.dfs.storage.azure.net/path"))
+        .isTrue();
+    assertThat(
+            ADLSLocationUtils.isAbfssDatalakePath(
+                "ABFSS://container@teststorage.z01.dfs.storage.azure.net/path"))
+        .isFalse();
+    assertThat(
+            ADLSLocationUtils.isAbfssDatalakePath(
+                "abfs://container@teststorage.dfs.core.windows.net/path"))
+        .isFalse();
+    assertThat(
+            ADLSLocationUtils.isAbfssDatalakePath(
+                "abfss://container@teststorage.blob.core.windows.net/path"))
+        .isFalse();
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath("s3://bucket/path")).isFalse();
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath("gs://bucket/path")).isFalse();
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath("not a url")).isFalse();
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath(null)).isFalse();
+  }
+
   private static void assertInvalidDatalakeArgument(NormalizedURL location) {
     assertThatThrownBy(() -> ADLSLocationUtils.parseDatalakeLocation(location))
         .as("URL: %s", location)

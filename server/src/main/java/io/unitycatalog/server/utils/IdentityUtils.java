@@ -16,14 +16,15 @@ public class IdentityUtils {
   public static final String ADMIN_OWNER = "admin";
 
   public static String findPrincipalEmailAddress() {
-    return findPrincipalEmailAddress(ServiceRequestContext.current());
+    return principalEmailAddress(ServiceRequestContext.current());
   }
 
   /**
-   * The caller's email, or for a SCIM token its principal's user id; null without a token. An IdP
-   * token's {@code sub} is not an email, so {@code AuthDecorator} records its user's email.
+   * The caller of {@code ctx}, lower-cased as emails are stored, or null without a token. For a
+   * SCIM token it is the principal's user id. An IdP token's {@code sub} is not an email, so {@code
+   * AuthDecorator} records its user's email.
    */
-  public static String findPrincipalEmailAddress(ServiceRequestContext ctx) {
+  public static String principalEmailAddress(ServiceRequestContext ctx) {
     String linkedUserEmail = ctx.attr(AuthDecorator.PRINCIPAL_EMAIL_ATTR);
     if (linkedUserEmail != null) {
       return linkedUserEmail;
@@ -32,7 +33,9 @@ public class IdentityUtils {
     // TODO: if/when authorization becomes mandatory, maybe just throw an exception here?
     if (decodedJWT != null) {
       Claim sub = decodedJWT.getClaim(JwtClaim.SUBJECT.key());
-      return sub.asString();
+      // Emails are stored lower-case, so the caller is recorded in that form whatever the token
+      // says.
+      return Names.lower(sub.asString());
     } else {
       return null;
     }

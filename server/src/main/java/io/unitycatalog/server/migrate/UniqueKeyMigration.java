@@ -23,7 +23,7 @@ import org.flywaydb.core.api.migration.Context;
  * such a step sends as plain SQL are the generated {@code ALTER TABLE}s, so they can be checked
  * against the declaration instead of read.
  */
-abstract class UniqueKeyMigration extends BaseJavaMigration {
+public abstract class UniqueKeyMigration extends BaseJavaMigration {
 
   /** Identifiers come from code and are emitted unquoted, so only plain ones are accepted. */
   private static final Pattern IDENTIFIER = Pattern.compile("[a-z][a-z0-9_]*");
@@ -199,7 +199,7 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
    * Locale.ROOT keeps a Turkish default locale from turning {@code I} into a dotless {@code ı}; it
    * lower-cases non-ASCII letters too ({@code JOSÉ} to {@code josé}).
    */
-  static String lowercase(String value) {
+  public static String lowercase(String value) {
     return value == null ? null : value.toLowerCase(Locale.ROOT);
   }
 
