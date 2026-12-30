@@ -465,7 +465,8 @@ lazy val server = (project in file("server"))
       "com.azure" % "azure-identity" % "1.18.6",
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
-      // For GCS Access
+      // For GCS Access. Keep google-auth-library-oauth2-http on the version google-cloud-storage
+      // depends on; both come from the same google-cloud-java release.
       "com.google.cloud" % "google-cloud-storage" % "2.79.0",
       "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
@@ -515,8 +516,7 @@ lazy val server = (project in file("server"))
       // Also a direct dependency so the published POM carries the Failsafe pin from
       // dependencyOverrides below; see the TODO there.
       "dev.failsafe" % "failsafe" % "3.2.3",
-      // Also a direct dependency so the published POM carries the snappy-java pin from
-      // dependencyOverrides below.
+      // A direct dependency, not an override, so the published POM carries the version too.
       "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
@@ -580,7 +580,6 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
-      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
@@ -722,15 +721,16 @@ lazy val cli = (project in file("examples") / "cli")
       "com.amazonaws" % "aws-java-sdk-core" % awsSdkV1Version,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
-      "com.google.guava" % "guava" % "31.0.1-jre",
+      // delta-storage writes S3 commits with Guava but does not declare it. Keep it on the version the
+      // server resolves: the tarball ships both projects' jars.
+      "com.google.guava" % "guava" % "33.7.2-jre",
+      // A direct dependency, not an override, so a newer version from parquet-hadoop still wins.
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
-    // The server's dependencyOverrides do not reach this project, and its jars ship in the
-    // tarball and the Docker image.
-    dependencyOverrides += "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
   )
 
