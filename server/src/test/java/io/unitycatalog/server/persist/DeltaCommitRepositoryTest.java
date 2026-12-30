@@ -49,6 +49,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 
 public class DeltaCommitRepositoryTest {
 
@@ -128,16 +129,73 @@ public class DeltaCommitRepositoryTest {
         "metadata.schema.columns[1]: Column name is required.");
   }
 
+  @ParameterizedTest
+  @NullAndEmptySource
+  public void metadataCommitWithoutSchemaColumnsIsRejected(List<ColumnInfo> columns) {
+    assertInvalidSchemaCommitRejected(
+        new ColumnInfos().columns(columns), "metadata.schema must contain at least one column");
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  public void takenCommitWithEmptySchemaResolvesAsReplayOrConflict(List<ColumnInfo> columns) {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    DeltaCommit first = commit(1L, new DeltaMetadata().schema(schema(column())));
+    commits.postCommit(first);
+    List<ColumnInfo> before = columns();
+    ColumnInfos emptySchema = new ColumnInfos().columns(columns);
+    List<DeltaMetadata> metadataCases =
+        List.of(
+            new DeltaMetadata().description("replayed"),
+            new DeltaMetadata()
+                .properties(
+                    new DeltaCommitMetadataProperties()
+                        .properties(Map.of(TableProperties.UC_TABLE_ID, tableId.toString()))));
+    for (DeltaMetadata metadata : metadataCases) {
+      DeltaCommit replay = commit(1L, metadata.schema(emptySchema));
+      replay.getCommitInfo().setFileName(first.getCommitInfo().getFileName());
+      commits.postCommit(replay);
+      assertThat(columns()).isEqualTo(before);
+    }
+
+    // Schema-only empty metadata is rejected before replay handling or table lookup.
+    DeltaCommit schemaOnlyReplay = commit(1L, new DeltaMetadata().schema(emptySchema));
+    schemaOnlyReplay.getCommitInfo().setFileName(first.getCommitInfo().getFileName());
+    assertThatThrownBy(() -> commits.postCommit(schemaOnlyReplay))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("metadata.schema must contain at least one column");
+    DeltaCommit schemaOnlyMissingTable =
+        commit(1L, new DeltaMetadata().schema(emptySchema)).tableId(UUID.randomUUID().toString());
+    assertThatThrownBy(() -> commits.postCommit(schemaOnlyMissingTable))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("metadata.schema must contain at least one column");
+
+    DeltaCommit conflict =
+        commit(1L, new DeltaMetadata().description("conflict").schema(emptySchema));
+    assertThatThrownBy(() -> commits.postCommit(conflict))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.COMMIT_VERSION_CONFLICT);
+    assertThat(columns()).isEqualTo(before);
+    DeltaGetCommits getCommits =
+        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
+    assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(1L);
+  }
+
   private void assertInvalidSchemaCommitRejected(ColumnInfos invalidSchema, String message) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
     List<ColumnInfo> before = columns();
-    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(invalidSchema));
-
-    assertThatThrownBy(() -> commits.postCommit(invalid))
-        .isInstanceOf(BaseException.class)
-        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
-        .hasMessage(message);
+    // An invalid schema gets the same error with and without another metadata field.
+    for (DeltaMetadata metadata :
+        List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
+      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema));
+      assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
+          .isInstanceOf(BaseException.class)
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+          .hasMessage(message);
+    }
     assertThat(before).extracting(ColumnInfo::getName).containsExactly("c");
     assertThat(columns()).isEqualTo(before);
     DeltaGetCommits getCommits =
