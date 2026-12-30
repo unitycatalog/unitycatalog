@@ -141,6 +141,20 @@ class UCSingleCatalog
   private def shouldUseDeltaAPI: Boolean =
     DeltaVersionUtils.isDeltaRestApiReady(deltaCatalogLoaded, deltaRestApiEnabled)
 
+  /**
+   * Like [[shouldUseDeltaAPI]], but reads `deltaRestApi.enabled` from the live session conf
+   * (`spark.sql.catalog.<name>.deltaRestApi.enabled`), the same place Delta's commit client reads
+   * it when it commits, and falls back to the value captured in `initialize` when the session
+   * does not set it. A change of the setting after the catalog is initialized is honored.
+   */
+  private def shouldUseDeltaAPIAtCommit: Boolean = {
+    val liveEnabled = SparkSession.getActiveSession.flatMap(
+      _.conf.getOption(s"spark.sql.catalog.${name()}.${OptionsUtil.DELTA_API_ENABLED}"))
+      .map(_.trim.toBoolean)
+      .getOrElse(deltaRestApiEnabled)
+    DeltaVersionUtils.isDeltaRestApiReady(deltaCatalogLoaded, liveEnabled)
+  }
+
   /** Session default format (`spark.sql.sources.default`). */
   private def sessionDefaultProvider: String =
     SQLConf.get.getConf(SQLConf.DEFAULT_DATA_SOURCE_NAME)
@@ -605,10 +619,24 @@ class UCSingleCatalog
   }
 
   override def alterTable(ident: Identifier, changes: TableChange*): Table = {
-    // Spark represents ALTER TABLE ... RENAME COLUMN as a structured TableChange here.
-    if (changes.exists(_.isInstanceOf[TableChange.RenameColumn])) {
+    // Delta handles a rename together with other changes in one pass that does not carry
+    // per-column metadata across the rename (for example `delta.typeChanges` of a widened
+    // column), so a rename is accepted only on its own.
+    if (changes.size > 1 && changes.exists(_.isInstanceOf[TableChange.RenameColumn])) {
       throw new UnsupportedOperationException(
-        "ALTER TABLE RENAME COLUMN is not supported for Unity Catalog tables yet")
+        "RENAME COLUMN must be issued as its own ALTER TABLE statement, " +
+          "not combined with other changes")
+    }
+    // Only the Delta REST API path sends a managed table's new columns to UC. On the legacy commit
+    // path Delta would rename the column in the Delta log while UC keeps the old name.
+    if (changes.exists(_.isInstanceOf[TableChange.RenameColumn]) &&
+        !shouldUseDeltaAPIAtCommit &&
+        !isDeltaOrIcebergPathTable(ident) &&
+        resolveExistingTableForReplace(ident, allowMissingTable = true)
+          .exists(_.getTableType == TableType.MANAGED)) {
+      throw new UnsupportedOperationException(
+        "RENAME COLUMN on a managed Unity Catalog table requires the Delta REST API " +
+          "(deltaRestApi.enabled=true with Delta 4.3.0 or later)")
     }
     AlterTableAtomicity.validateAtomicTableChanges(
       changes.toArray, loadTable(ident).columns().map(_.name()))

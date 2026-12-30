@@ -2,9 +2,12 @@ package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.spark.sql.SparkSession;
@@ -50,6 +53,38 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
         "SetProperty, AddColumn",
         appendOnly,
         TableChange.addColumn(new String[] {"i"}, DataTypes.IntegerType));
+  }
+
+  @Test
+  public void testStandaloneRenameIsOneCommit() throws Exception {
+    long versionBefore = deltaVersion();
+
+    catalog.alterTable(IDENT, TableChange.renameColumn(new String[] {"s"}, "full_name"));
+
+    assertThat(deltaVersion()).isEqualTo(versionBefore + 1);
+    assertThat(storedColumns()).extracting(ColumnInfo::getName).containsExactly("i", "full_name");
+  }
+
+  @Test
+  public void testRenameCombinedWithOtherChangesIsRejectedWithoutChange() throws Exception {
+    sql("ALTER TABLE %s SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')", FULL_NAME);
+
+    // A top-level comment on another column.
+    assertRenameRejectedWithoutChange(
+        TableChange.renameColumn(new String[] {"s"}, "full_name"),
+        TableChange.updateColumnComment(new String[] {"i"}, "id comment"));
+    // A widening of the renamed column, whose type change history Delta would not record.
+    assertRenameRejectedWithoutChange(
+        TableChange.renameColumn(new String[] {"i"}, "id"),
+        TableChange.updateColumnType(new String[] {"i"}, DataTypes.LongType));
+    // A change Delta would refuse, which must not surface as Delta's error.
+    assertRenameRejectedWithoutChange(
+        TableChange.renameColumn(new String[] {"s"}, "full_name"),
+        TableChange.updateColumnType(new String[] {"i"}, DataTypes.StringType));
+    // A property, which Delta would commit before the rename.
+    assertRenameRejectedWithoutChange(
+        TableChange.setProperty("delta.appendOnly", "true"),
+        TableChange.renameColumn(new String[] {"s"}, "full_name"));
   }
 
   @Test
@@ -102,6 +137,42 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
         .hasMessageContaining("Apply each kind in its own ALTER TABLE.")
         .hasMessageContaining(expectedMessagePart);
     return thrown;
+  }
+
+  /**
+   * Asserts the call is rejected as a rename combined with other changes, and that the Delta
+   * version, the table properties and the schema stored in UC are as they were.
+   */
+  private void assertRenameRejectedWithoutChange(TableChange... changes) throws Exception {
+    long versionBefore = deltaVersion();
+    List<String> propertiesBefore = tableProperties();
+    List<String> columnsBefore = storedColumnJson();
+
+    Throwable thrown = catchThrowable(() -> catalog.alterTable(IDENT, changes));
+
+    // Check the table first, so a partial commit is what a failure reports.
+    assertThat(deltaVersion()).isEqualTo(versionBefore);
+    assertThat(tableProperties()).isEqualTo(propertiesBefore);
+    assertThat(storedColumnJson()).isEqualTo(columnsBefore);
+    assertThat(thrown)
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage(
+            "RENAME COLUMN must be issued as its own ALTER TABLE statement, "
+                + "not combined with other changes");
+  }
+
+  private long deltaVersion() {
+    return sql("DESCRIBE HISTORY %s LIMIT 1", FULL_NAME).get(0).getLong(0);
+  }
+
+  private List<ColumnInfo> storedColumns() throws Exception {
+    return new SdkTableOperations(createApiClient(serverConfig)).getTable(FULL_NAME).getColumns();
+  }
+
+  private List<String> storedColumnJson() throws Exception {
+    return storedColumns().stream()
+        .map(c -> c.getName() + "|" + c.getComment() + "|" + c.getTypeJson())
+        .collect(Collectors.toList());
   }
 
   private List<String> tableProperties() {

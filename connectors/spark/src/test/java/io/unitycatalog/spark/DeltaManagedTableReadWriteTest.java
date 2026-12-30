@@ -2,6 +2,7 @@ package io.unitycatalog.spark;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 import static io.unitycatalog.spark.DeltaVersionUtils.MIN_DELTA_VERSION_FOR_UC_DELTA_API;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -16,10 +17,12 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
@@ -314,14 +317,204 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
   }
 
   @Test
-  public void testAlterTableRenameColumnIsRejectedFromSql() {
+  public void testAlterTableRenameColumnTopLevel() {
+    // The connector delegates RENAME COLUMN to Delta's DeltaCatalog for execution. This test reads
+    // back in the same session (the Delta-log schema); the columns stored on the server are
+    // checked by testAlterTableRenameColumnPersistsServerMetadata.
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     ensureSparkCatalogSchemaExists();
     String fullTableName =
         setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql("INSERT INTO %s VALUES (1, 'before')", fullTableName);
+    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
+    validateRows(
+        sql("SELECT i, full_name FROM %s ORDER BY i", fullTableName), Pair.of(1, "before"));
+    assertThatThrownBy(() -> sql("SELECT s FROM %s", fullTableName))
+        .isInstanceOf(AnalysisException.class)
+        .satisfies(
+            e ->
+                assertThat(((AnalysisException) e).getCondition())
+                    .isEqualTo("UNRESOLVED_COLUMN.WITH_SUGGESTION"));
+  }
 
-    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN i TO renamed_i", fullTableName))
-        .hasMessageContaining("ALTER TABLE RENAME COLUMN");
+  @Test
+  @EnabledIf("canUpdateColumnsToUC")
+  public void testAlterTableRenameColumnPersistsServerMetadata() throws Exception {
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql("ALTER TABLE %s ADD COLUMNS (info STRUCT<first: STRING, last: STRING>)", fullTableName);
+    JsonNode topBefore = storedColumnMetadata(fullTableName, 1);
+    JsonNode nestedBefore = storedNestedFieldMetadata(fullTableName, 2, 0);
+
+    // Read the server after the nested rename alone, so the full schema that the next rename sends
+    // cannot hide a missed update.
+    sql("ALTER TABLE %s RENAME COLUMN info.first TO given", fullTableName);
+    JsonNode nestedField =
+        new ObjectMapper()
+            .readTree(loadTableInfo(fullTableName).getColumns().get(2).getTypeJson())
+            .at("/type/fields/0");
+    assertThat(nestedField.get("name").asText()).isEqualTo("given");
+    assertSameColumnMapping(nestedField.get("metadata"), nestedBefore);
+
+    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
+    List<ColumnInfo> stored = loadTableInfo(fullTableName).getColumns();
+    assertThat(stored).extracting(ColumnInfo::getName).containsExactly("i", "full_name", "info");
+    assertSameColumnMapping(storedColumnMetadata(fullTableName, 1), topBefore);
+  }
+
+  @Test
+  public void testAlterTableRenameColumnWithDeltaRestApiOffIsRejected() throws Exception {
+    // The legacy create and commit endpoints exist only while the server does not force Delta API.
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    long versionBefore = latestDeltaVersion(fullTableName);
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("requires the Delta REST API");
+
+    assertThat(latestDeltaVersion(fullTableName)).isEqualTo(versionBefore);
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s");
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
+  @Test
+  public void testAlterTableRenameColumnAfterDeltaRestApiTurnedOffMidSessionIsRejected()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    long versionBefore = latestDeltaVersion(fullTableName);
+    // The catalog is initialized with the Delta REST API on; turn it off in the live session.
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("requires the Delta REST API");
+
+    assertThat(latestDeltaVersion(fullTableName)).isEqualTo(versionBefore);
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
+  @Test
+  public void testAlterTableRenameColumnAfterDeltaRestApiTurnedOnMidSessionSucceeds()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    // Created with the Delta REST API on, so UC stores the column mapping ids.
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    // A new session initializes its catalog with the Delta REST API off.
+    session = session.newSession();
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s");
+    long versionBefore = latestDeltaVersion(fullTableName);
+    // Turn it on in the live session, after the catalog captured false.
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "true");
+
+    sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName);
+
+    assertThat(latestDeltaVersion(fullTableName)).isGreaterThan(versionBefore);
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "full_name");
+  }
+
+  @Test
+  public void testAlterTableRenameColumnOnTableUpgradedOnLegacyPathIsRejectedByServer()
+      throws Exception {
+    serverProperties.put("server.managed-table.use-delta-api-only", "false");
+    restartServer();
+    tableOperations = new SdkTableOperations(createApiClient(serverConfig));
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    session.conf().set("spark.sql.catalog." + CATALOG_NAME + ".deltaRestApi.enabled", "false");
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    // Column mapping is turned on through the legacy commit path, so UC never learns the column
+    // mapping mode or the column ids.
+    sql(
+        "ALTER TABLE %s SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', "
+            + "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')",
+        fullTableName);
+    // A new session reads the default, Delta REST API on.
+    session = session.newSession();
+
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN s TO full_name", fullTableName))
+        .hasStackTraceContaining("renaming a column while enabling column mapping");
+
+    assertThat(loadTableInfo(fullTableName).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("i", "s");
+  }
+
+  protected long latestDeltaVersion(String tableName) {
+    return sql("DESCRIBE HISTORY %s", tableName).stream()
+        .mapToLong(row -> row.getLong(0))
+        .max()
+        .getAsLong();
+  }
+
+  private void assertSameColumnMapping(JsonNode after, JsonNode before) {
+    for (String key : List.of("delta.columnMapping.id", "delta.columnMapping.physicalName")) {
+      assertThat(before.has(key)).as(key).isTrue();
+      assertThat(after.get(key)).as(key).isEqualTo(before.get(key));
+    }
+  }
+
+  private JsonNode storedColumnMetadata(String fullTableName, int ordinal) throws Exception {
+    String typeJson = loadTableInfo(fullTableName).getColumns().get(ordinal).getTypeJson();
+    return new ObjectMapper().readTree(typeJson).get("metadata");
+  }
+
+  private JsonNode storedNestedFieldMetadata(String fullTableName, int ordinal, int field)
+      throws Exception {
+    String typeJson = loadTableInfo(fullTableName).getColumns().get(ordinal).getTypeJson();
+    return new ObjectMapper().readTree(typeJson).at("/type/fields/" + field + "/metadata");
+  }
+
+  @Test
+  public void testAlterTableRenameNestedStructField() {
+    // The connector delegates RENAME COLUMN for nested struct fields to Delta's DeltaCatalog. This
+    // test reads back in the same session; testAlterTableRenameColumnPersistsServerMetadata checks
+    // the stored nested field.
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    String t =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql("ALTER TABLE %s ADD COLUMNS (info STRUCT<first: STRING, last: STRING>)", t);
+    sql("INSERT INTO %s VALUES (1, 'x', named_struct('first','f','last','l'))", t);
+    sql("ALTER TABLE %s RENAME COLUMN info.first TO given", t);
+    List<Row> rows = sql("SELECT info.given FROM %s", t);
+    assertThat(rows).hasSize(1);
+    assertThat(rows.get(0).getString(0)).isEqualTo("f");
   }
 
   /**
