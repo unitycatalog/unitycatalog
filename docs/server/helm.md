@@ -124,6 +124,13 @@ server:
 `server.db.mysqlConfig.extraParams` adds parameters to the JDBC URL, for example `sslMode`. With authentication on,
 set `server.authorization.policy-refresh: "true"` as for PostgreSQL.
 
+For any database type, `server.db.extraProperties` adds entries to `hibernate.properties`, for example
+connection pool settings such as `hibernate.hikari.maximumPoolSize`. The chart sets the connection from
+`server.db.type` and the database's config, so it rejects settings there that would pick another host,
+database, schema or user, such as `hibernate.hikari.dataSource.currentSchema`. For PostgreSQL, set the
+schema with `server.db.postgresqlConfig.extraParams` (`currentSchema`). Other driver properties under
+`hibernate.hikari.dataSource.` reach the JDBC driver as given.
+
 ## Health checks
 
 The server serves `/livez`, `/readyz` and `/metrics` only when it starts with an observability port. Set
