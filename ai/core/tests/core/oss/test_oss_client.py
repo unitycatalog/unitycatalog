@@ -3392,6 +3392,52 @@ def store_created_functions(client: UnitycatalogFunctionClient) -> None:
     client.uc.functions_client.get_function.side_effect = get_function
 
 
+def add_one(number: int) -> int:
+    """
+    Adds one to a number.
+
+    Args:
+        number: the number
+    """
+    return number + 1
+
+
+def add_two(number: int) -> int:
+    """
+    Adds two to a number.
+
+    Args:
+        number: the number
+    """
+    return add_one(add_one(number))
+
+
+@pytest.mark.asyncio
+async def test_renamed_function_keeps_its_body(offline_uc_client, monkeypatch):
+    store_created_functions(offline_uc_client)
+    monkeypatch.setattr(add_one, "__name__", "increment")
+    offline_uc_client.create_python_function(func=add_one, catalog=CATALOG, schema=SCHEMA)
+
+    result = offline_uc_client.execute_function(f"{CATALOG}.{SCHEMA}.increment", {"number": 1})
+
+    assert (result.error, result.value) == (None, 2)
+
+
+@pytest.mark.asyncio
+async def test_renamed_primary_function_keeps_its_body(offline_uc_client, monkeypatch):
+    store_created_functions(offline_uc_client)
+    monkeypatch.setattr(add_two, "__name__", "increment_twice")
+    offline_uc_client.create_wrapped_function(
+        primary_func=add_two, functions=[add_one], catalog=CATALOG, schema=SCHEMA
+    )
+
+    result = offline_uc_client.execute_function(
+        f"{CATALOG}.{SCHEMA}.increment_twice", {"number": 1}
+    )
+
+    assert (result.error, result.value) == (None, 3)
+
+
 MULTILINE_STRING_CASES = [
     (render_letter, {"name": "Bo"}, "Dear Bo,\nThanks.\n"),
     (render_rows, {"count": 3}, "row 0\n    indented\nrow 2\n    indented\n"),
