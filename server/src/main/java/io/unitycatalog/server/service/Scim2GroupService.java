@@ -39,6 +39,7 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.Scim2RuntimeException;
 import io.unitycatalog.server.persist.GroupRepository;
 import io.unitycatalog.server.persist.Repositories;
@@ -383,7 +384,19 @@ public class Scim2GroupService implements ScimService {
       }
       case REPLACE -> {
         Set<UUID> replacement = memberIds(operation.getValues(Member.class));
-        yield Optional.of(group -> group.withMemberIds(adminAdded, replacement));
+        yield Optional.of(
+            group -> {
+              // The admin reads the members of both lists as one, so a replace with what it read
+              // would add the IdP's members to the admin's list, and they would stay when the IdP
+              // removes them.
+              if (adminAdded && !isAdmin(group.getOwner())) {
+                throw new BaseException(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "Use add or remove to change the admin's members of an identity provider's"
+                        + " group.");
+              }
+              return group.withMemberIds(adminAdded, replacement);
+            });
       }
       // A remove with neither a filter nor a value list would read as "remove every member".
       // Refuse it rather than guess.
@@ -410,7 +423,12 @@ public class Scim2GroupService implements ScimService {
     };
   }
 
-  /** Removing someone who is not a member changes nothing, so the id need not be valid. */
+  /**
+   * Removing someone who is not in the list changes nothing, so the id need not be valid. That
+   * holds for the admin too: on an identity provider's group it removes a member from its own list
+   * only, so a member only the identity provider added stays, and the same remove sent again, or
+   * naming a member twice, gets the same answer.
+   */
   private static Group withoutMember(Group group, boolean adminAdded, String userId) {
     Set<UUID> members = new LinkedHashSet<>(group.getMemberIds(adminAdded));
     members.removeIf(memberId -> memberId.toString().equalsIgnoreCase(userId));
