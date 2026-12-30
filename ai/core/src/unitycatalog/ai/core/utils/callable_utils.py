@@ -991,7 +991,10 @@ def construct_dependency_statement(
     _validate_environment_version(environment_version)
     if dependencies:
         _validate_dependencies(dependencies)
-        dependencies_json = json.dumps(dependencies)
+        # json.dumps escapes the double quotes of an environment marker, such as
+        # python_version < "3.11", with a backslash. The SQL string literal drops a single
+        # backslash, which would leave invalid JSON, so each one is doubled.
+        dependencies_json = json.dumps(dependencies).replace("\\", "\\\\")
         return f"\nENVIRONMENT (dependencies = '{dependencies_json}', environment_version = '{environment_version}')"
     elif environment_version != "None":
         return f"\nENVIRONMENT (environment_version = '{environment_version}')"
