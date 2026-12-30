@@ -1189,6 +1189,11 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
         .isEqualTo("INVALID_ARGUMENT");
     expectRawSemicolonRejected(alice, table + ";x");
 
+    // An unknown provider route gets OpenSharing's format too.
+    JsonNode providerError = expectRawSemicolonRejected(token, PROVIDER + "/no-such-route;x");
+    assertThat(providerError.path("errorCode").asText()).isEqualTo("INVALID_PARAMETER_VALUE");
+    assertThat(providerError.has("error_code")).isFalse();
+
     // Both Iceberg REST catalogs answer with an Iceberg error document, even for an unknown route.
     for (String path :
         List.of(

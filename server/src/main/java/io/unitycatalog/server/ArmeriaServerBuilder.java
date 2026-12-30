@@ -37,6 +37,7 @@ import io.opensharing.http.ApiJson;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.DeltaApiExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
@@ -71,15 +72,17 @@ import org.slf4j.LoggerFactory;
  * each annotated service with {@code annotate}, overloaded per service type so the argument picks
  * the {@link ServiceProtocol} and with it the base path, body mapper, and response converter. The
  * error dialect is not chosen here: the service supplies its own via {@link
- * RegisteredService#exceptionHandler()}. Those overloads funnel through the single private {@link
- * #register}, the only place this class registers an annotated service, so every route of these
- * services is wired the same way, including the PAYLOAD-source gate in front of body binding.
- * {@link #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
- * prefixes, and {@link #build()} builds the server.
+ * RegisteredService#exceptionHandler()}. The one exception is the semicolon check, which uses the
+ * format set with {@link #pathExceptionHandler} for the path, if there is one. Those overloads
+ * funnel through the single private {@link #register}, the only place this class registers an
+ * annotated service, so every route of these services is wired the same way, including the
+ * PAYLOAD-source gate in front of body binding. {@link #withSecurityDecorators} attaches
+ * caller-supplied access/auth decorators to the API path prefixes, and {@link #build()} builds the
+ * server.
  *
  * <p>{@link #selfAuthenticated} is the one other way routes get here. Those routes authenticate
- * their own callers and lie outside the API path prefixes, so they get neither the decorators nor
- * the gate.
+ * their own callers and lie outside the API path prefixes, so they get neither the security
+ * decorators nor the gate, but do get the semicolon check.
  *
  * <p>{@link UnityCatalogServer} bootstraps the collaborators (Hibernate, authorizer, repositories),
  * constructs the service handlers, and decides whether authorization is enabled; this class turns
@@ -186,6 +189,8 @@ public class ArmeriaServerBuilder {
     this.armeriaServerBuilder.errorHandler(
         new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/"));
     pathExceptionHandler(basePath + ICEBERG_RELATIVE_PATH, IcebergRestExceptionHandler.INSTANCE);
+    // Not all of "delta": delta/preview/commits answers in UC's format.
+    pathExceptionHandler(basePath + "delta/v1", DeltaApiExceptionHandler.INSTANCE);
     this.authorizationEnabled = serverProperties.isAuthorizationEnabled();
     this.ucMapper =
         JsonMapper.builder()
@@ -257,10 +262,9 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * Sets the error format of a request rejected before it reaches a service, for the paths under
-   * {@code pathPrefix}. Needed where the matched route can't name its format: {@link
-   * #selfAuthenticated} routes, and paths that match no route. Register a nested path before the
-   * path that contains it.
+   * Sets the error format of a request that the semicolon check rejects, for the paths under {@code
+   * pathPrefix}. Needed where the matched route can't name its format: {@link #selfAuthenticated}
+   * routes, and paths that match no route. Register a nested path before the path that contains it.
    */
   ArmeriaServerBuilder pathExceptionHandler(String pathPrefix, ExceptionHandlerFunction handler) {
     pathExceptionHandlers.put(pathPrefix.endsWith("/") ? pathPrefix : pathPrefix + "/", handler);
