@@ -25,7 +25,7 @@ A `SnippetItem` holds the content of one snippet. Its fields, in order, are thes
 | `body` | Optional Markdown, at most 32 KiB. Put any SQL in fenced code blocks, such as ` ```sql `. |
 | `synonyms` | Optional, at most 50, each 1 to 200 UTF-16 code units. |
 | `asset_links` | Optional, 0 to 50 links. See [Asset links](#asset-links). |
-| `source_update_time` | Optional RFC 3339 UTC time. The framework's `rfc3339_utc` helper produces one. |
+| `source_update_time` | Optional RFC 3339 UTC time. The framework's `rfc3339_utc` helper produces one; pass milliseconds when the upstream source provides them. |
 
 The framework sends each item as a merge item. `external_id` and `source_update_time` sit at the top of the item, and the other fields sit under `snippet`. A field left as `None` is not sent.
 
@@ -35,7 +35,7 @@ The framework sends each item as a merge item. `external_id` and `source_update_
 
 Build the ID from the content's own identity: the file path, the glossary term or the table's full name. An ID made from a timestamp or a row position changes between runs. Every run then rewrites the snippets and drops the old ones.
 
-`source_update_time` is the time the content changed upstream. The server answers `STALE` for an item older than the stored snippet, so an old export cannot overwrite a newer one. When the source has no per-item time, the file's modification time, converted with `rfc3339_utc`, is a reasonable fallback. Leave the field `None` when even that would mislead.
+`source_update_time` is the time the content changed upstream. The server answers `STALE` for an item strictly older than the stored snippet, so an old export cannot overwrite a newer one; see [Test a decision that changes across sessions](#test-a-decision-that-changes-across-sessions). When the source has no per-item time, the file's modification time, converted with `rfc3339_utc`, is a reasonable fallback. Leave the field `None` when even that would mislead.
 
 ## Asset links
 
@@ -73,7 +73,7 @@ The outcomes are these:
 - `CREATED`: a new snippet.
 - `UNCHANGED`: the same content as the stored snippet.
 - `REPLACED`: new content for an existing external ID.
-- `STALE`: an item older than the stored snippet, which the server kept as it was.
+- `STALE`: an item strictly older than the stored snippet, which the server kept as it was; see [Test a decision that changes across sessions](#test-a-decision-that-changes-across-sessions).
 - `NOT_ATTEMPTED`: the server did not reach the item. This is not a final outcome. The framework sends the item again.
 - `FAILED`: the server rejected the item. The summary lists it with its message, and the CLI exits with status 1.
 
@@ -128,8 +128,9 @@ Suppose one session records a churn rule and a later session revises it. Use the
 rule's stable key for `external_id` and put the revision reference in the body.
 Use the time of the decision as `source_update_time`. The server only marks an
 update `STALE` when both the stored snippet and the incoming item have a
-`source_update_time` and the incoming timestamp is strictly older; missing or
-tied timestamps still replace the stored snippet (note that `rfc3339_utc` drops
+`source_update_time` and the incoming timestamp is strictly older; if either
+timestamp is missing or both are equal, identical content returns `UNCHANGED`
+and changed content returns `REPLACED` (note that `rfc3339_utc` drops
 fractional seconds, so same-second decisions can tie). Using the export time
 instead would let a late replay of the first session overwrite the revision.
 
