@@ -188,7 +188,7 @@ No authorization required
 
 Update a table
 
-    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. An empty properties map or columns list counts as omitted. Setting view_definition also replaces view_dependencies; omitted ones are then cleared. Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION. Setting expected_updated_at makes the update conditional: it fails with UPDATE_REQUIREMENT_CONFLICT (409) if the updated_at of the table or view differs. A Delta commit that changes no table metadata, such as an append, does not change updated_at.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. An empty properties map or columns list counts as omitted. Setting view_definition also replaces view_dependencies; omitted ones are then cleared. Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
 
 ### Parameters
 
