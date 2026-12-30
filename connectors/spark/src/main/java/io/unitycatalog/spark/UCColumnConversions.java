@@ -71,17 +71,27 @@ public final class UCColumnConversions {
    * StructField} (whose {@code metadata} already contains any comment), a V2 {@code Column} exposes
    * its comment via the dedicated {@code Column.comment()} accessor, so the comment is merged back
    * under the {@code "comment"} metadata key here to keep the wire shape identical.
+   *
+   * <p>A collated string keeps the {@code "string collate <name>"} type name here, unlike in {@link
+   * #toStructFieldJson}: stored view columns have this form and earlier connectors read only it.
+   * The other metadata is copied as is, since a view created through REST can hold values that
+   * Spark's {@link Metadata} cannot.
    */
   public static String buildColumnJson(Column col) {
     // metadataInJSON() is nullable for fields without analyzer-attached metadata.
     String metaJson = col.metadataInJSON();
-    Metadata metadata = (metaJson == null) ? Metadata.empty() : Metadata.fromJson(metaJson);
-    StructField field = new StructField(col.name(), col.dataType(), col.nullable(), metadata);
+    ObjectNode metadataNode =
+        (metaJson == null) ? MAPPER.createObjectNode() : (ObjectNode) readTree(metaJson);
     // Column.comment() is nullable; when present, merge it under "comment".
     if (col.comment() != null) {
-      field = field.withComment(col.comment());
+      metadataNode.put(FIELD_COMMENT, col.comment());
     }
-    return toStructFieldJson(field);
+    ObjectNode node = MAPPER.createObjectNode();
+    node.put(FIELD_NAME, col.name());
+    node.set(FIELD_TYPE, readTree(col.dataType().json()));
+    node.put(FIELD_NULLABLE, col.nullable());
+    node.set(FIELD_METADATA, metadataNode);
+    return writeValueAsString(node);
   }
 
   /**
@@ -105,27 +115,8 @@ public final class UCColumnConversions {
         nameNode);
     String name = nameNode.asText();
 
-    JsonNode metadataNode = parsed.get(FIELD_METADATA);
-    ObjectNode metadataObj =
-        (metadataNode != null && metadataNode.isObject())
-            ? (ObjectNode) metadataNode.deepCopy()
-            : MAPPER.createObjectNode();
-    // Read the type inside a one-field struct, so Spark applies the collations recorded under
-    // "__COLLATIONS"; DataType.fromJson on the type alone ignores them.
-    ObjectNode typeField = MAPPER.createObjectNode();
-    typeField.put(FIELD_NAME, name);
-    typeField.set(FIELD_TYPE, parsed.get(FIELD_TYPE));
-    typeField.put(FIELD_NULLABLE, true);
-    ObjectNode typeFieldMetadata = typeField.putObject(FIELD_METADATA);
-    JsonNode collations = metadataObj.remove(FIELD_COLLATIONS);
-    if (collations != null) {
-      typeFieldMetadata.set(FIELD_COLLATIONS, collations);
-    }
-    ObjectNode struct = MAPPER.createObjectNode();
-    struct.put(FIELD_TYPE, "struct");
-    struct.putArray("fields").add(typeField);
-    DataType dataType =
-        ((StructType) DataType.fromJson(writeValueAsString(struct))).fields()[0].dataType();
+    // Re-serialize the type sub-node to a compact string for DataType.fromJson.
+    DataType dataType = DataType.fromJson(writeValueAsString(parsed.get(FIELD_TYPE)));
 
     JsonNode nullableNode = parsed.get(FIELD_NULLABLE);
     Preconditions.checkArgument(
@@ -134,6 +125,11 @@ public final class UCColumnConversions {
         nullableNode);
     boolean nullable = nullableNode.asBoolean();
 
+    JsonNode metadataNode = parsed.get(FIELD_METADATA);
+    ObjectNode metadataObj =
+        (metadataNode != null && metadataNode.isObject())
+            ? (ObjectNode) metadataNode.deepCopy()
+            : MAPPER.createObjectNode();
     // Lift "comment" out of metadata and pass it as the dedicated Column.create arg.
     JsonNode commentNode = metadataObj.remove(FIELD_COMMENT);
     String comment = (commentNode != null && commentNode.isTextual()) ? commentNode.asText() : null;

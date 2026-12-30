@@ -82,17 +82,34 @@ public class UCColumnConversionsSuite {
     assertThat(read.fields()[0]).isEqualTo(field);
   }
 
+  static Stream<Arguments> storedViewColumns() {
+    return Stream.of(
+        Arguments.of(
+            "string collate UTF8_LCASE",
+            "{\"name\":\"c\",\"type\":\"string collate UTF8_LCASE\",\"nullable\":true,"
+                + "\"metadata\":{\"k\":\"v\",\"comment\":\"note\"}}"),
+        Arguments.of(
+            "array<string collate UNICODE_CI>",
+            "{\"name\":\"c\",\"type\":{\"type\":\"array\",\"elementType\":\"string collate"
+                + " UNICODE_CI\",\"containsNull\":true},\"nullable\":true,"
+                + "\"metadata\":{\"k\":\"v\",\"comment\":\"note\"}}"),
+        // Spark's Metadata cannot hold an array of mixed types.
+        Arguments.of(
+            "int",
+            "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
+                + "\"metadata\":{\"mixed\":[1,\"a\"],\"comment\":\"note\"}}"));
+  }
+
   @ParameterizedTest(name = "{0}")
-  @MethodSource("collatedTypes")
-  public void testColumnRoundTripKeepsCollation(String ddl) {
-    DataType type = DataType.fromDDL(ddl);
-    Column original = Column.create("c", type, true, "note", "{\"k\":\"v\"}");
+  @MethodSource("storedViewColumns")
+  public void testStoredViewColumnLoadsAndIsWrittenBackUnchanged(String ddl, String typeJson) {
+    Column column = parse(typeJson);
 
-    Column parsed = parse(UCColumnConversions.buildColumnJson(original));
-
-    assertThat(parsed.dataType()).isEqualTo(type);
-    assertThat(parsed.comment()).isEqualTo("note");
-    assertThat(parsed.metadataInJSON()).isEqualTo("{\"k\":\"v\"}");
+    assertThat(column.dataType()).isEqualTo(DataType.fromDDL(ddl));
+    assertThat(column.comment()).isEqualTo("note");
+    // UCProxyViewSupport.replaceView compares this text with the stored one, so a change of the
+    // view's properties alone leaves its columns untouched only if they are equal.
+    assertThat(UCColumnConversions.buildColumnJson(column)).isEqualTo(typeJson);
   }
 
   @Test
