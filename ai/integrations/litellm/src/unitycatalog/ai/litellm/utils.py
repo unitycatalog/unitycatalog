@@ -92,10 +92,14 @@ class ToolCallData:
 
         Returns:
             str: The result of the function execution, or the JSON of the execution result,
-            including the error, if the function failed.
+            including the error or the truncated flag, if the function failed or its result
+            was truncated.
         """
         result = client.execute_function(self.function_name, self.arguments)
-        return result.to_json() if result.error is not None else result.to_text()
+        # A truncated result is sent with its truncated flag, so the model knows rows are missing.
+        if result.error is not None or result.truncated:
+            return result.to_json()
+        return result.to_text()
 
     def to_tool_result_message(self, result: str) -> dict[str, Any]:
         """
