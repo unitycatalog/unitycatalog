@@ -93,9 +93,10 @@ private[spark] object UCViewTypes {
 
   /**
    * Maps a *non-view* UC `TableType` onto the Spark `TableSummary` table-type string used by the
-   * metadata-only `SHOW TABLES` listing path (`listTableSummaries`). Kept here as string literals
-   * (not `TableSummary.*` constants) so this stays free of Spark-4.2-only types and compiles on
-   * all supported Spark versions, mirroring the `"METRIC_VIEW"` literal in `viewLikeUcTypes`.
+   * metadata-only listings (`listTableSummaries`, and `listRelationSummaries` for `SHOW TABLES`).
+   * Kept here as string literals (not `TableSummary.*` constants) so this stays free of
+   * Spark-4.2-only types and compiles on all supported Spark versions, mirroring the
+   * `"METRIC_VIEW"` literal in `viewLikeUcTypes`.
    *
    * The mapping stays consistent with what the credential-vending load path
    * (`getUCTableLike` -> `loadV1Table`) would produce, so a table's summary type matches the type
