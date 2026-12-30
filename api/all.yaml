@@ -1863,16 +1863,18 @@ components:
       type: object
       properties:
         name:
-          description: Name of Column.
+          description: Name of Column. Required for each column when creating a table or updating its columns.
           type: string
         type_text:
-          description: Full data type specification as SQL/catalogString text.
+          description: Full data type specification as SQL/catalogString text. Required for each column when creating a table or updating its columns.
           type: string
         type_json:
-          description: Full data type specification, JSON-serialized.
+          description: Full data type specification, JSON-serialized. Required for each column when creating a table or updating its columns.
           type: string
         type_name:
-          $ref: '#/components/schemas/ColumnTypeName'
+          description: Name of type (INT, STRUCT, MAP, etc.). Required for each column when creating a table or updating its columns.
+          allOf:
+            - $ref: '#/components/schemas/ColumnTypeName'
         type_precision:
           description: Digits of precision; required for DecimalTypes.
           type: integer
@@ -1885,7 +1887,7 @@ components:
           description: Format of IntervalType.
           type: string
         position:
-          description: Ordinal position of column (starting at position 0).
+          description: Ordinal position of column (starting at position 0). Required for each column when creating a table or updating its columns.
           type: integer
           format: int32
         comment:
