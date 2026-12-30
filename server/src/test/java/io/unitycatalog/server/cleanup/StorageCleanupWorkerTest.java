@@ -4,10 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -39,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,6 +52,7 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -253,6 +257,108 @@ class StorageCleanupWorkerTest {
     when(fileIO.listPrefix(PREFIX)).thenReturn(listing);
     assertThat(worker.runOnce()).isTrue();
     verify(listing).close();
+  }
+
+  @Test
+  @Timeout(10)
+  void pollCleansTheTasksBehindAFailedOne() {
+    UUID nextId = UUID.randomUUID();
+    NormalizedURL nextLocation = NormalizedURL.from("s3://bucket/tables/" + nextId);
+    Claim next =
+        new Claim(
+            ManagedResourceType.TABLE,
+            nextId,
+            nextLocation.toString(),
+            LEASE_TOKEN,
+            "s3://bucket/tables");
+    Optional<Claim> failing = taskRepository.claim(LEASE_DURATION, INITIAL_DELAY);
+    when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+        .thenReturn(failing, Optional.of(next), Optional.empty());
+    when(fileOperations.getCleanupFileIO(eq(nextLocation), eq(nextId), any())).thenReturn(fileIO);
+    when(fileIO.listPrefix(nextLocation + "/")).thenReturn(List.of());
+    doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+    when(taskRepository.finish(nextId, LEASE_TOKEN)).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository)
+        .reportFailure(
+            RESOURCE_ID,
+            LEASE_TOKEN,
+            new CleanupFailureReport(
+                "Storage cleanup failed: IllegalArgumentException", RETRY_BACKOFF));
+    verify(taskRepository).finish(nextId, LEASE_TOKEN);
+  }
+
+  /** As in a storage outage: the poll must not try the whole backlog. */
+  @Test
+  @Timeout(10)
+  void pollStopsAfterSeveralFailuresInARow() {
+    int limit = StorageCleanupWorker.MAX_CONSECUTIVE_FAILURES;
+    setReadyTasks(limit + 1);
+    doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository, times(limit)).claim(LEASE_DURATION, INITIAL_DELAY);
+    verify(taskRepository, times(limit)).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+  }
+
+  @Test
+  @Timeout(10)
+  void pollCountsFailuresAgainAfterASuccess() {
+    int limit = StorageCleanupWorker.MAX_CONSECUTIVE_FAILURES;
+    int tasks = 2 * limit - 1;
+    setReadyTasks(tasks);
+    AtomicInteger deletes = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              // Only the middle task succeeds, so neither side reaches the limit.
+              if (deletes.incrementAndGet() != limit) {
+                throw new IllegalArgumentException("secret");
+              }
+              return null;
+            })
+        .when(fileIO)
+        .deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    assertThat(deletes).hasValue(tasks);
+    verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
+  }
+
+  /** The task may be ready again at once, so claiming on could repeat it without an end. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Timeout(10)
+  void pollStopsAtAnAttemptThatLostItsLease(boolean failed) {
+    if (failed) {
+      doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    }
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(false);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(false);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository).claim(LEASE_DURATION, INITIAL_DELAY);
+  }
+
+  @Test
+  @Timeout(10)
+  void pollStopsClaimingOnceTheWorkerShutsDown() {
+    ScheduledExecutorService owner = mock(ScheduledExecutorService.class);
+    when(owner.isShutdown()).thenReturn(false, false, true);
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(true);
+
+    worker.pollQuietly(owner);
+
+    verify(taskRepository, times(2)).claim(LEASE_DURATION, INITIAL_DELAY);
+    verify(taskRepository, times(2)).finish(RESOURCE_ID, LEASE_TOKEN);
   }
 
   @Test
@@ -640,6 +746,15 @@ class StorageCleanupWorkerTest {
                     type == ManagedResourceType.REGISTERED_TABLE
                         ? location.substring(0, location.lastIndexOf('/'))
                         : null)));
+  }
+
+  /** Returns the same claim {@code count} times, then none. */
+  private void setReadyTasks(int count) {
+    Optional<Claim> claim = taskRepository.claim(LEASE_DURATION, INITIAL_DELAY);
+    AtomicInteger claims = new AtomicInteger();
+    when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+        .thenAnswer(invocation -> claims.getAndIncrement() < count ? claim : Optional.empty());
+    clearInvocations(taskRepository);
   }
 
   private void verifyFailure(String error) {

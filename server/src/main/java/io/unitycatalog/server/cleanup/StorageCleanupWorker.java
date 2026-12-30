@@ -36,6 +36,9 @@ import org.slf4j.LoggerFactory;
 public final class StorageCleanupWorker implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(StorageCleanupWorker.class);
 
+  /** Failures in a row that end a poll: the cause is then likely shared, not one bad task. */
+  static final int MAX_CONSECUTIVE_FAILURES = 5;
+
   private final CleanupTaskRepository taskRepository;
   private final FileOperations fileOperations;
   private final Clock clock;
@@ -97,13 +100,40 @@ public final class StorageCleanupWorker implements AutoCloseable {
               thread.setDaemon(true);
               return thread;
             });
+    ScheduledExecutorService started = executor;
     long millis = pollInterval.toMillis();
-    executor.scheduleWithFixedDelay(this::pollQuietly, millis, millis, TimeUnit.MILLISECONDS);
+    started.scheduleWithFixedDelay(
+        () -> pollQuietly(started), millis, millis, TimeUnit.MILLISECONDS);
   }
 
-  private void pollQuietly() {
+  /**
+   * Cleans ready tasks one after another until none is ready, an attempt loses its lease, {@link
+   * #MAX_CONSECUTIVE_FAILURES} attempts in a row fail, or {@code owner} shuts down. Taking only one
+   * task per poll would let a backlog of more drops than polls grow without bound. A failed attempt
+   * does not end the poll: its task waits for the retry backoff, so the next claim takes another
+   * one. Several failures in a row do end it, so that a storage outage or a revoked credential does
+   * not send the whole backlog to storage in one poll; the next poll goes on with the tasks behind
+   * them. An attempt that lost its lease left its task ready, so claiming on could take the same
+   * task again in a tight loop. The owner is checked rather than the interrupt flag, which a
+   * cancelled attempt clears.
+   */
+  void pollQuietly(ScheduledExecutorService owner) {
     try {
-      runOnce();
+      int consecutiveFailures = 0;
+      while (!owner.isShutdown()) {
+        Attempt attempt = attempt();
+        if (attempt == Attempt.NONE || attempt == Attempt.LEASE_LOST) {
+          return;
+        }
+        consecutiveFailures = attempt == Attempt.FAILED ? consecutiveFailures + 1 : 0;
+        if (consecutiveFailures == MAX_CONSECUTIVE_FAILURES) {
+          LOGGER.warn(
+              "Storage cleanup poll stopped after {} failures in a row; will continue on the next"
+                  + " interval",
+              consecutiveFailures);
+          return;
+        }
+      }
     } catch (Throwable t) {
       LOGGER.warn("Storage cleanup poll failed; will retry on the next interval", t);
     }
@@ -142,9 +172,22 @@ public final class StorageCleanupWorker implements AutoCloseable {
    * @return false if no task was claimed; true if a task was claimed, even if it needs a retry
    */
   boolean runOnce() {
+    return attempt() != Attempt.NONE;
+  }
+
+  private enum Attempt {
+    NONE,
+    SUCCEEDED,
+    /** The task was rescheduled: it is not ready again before the retry backoff has passed. */
+    FAILED,
+    /** The lease expired before the outcome was recorded, so the task may be ready again now. */
+    LEASE_LOST
+  }
+
+  private Attempt attempt() {
     Optional<Claim> maybeClaim = taskRepository.claim(leaseDuration, initialDelay);
     if (maybeClaim.isEmpty()) {
-      return false;
+      return Attempt.NONE;
     }
 
     Claim claim = maybeClaim.get();
@@ -152,10 +195,11 @@ public final class StorageCleanupWorker implements AutoCloseable {
         new CooperativeDeadline(clock, clock.instant().plus(attemptTimeout));
     try {
       cleanup(claim, deadline);
-      taskRepository.finish(claim.resourceId(), claim.leaseToken());
+      boolean finished = taskRepository.finish(claim.resourceId(), claim.leaseToken());
       // Counted by this attempt's outcome, even when finish() returns false because the lease
       // expired: the files were deleted, and a later attempt records its own result.
       metrics.recordSuccess(claim.resourceType());
+      return finished ? Attempt.SUCCEEDED : Attempt.LEASE_LOST;
     } catch (Exception exception) {
       // Surface the failure to operators: the DB only keeps a sanitized class-name string, so
       // without this a stuck cleanup is invisible. Location/id are the resource's own managed
@@ -166,17 +210,19 @@ public final class StorageCleanupWorker implements AutoCloseable {
           claim.resourceId(),
           claim.storageLocation(),
           exception);
+      boolean rescheduled;
       try {
-        taskRepository.reportFailure(
-            claim.resourceId(),
-            claim.leaseToken(),
-            new CleanupFailureReport(safeError(exception), retryBackoff));
+        rescheduled =
+            taskRepository.reportFailure(
+                claim.resourceId(),
+                claim.leaseToken(),
+                new CleanupFailureReport(safeError(exception), retryBackoff));
       } finally {
         // Count the failure even when reporting it to the database fails.
         metrics.recordFailure(claim.resourceType());
       }
+      return rescheduled ? Attempt.FAILED : Attempt.LEASE_LOST;
     }
-    return true;
   }
 
   /** Deletes the claimed location and verifies that no descendants remain. */

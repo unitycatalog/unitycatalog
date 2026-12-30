@@ -42,8 +42,8 @@ public interface CleanupTaskRepository {
       String storageLocation);
 
   /**
-   * Claims one retention-eligible task with no live lease. An empty result means no task was ready
-   * or another worker won the conditional claim.
+   * Claims one retention-eligible task with no live lease. An empty result means no task was ready:
+   * when another worker wins the race for a task, this tries the next one.
    */
   Optional<Claim> claim(Duration leaseDuration, Duration initialDelay);
 

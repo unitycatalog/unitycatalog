@@ -47,6 +47,20 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
         "Lease duration must be at least one millisecond");
     ValidationUtils.checkArgument(
         !initialDelay.isNegative(), "Initial cleanup delay cannot be negative");
+    // A lost race means another worker leased that task, so each retry has one ready task fewer to
+    // find. It needs a new transaction: under MySQL's REPEATABLE READ, a second select in the same
+    // one would return the lost task again.
+    ClaimAttempt attempt;
+    do {
+      attempt = tryClaim(leaseDuration, initialDelay);
+    } while (attempt.lostRace());
+    return attempt.claim();
+  }
+
+  /** One try at the oldest ready task; {@code claim} is empty if none was ready or it was lost. */
+  private record ClaimAttempt(Optional<Claim> claim, boolean lostRace) {}
+
+  private ClaimAttempt tryClaim(Duration leaseDuration, Duration initialDelay) {
     UUID leaseToken = UUID.randomUUID();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -68,7 +82,7 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
                   .setMaxResults(1)
                   .uniqueResultOptional();
           if (readyTask.isEmpty()) {
-            return Optional.empty();
+            return new ClaimAttempt(Optional.empty(), /* lostRace= */ false);
           }
           StorageCleanupTaskDAO task = readyTask.get();
           Date expires = Date.from(now.toInstant().plus(leaseDuration));
@@ -88,15 +102,17 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
                   .setParameter("cutoff", cutoff)
                   .setParameter("now", now)
                   .executeUpdate();
-          return updated == 1
-              ? Optional.of(
-                  new Claim(
-                      task.getResourceType(),
-                      task.getId(),
-                      task.getStorageLocation(),
-                      leaseToken,
-                      task.getStorageRoot()))
-              : Optional.empty();
+          if (updated == 0) {
+            return new ClaimAttempt(Optional.empty(), /* lostRace= */ true);
+          }
+          Claim claim =
+              new Claim(
+                  task.getResourceType(),
+                  task.getId(),
+                  task.getStorageLocation(),
+                  leaseToken,
+                  task.getStorageRoot());
+          return new ClaimAttempt(Optional.of(claim), /* lostRace= */ false);
         },
         "Failed to claim storage cleanup task",
         /* readOnly= */ false);
