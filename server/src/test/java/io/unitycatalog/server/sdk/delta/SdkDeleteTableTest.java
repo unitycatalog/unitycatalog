@@ -38,7 +38,6 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
@@ -171,15 +170,24 @@ public class SdkDeleteTableTest extends BaseServerTest {
   /**
    * A commit that replaces the table's column and property rows while the drop waits for the table
    * lock (as Iceberg and Delta commits do) must not make the drop fail or leave rows behind,
-   * whether the table is dropped directly or by a force drop of its schema.
+   * whether the table is dropped directly or by a force drop of its schema. Both run in one server
+   * start: the direct drop first, then the force drop that removes the schema.
    */
   @ParameterizedTest
-  @CsvSource({"EXTERNAL, false", "MANAGED, false", "EXTERNAL, true", "MANAGED, true"})
-  public void dropWaitingBehindARewriteDeletesTheNewColumnsAndProperties(
-      TableType type, boolean isForceSchemaDrop) throws Exception {
+  @EnumSource(
+      value = TableType.class,
+      names = {"EXTERNAL", "MANAGED"})
+  public void dropWaitingBehindARewriteDeletesTheNewColumnsAndProperties(TableType type)
+      throws Exception {
+    assertDropAfterRewrite(type, "tbl_drop_rewrite", false);
+    assertDropAfterRewrite(type, "tbl_force_drop_rewrite", true);
+  }
+
+  private void assertDropAfterRewrite(TableType type, String tableName, boolean isForceSchemaDrop)
+      throws Exception {
     TableInfo table =
         BaseTableCRUDTestEnv.createTestingTable(
-            "tbl_drop_rewrite",
+            tableName,
             type,
             type == TableType.EXTERNAL ? Optional.of("file:///tmp/uc_test/c") : Optional.empty(),
             tableOps);
@@ -210,7 +218,7 @@ public class SdkDeleteTableTest extends BaseServerTest {
           } else {
             assertThat(
                     tablesApi
-                        .deleteTableWithHttpInfo(TestUtils.SCHEMA_FULL_NAME + ".tbl_drop_rewrite")
+                        .deleteTableWithHttpInfo(TestUtils.SCHEMA_FULL_NAME + "." + tableName)
                         .getStatusCode())
                 .isEqualTo(200);
           }

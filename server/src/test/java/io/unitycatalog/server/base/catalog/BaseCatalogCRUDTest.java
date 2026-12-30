@@ -153,11 +153,15 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
     assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock();
     assertUpdateRacingARenameIsNotFound();
+
+    // Drops that race a concurrent write, each on its own catalogs.
+    assertDropRacingARenameDoesNotDeleteTheRenamedCatalog();
+    assertForceDeleteFailsClosedWhenASchemaWasRenamedWhileItWasBlocked();
+    assertForceDeleteFailsClosedWhenASchemaWasDroppedWhileItWasBlocked();
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed catalog. */
-  @Test
-  public void dropRacingARenameDoesNotDeleteTheRenamedCatalog() throws Exception {
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedCatalog() throws Exception {
     UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("drop_race")).getId());
 
     TestUtils.assertApiException(
@@ -294,8 +298,8 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
    * A force delete fails closed when a schema is renamed to before the listing's cursor while the
    * cascade waits: the check after the cascade finds the schema the listing missed.
    */
-  @Test
-  public void forceDeleteFailsClosedWhenASchemaWasRenamedWhileItWasBlocked() throws Exception {
+  private void assertForceDeleteFailsClosedWhenASchemaWasRenamedWhileItWasBlocked()
+      throws Exception {
     UUID catalogId =
         UUID.fromString(catalogOperations.createCatalog(newCatalog("cascade_rename")).getId());
     // A full first page of schemas plus "z_last", the one renamed while the delete waits.
@@ -326,13 +330,17 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
         .isEqualTo(PagedListingHelper.DEFAULT_PAGE_SIZE + 1);
   }
 
-  /** A force delete fails closed when a schema it listed is dropped while the cascade waits. */
-  @Test
-  public void forceDeleteFailsClosedWhenASchemaWasDroppedWhileItWasBlocked() throws Exception {
+  /**
+   * A force delete fails closed when a schema it listed is dropped while the cascade waits. The
+   * dropped schema sorts after the kept one, so the cascade has deleted the kept schema by then and
+   * must roll that delete back.
+   */
+  private void assertForceDeleteFailsClosedWhenASchemaWasDroppedWhileItWasBlocked()
+      throws Exception {
     UUID catalogId =
         UUID.fromString(catalogOperations.createCatalog(newCatalog("cascade_drop")).getId());
-    UUID dropped = insertSchema(catalogId, "dropped");
-    insertSchema(catalogId, "kept");
+    UUID dropped = insertSchema(catalogId, "z_dropped");
+    insertSchema(catalogId, "a_kept");
 
     TestUtils.assertApiException(
         () ->

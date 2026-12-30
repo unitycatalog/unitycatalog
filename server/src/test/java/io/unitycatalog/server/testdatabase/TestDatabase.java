@@ -153,18 +153,7 @@ public final class TestDatabase implements AutoCloseable {
    * 1 s on MySQL, its minimum). {@link #close()} closes it.
    */
   public SessionFactory impatientSessionFactory() {
-    Properties impatient = hibernateProperties();
-    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
-    // Set on the URL, not with SET: a PostgreSQL SET is undone when its transaction rolls back.
-    impatient.setProperty(
-        "hibernate.connection.url",
-        url
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=50";
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-            });
-    return openHibernateConfigurator(impatient).getSessionFactory();
+    return openHibernateConfigurator(hibernatePropertiesWithLockTimeout(50)).getSessionFactory();
   }
 
   /**

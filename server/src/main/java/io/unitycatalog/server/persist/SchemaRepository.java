@@ -720,8 +720,9 @@ public class SchemaRepository {
   /**
    * Deletes the schema {@code schemaId} named {@code schemaName}; {@code notFound} is thrown if no
    * such row exists, for example because it was renamed or dropped since the caller found it. A
-   * child that is renamed or dropped while the schema is deleted, or created behind the listing,
-   * fails the delete closed.
+   * child that is renamed or dropped while the schema is deleted, or that is committed before the
+   * final no-children check reads, fails the delete closed. A child committed after that read is
+   * not caught here.
    */
   List<DeletedResource> deleteSchema(
       Session session,
