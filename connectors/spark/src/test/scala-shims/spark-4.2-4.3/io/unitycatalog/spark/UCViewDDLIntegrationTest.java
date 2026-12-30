@@ -451,6 +451,23 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .hasMessageContaining("was changed concurrently");
   }
 
+  /** Without the time of the load, the update could overwrite a concurrent change unnoticed. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s UNSET TBLPROPERTIES ('io.unitycatalog.view.loadedUpdatedAt')",
+        "ALTER VIEW %s SET TBLPROPERTIES ('io.unitycatalog.view.loadedUpdatedAt' = 'x')"
+      })
+  public void testAlterViewCannotChangeTheLoadTime(String statement) {
+    createSessionAndView();
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+
+    assertThatThrownBy(() -> sql(statement, VIEW_FULL_NAME))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(UCTableProperties.VIEW_LOADED_UPDATED_AT + " is set by");
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(before);
+  }
+
   /**
    * {@code SHOW CREATE TABLE} prints the time of the load as a property. Running that DDL again
    * later works, and the property is not stored.

@@ -1589,8 +1589,8 @@ public class TableRepository {
    * @throws BaseException TABLE_NOT_FOUND if no table has the name; FAILED_PRECONDITION if
    *     view_definition or view_dependencies is set on a table that is not a view; UNIMPLEMENTED if
    *     comment, properties, or columns is set on one; INVALID_ARGUMENT if the updated view is
-   *     invalid; UPDATE_REQUIREMENT_CONFLICT if expected_updated_at is set and the table changed
-   *     since
+   *     invalid; UPDATE_REQUIREMENT_CONFLICT if expected_updated_at is set and differs from the
+   *     table's updated_at
    */
   public TableInfo updateTable(
       String fullName,

@@ -207,9 +207,11 @@ are supported. Changing the comment, properties, or columns of a table that is n
 `view_dependencies` whenever its definition is set, and a null entry in the list is rejected with
 `INVALID_ARGUMENT`.
 
-To update a table or view only if it has not changed since you read it, send the `updated_at` you read
-(or `created_at`, if it has no `updated_at`) as `expected_updated_at`. If it changed, the update fails
-with `UPDATE_REQUIREMENT_CONFLICT` (409) and changes nothing: read it again before you retry.
+To update a table or view only if its `updated_at` has not changed since you read it, send the
+`updated_at` you read (or `created_at`, if it has no `updated_at`) as `expected_updated_at`. If it
+changed, the update fails with `UPDATE_REQUIREMENT_CONFLICT` (409) and changes nothing: read it again
+before you retry. A Delta commit that changes no table metadata, such as an append, does not change
+`updated_at`.
 
 ## How to delete a table
 

@@ -636,7 +636,7 @@ public class UCViewProxySuite {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
         .thenReturn(replaced);
 
-    View result = proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), view);
+    View result = proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "mv1"), view);
 
     UpdateTable update = captureUpdate("mv1");
     assertThat(update.getOwner()).isNull();
@@ -660,12 +660,12 @@ public class UCViewProxySuite {
         .thenReturn(plainViewRow());
 
     stubGetTable("v1", plainViewRow().comment("old"));
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
     assertThat(captureUpdate("v1").getComment()).isEmpty();
 
     org.mockito.Mockito.clearInvocations(mockTablesApi);
     stubGetTable("v1", plainViewRow());
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
     assertThat(captureUpdate("v1").getComment()).isNull();
   }
 
@@ -679,7 +679,7 @@ public class UCViewProxySuite {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
         .thenReturn(plainViewRow());
 
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loadedViewBuilder().build());
 
     UpdateTable update = captureUpdate("v1");
     assertThat(update.getViewDefinition()).isNull();
@@ -699,7 +699,7 @@ public class UCViewProxySuite {
                 new Column[] {Column.create("c", DataTypes.IntegerType, true, "new comment", null)})
             .build();
 
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view);
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), view);
 
     UpdateTable update = captureUpdate("v1");
     assertThat(update.getViewDefinition()).isNull();
@@ -722,7 +722,7 @@ public class UCViewProxySuite {
                 })
             .build();
 
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view);
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), view);
 
     UpdateTable update = captureUpdate("v1");
     assertThat(update.getViewDefinition()).isNull();
@@ -746,7 +746,12 @@ public class UCViewProxySuite {
             .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
             .withProperties(
                 Map.of(
-                    TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE, "k", "v"))
+                    TableCatalog.PROP_TABLE_TYPE,
+                    TableSummary.METRIC_VIEW_TABLE_TYPE,
+                    UCTableProperties.VIEW_LOADED_UPDATED_AT,
+                    "1",
+                    "k",
+                    "v"))
             .withQueryText(existing.getViewDefinition())
             .withCurrentCatalog(CATALOG_NAME)
             .withCurrentNamespace(NAMESPACE)
@@ -781,13 +786,15 @@ public class UCViewProxySuite {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
         .thenReturn(existing);
 
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("events"));
+    proxyViews.createOrReplaceView(
+        Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("events"));
     UpdateTable unchanged = captureUpdate("mv1");
     assertThat(unchanged.getViewDefinition()).isNull();
     assertThat(unchanged.getViewDependencies()).isNull();
 
     org.mockito.Mockito.clearInvocations(mockTablesApi);
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("orders"));
+    proxyViews.createOrReplaceView(
+        Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("orders"));
     UpdateTable changed = captureUpdate("mv1");
     assertThat(changed.getViewDefinition()).isEqualTo(existing.getViewDefinition());
     assertThat(changed.getViewDependencies().getDependencies())
@@ -812,7 +819,7 @@ public class UCViewProxySuite {
 
       proxyViews.replaceView(
           Identifier.of(NAMESPACE, "v1"),
-          plainViewBuilder().withQueryText("SELECT * FROM t").build());
+          loadedViewBuilder().withQueryText("SELECT * FROM t").build());
 
       UpdateTable update = captureUpdate("v1");
       assertThat(update.getViewDefinition()).isNull();
@@ -848,7 +855,8 @@ public class UCViewProxySuite {
                 Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
             .build();
 
-    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), metricView))
+    assertThatThrownBy(
+            () -> proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), metricView))
         .isInstanceOf(UnsupportedOperationException.class)
         .hasMessageContaining("Cannot replace the VIEW")
         .hasMessageContaining("with a METRIC_VIEW");
@@ -856,12 +864,12 @@ public class UCViewProxySuite {
   }
 
   /**
-   * A missing view or a non-view becomes NoSuchViewException, so Spark's default
-   * createOrReplaceView falls back to createView, also when the table changes after the read.
+   * A missing view or a non-view becomes NoSuchViewException, so createOrReplaceView falls back to
+   * createView, also when the table changes after the read.
    */
   @Test
   public void testReplaceMissingViewOrNonViewMapsToNoSuchView() throws Exception {
-    View view = plainViewBuilder().build();
+    View view = loadedViewBuilder().build();
     doThrow(new ApiException(404, "not found"))
         .when(mockTablesApi)
         .getTable(
@@ -888,7 +896,7 @@ public class UCViewProxySuite {
    */
   @Test
   public void testReplaceViewReplacedByTableAfterReadMapsToNoSuchView() throws Exception {
-    View view = plainViewBuilder().build();
+    View view = loadedViewBuilder().build();
     for (ApiException error :
         List.of(
             new ApiException(400, "bad request", null, "{\"error_code\":\"FAILED_PRECONDITION\"}"),
@@ -911,30 +919,39 @@ public class UCViewProxySuite {
     }
   }
 
-  /** The update carries the `updated_at` that was read, or `created_at` for a row without one. */
+  /** A create or replace sends the `updated_at` it read, else `created_at`, else 0. */
   @Test
-  public void testReplaceViewSendsTheUpdatedAtItRead() throws Exception {
+  public void testCreateOrReplaceViewSendsTheUpdatedAtItRead() throws Exception {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
         .thenReturn(plainViewRow());
 
     stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(2L));
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
     assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isEqualTo(2L);
 
     org.mockito.Mockito.clearInvocations(mockTablesApi);
     stubGetTable("v1", plainViewRow().createdAt(1L));
-    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
     assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isEqualTo(1L);
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isZero();
   }
 
-  /** A view built from a loaded one, as ALTER VIEW does, is based on the row of that load. */
+  /**
+   * A view built from a loaded one, as ALTER VIEW does, is based on the row of that load, also when
+   * a REST client stored an `owner` property, which Spark sets only on a create.
+   */
   @Test
   public void testReplaceViewSendsTheUpdatedAtOfTheLoadedView() throws Exception {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
         .thenReturn(plainViewRow());
-    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(2L));
+    Map<String, String> stored = Map.of(TableCatalog.PROP_OWNER, "rest-owner");
+    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(2L).properties(stored));
     View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
-    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(3L));
+    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(3L).properties(stored));
 
     proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loaded);
 
@@ -954,7 +971,7 @@ public class UCViewProxySuite {
         .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
 
     View view = plainViewBuilder().build();
-    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+    assertThatThrownBy(() -> proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), view))
         .isSameAs(error);
   }
 
@@ -969,7 +986,7 @@ public class UCViewProxySuite {
         .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
 
     View view = plainViewBuilder().build();
-    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+    assertThatThrownBy(() -> proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), view))
         .isInstanceOf(UnsupportedOperationException.class)
         .hasMessage("Replacing the view needs a newer Unity Catalog server")
         .hasCause(error);
@@ -998,7 +1015,7 @@ public class UCViewProxySuite {
           .when(mockTablesApi)
           .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
 
-      assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+      assertThatThrownBy(() -> proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), view))
           .isSameAs(error);
     }
   }
@@ -2292,6 +2309,17 @@ public class UCViewProxySuite {
         .withQueryText(PLAIN_VIEW_QUERY)
         .withCurrentCatalog(CATALOG_NAME)
         .withCurrentNamespace(NAMESPACE);
+  }
+
+  /** As {@link #plainViewBuilder()}, with the load time that ALTER VIEW copies from the view. */
+  private View.Builder loadedViewBuilder() {
+    return plainViewBuilder()
+        .withProperties(
+            Map.of(
+                TableCatalog.PROP_TABLE_TYPE,
+                TableSummary.VIEW_TABLE_TYPE,
+                UCTableProperties.VIEW_LOADED_UPDATED_AT,
+                "1"));
   }
 
   /** Builds a UC {@code VIEW} row named {@code v1} and stubs {@code getTable} to return it. */

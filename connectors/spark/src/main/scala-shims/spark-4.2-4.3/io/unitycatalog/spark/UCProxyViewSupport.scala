@@ -171,19 +171,36 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
-   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
-   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
-   * fails and Spark reports its "cannot replace a table with a view" error.
+   * `CREATE OR REPLACE VIEW`: `view` is not based on a loaded view, so the replace is conditional
+   * on the row it reads. Over a table, `createView` fails and Spark reports its "cannot replace a
+   * table with a view" error.
+   */
+  override def createOrReplaceView(ident: Identifier, view: View): View =
+    try {
+      replaceExistingView(ident, view, lastChangedAt)
+    } catch {
+      case _: NoSuchViewException => createView(ident, view)
+    }
+
+  /** `ALTER VIEW`: conditional on the view that Spark loaded and built `view` from. */
+  override def replaceView(ident: Identifier, view: View): View =
+    replaceExistingView(ident, view, _ => loadedUpdatedAt(view))
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
+   * view or a non-view at `ident` is reported as `NoSuchViewException`.
    *
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
    *
-   * The update is conditional on the `updated_at` of the row `view` is based on; see
-   * [[baseUpdatedAt]]. A conflict is not retried, since `view` would still be the old one.
+   * The update is conditional on `expectedUpdatedAt`, which gets the row read here. A conflict is
+   * not retried, since `view` would still be the old one.
    */
-  override def replaceView(ident: Identifier, view: View): View = {
+  private def replaceExistingView(
+      ident: Identifier,
+      view: View,
+      expectedUpdatedAt: UCTableInfo => java.lang.Long): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
       .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -196,7 +213,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     }
     val update = new UpdateTable()
       .properties(ct.getProperties)
-      .expectedUpdatedAt(baseUpdatedAt(view).getOrElse(lastChangedAt(existing)))
+      .expectedUpdatedAt(expectedUpdatedAt(existing))
     // An empty comment clears the old one; a view that has none keeps none.
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
@@ -244,19 +261,21 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     }
   }
 
-  /** When the row last changed: `updated_at`, or `created_at` for a row without one. */
+  /** When the row last changed: `updated_at`, else `created_at`, else 0, as the server does. */
   private def lastChangedAt(t: UCTableInfo): java.lang.Long =
-    Option(t.getUpdatedAt).getOrElse(t.getCreatedAt)
+    Option(t.getUpdatedAt).orElse(Option(t.getCreatedAt)).getOrElse(java.lang.Long.valueOf(0L))
 
   /**
-   * The `updated_at` of the view that Spark loaded and `ALTER VIEW` built `view` from, or `None`
-   * for a `CREATE OR REPLACE`, which is not based on a load. Only a create sets the owner, and its
-   * properties hold the key only when copied from `SHOW CREATE TABLE` output, so it is stale then.
+   * The time [[toView]] put in the properties of the view Spark loaded. It is missing or not a
+   * number only if the statement unset or set the property, and then the check cannot be made.
    */
-  private def baseUpdatedAt(view: View): Option[java.lang.Long] =
+  private def loadedUpdatedAt(view: View): java.lang.Long =
     Option(view.properties().get(UCTableProperties.VIEW_LOADED_UPDATED_AT))
-      .filterNot(_ => view.properties().containsKey(TableCatalog.PROP_OWNER))
-      .map(java.lang.Long.valueOf)
+      .flatMap(_.toLongOption)
+      .map(java.lang.Long.valueOf(_))
+      .getOrElse(throw new IllegalArgumentException(
+        s"The view property ${UCTableProperties.VIEW_LOADED_UPDATED_AT} is set by the connector " +
+          "and cannot be changed"))
 
   private def isViewNow(ident: Identifier): Boolean =
     getUCTableLike(ident).exists(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -389,9 +408,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // `withSchemaMode`; drop them from `props` so they don't also leak into the user-visible
     // `properties()` map and get re-persisted (double-counted) on a createView/replace round-trip.
     UCViewProperties.stripInternalViewProperties(props)
-    Option(lastChangedAt(t)).foreach { time =>
-      props.put(UCTableProperties.VIEW_LOADED_UPDATED_AT, time.toString)
-    }
+    props.put(UCTableProperties.VIEW_LOADED_UPDATED_AT, lastChangedAt(t).toString)
 
     val builder = new View.Builder()
       .withColumns(columns)
