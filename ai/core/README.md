@@ -318,6 +318,8 @@ uc_client = UnitycatalogFunctionClient(api_client=api_client, execution_mode="lo
 
 Defining and executing functions with parameter defaults behave similarly to standard Python function argument defaults. If a parameter is not provided that is marked as having a default value when called via the `execute_function` API, the existing default parameter value will be mapped to the function invocation call.
 
+A `Decimal` default must be exact as `DECIMAL(38, 18)`, the type of every `Decimal` parameter: finite, with at most 20 integer digits and 18 significant fraction digits. Otherwise, creating the function raises a `ValueError`. Round a finite default to fit. In place of `NaN` or an infinity, use a finite default or a `str` parameter. This check covers only defaults when the function is created, not the arguments of a call.
+
 If using defaults in your function signatures, ensure that the descriptions are accurate and declare what the default value is to ensure that Agentic use of your function is accurate.
 
 #### Deleting a Function

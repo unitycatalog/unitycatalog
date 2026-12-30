@@ -10,7 +10,7 @@ import re
 import sys
 import warnings
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, InvalidOperation
 from textwrap import fill
 from types import UnionType
 from typing import (
@@ -718,6 +718,9 @@ def format_default_value(default: Any) -> str:
     Returns:
         str: The formatted default value suitable for SQL.
 
+    Raises:
+        ValueError: If a Decimal default does not fit DECIMAL(38, 18) exactly.
+
     Examples:
         >>> format_default_value(None)
         'NULL'
@@ -761,9 +764,33 @@ def format_default_value(default: Any) -> str:
     elif isinstance(default, Decimal):
         # str(Decimal) can use exponent form (1.2345E+19), which Spark parses as
         # DOUBLE and rounds before the cast to DECIMAL. Fixed-point keeps every digit.
-        return format(default, "f")
+        return format(_to_sql_decimal(default), "f")
     else:
         return str(default)
+
+
+def _to_sql_decimal(value: Decimal) -> Decimal:
+    """
+    Returns the value with at most 18 fraction digits. Raises a ValueError unless it is exact
+    as DECIMAL(38, 18), the SQL type of every Decimal parameter (see type_utils.py).
+    """
+    error = ValueError(
+        f"Decimal default '{value}' cannot be represented exactly as DECIMAL(38, 18), which "
+        "allows only finite values with at most 20 integer digits and 18 significant fraction "
+        "digits."
+    )
+    if not value.is_finite():
+        raise error
+    # Precision 38 leaves 20 integer digits. Settings that are not passed come from the mutable
+    # decimal.DefaultContext, so the exponent bounds and clamp are set too. Dropping trailing zeros
+    # signals only Rounded, which is allowed; Inexact means that a non-zero digit would be lost.
+    context = Context(prec=38, Emin=-999, Emax=999, clamp=0, traps=[Inexact, InvalidOperation])
+    try:
+        quantized = value.quantize(Decimal("1E-18"), context=context)
+    except (Inexact, InvalidOperation):
+        raise error from None
+    # Extra trailing zeros are exact, but could make a SQL literal of more than 38 digits.
+    return quantized if value.as_tuple().exponent < -18 else value
 
 
 def is_collection_type(type_hint: Any) -> bool:

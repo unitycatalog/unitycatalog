@@ -452,7 +452,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
 
         Raises:
             ValueError: If `func` is not a valid function to register, for example if it is defined
-                with `async def`.
+                with `async def`, or if a `Decimal` default is not exact as `DECIMAL(38, 18)`.
         """
 
         if not callable(func):
@@ -527,7 +527,8 @@ class DatabricksFunctionClient(BaseFunctionClient):
 
         Raises:
             ValueError: If `primary_func` or `functions` are not valid to register, for example if
-                `primary_func` is defined with `async def`.
+                `primary_func` is defined with `async def`, or if a `Decimal` default is not exact as
+                `DECIMAL(38, 18)`.
         """
         if not callable(primary_func):
             raise ValueError("The provided primary function is not callable.")

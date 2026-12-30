@@ -1707,12 +1707,74 @@ $$;
         (decimal.Decimal("1E-18"), "0.000000000000000001"),
         (decimal.Decimal("1.2300"), "1.2300"),
         (decimal.Decimal("-0"), "-0"),
+        (
+            decimal.Decimal("-99999999999999999999.999999999999999999"),
+            "-99999999999999999999.999999999999999999",
+        ),
+        (
+            decimal.Decimal("99999999999999999999.999999999999999999"),
+            "99999999999999999999.999999999999999999",
+        ),
+        # Trailing zeros after the 18th fraction digit are left out
+        (decimal.Decimal("1." + "0" * 40), "1.000000000000000000"),
+        (
+            decimal.Decimal("99999999999999999999.0000000000000000000"),
+            "99999999999999999999.000000000000000000",
+        ),
+        (decimal.Decimal("-1." + "0" * 40), "-1.000000000000000000"),
+        (decimal.Decimal("0E-25"), "0.000000000000000000"),
+        (decimal.Decimal("-0E-25"), "-0.000000000000000000"),
+        (decimal.Decimal("9.9999999999999999999E+19"), "99999999999999999999"),
         (1.5, "1.5"),
         (True, "True"),
     ],
 )
 def test_format_default_value(default, expected):
     assert format_default_value(default) == expected
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        "1E-19",
+        "1.0000000000000000001",
+        "1E+20",
+        "-1E+20",
+        "100000000000000000000",
+        "NaN",
+        "sNaN",
+        "Infinity",
+        "-Infinity",
+    ],
+)
+def test_format_default_value_rejects_decimal_outside_sql_type(default):
+    with pytest.raises(ValueError, match=rf"'{re.escape(default)}'.*DECIMAL\(38, 18\)"):
+        format_default_value(decimal.Decimal(default))
+
+
+def test_format_default_value_ignores_the_default_decimal_context(monkeypatch):
+    monkeypatch.setattr(decimal.DefaultContext, "Emax", 9)
+    monkeypatch.setattr(decimal.DefaultContext, "Emin", -9)
+
+    assert format_default_value(decimal.Decimal("1E+10")) == "10000000000"
+    assert format_default_value(decimal.Decimal("1E-18")) == "0.000000000000000001"
+
+
+def test_generate_sql_function_body_rejects_decimal_default_outside_sql_type():
+    def func_with_default(x: decimal.Decimal = decimal.Decimal("1E-19")) -> str:
+        """
+        Function with a Decimal default.
+
+        Args:
+            x: A decimal.
+
+        Returns:
+            str: The decimal as text.
+        """
+        return str(x)
+
+    with pytest.raises(ValueError, match=r"'1E-19'.*DECIMAL\(38, 18\)"):
+        generate_sql_function_body(func_with_default, "test_catalog", "test_schema")
 
 
 def test_function_with_default_string_containing_quote():
