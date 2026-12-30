@@ -58,7 +58,7 @@ register() {
   if output="$(uc "$entity" get --name "$name" 2>&1)" && names "$name" "$output"; then
     action=update
     log "updating $entity $name"
-  elif printf '%s\n' "$output" | grep -q '"error_code":"NOT_FOUND"'; then
+  elif printf '%s\n' "$output" | grep -qF '(NOT_FOUND)'; then
     action=create
     log "creating $entity $name"
   else

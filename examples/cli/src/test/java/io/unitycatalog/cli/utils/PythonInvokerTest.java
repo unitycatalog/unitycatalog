@@ -10,6 +10,7 @@ import io.unitycatalog.client.model.FunctionParameterInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -191,6 +192,7 @@ public class PythonInvokerTest {
     assertThatThrownBy(
             () -> PythonInvoker.invokePython(intFunction("return a"), PYTHON_ENGINE, missing, "5"))
         .isInstanceOf(ApiException.class)
+        .hasCauseInstanceOf(NoSuchFileException.class)
         .hasMessageContaining(missing.toString());
   }
 

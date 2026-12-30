@@ -23,6 +23,10 @@ The CLI tool allows users to interact with a Unity Catalog server to create and 
     `--max_results` limits the total number of results across those pages, and `0` means no limit, the same as leaving it out.
     `--page_token` starts the listing at the page that a `next_page_token` from the REST API points to.
 
+!!! note "Errors"
+
+    When a command fails, the CLI prints the reason to standard error. To see the stack trace too, set `UC_DEBUG` to any value, for example `UC_DEBUG=1 bin/uc catalog list`.
+
 ## Credential Management CLI Usage
 
 You can use the Unity Catalog CLI to manage Credentials within your system. The `bin/uc` script

@@ -43,7 +43,7 @@ public class TestUtils {
     PrintStream oldOut = System.out;
     try {
       System.setOut(new PrintStream(outputStream));
-      UnityCatalogCli.main(args.toArray(String[]::new));
+      UnityCatalogCli.run(args.toArray(String[]::new));
       System.out.flush();
       return outputStream.toString();
     } finally {

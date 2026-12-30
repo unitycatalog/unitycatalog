@@ -3,12 +3,19 @@ package io.unitycatalog.cli;
 import static io.unitycatalog.cli.utils.CliUtils.commonOptions;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.google.common.base.Throwables;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.internal.ApiClientUtils;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.http.HttpRequest;
+import java.nio.file.FileSystemException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -21,10 +28,13 @@ import org.apache.commons.cli.Option;
 import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 import org.apache.logging.log4j.core.config.Configurator;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public class UnityCatalogCli {
   private static final String UC_BASE_PATH = "/api/2.1/unity-catalog";
   private static final String CONTROL_BASE_PATH = "/api/1.0/unity-control";
+  private static final String CANNOT_CONNECT = "Cannot connect to ";
   private static final Pattern SERVER_PATH_SUFFIX =
       Pattern.compile(
           "/*(" + Pattern.quote(UC_BASE_PATH) + "|" + Pattern.quote(CONTROL_BASE_PATH) + ")?/*$");
@@ -35,6 +45,18 @@ public class UnityCatalogCli {
   }
 
   public static void main(String[] args) {
+    try {
+      run(args);
+    } catch (RuntimeException e) {
+      System.err.println("Error: " + getReason(e));
+      if (System.getenv("UC_DEBUG") != null) {
+        e.printStackTrace();
+      }
+      System.exit(1);
+    }
+  }
+
+  static void run(String[] args) {
     // Create Options object
     Options options = new Options();
     Arrays.stream(CliParams.values())
@@ -70,9 +92,10 @@ public class UnityCatalogCli {
             .desc("To indicate CLI output format preference")
             .build());
     CommandLineParser parser = new DefaultParser();
+    CommandLine cmd = null;
     try {
       // Parse the command line arguments
-      CommandLine cmd = parser.parse(options, args);
+      cmd = parser.parse(options, args);
 
       // Check if help option is provided
       if (cmd.hasOption("h")) {
@@ -183,8 +206,63 @@ public class UnityCatalogCli {
               + "Please check the command and try again. "
               + e.getMessage());
       CliUtils.printHelp();
-    } catch (ApiException | io.unitycatalog.control.ApiException e) {
-      throw new RuntimeException(e);
+    } catch (ApiException | io.unitycatalog.control.ApiException | CliException e) {
+      List<Throwable> chain = Throwables.getCausalChain(e);
+      // Without an ApiException, the connection was not to the server, but for example to the
+      // identity provider.
+      if (chain.stream().anyMatch(ConnectException.class::isInstance)
+          && (chain.stream().anyMatch(ApiException.class::isInstance)
+              || chain.stream().anyMatch(io.unitycatalog.control.ApiException.class::isInstance))) {
+        throw new CliException(
+            CANNOT_CONNECT + getBaseUri(cmd, "") + ". Is the server running?", e);
+      }
+      Throwables.throwIfInstanceOf(e, CliException.class);
+      throw new CliException(e.getMessage(), e);
+    }
+  }
+
+  /** Returns the server's own message if it sent an error, or else the CLI's and its cause. */
+  static String getReason(Throwable failure) {
+    Throwable rootCause = Throwables.getRootCause(failure);
+    String response = null;
+    if (rootCause instanceof ApiException e) {
+      response = e.getResponseBody();
+    } else if (rootCause instanceof io.unitycatalog.control.ApiException e) {
+      response = e.getResponseBody();
+    }
+    String warning = "";
+    for (Throwable cause : Throwables.getCausalChain(failure)) {
+      if (cause instanceof CommitStateUnknownException
+          || cause instanceof MaxCommitRetryLimitReachedException) {
+        // The server may have saved the commit before its reply got lost.
+        warning =
+            "\n"
+                + cause.getMessage()
+                + "\nThe commit may have been saved anyway. Check the table before you try again.";
+      }
+    }
+    try {
+      JSONObject error = new JSONObject(Objects.requireNonNullElse(response, ""));
+      if (error.has("error")) {
+        // The Delta API nests its error, with a "type" instead of an error code.
+        error = error.getJSONObject("error");
+        return error.getString("message") + " (" + error.getString("type") + ")" + warning;
+      }
+      // A SCIM error has its message in "detail", and no error code.
+      return error.has("detail")
+          ? error.getString("detail") + warning
+          : error.getString("message") + " (" + error.getString("error_code") + ")" + warning;
+    } catch (JSONException notFromTheServer) {
+      String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());
+      // The message of a FileSystemException can be only the path, without what went wrong.
+      String cause =
+          rootCause instanceof FileSystemException || rootCause.getMessage() == null
+              ? rootCause.toString()
+              : rootCause.getMessage();
+      // "Cannot connect to ..." already explains its cause.
+      return message.contains(cause) || message.startsWith(CANNOT_CONNECT)
+          ? message + warning
+          : message + "\nCaused by: " + cause + warning;
     }
   }
 
@@ -259,10 +337,7 @@ public class UnityCatalogCli {
     apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      apiClient.setRequestInterceptor(
-          request -> {
-            request.header("Authorization", "Bearer " + customAuthToken);
-          });
+      apiClient.setRequestInterceptor(request -> addAuthToken(request, customAuthToken));
     }
     return apiClient;
   }
@@ -274,12 +349,18 @@ public class UnityCatalogCli {
     controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
-      controlClient.setRequestInterceptor(
-          request -> {
-            request.header("Authorization", "Bearer " + customAuthToken);
-          });
+      controlClient.setRequestInterceptor(request -> addAuthToken(request, customAuthToken));
     }
     return controlClient;
+  }
+
+  private static void addAuthToken(HttpRequest.Builder request, String authToken) {
+    try {
+      request.header("Authorization", "Bearer " + authToken);
+    } catch (IllegalArgumentException e) {
+      // Without the cause, because its message repeats the token.
+      throw new CliException("The auth token contains an invalid character");
+    }
   }
 
   /**
@@ -291,14 +372,24 @@ public class UnityCatalogCli {
    * @param basePath the base path of the API, such as {@code /api/2.1/unity-catalog}, or empty for
    *     the server URI itself
    * @return the server URL with its port and the base path appended to its path
+   * @throws CliException if the server URL is not valid
    */
   private static String getBaseUri(CommandLine cmd, String basePath) {
     String server = loadProperty(CliUtils.SERVER, cmd);
-    URI uri = URI.create(server.isEmpty() ? "http://localhost:8080" : server);
+    URI uri;
+    try {
+      uri = URI.create(server.isEmpty() ? "http://localhost:8080" : server);
+      HttpRequest.newBuilder(uri); // Throws without an http(s) scheme or a valid host.
+    } catch (IllegalArgumentException e) {
+      throw new CliException(
+          "Invalid server URL: "
+              + server
+              + ". It must start with http:// or https:// and have a valid host name.");
+    }
     int port = uri.getPort();
-    if (port == -1 && uri.getScheme().equals("https")) {
+    if (port == -1 && uri.getScheme().equalsIgnoreCase("https")) {
       port = 443;
-    } else if (port == -1 && uri.getScheme().equals("http")) {
+    } else if (port == -1 && uri.getScheme().equalsIgnoreCase("http")) {
       port = 8080;
     }
     return uri.getScheme()

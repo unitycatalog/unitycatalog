@@ -607,13 +607,7 @@ https://accounts.google.com/o/oauth2/auth?client_id=$$.apps.googleusercontent.co
 
 Received authentication response.
 Received token response.
-Exception in thread "main" java.lang.RuntimeException: io.unitycatalog.client.ApiException: Error authenticating - {"error_code":"INVALID_ARGUMENT","details":[{"reason":"INVALID_ARGUMENT","metadata":{},"@type":"google.rpc.ErrorInfo"}],"stack_trace":null,"message":"User not allowed: bobbie@rocinante"}
-    at io.unitycatalog.cli.UnityCatalogCli.main(UnityCatalogCli.java:168)
-Caused by: io.unitycatalog.client.ApiException: Error authenticating - {"error_code":"INVALID_ARGUMENT","details":[{"reason":"INVALID_ARGUMENT","metadata":{},"@type":"google.rpc.ErrorInfo"}],"stack_trace":null,"message":"User not allowed: bobbie@rocinante"}
-    at io.unitycatalog.cli.AuthCli.doExchange(AuthCli.java:102)
-    at io.unitycatalog.cli.AuthCli.login(AuthCli.java:62)
-    at io.unitycatalog.cli.AuthCli.handle(AuthCli.java:46)
-    at io.unitycatalog.cli.UnityCatalogCli.main(UnityCatalogCli.java:124)
+Error: User not allowed (INVALID_ARGUMENT)
 ```
 
 !!! warning
