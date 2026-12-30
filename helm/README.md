@@ -186,7 +186,12 @@ Example: `P5D` (5 days)
 false
 </pre>
 </td>
-			<td>Enable OAuth authentication</td>
+			<td>Enable OAuth authentication
+
+The server then always runs with authorization on. If `server.config.override` is set, the
+final `server.properties` must still set `server.authorization=enable`, in the override or in
+`server.config.extraProperties`; otherwise the chart does not render.
+</td>
 		</tr>
 		<tr>
 			<td>auth.provider</td>
@@ -395,6 +400,11 @@ server.env=prod
 server.port=8080
 ...other config properties...
 ```
+
+With `auth.enabled: true`, the override must contain `server.authorization=enable` and the other
+`server.*` auth settings, because it replaces the ones the chart writes. The chart does not
+render if the final `server.properties`, including `extraProperties`, does not set
+`server.authorization=enable`.
 
 Do not put secrets here: the chart passes the S3 and ADLS secrets, and the credential
 encryption key, to the server as environment variables, and a secret in `server.properties`

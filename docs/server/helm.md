@@ -170,6 +170,13 @@ server container:
 kubectl exec --namespace unitycatalog deploy/unitycatalog-server -c server -- bin/uc-admin-token
 ```
 
+## Authentication with a custom server.properties
+
+`server.config.override` replaces the whole `server.properties`, including the lines that `auth.enabled: true` adds. With
+both set, put `server.authorization=enable` and the other `server.*` auth settings in the override. The chart does not
+render if the final file, including `server.config.extraProperties`, does not set `server.authorization=enable`. See
+[Configure UC Server Settings](auth.md#configure-uc-server-settings) for the settings.
+
 ## Upgrade and uninstall
 
 To upgrade, read the release notes, scale the server to 0 replicas (`kubectl scale deployment` with the chart's

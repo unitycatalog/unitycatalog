@@ -211,8 +211,13 @@ spec:
           {{- $secretEnv := include "unitycatalog.server.secretEnv" . | trim }}
           {{- $driverEnv := include "unitycatalog.server.mysqlDriverEnv" . | trim }}
           {{- /* One env list: a second env key would replace this one, and the secrets with it. */}}
-          {{- if or $secretEnv $driverEnv }}
+          {{- if or .Values.auth.enabled $secretEnv $driverEnv }}
           env:
+            {{- if .Values.auth.enabled }}
+            # The server reads this before server.properties, so no line there can turn authorization off.
+            - name: UC_SERVER_AUTHORIZATION
+              value: enable
+            {{- end }}
             {{- with $secretEnv }}
             # Secrets reach the server as environment variables, not through the properties files.
             {{- . | nindent 12 }}
