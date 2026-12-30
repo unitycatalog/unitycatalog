@@ -40,7 +40,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
-import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -149,6 +148,10 @@ public final class SchemaMigrator implements AutoCloseable {
   private static final int POOL_SIZE = 4;
 
   private final DataSource dataSource;
+
+  /** {@link #dataSource} for running and checking the steps. */
+  private final DataSource stepsDataSource;
+
   private final DatabaseKind kind;
   private final SchemaTrack track;
   private final String[] locations;
@@ -518,6 +521,8 @@ public final class SchemaMigrator implements AutoCloseable {
       HikariDataSource ownedPool) {
     requireCurrentSchema(dataSource, kind, track);
     this.dataSource = dataSource;
+    this.stepsDataSource =
+        kind == DatabaseKind.H2 ? LocaleIndependentLookups.on(dataSource) : dataSource;
     this.kind = kind;
     this.track = track;
     List<String> locations = new ArrayList<>();
@@ -604,7 +609,7 @@ public final class SchemaMigrator implements AutoCloseable {
   /** This build's Flyway configuration; tests add callbacks to it. */
   FluentConfiguration flyway() {
     return Flyway.configure()
-        .dataSource(dataSource)
+        .dataSource(stepsDataSource)
         .locations(locations)
         .javaMigrations(javaSteps.toArray(JavaMigration[]::new))
         .table(track.historyTable())
@@ -628,10 +633,6 @@ public final class SchemaMigrator implements AutoCloseable {
    * for the first: on H2, one in this process. Returns the number of steps it ran or recorded.
    */
   public int upgradeSchema() {
-    return inRootLocaleOnH2(this::upgradeSchemaUnderLock);
-  }
-
-  private int upgradeSchemaUnderLock() {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
       refuseIfUnsupported(state());
       requireValidHistory(true);
@@ -702,44 +703,6 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /** {@link #checkSchema(PrintStream)} printing in {@code style}. */
   int checkSchema(PrintStream out, ConsoleTable style) {
-    return inRootLocaleOnH2(() -> checkSchemaInCurrentLocale(out, style));
-  }
-
-  /**
-   * Runs {@code action} with {@link Locale#ROOT} as the JVM's default locale when the database is
-   * H2, whose LOWER() and UPPER() follow that default. In Turkish or Azerbaijani, LOWER() turns the
-   * I of UC_FUNCTIONS into a dotless i, so the CHECK lookup of V25 finds nothing and setting up or
-   * upgrading the database stops. The steps' SQL must do the same whatever the server's locale.
-   *
-   * <p>The default locale belongs to the whole process, so runs on different H2 databases take
-   * turns: otherwise the one that ends first would restore the locale under the other.
-   */
-  private <T> T inRootLocaleOnH2(Supplier<T> action) {
-    if (kind != DatabaseKind.H2) {
-      return action.get();
-    }
-    ROOT_LOCALE_LOCK.lock();
-    try {
-      Locale previous = Locale.getDefault();
-      Locale display = Locale.getDefault(Locale.Category.DISPLAY);
-      Locale format = Locale.getDefault(Locale.Category.FORMAT);
-      Locale.setDefault(Locale.ROOT);
-      try {
-        return action.get();
-      } finally {
-        Locale.setDefault(previous);
-        Locale.setDefault(Locale.Category.DISPLAY, display);
-        Locale.setDefault(Locale.Category.FORMAT, format);
-      }
-    } finally {
-      ROOT_LOCALE_LOCK.unlock();
-    }
-  }
-
-  /** Held while {@link #inRootLocaleOnH2} has changed the default locale. */
-  private static final ReentrantLock ROOT_LOCALE_LOCK = new ReentrantLock();
-
-  private int checkSchemaInCurrentLocale(PrintStream out, ConsoleTable style) {
     try {
       refuseIfUnsupported(state());
       requireValidHistory(true);
@@ -1077,10 +1040,6 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   private int fixDuplicates(BufferedReader in, PrintStream out, ConsoleTable style) {
-    return inRootLocaleOnH2(() -> fixDuplicatesUnderLock(in, out, style));
-  }
-
-  private int fixDuplicatesUnderLock(BufferedReader in, PrintStream out, ConsoleTable style) {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
       refuseIfUnsupported(state());
       requireValidHistory(true);
@@ -1371,7 +1330,8 @@ public final class SchemaMigrator implements AutoCloseable {
         if (migration instanceof DropRangeCheckMigration drop
             && step.equals(migration.getVersion().getVersion())
             && existingTables.contains(drop.table())) {
-          String droppedKey = constraintKey(drop.table(), drop.verifySingleMatch(dataSource, kind));
+          String droppedKey =
+              constraintKey(drop.table(), drop.verifySingleMatch(stepsDataSource, kind));
           available.remove(droppedKey);
           mysqlCheckConstraints.remove(droppedKey);
         }
