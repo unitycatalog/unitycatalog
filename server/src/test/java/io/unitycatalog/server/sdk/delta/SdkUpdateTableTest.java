@@ -12,6 +12,8 @@ import com.linecorp.armeria.common.auth.AuthToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.delta.model.DeltaAddCommitUpdate;
 import io.unitycatalog.client.delta.model.DeltaArrayType;
+import io.unitycatalog.client.delta.model.DeltaAssertEtag;
+import io.unitycatalog.client.delta.model.DeltaAssertTableUUID;
 import io.unitycatalog.client.delta.model.DeltaClusteringDomainMetadata;
 import io.unitycatalog.client.delta.model.DeltaCommit;
 import io.unitycatalog.client.delta.model.DeltaCreateTableRequest;
@@ -496,6 +498,37 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
           "assert-table-uuid failed");
 
+      // A requirement without its value: rejected during collectRequest rather than treated as
+      // present.
+      DeltaAssertTableUUID uuidOk = new DeltaAssertTableUUID().uuid(h.tableId());
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h.name(),
+                  new DeltaUpdateTableRequest()
+                      .requirements(List.of(new DeltaAssertTableUUID()))
+                      .updates(List.of(setKv))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "assert-table-uuid requirement requires uuid.");
+      for (DeltaAssertEtag noEtag :
+          List.of(new DeltaAssertEtag(), new DeltaAssertEtag().etag(""))) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    h.name(),
+                    new DeltaUpdateTableRequest()
+                        .requirements(List.of(uuidOk, noEtag))
+                        .updates(List.of(setKv))),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "assert-etag requirement requires etag.");
+      }
+      assertThat(
+              deltaTablesApi
+                  .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+                  .getMetadata()
+                  .getProperties())
+          .doesNotContainKey("k");
+
       // Two same-typed actions in one request.
       TestUtils.assertDeltaApiException(
           () ->
@@ -848,6 +881,19 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(replayStaleEtag.getLatestTableVersion()).isEqualTo(1L);
       assertThat(replayStaleEtag.getCommits()).hasSize(1);
       assertThat(replayStaleEtag.getMetadata().getProperties()).containsEntry("k", "v");
+
+      // The same resend with an EMPTY etag is malformed, so it is rejected before the replay is
+      // recognized. The accepted request cannot have carried one: no table etag is empty.
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h.withEtag(""),
+                  new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")),
+                  new DeltaSetPropertiesUpdate().updates(Map.of("k", "v"))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "assert-etag requirement requires etag.");
+      assertThat(deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name()))
+          .isEqualTo(replayStaleEtag);
 
       // A genuine NEW commit (v2) with the STALE etag is NOT a replay, so assert-etag is enforced
       // and the stale etag correctly fails -- optimistic concurrency still protects real writes.
