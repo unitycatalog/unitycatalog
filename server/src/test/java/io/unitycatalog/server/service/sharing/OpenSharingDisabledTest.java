@@ -27,12 +27,11 @@ public class OpenSharingDisabledTest extends BaseAuthCRUDTest {
   public void servesNoSharingRoutes() {
     assertThat(get("/api/1.0/opensharing/shares").status().code()).isEqualTo(404);
     // UC answers any path under its API prefix that no service serves the same way.
-    AggregatedHttpResponse unrouted = get("/api/2.1/unity-catalog/no-such-service");
-    assertThat(unrouted.status().isSuccess()).isFalse();
+    assertThat(get("/api/2.1/unity-catalog/no-such-service").status().code()).isEqualTo(404);
     for (String route : List.of("shares", "recipients")) {
-      assertThat(get("/api/2.1/unity-catalog/opensharing/provider/" + route).status())
+      assertThat(get("/api/2.1/unity-catalog/opensharing/provider/" + route).status().code())
           .as(route)
-          .isEqualTo(unrouted.status());
+          .isEqualTo(404);
     }
   }
 
