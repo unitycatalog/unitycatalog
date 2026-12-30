@@ -1214,7 +1214,9 @@ components:
         last-commit-version:
           type: integer
           format: int64
-          description: Last commit version (delta.lastUpdateVersion)
+          description: |
+            Last commit version (delta.lastUpdateVersion). Must not be lower than the current
+            last-commit-version of the table.
         last-commit-timestamp-ms:
           type: integer
           format: int64

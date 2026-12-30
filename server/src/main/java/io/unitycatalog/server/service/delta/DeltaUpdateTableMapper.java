@@ -199,6 +199,11 @@ public final class DeltaUpdateTableMapper {
       return setSchema.isPresent();
     }
 
+    /** The version reported by an external table's post-commit hook, if supplied. */
+    public Optional<Long> snapshotVersion() {
+      return updateSnapshotVersion.map(DeltaUpdateSnapshotVersionUpdate::getLastCommitVersion);
+    }
+
     /** The commit info of the {@code add-commit} action, if it carries a commit block. */
     public Optional<DeltaCommitInfo> addCommitInfo() {
       return addCommit

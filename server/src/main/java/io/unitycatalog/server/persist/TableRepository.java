@@ -431,6 +431,12 @@ public class TableRepository {
           DeltaUpdateTableMapper.checkTableUuidRequirement(dao, collected);
           String preApplyEtag = DeltaUpdateTableMapper.computeEtag(dao);
           MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
+          // Read the stored version before set-properties or remove-properties can change it.
+          Optional<Long> requestedVersion = collected.updates().snapshotVersion();
+          Optional<Long> storedVersion =
+              requestedVersion.isPresent()
+                  ? parseLongProperty(properties.asMap(), TableProperties.LAST_UPDATE_VERSION)
+                  : Optional.empty();
           boolean hadUniformMetadata = dao.getIcebergMetadataLocation() != null;
           // The request is validated against the table's current state, which would wrongly
           // reject a replay of an add-commit whose changes a later commit superseded. Settle a
@@ -465,6 +471,14 @@ public class TableRepository {
           // Non-replay only (a replay already threw out): enforce assert-etag against pre-apply
           // state, rolling back the applied changes on mismatch.
           DeltaUpdateTableMapper.checkEtagRequirement(preApplyEtag, collected);
+          // Let the snapshot update replace a missing or malformed stored version.
+          if (requestedVersion.isPresent() && storedVersion.isPresent()) {
+            ValidationUtils.checkArgument(
+                requestedVersion.get() >= storedVersion.get(),
+                "last-commit-version %d is lower than the stored version %d.",
+                requestedVersion.get(),
+                storedVersion.get());
+          }
           properties.flush(session, dao.getId());
           // updatedAt/updatedBy track the last change to the table's catalog-visible metadata.
           // Data-only add-commit and backfill-only requests change no metadata, so they must
