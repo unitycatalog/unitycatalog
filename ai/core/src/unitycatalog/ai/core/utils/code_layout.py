@@ -15,9 +15,11 @@ reader puts the statements at `PRIMARY_INDENT` and moves the string lines that a
 the same number of columns, which restores their values for every body in that layout.
 """
 
+import ast
 import io
 import logging
 import os
+import textwrap
 import tokenize
 
 _logger = logging.getLogger(__name__)
@@ -217,6 +219,46 @@ def to_databricks_body(body: str, indent_unit: int) -> str:
     )
 
 
+def _count_statements(body: str) -> int | None:
+    """How many statements a function body has, 0 if it holds only comments, None if it is invalid."""
+    # A function needs a statement, so the added `pass` lets a body of only comments parse.
+    lines = [*textwrap.dedent(body).split("\n"), "pass"]
+    try:
+        module = ast.parse("def _body():\n" + "\n".join(PRIMARY_INDENT + line for line in lines))
+    except (SyntaxError, ValueError):
+        return None
+    return len(module.body[0].body) - 1
+
+
+def _has_line_break_escape_only_in_comments(body: str) -> bool:
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(textwrap.dedent(body)).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return False
+    return not any("\\n" in t.string for t in tokens if t.type != tokenize.COMMENT)
+
+
+def split_escaped_line_breaks(body: str) -> str:
+    """
+    Read a body written on one line with the two characters `\\n` between its lines, the form that
+    `bin/uc function create --def "c=a*b\\nreturn c"` stores and the CLI's `function call` runs.
+
+    Such a body is split at each `\\n` when it has no real line break other than at its end, does
+    not parse as a function body as written, and parses once split. A body with a comment before a
+    `\\n`, such as `c=a*b  # product\\nreturn c`, parses as written, since the comment takes the rest
+    of the line, so it is split too when only comments hold a `\\n`. Any other body is returned
+    unchanged: a `\\n` escape inside a string literal of a body that parses as written stays part of
+    the string, and a body of only comments stays one.
+    """
+    if "\\n" not in body or "\n" in body.rstrip("\r\n"):
+        return body
+    statements = _count_statements(body)
+    if statements == 0 or (statements and not _has_line_break_escape_only_in_comments(body)):
+        return body
+    split_body = body.replace("\\n", "\n")
+    return split_body if _count_statements(split_body) is not None else body
+
+
 def shift_stored_body(body: str) -> str:
     """
     Move a stored body so that its statements start at `PRIMARY_INDENT`, and move its string lines
@@ -226,8 +268,12 @@ def shift_stored_body(body: str) -> str:
     were dedented together with the code. In a body written by hand with a margin other than 4
     spaces, string lines move by the difference. A margin that contains a tab has no width in
     columns, so string lines stay as written then. A body that does not tokenize is logged as a
-    warning, since it was read from storage.
+    warning, since it was read from storage. A one-line body with `\\n` line separators, as the
+    CLI writes it, is first split into lines with `split_escaped_line_breaks`. Its string lines are
+    kept as written, since the CLI stores and runs them that way.
     """
+    stored_body = body
+    body = split_escaped_line_breaks(stored_body)
     string_lines, statement_lines = classify_lines(
         body, failure_log_level=logging.WARNING, read_with_margin=True
     )
@@ -236,7 +282,7 @@ def shift_stored_body(body: str) -> str:
     margin = _statement_margin(lines, statement_lines)
     shift = (
         0
-        if margin.strip(" ")
+        if margin.strip(" ") or body != stored_body
         else max(len(PRIMARY_INDENT) - len(margin), -_string_shift_limit(lines, movable_lines))
     )
 

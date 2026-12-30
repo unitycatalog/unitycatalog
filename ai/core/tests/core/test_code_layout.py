@@ -4,6 +4,7 @@ from unitycatalog.ai.core.utils.code_layout import (
     classify_lines,
     dedent_code,
     shift_stored_body,
+    split_escaped_line_breaks,
     to_databricks_body,
     to_stored_body,
 )
@@ -100,3 +101,47 @@ def test_dedent_code_aligns_column_0_backslash_lines_with_the_next_code_line(cod
 )
 def test_written_body_reads_back_with_strings_as_written(write, body, expected):
     assert shift_stored_body(write(body)) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("c=a*b\\nreturn c", "c=a*b\nreturn c"),
+        ("t = x + y + z\\nreturn t\n", "t = x + y + z\nreturn t\n"),
+        ("if a:\\n    return 1\\nreturn 2", "if a:\n    return 1\nreturn 2"),
+        ("  g = s.lower()\\n  return g", "  g = s.lower()\n  return g"),
+        ('return a + "\\n" + b', 'return a + "\\n" + b'),
+        ('x = "a\\nb"\nreturn x', 'x = "a\\nb"\nreturn x'),
+        ("return 1 +\\n", "return 1 +\\n"),
+        ("return 1", "return 1"),
+        ("c=a*b  # product\\nreturn c", "c=a*b  # product\nreturn c"),
+        ("# example\\nreturn 7", "# example\\nreturn 7"),
+        ("return 7  # one\\nof these", "return 7  # one\\nof these"),
+        ('x = "a\\nb"  # c\\nreturn x', 'x = "a\\nb"  # c\\nreturn x'),
+    ],
+    ids=[
+        "cli-body",
+        "cli-body-with-final-line-break",
+        "cli-body-with-block",
+        "cli-body-indented-as-a-whole",
+        "escape-in-string-of-one-line-body",
+        "escape-in-string-of-multi-line-body",
+        "does-not-parse-either-way",
+        "no-escape",
+        "cli-body-with-comment",
+        "only-a-comment",
+        "comment-that-is-not-code-once-split",
+        "escapes-in-string-and-comment",
+    ],
+)
+def test_split_escaped_line_breaks(body, expected):
+    assert split_escaped_line_breaks(body) == expected
+
+
+def test_shift_stored_body_reads_cli_body():
+    assert shift_stored_body("c=a*b\\nreturn c") == "    c=a*b\n    return c"
+
+
+def test_shift_stored_body_keeps_string_lines_of_cli_body():
+    body = 'value = """a\\nb"""\\nreturn value'
+    assert shift_stored_body(body) == '    value = """a\nb"""\n    return value'
