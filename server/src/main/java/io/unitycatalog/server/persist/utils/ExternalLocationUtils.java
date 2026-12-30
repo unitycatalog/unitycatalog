@@ -33,6 +33,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -447,7 +448,9 @@ public class ExternalLocationUtils {
     if (hasStorageAlias(
         session,
         url,
-        DATA_SECURABLE_TYPES.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList(),
+        EXTERNAL_LOCATION_AND_DATA_SECURABLE_TYPES.stream()
+            .map(SECURABLE_TYPE_TO_DAO_MAP::get)
+            .toList(),
         true)) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
@@ -763,6 +766,19 @@ public class ExternalLocationUtils {
                 /* includeSubdir= */ false)
             .stream()
             .toList();
+    // Every spelling of the path must find the same location, so refuse it when another stored
+    // location covers it under another spelling.
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+        && hasStorageAlias(
+            session,
+            url,
+            List.of(SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.EXTERNAL_LOCATION)),
+            /* includeSubdir= */ false)) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Azure path spelling resolves to a different storage resource.");
+    }
     if (externalLocationDAOs.isEmpty()) {
       // Not found
       return Optional.empty();
@@ -1463,17 +1479,28 @@ public class ExternalLocationUtils {
       Map<String, String> parameters,
       Map<String, Collection<String>> listParameters) {}
 
-  /** Whether a location has no escape, query or fragment, so that it names its keys as written. */
+  /**
+   * Whether a location names its storage as written: it has no escape, query or fragment, and no
+   * capital letter in an Azure container or host.
+   */
   private static boolean isPlainLocation(NormalizedURL url) {
-    return CharMatcher.anyOf("%?#").matchesNoneOf(url.toString());
+    if (!CharMatcher.anyOf("%?#").matchesNoneOf(url.toString())) {
+      return false;
+    }
+    URI uri = url.toUri();
+    String authority = uri.getRawAuthority();
+    return !uri.getScheme().startsWith("abfs")
+        || authority == null
+        || authority.equals(authority.toLowerCase(Locale.ROOT));
   }
 
   /**
    * Selects the stored locations that can be a different spelling of {@code path}, so that the
-   * others are not read. Two cloud locations without an escape, a query or a fragment overlap only
-   * as written, which the SQL overlap checks handle. So a path without them is compared only with
-   * the stored locations that match {@link #ALIAS_SPELLING_PATTERNS}. A path with one is also
-   * compared with the stored locations that overlap its decoded form as written.
+   * others are not read. Two {@linkplain #isPlainLocation plain} cloud locations overlap only as
+   * written, which the SQL overlap checks handle. So a plain path is compared only with the stored
+   * locations that match {@link #ALIAS_SPELLING_PATTERNS} or have a capital letter in an Azure
+   * host. Any other path is also compared with the stored locations that overlap its decoded form
+   * as written.
    *
    * @return the condition, or empty if the path's scheme has no aliases
    */
@@ -1492,7 +1519,13 @@ public class ExternalLocationUtils {
           }
           // Credentials use the decoded container and account, so an escaped spelling of the
           // container is read too, and so are both schemes.
-          case ABFS, ABFSS -> field + " LIKE 'abfs%' AND " + hasAliasSpelling(field, parameters);
+          case ABFS, ABFSS ->
+              field
+                  + " LIKE 'abfs%' AND ("
+                  + hasAliasSpelling(field, parameters)
+                  + " OR "
+                  + hasCapitalInAzureAuthority(field)
+                  + ")";
           default -> null;
         };
     if (condition == null) {
@@ -1557,6 +1590,12 @@ public class ExternalLocationUtils {
         .collect(Collectors.joining(" OR ", "(", ")"));
   }
 
+  /** Matches a capital letter before the first slash after {@code abfs://} or {@code abfss://}. */
+  private static String hasCapitalInAzureAuthority(String field) {
+    String root = "SUBSTRING(%1$s, 1, LOCATE('/', CONCAT(%1$s, '/'), 9))".formatted(field);
+    return root + " <> LOWER(" + root + ")";
+  }
+
   @VisibleForTesting
   static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
     NormalizedURL storedUrl = NormalizedURL.from(stored);
@@ -1619,17 +1658,30 @@ public class ExternalLocationUtils {
     return prefix.isEmpty() || key.equals(prefix) || key.startsWith(subtree);
   }
 
-  /** The characters through which {@link #storageIdentity} can change a normalized location. */
+  /**
+   * The characters through which {@link #storageIdentity} can change a normalized location. It also
+   * changes an Azure location whose host has capital letters.
+   */
   @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
 
-  /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */
+  /**
+   * Credential policies, Azure prefix cleanup and local file access use the decoded path. An Azure
+   * host names its account in any case, so it is compared in lower case; the container and path are
+   * not. Keep {@link #isPlainLocation} and {@link #aliasCandidates} in sync.
+   */
   @VisibleForTesting
   static NormalizedURL storageIdentity(NormalizedURL location) {
     URI uri = location.toUri();
-    String scheme = uri.getScheme().startsWith("abfs") ? "abfs" : uri.getScheme();
+    boolean isAzure = uri.getScheme().startsWith("abfs");
+    String authority = uri.getAuthority();
+    if (isAzure && authority != null) {
+      int host = authority.lastIndexOf('@') + 1;
+      authority = authority.substring(0, host) + authority.substring(host).toLowerCase(Locale.ROOT);
+    }
     try {
       return NormalizedURL.from(
-          new URI(scheme, uri.getAuthority(), uri.getPath(), null, null).normalize());
+          new URI(isAzure ? "abfs" : uri.getScheme(), authority, uri.getPath(), null, null)
+              .normalize());
     } catch (URISyntaxException e) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid cloud storage path.", e);
     }
