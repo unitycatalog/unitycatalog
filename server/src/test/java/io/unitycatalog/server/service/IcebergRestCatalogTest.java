@@ -103,6 +103,7 @@ import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
@@ -1059,8 +1060,9 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   public void testExternalStagedCreateLocationAndReplayedCommit() throws ApiException, IOException {
     catalogOperations.createCatalog(
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
-    schemaOperations.createSchema(
-        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    SchemaInfo schemaInfo =
+        schemaOperations.createSchema(
+            new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
     Path root = Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-location-limit");
     String longest =
         locationOfLength(
@@ -1084,6 +1086,41 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         "Storage location is too long");
     assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
 
+    // A staged create and its renewal hand out access to the location, so both are refused at an
+    // uncommitted staging table stored outside __unitystorage, as older servers stored them.
+    String olderStaging = NormalizedURL.from(root.resolve("older_staging").toUri()).toString();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      StagingTableDAO stagingTable =
+          StagingTableDAO.builder()
+              .id(UUID.randomUUID())
+              .schemaId(UUID.fromString(schemaInfo.getSchemaId()))
+              .name("older")
+              .stagingLocation(olderStaging)
+              .build();
+      stagingTable.setDefaultFields();
+      session.persist(stagingTable);
+      tx.commit();
+    }
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName("older")
+                    .withSchema(schema)
+                    .withLocation(olderStaging)
+                    .stageCreate()
+                    .build()),
+        403);
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.refreshCredentials(
+                externalStagedCredentialsEndpoint(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "older", olderStaging)),
+        403);
+
     TableMetadata staged =
         icebergClient
             .createTable(
@@ -1098,6 +1135,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             .tableMetadata();
     assertThat(staged.location()).isEqualTo(longest);
     assertThat(Paths.get(URI.create(longest))).isDirectory();
+
+    // Until the commit the table is not registered, so renewal uses the staged location.
+    String refresh =
+        externalStagedCredentialsEndpoint(
+            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, longest);
+    assertThat(icebergClient.refreshCredentials(refresh).credentials()).isEmpty();
 
     // A staged create committed at a location the create rejects writes no metadata there.
     TestUtils.assertIcebergApiException(
@@ -1126,6 +1169,9 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     UpdateTableRequest commit = stagedCreateCommit(schema, longest);
     icebergClient.updateTable(
         TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+    // The commit registers the name, so the staged refresh endpoint stops renewing.
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(refresh), 409, AlreadyExistsException.class);
     // A replayed commit reports the name conflict before the location check, which the table's
     // own location would otherwise fail.
     assertErrorType(
@@ -1282,6 +1328,16 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
     return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
+  }
+
+  private static String externalStagedCredentialsEndpoint(
+      String catalog, String namespace, String table, String location) {
+    return "v1/catalogs/%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            catalog,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(location));
   }
 
   @Test
@@ -2383,6 +2439,37 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             Map.entry("location", storageRoot),
             Map.entry("comment", "notes"),
             Map.entry("purpose", "demo"));
+
+    // A comment over the Iceberg API's limits is a 400 on create and on update. The create leaves
+    // no namespace, and the update applies nothing: the property sent with it keeps its old value.
+    // The length counts UTF-16 code units, and each of these emoji is two.
+    String longestEmojiComment = Character.toString(0x1F600).repeat(32768);
+    Map<String, String> beforeComment = namespaceProperties("located");
+    for (String comment : List.of("a\0b", "x".repeat(65537), longestEmojiComment + "x")) {
+      Map<String, String> properties = Map.of("comment", comment, "purpose", "changed");
+      assertErrorType(
+          postJson(
+              TEST_BASE_PREFIX + "/namespaces",
+              IcebergObjectMapper.mapper()
+                  .writeValueAsString(
+                      Map.of(
+                          "namespace", List.of("unstorable_comment"), "properties", properties))),
+          400,
+          BadRequestException.class);
+      assertErrorType(
+          client.get(TEST_BASE_PREFIX + "/namespaces/unstorable_comment").aggregate().join(),
+          404,
+          NoSuchNamespaceException.class);
+      assertErrorType(
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", properties))),
+          400,
+          BadRequestException.class);
+      assertThat(namespaceProperties("located")).isEqualTo(beforeComment);
+      assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+          .isEqualTo("notes");
+    }
     updated = updateNamespace(propertiesPath, "{\"removals\": [\"purpose\"]}");
     assertThat(updated.removed()).containsExactly("purpose");
     assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
@@ -2409,6 +2496,18 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             "{\"updates\": {\"location\": \"s3://bucket/new\"}}"),
         404,
         NoSuchNamespaceException.class);
+
+    // A comment of exactly 65,536 UTF-16 code units is stored whole, though it is 131,072 bytes in
+    // UTF-8.
+    updated =
+        updateNamespace(
+            propertiesPath,
+            IcebergObjectMapper.mapper()
+                .writeValueAsString(Map.of("updates", Map.of("comment", longestEmojiComment))));
+    assertThat(updated.updated()).containsExactly("comment");
+    assertThat(namespaceProperties("located")).containsEntry("comment", longestEmojiComment);
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isEqualTo(longestEmojiComment);
 
     // Removing the comment clears it; removing it again reports it missing.
     updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
