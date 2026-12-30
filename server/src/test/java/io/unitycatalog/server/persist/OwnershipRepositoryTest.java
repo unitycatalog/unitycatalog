@@ -17,6 +17,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
@@ -30,6 +32,8 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.CreateCatalog;
+import io.unitycatalog.server.model.CreateStagingTable;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
@@ -46,13 +50,16 @@ import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.service.AuthDecorator;
 import io.unitycatalog.server.service.CatalogService;
 import io.unitycatalog.server.service.TableService;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
@@ -439,6 +446,101 @@ public class OwnershipRepositoryTest {
     assertThat(CapturingAuditSink.RECORDS)
         .extracting(AuditRecord::getAction, AuditRecord::getPrincipalId, AuditRecord::getResourceId)
         .containsExactly(tuple(AuditRecord.Action.GRANT, firstId, created));
+  }
+
+  @Test
+  void stagingTableByAnAdmittedUserWhoseEmailMovedAfterAdmissionIsRefused() {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    sessionFactory.inTransaction(
+        session ->
+            session.persist(
+                SchemaInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("staging_schema")
+                    .catalogId(resourceId)
+                    .storageLocation("file:///tmp/ownership-staging")
+                    .createdAt(new Date())
+                    .build()));
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+    // The admitted user's email moves on, and a second user takes the old one.
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, firstId).setEmail("first-moved@localhost"));
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, secondId).setEmail(FIRST_OWNER));
+
+    assertThatThrownBy(
+            () ->
+                repositories
+                    .getStagingTableRepository()
+                    .createStagingTable(
+                        new CreateStagingTable()
+                            .catalogName(CATALOG)
+                            .schemaName("staging_schema")
+                            .name("staged"),
+                        StorageLimits.Extent.MANAGED_DELTA_TABLE))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+
+    List<StagingTableDAO> staged =
+        sessionFactory.fromTransaction(
+            session -> session.createQuery("FROM StagingTableDAO", StagingTableDAO.class).list());
+    assertThat(staged).isEmpty();
+  }
+
+  @Test
+  void createByAnAdmittedUserWhoWasDeletedIsNotFound() {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+    sessionFactory.inTransaction(session -> session.remove(session.get(UserDAO.class, firstId)));
+
+    assertThatThrownBy(
+            () -> repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("late")))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+  }
+
+  @Test
+  void createWaitsForAnEmailChangeOfTheAdmittedUserAndIsRefused() throws Exception {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+
+    // The email change is held uncommitted while the create runs, so the create's OWNER row would
+    // not exist when the change carries labels over.
+    Throwable refused =
+        catchThrowable(
+            () ->
+                database.runBlockedByHeldWrite(
+                    session ->
+                        TestDatabase.setColumn(
+                            session, UserDAO.class, firstId, "email", "first-moved@localhost"),
+                    request.makeContextAware(
+                        () ->
+                            repositories
+                                .getCatalogRepository()
+                                .addCatalog(new CreateCatalog().name("raced")))));
+
+    assertThat(refused)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+    List<CatalogInfoDAO> raced =
+        sessionFactory.fromTransaction(
+            session ->
+                session
+                    .createQuery("FROM CatalogInfoDAO WHERE name = 'raced'", CatalogInfoDAO.class)
+                    .list());
+    assertThat(raced).isEmpty();
   }
 
   @ParameterizedTest

@@ -330,9 +330,10 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
         session -> {
-          session
-              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
-              .setCreatedBy("Principal-1@Localhost");
+          ModelVersionInfoDAO row =
+              session.get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()));
+          row.setCreatedBy("Principal-1@Localhost");
+          row.setCreatedById(null);
           return null;
         },
         "Failed to set test model version creator",

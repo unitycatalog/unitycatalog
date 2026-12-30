@@ -121,7 +121,12 @@ public class TokenExchangeSubjectTokenHandler {
       LOGGER.warn("Failed to look up user by {} {}: {}", lookupType, key, e.getMessage());
       throw e;
     }
-    if (user != null && user.getState() == User.StateEnum.ENABLED && isAssumablePrincipal(user)) {
+    // A user without an email can't be the principal of a token, so resolution goes on to the next
+    // step.
+    if (user != null
+        && user.getEmail() != null
+        && user.getState() == User.StateEnum.ENABLED
+        && isAssumablePrincipal(user)) {
       return Optional.of(user);
     }
     return Optional.empty();

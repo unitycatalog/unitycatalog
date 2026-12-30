@@ -594,7 +594,7 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
 
   /**
    * How a row records its creator: with the creator's user id, or as a row from before ids were
-   * stored (steps V38 and V39), which has only the email, as sent or upper-case.
+   * stored (steps V39 and V40), which has only the email, as sent or upper-case.
    */
   enum CreatorRecord {
     WITH_ID(null),

@@ -27,7 +27,9 @@ import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
@@ -47,9 +49,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
+import org.hibernate.cfg.AvailableSettings;
 import org.hibernate.exception.ConstraintViolationException;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
@@ -160,6 +167,84 @@ class UserRepositoryTest {
   }
 
   @Test
+  void commitLoadedBeforeARenameKeepsThePinnedCreatorId() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Pinned").email("pinned@example.com").build());
+    UUID userId = UUID.fromString(user.getId());
+    // A staging table from before creator ids were stored.
+    sessionFactory.inTransaction(
+        session -> {
+          persistStagingTable(session, "legacy-stage", "pinned@example.com", user.getId());
+          session
+              .createMutationQuery("UPDATE StagingTableDAO SET createdById = NULL WHERE name = :n")
+              .setParameter("n", "legacy-stage")
+              .executeUpdate();
+        });
+
+    try (Session commit = sessionFactory.openSession()) {
+      commit.beginTransaction();
+      // The create transaction reads the row, as commitStagingTable does, before the rename.
+      StagingTableDAO staged =
+          commit
+              .createQuery("FROM StagingTableDAO WHERE name = :name", StagingTableDAO.class)
+              .setParameter("name", "legacy-stage")
+              .uniqueResult();
+      userRepository.updateUser(
+          user.getId(), UpdateUser.builder().email("pinned-moved@example.com").build());
+      staged.setStageCommitted(true);
+      commit.getTransaction().commit();
+    }
+
+    sessionFactory.inTransaction(
+        session -> {
+          StagingTableDAO row =
+              session
+                  .createQuery("FROM StagingTableDAO WHERE name = :name", StagingTableDAO.class)
+                  .setParameter("name", "legacy-stage")
+                  .uniqueResult();
+          assertThat(row.isStageCommitted()).isTrue();
+          assertThat(row.getCreatedById()).isEqualTo(userId);
+        });
+  }
+
+  @Test
+  void finalizeLoadedBeforeARenameKeepsThePinnedModelVersionCreatorId() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("PinnedMv").email("pinned-mv@example.com").build());
+    UUID userId = UUID.fromString(user.getId());
+    UUID versionId = UUID.randomUUID();
+    sessionFactory.inTransaction(
+        session -> {
+          ModelVersionInfoDAO version = new ModelVersionInfoDAO();
+          version.setId(versionId);
+          version.setRegisteredModelId(UUID.randomUUID());
+          version.setVersion(1L);
+          version.setStatus("PENDING_REGISTRATION");
+          version.setCreatedAt(new Date());
+          version.setCreatedBy("pinned-mv@example.com");
+          session.persist(version);
+        });
+
+    try (Session commit = sessionFactory.openSession()) {
+      commit.beginTransaction();
+      ModelVersionInfoDAO loaded = commit.get(ModelVersionInfoDAO.class, versionId);
+      userRepository.updateUser(
+          user.getId(), UpdateUser.builder().email("pinned-mv-moved@example.com").build());
+      loaded.setStatus("READY");
+      commit.getTransaction().commit();
+    }
+
+    sessionFactory.inTransaction(
+        session -> {
+          ModelVersionInfoDAO row = session.get(ModelVersionInfoDAO.class, versionId);
+          assertThat(row.getStatus()).isEqualTo("READY");
+          assertThat(row.getCreatedById()).isEqualTo(userId);
+        });
+  }
+
+  @Test
   void secondEmailChangeMovesTheOwnerTheFirstChangeMoved() {
     var user =
         userRepository.createUser(
@@ -214,6 +299,25 @@ class UserRepositoryTest {
         second.getId(), UpdateUser.builder().email("next@example.com").build());
 
     assertThat(catalogEmails("formerly")).containsOnly("reused@example.com");
+  }
+
+  @Test
+  void deletingAUserWithoutEmailIgnoresLegacyStagingRows() {
+    var user = userRepository.createUser(CreateUser.builder().name("No email").build());
+    sessionFactory.inTransaction(
+        session -> {
+          StagingTableDAO staging = new StagingTableDAO();
+          staging.setDefaultFields();
+          staging.setId(UUID.randomUUID());
+          staging.setName("legacy-staging");
+          staging.setStagingLocation("file:///tmp/legacy-staging");
+          staging.setCreatedBy("someone@example.com");
+          session.persist(staging);
+        });
+
+    userRepository.deleteUser(user.getId());
+
+    assertThat(userRepository.findUser(UUID.fromString(user.getId()))).isEmpty();
   }
 
   private static void persistCatalog(Session session, String name, String email, String ownerId) {
@@ -399,6 +503,149 @@ class UserRepositoryTest {
         .satisfies(
             e ->
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void updateUserWithNoChangesLeavesUserUnchanged() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("empty-update@example.com").build());
+
+    userRepository.updateUser(user.getId(), UpdateUser.builder().build());
+
+    var after = userRepository.getUser(user.getId());
+    assertThat(after.getName()).isEqualTo("Before");
+    assertThat(after.getState()).isEqualTo(user.getState());
+    assertThat(after.getExternalId()).isEqualTo(user.getExternalId());
+  }
+
+  /** A disable that waits for a concurrent rename of the user keeps that rename. */
+  @Test
+  void updateUserKeepsAConcurrentNameEdit() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("edit-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().active(false).build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("Held");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /** A rename that waits for a concurrent disable of the user keeps the user disabled. */
+  @Test
+  void updateUserKeepsAConcurrentDeactivation() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("disable-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                UserDAO.class,
+                UUID.fromString(user.getId()),
+                "state",
+                User.StateEnum.DISABLED.toString()),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().name("After").build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /**
+   * An update that waits for a held write of the same values returns the user as the write left it
+   * and issues no UPDATE of its own.
+   */
+  @Test
+  void updateUserAfterWaitingForSameValuesReturnsTheCurrentRowAndWritesNothing() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("same-values@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+    AtomicInteger updates = new AtomicInteger();
+    Properties counting = testDatabase.hibernateProperties();
+    counting.put(
+        AvailableSettings.STATEMENT_INSPECTOR,
+        (StatementInspector)
+            sql -> {
+              if (sql.toLowerCase().startsWith("update uc_users")) {
+                updates.incrementAndGet();
+              }
+              return sql;
+            });
+    SessionFactory countingFactory =
+        testDatabase.openHibernateConfigurator(counting).getSessionFactory();
+    User returned;
+    try {
+      UserRepository countingRepository = new UserRepository(null, countingFactory, false);
+
+      returned =
+          testDatabase.runBlockedByHeldWrite(
+              held -> {
+                TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
+                TestDatabase.setColumn(
+                    held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
+                TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "held-external");
+              },
+              () ->
+                  countingRepository.updateUser(
+                      user.getId(),
+                      UpdateUser.builder()
+                          .name("Same")
+                          .active(false)
+                          .externalId("held-external")
+                          .build()));
+    } finally {
+      countingFactory.close();
+    }
+
+    User stored = userRepository.getUser(user.getId());
+    assertThat(stored.getName()).isEqualTo("Same");
+    assertThat(stored.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(stored.getExternalId()).isEqualTo("held-external");
+    assertThat(returned.getName()).isEqualTo("Same");
+    assertThat(returned.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(returned.getExternalId()).isEqualTo("held-external");
+    assertThat(updates.get()).isZero();
+  }
+
+  /** An update that cannot get the user row lock in time is UNAVAILABLE and writes nothing. */
+  @Test
+  void updateUserLockTimeoutIsUnavailable() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("lock-timeout@example.com").build());
+    Properties impatient = testDatabase.hibernatePropertiesWithLockTimeout(50);
+    UserRepository impatientRepository =
+        new UserRepository(
+            null,
+            testDatabase.openHibernateConfigurator(impatient).getSessionFactory(),
+            /* authorizationEnabled= */ false);
+
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(UserDAO.class, UUID.fromString(user.getId()), LockMode.PESSIMISTIC_WRITE);
+        assertThatThrownBy(
+                () ->
+                    impatientRepository.updateUser(
+                        user.getId(), UpdateUser.builder().name("After").build()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      } finally {
+        transaction.rollback();
+      }
+    }
+
+    assertThat(userRepository.getUser(user.getId()).getName()).isEqualTo("Before");
   }
 
   @Test
@@ -622,5 +869,38 @@ class UserRepositoryTest {
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastoreRepository);
     return new UnityAccessUtil(repositories);
+  }
+
+  @Test
+  void updateUserWritesTheNewNameAndExternalId() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("write-back@example.com").build());
+
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().name("After").externalId("oauth-client-new").build());
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getExternalId()).isEqualTo("oauth-client-new");
+  }
+
+  /** A delete that waits for a concurrent rename of the user still removes the user. */
+  @Test
+  void deleteUserAfterWaitingForAConcurrentNameEditRemovesTheUser() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("delete-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> {
+          userRepository.deleteUser(user.getId());
+          return null;
+        });
+
+    assertThat(userRepository.findUser(UUID.fromString(user.getId()))).isEmpty();
   }
 }

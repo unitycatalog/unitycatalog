@@ -12,6 +12,7 @@ import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -24,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
@@ -149,16 +151,28 @@ public class UserRepository {
   }
 
   /**
-   * Loads the user with a write lock, held to the end of the transaction. A change that reads the
-   * row and writes it back whole, as {@code updateUser} and {@code deleteUser} do, locks it first,
-   * so a concurrent change commits before it reads and the row it writes keeps that change.
+   * Loads the user with a shared lock, held to the end of the transaction, so an email change
+   * (which {@link #lockUserById} locks for writing) waits until the transaction ends.
    */
-  private UserDAO lockUserById(Session session, String id) {
+  UserDAO getUserByIdForShare(Session session, UUID id) {
     return session
         .createQuery("FROM UserDAO WHERE id = :id", UserDAO.class)
-        .setParameter("id", UUID.fromString(id))
-        .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+        .setParameter("id", id)
+        .setHibernateLockMode(LockMode.PESSIMISTIC_READ)
         .uniqueResult();
+  }
+
+  /**
+   * Loads the user with a write lock, held to the end of the transaction, and reads it again under
+   * the lock. A change that reads the row and writes it back whole, as {@code updateUser} and
+   * {@code deleteUser} do, locks it first, so a concurrent change commits before it reads and the
+   * row it writes keeps that change. A lock that is not acquired in time is UNAVAILABLE.
+   */
+  private UserDAO lockUserById(Session session, String id) {
+    Supplier<BaseException> notFound =
+        () -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
+    return RepositoryUtils.lockByKey(
+        session, UserDAO.class, UUID.fromString(id), Map.of(), "user " + id, notFound);
   }
 
   UUID findUserId(Session session, String email) {
@@ -321,7 +335,7 @@ public class UserRepository {
   }
 
   /**
-   * Gives the user's rows from before creator ids were stored (steps V38 and V39) the user's id,
+   * Gives the user's rows from before creator ids were stored (steps V39 and V40) the user's id,
    * before the user's email changes or the user is deleted. Such a row matches its creator by
    * email, which another user may take next. Only rows whose creator still matters are read:
    * staging tables, and model versions still pending, which only their creator may commit or
@@ -329,6 +343,10 @@ public class UserRepository {
    */
   private static void pinCreatorIds(Session session, UserDAO user) {
     String email = user.getEmail();
+    if (email == null) {
+      // A row from before creator ids names its creator by email, so none names this user.
+      return;
+    }
     session
         .createQuery(
             "FROM StagingTableDAO WHERE createdById IS NULL AND createdBy IS NOT NULL",

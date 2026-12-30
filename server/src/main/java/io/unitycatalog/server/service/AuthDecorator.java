@@ -140,22 +140,27 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
    * subject names now. An access token's subject is an email, which another user may have taken
    * since it was issued.
    *
-   * <p>A token with a user id is for that user alone, however close the times are. A token without
-   * one, issued before tokens carried the id, is for this user only if it was issued after the user
-   * was created or last changed email (see {@link UserDAO#tokenNotBeforeEpochSecond}); its issue
-   * time is in whole seconds, so one issued in the same second as the user's creation is not told
-   * apart. A service token is the bootstrap admin's, minted before the admin row exists, so it is
-   * never refused here.
+   * <p>A token with a user id is for that user alone, and only if it was not issued before the
+   * user's last email change: the email may have changed away and back since, and the token then
+   * names an email it did not name when it was issued. A token without an id, issued before tokens
+   * carried it, is for this user only if it was issued after the user was created or last changed
+   * email (see {@link UserDAO#tokenNotBeforeEpochSecond}). Issue times are in whole seconds, so a
+   * token issued in the same second as the creation or the change is not told apart. A service
+   * token is the bootstrap admin's, minted before the admin row exists, so it is never refused
+   * here.
    */
   static boolean isTokenForAnotherUser(DecodedJWT jwt, UserDAO user) {
     if (!JwtTokenType.ACCESS.name().equals(jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString())) {
       return false;
     }
     String userId = jwt.getClaim(JwtClaim.USER_ID.key()).asString();
+    long issuedAtEpochSecond = jwt.getIssuedAt().toInstant().getEpochSecond();
     if (userId != null) {
-      return !userId.equals(user.getId().toString());
+      Long emailChanged = user.getEmailChangedEpochSecond();
+      return !userId.equals(user.getId().toString())
+          || (emailChanged != null && issuedAtEpochSecond < emailChanged);
     }
-    return jwt.getIssuedAt().toInstant().getEpochSecond() < user.tokenNotBeforeEpochSecond();
+    return issuedAtEpochSecond < user.tokenNotBeforeEpochSecond();
   }
 
   /**

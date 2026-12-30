@@ -7,9 +7,12 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
 import jakarta.transaction.Synchronization;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -32,10 +35,14 @@ public class OwnershipRepository {
     initializeOwner(session, resource, owner, null);
   }
 
-  /** Saves the creator's OWNER grant and optional parent link in the create transaction. */
+  /**
+   * Saves the creator's OWNER grant and optional parent link in the create transaction. The grant
+   * goes to the user the request was admitted as, so it names the same user as a creator id stored
+   * in the same transaction and as the caller's email in the resource's owner label.
+   */
   public void initializeOwner(Session session, UUID resource, String owner, UUID parent) {
     if (authorizationEnabled) {
-      UUID principal = findOwner(session, owner).getId();
+      UUID principal = findCreator(session, owner);
       // New resources have no owner grants to lock or replace.
       JCasbinAuthorizer.addOwner(session, resource, principal);
       auditor.ifPresent(a -> a.recordOwnershipTransfer(session, resource, List.of(), principal));
@@ -43,6 +50,31 @@ public class OwnershipRepository {
         JCasbinAuthorizer.addHierarchyChild(session, parent, resource);
       }
     }
+  }
+
+  /**
+   * The user to give OWNER to. For a request admitted as a user, that user's row is read under a
+   * shared lock, so an email change waits for this create to commit and then carries the object's
+   * owner label over with the grant. The create is refused when the user's email is no longer the
+   * caller's, because the label would then name an email the grant holder no longer has, which
+   * another user may take. The same token is refused by {@code AuthDecorator} once the change is
+   * committed.
+   */
+  private UUID findCreator(Session session, String callerEmail) {
+    UUID admittedAs = IdentityUtils.findAdmittedPrincipalId();
+    if (admittedAs == null) {
+      return findOwner(session, callerEmail).getId();
+    }
+    UserDAO user = userRepository.getUserByIdForShare(session, admittedAs);
+    if (user == null) {
+      throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + callerEmail);
+    }
+    if (!Objects.equals(user.getEmail(), Names.lower(callerEmail))) {
+      throw new BaseException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token was issued before user changed email: " + callerEmail);
+    }
+    return admittedAs;
   }
 
   private UserDAO findOwner(Session session, String owner) {

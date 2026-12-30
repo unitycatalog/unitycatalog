@@ -214,6 +214,25 @@ class AuthDecoratorTest {
   }
 
   @Test
+  void tokenOfTheSameUserIssuedBeforeTheLastEmailChangeIsRefused() throws Exception {
+    // The user's email moved away and back, so the token names the email again but was issued
+    // before the last change. It carries this user's id, which still matches.
+    UserDAO userDAO = user(EMAIL, User.StateEnum.ENABLED);
+    token = securityContext.createAccessToken(EMAIL, userDAO.getId(), Duration.ofMinutes(5));
+    long issuedAtSecond = JWT.decode(token).getIssuedAt().toInstant().getEpochSecond();
+    userDAO.setCreatedAt(new Date((issuedAtSecond - 3600) * 1000));
+    userDAO.setEmailChangedEpochSecond(issuedAtSecond + 10);
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(userDAO);
+    when(delegate.serve(any(), any())).thenReturn(HttpResponse.of(200));
+
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAUTHENTICATED);
+    verifyNotDelegated();
+  }
+
+  @Test
   void tokenForTheUserIsServedInTheSecondTheUserWasCreatedAndAuthorizesAsThatUser()
       throws Exception {
     UserDAO userDAO = user(EMAIL, User.StateEnum.ENABLED);

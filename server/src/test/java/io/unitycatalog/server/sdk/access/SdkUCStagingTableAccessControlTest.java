@@ -116,9 +116,9 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
         session -> {
-          session
-              .get(StagingTableDAO.class, UUID.fromString(staging.id()))
-              .setCreatedBy("User_A@Example.com");
+          StagingTableDAO row = session.get(StagingTableDAO.class, UUID.fromString(staging.id()));
+          row.setCreatedBy("User_A@Example.com");
+          row.setCreatedById(null);
           return null;
         },
         "Failed to set test staging table creator",
