@@ -3,6 +3,7 @@ from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic_core import to_jsonable_python
 
 import dspy
 from unitycatalog.ai.core.base import BaseFunctionClient
@@ -16,6 +17,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
 from unitycatalog.ai.core.utils.pydantic_utils import (
     PydanticFunctionInputParams,
 )
+from unitycatalog.ai.core.utils.type_utils import encode_nested_bytes
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
 
 _logger = logging.getLogger(__name__)
@@ -142,8 +144,14 @@ class UCFunctionToolkit(BaseModel):
             pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
             args = _inline_schema_refs(TypeAdapter(pydantic_field.pydantic_type).json_schema())
 
-            if pydantic_field.default:
-                args["default"] = pydantic_field.default
+            if param_info.parameter_default is not None:
+                # Falsy defaults (FALSE, '', X'') are real defaults, and
+                # bytes/Decimal/timedelta defaults are advertised in the
+                # JSON form the core schema uses (base64, exact decimal
+                # text, ISO 8601 duration), so args stay JSON-serializable.
+                args["default"] = to_jsonable_python(
+                    encode_nested_bytes(pydantic_field.default), fallback=str
+                )
 
             if pydantic_field.description:
                 args_desc[param_info.name] = pydantic_field.description

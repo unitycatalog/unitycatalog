@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 import types
+import warnings
 from typing import Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -15,6 +16,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfos,
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic.json_schema import PydanticJsonSchemaWarning
 
 from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.paged_list import PagedList
@@ -30,6 +32,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     to_tool_call_parameters,
     uc_type_json_to_pydantic_type,
 )
+from unitycatalog.ai.core.utils.json_argument_utils import convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     UC_TYPE_JSON_MAPPING,
     column_type_to_python_type,
@@ -868,6 +871,135 @@ def test_param_info_to_pydantic_type_invalid_json():
 
     assert result.default == "not-json-value"
     assert "Default: not-json-value" in result.description
+
+
+def test_param_info_to_pydantic_type_with_binary_literal_default():
+    param_info = FunctionParameterInfo(**typed_param("BINARY", "binary", "binary", True, "X'0102'"))
+
+    result = param_info_to_pydantic_type(param_info)
+
+    # The schema default must be the bytes value execution would use
+    assert result.default == b"\x01\x02"
+    assert isinstance(result.default, bytes)
+    assert "Default: X'0102'" in result.description
+
+
+def test_param_info_to_pydantic_type_with_quoted_string_default():
+    param_info = FunctionParameterInfo(
+        **typed_param("STRING", "string", "string", True, "'default'")
+    )
+
+    result = param_info_to_pydantic_type(param_info)
+
+    # The schema default matches execution: the stored quotes are SQL
+    # literal syntax, not part of the value
+    assert result.default == "default"
+    assert "Default: 'default'" in result.description
+
+
+@pytest.mark.parametrize(
+    ("type_name", "type_text", "type_json", "parameter_default", "expected", "schema_default"),
+    [
+        ("BOOLEAN", "boolean", "boolean", "FALSE", False, False),
+        ("STRING", "string", "string", "''", "", ""),
+        ("STRING", "string", "string", "'it''s'", "it's", "it's"),
+        (
+            "DECIMAL",
+            "decimal(10,2)",
+            "decimal(10,2)",
+            "1.10",
+            decimal.Decimal("1.10"),
+            "1.10",
+        ),
+        (
+            "INTERVAL",
+            "interval day to second",
+            "interval day to second",
+            "INTERVAL '1 2:03:04' DAY TO SECOND",
+            datetime.timedelta(days=1, seconds=7384),
+            "P1DT2H3M4S",
+        ),
+    ],
+)
+def test_schema_default_matches_execution_default(
+    type_name, type_text, type_json, parameter_default, expected, schema_default
+):
+    # The type-aware stored forms execution parses (DECIMAL, doubled-quote
+    # STRING, INTERVAL) and falsy defaults mean the same in the tool
+    # schema as at call time
+    function_info = generate_function_info(
+        [typed_param(type_name, type_text, type_json, True, parameter_default)]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    assert process_function_parameter_defaults(function_info) == {"x": expected}
+    assert model.model_fields["x"].default == expected
+    assert model.model_json_schema()["properties"]["x"]["default"] == schema_default
+    assert model().x == expected
+
+
+def test_generate_function_input_params_schema_with_binary_literal_defaults():
+    func_info = generate_function_info(
+        [
+            {
+                **typed_param("BINARY", "binary", "binary", True, "X'0102'"),
+                "name": "bytes_param",
+            },
+            {
+                **typed_param("BINARY", "binary", "binary", True, "X'ff'"),
+                "name": "non_utf8_param",
+                "position": 1,
+            },
+        ]
+    )
+
+    model = generate_function_input_params_schema(func_info).pydantic_model
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        schema = model.model_json_schema()
+
+    # Bytes defaults are serialized as standard-alphabet base64 in the
+    # JSON schema; pydantic's own UTF-8 encoding corrupts them and
+    # raises on defaults that are not valid UTF-8, such as b'\xff'
+    assert schema["properties"]["bytes_param"]["default"] == "AQI="
+    assert schema["properties"]["non_utf8_param"]["default"] == "/w=="
+    assert not [w for w in caught if issubclass(w.category, PydanticJsonSchemaWarning)]
+
+    # The advertised defaults are the values the model itself holds and
+    # dumps, with no second encoding applied on top
+    assert model().model_dump(mode="json") == {"bytes_param": "AQI=", "non_utf8_param": "/w=="}
+    assert model().model_dump() == {"bytes_param": b"\x01\x02", "non_utf8_param": b"\xff"}
+
+
+def test_binary_literal_defaults_round_trip_through_schema_and_execution():
+    func_info = generate_function_info(
+        [
+            {**typed_param("BINARY", "binary", "binary", True, "X'ff'"), "name": "ff_param"},
+            {
+                **typed_param("BINARY", "binary", "binary", True, "X'fbff'"),
+                "name": "fbff_param",
+                "position": 1,
+            },
+        ]
+    )
+
+    model = generate_function_input_params_schema(func_info).pydantic_model
+    schema = model.model_json_schema()
+
+    # The advertised defaults use the standard base64 alphabet (the
+    # URL-safe alphabet would give "_w==" and "-_8=")
+    assert schema["properties"]["ff_param"]["default"] == "/w=="
+    assert schema["properties"]["fbff_param"]["default"] == "+/8="
+
+    # Execution decodes the advertised defaults back to the stored
+    # bytes, and its own default path produces the same bytes
+    assert convert_json_argument("ff_param", "/w==", "BINARY") == b"\xff"
+    assert convert_json_argument("fbff_param", "+/8=", "BINARY") == b"\xfb\xff"
+    assert process_function_parameter_defaults(func_info) == {
+        "ff_param": b"\xff",
+        "fbff_param": b"\xfb\xff",
+    }
 
 
 def test_process_function_parameter_defaults_with_null():
