@@ -20,6 +20,10 @@ UC_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = UC_ROOT / "dev" / "run-tests.py"
 DURATIONS = UC_ROOT / "target" / "test-durations.csv"
 SEED_ROW = "zz.SeedSuite,1.0"
+# The only client suite listed, as slow: it gets a test JVM to itself only if the unlisted client
+# suites count as short ones.
+SLOW_SUITE = "io.unitycatalog.client.ApiClientBuilderTest"
+SLOW_ROW = f"{SLOW_SUITE},100000"
 
 
 def load_script():
@@ -70,6 +74,25 @@ def check_sbt_errors_shown(run_tests) -> None:
         with contextlib.redirect_stdout(out):
             run_tests.print_summary([], 0, 1, str(log))
     assert "[error] Not a valid key: tset" in out.getvalue(), out.getvalue()
+
+
+def check_sbt_errors_plain_under_ci() -> None:
+    # GitHub Actions sets CI=true, which turns sbt's colors on even into a pipe. The script and the
+    # action match plain `[error]` lines, so a failing sbt task must leave some in the log.
+    command = [sys.executable, str(SCRIPT), "-p", "1", "--sbt-heap", "2g", "noSuchTaskXyz"]
+    result = subprocess.run(command, cwd=UC_ROOT, env={**os.environ, "CI": "true"},
+                            capture_output=True, text=True, check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, f"{command!r} exited with {result.returncode}\n{output}"
+    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
+    plain = [line for line in log.read_text(errors="replace").splitlines()
+             if line.startswith("[error]")]
+    assert plain, f"no plain [error] line in {log}; the script printed:\n{output}"
+
+
+def check_streamed_source_path_with_spaces(run_tests) -> None:
+    line = "[error] /tmp/uc review/server/Foo.java:12:1: cannot find symbol\n"
+    assert run_tests.STREAMED.match(line), f"not streamed: {line!r}"
 
 
 def check_durations_file(run_tests) -> None:
@@ -439,35 +462,39 @@ def check_database_legs_run_tests() -> None:
 def check_parallel_run() -> None:
     # `clean` checks that the log and durations survive it: the seeded row is not a client suite, so
     # only a kept durations file still has it. An sbt heap below build/sbt's default -Xms of 1000m
-    # checks that sbt still starts.
+    # checks that sbt still starts. The client rows of an earlier run are left out (see SLOW_ROW),
+    # and the file is put back as it was afterwards.
     DURATIONS.parent.mkdir(parents=True, exist_ok=True)
-    with DURATIONS.open("a") as f:
-        f.write(SEED_ROW + "\n")
+    saved = DURATIONS.read_text() if DURATIONS.is_file() else None
+    earlier = [row for row in (saved or "").splitlines()
+               if not row.startswith("io.unitycatalog.client.")]
+    DURATIONS.write_text("".join(row + "\n" for row in earlier + [SEED_ROW, SLOW_ROW]))
     command = [sys.executable, str(SCRIPT), "-p", "2", "--sbt-heap", "900m", "--jvm-heap", "1g",
                "clean", "client/test"]
     try:
         result = subprocess.run(command, cwd=UC_ROOT, capture_output=True, text=True, check=False)
         rows = DURATIONS.read_text().splitlines()
     finally:
-        if DURATIONS.is_file():
-            kept = [row for row in DURATIONS.read_text().splitlines() if row != SEED_ROW]
-            DURATIONS.write_text("".join(row + "\n" for row in kept))
+        if saved is None:
+            DURATIONS.unlink(missing_ok=True)
+        else:
+            DURATIONS.write_text(saved)
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
 
-    log = Path(re.search(r"Full log: (\S+)", output).group(1))
+    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
     assert log.is_file(), f"the log is missing after the run: {log}"
     log_text = log.read_text()
     assert re.search(r"unitycatalog-client: \d+ suites in 2 test JVMs", log_text), (
         f"the client suites were not split across 2 test JVMs; see {log}")
     group_size = re.compile(r"unitycatalog-client test-group-\d+: (\d+) suites")
     sizes = [int(n) for n in group_size.findall(log_text)]
-    assert len(sizes) == 2 and min(sizes) > 0, f"suites not spread across both groups: {sizes}"
+    assert len(sizes) == 2 and min(sizes) == 1, f"{SLOW_SUITE} has no JVM to itself: {sizes}"
     summary = re.search(r"(\d+) suites, (\d+) tests, (\d+) failed", output)
     assert summary and int(summary.group(1)) > 1 and summary.group(3) == "0", output
     assert SEED_ROW in rows, f"{DURATIONS} lost its earlier rows across `clean`"
-    assert any(row.startswith("io.unitycatalog.client.") for row in rows), (
-        f"no client suites in {DURATIONS}")
+    assert any(row.startswith("io.unitycatalog.client.") and not row.startswith(SLOW_SUITE + ",")
+               for row in rows), f"no client suites in {DURATIONS}"
 
 
 def main() -> None:
@@ -476,6 +503,7 @@ def main() -> None:
     check_failure_description(run_tests)
     check_failure_summary(run_tests)
     check_sbt_errors_shown(run_tests)
+    check_streamed_source_path_with_spaces(run_tests)
     check_durations_file(run_tests)
     check_per_database_durations(run_tests)
     check_cgroup_memory(run_tests)
@@ -489,6 +517,7 @@ def main() -> None:
     check_all_databases_guard_reads_test_scope()
     check_all_databases_h2_leg_every_project()
     check_database_legs_run_tests()
+    check_sbt_errors_plain_under_ci()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 

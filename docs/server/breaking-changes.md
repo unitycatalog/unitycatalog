@@ -15,6 +15,15 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   Fix clients that send the same key twice in one object. The same key in different objects is still accepted.
 - The Iceberg REST and `/delta/v1` APIs are unchanged and do not reject repeated keys.
 
+**Delta commits with an empty schema are rejected.**
+
+- `POST /delta/preview/commits` now returns HTTP 400 `INVALID_ARGUMENT` for a new commit whose
+  `metadata.schema` has no columns. Before, such a commit with a description or properties deleted
+  the table's columns. Omit `metadata.schema` to leave columns unchanged. For requests with a
+  description or properties, taken versions still settle before this check: retained commits match
+  by file name (200 replay or 409 conflict), and pruned versions compare file contents (200, 409,
+  or 500 `COMMIT_STATE_UNKNOWN` if a file cannot be read).
+
 ## 0.8.0
 
 ### Breaking changes
