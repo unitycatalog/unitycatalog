@@ -84,7 +84,7 @@ public class TableCli {
       String serverUrl,
       String authToken)
       throws JsonProcessingException, ApiException {
-    CliUtils.resolveFullNameToThreeLevelNamespace(json);
+    CliUtils.resolveFullNameToThreeLevelNamespace(CliUtils.TABLE, json);
     try {
       json.putOnce(CliParams.TABLE_TYPE.getServerParam(), TableType.EXTERNAL.name());
     } catch (JSONException e) {

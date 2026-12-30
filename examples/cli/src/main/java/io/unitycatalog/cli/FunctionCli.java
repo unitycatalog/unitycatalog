@@ -65,7 +65,7 @@ public class FunctionCli {
 
   private static String createFunction(FunctionsApi functionsApi, JSONObject json)
       throws JsonProcessingException, ApiException {
-    CliUtils.resolveFullNameToThreeLevelNamespace(json);
+    CliUtils.resolveFullNameToThreeLevelNamespace(FUNCTION, json);
     FunctionParameterInfos inputParams = CliUtils.parseInputParams(json);
     CreateFunction createFunction = objectMapper.readValue(json.toString(), CreateFunction.class);
     createFunction.setInputParams(inputParams);

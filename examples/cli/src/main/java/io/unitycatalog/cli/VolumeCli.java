@@ -78,7 +78,7 @@ public class VolumeCli {
 
   private static String createVolume(VolumesApi volumesApi, JSONObject json)
       throws JsonProcessingException, ApiException {
-    CliUtils.resolveFullNameToThreeLevelNamespace(json);
+    CliUtils.resolveFullNameToThreeLevelNamespace(CliUtils.VOLUME, json);
     if (!json.has(CliParams.VOLUME_TYPE.getServerParam())) {
       json.put(CliParams.VOLUME_TYPE.getServerParam(), VolumeType.EXTERNAL.toString());
     }
