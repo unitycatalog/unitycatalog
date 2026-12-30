@@ -228,13 +228,14 @@ public class UnityCatalogCliTest {
         // The login does not send the auth token, so an invalid one must not stop it.
         Arguments.of("auth login --identity_token t --auth_token x\n", error, "No x (NOT_FOUND)"),
         Arguments.of("function call --full_name c.s.f --input_params 1", error, "No x (NOT_FOUND)"),
-        // A Delta API error, a SCIM error, and an answer from a proxy in front of the server.
+        // A Delta API error, a SCIM error, and answers from a proxy in front of the server.
         Arguments.of(
             "table read --full_name c.s.t",
             "{\"error\":{\"message\":\"No t\",\"type\":\"NoSuchTableException\"}}",
             "No t (NoSuchTableException)"),
         Arguments.of("user get --id u", "{\"detail\":\"No user\"}", "No user"),
         Arguments.of("catalog list", "<html>", "listCatalogs call failed with: 404 - <html>"),
+        Arguments.of("auth login --identity_token t", "", "Error authenticating - 404 "),
         // From the CLI itself.
         Arguments.of(
             "catalog list --server http://127.0.0.1:1",

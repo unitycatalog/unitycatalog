@@ -102,7 +102,7 @@ public class AuthCli {
       if (response.statusCode() != HTTP_OK) {
         throw new ApiException(
             response.statusCode(),
-            "Error authenticating - " + response.body(),
+            "Error authenticating - " + response.statusCode() + " " + response.body(),
             response.headers(),
             response.body());
       } else {
