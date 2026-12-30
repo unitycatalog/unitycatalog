@@ -990,6 +990,16 @@ public class ExternalLocationUtilsTest {
                 bucket + "2/external/c/%2E%2E/d/__unitystorage/catalogs/" + UUID.randomUUID())
             .createdAt(new Date())
             .build());
+    // A query or a fragment right after the bucket leaves the bucket root as the location.
+    for (String root : List.of(bucket + "3?x=1", bucket + "4#f")) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(root + "/__unitystorage/catalogs/" + UUID.randomUUID())
+              .createdAt(new Date())
+              .build());
+    }
     session.getTransaction().commit();
 
     // An escaped spelling of external/a gets a credential scope that covers the catalog's keys. The
@@ -1001,7 +1011,9 @@ public class ExternalLocationUtilsTest {
             external + "/%61",
             external + "/%61/%2E%2E",
             external + "/%61%2F",
-            bucket + "/%2Fexternal/%61")) {
+            bucket + "/%2Fexternal/%61",
+            bucket + "3/data",
+            bucket + "4/data")) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .isInstanceOfSatisfying(

@@ -1611,12 +1611,17 @@ public class ExternalLocationUtils {
         .collect(Collectors.joining(" OR ", field + " IN (:atOrAbove) OR ", ""));
   }
 
+  /** Also matches the root followed by a query or a fragment, which name the root itself. */
   private static String isAtOrUnderRoot(String field, String root, Map<String, String> parameters) {
     int i = parameters.size();
+    String escaped = root.replace("!", "!!").replace("%", "!%").replace("_", "!_");
     parameters.put("root" + i, root);
-    parameters.put(
-        "underRoot" + i, root.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "/%");
-    return "(%1$s = :root%2$d OR %1$s LIKE :underRoot%2$d ESCAPE '!')".formatted(field, i);
+    parameters.put("underRoot" + i, escaped + "/%");
+    parameters.put("rootQuery" + i, escaped + "?%");
+    parameters.put("rootFragment" + i, escaped + "#%");
+    return ("(%1$s = :root%2$d OR %1$s LIKE :underRoot%2$d ESCAPE '!'"
+            + " OR %1$s LIKE :rootQuery%2$d ESCAPE '!' OR %1$s LIKE :rootFragment%2$d ESCAPE '!')")
+        .formatted(field, i);
   }
 
   private static String hasAliasSpelling(String field, Map<String, String> parameters) {
