@@ -1041,7 +1041,8 @@ public class UCProxySuite {
    * comment, set by {@code COMMENT}. The third sets {@code COMMENT} to the same value as the
    * option, which Spark passes exactly like the option alone, so it gets no table comment either.
    * The same session then checks CHAR and VARCHAR columns in each file format, partitioned and not,
-   * with {@link #assertCharAndVarcharColumnsWork}.
+   * with {@link #assertCharAndVarcharColumnsWork}, and partitioned tables again with Spark set to
+   * keep the CHAR and VARCHAR types.
    */
   @Test
   public void testFileSourceTableOptionsAndCharColumns(@TempDir Path dir) throws Exception {
@@ -1080,13 +1081,42 @@ public class UCProxySuite {
         assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ false, dir);
         assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ true, dir);
       }
+      spark.conf().set("spark.sql.preserveCharVarcharTypeInfo", "true");
+      for (String format : List.of("csv", "json", "orc", "parquet")) {
+        assertCharAndVarcharPartitionsWorkWithTypesPreserved(spark, format, dir);
+      }
     } finally {
       spark.stop();
     }
   }
 
   /**
-   * CHAR and VARCHAR columns of a file-source table, partitioned by the CHAR column or not, can be
+   * With {@code spark.sql.preserveCharVarcharTypeInfo} on, a file-source table partitioned by a
+   * VARCHAR and a CHAR column can be written and read, filtered by the VARCHAR column, and still
+   * rejects values that are too long.
+   */
+  private static void assertCharAndVarcharPartitionsWorkWithTypesPreserved(
+      SparkSession spark, String format, Path dir) {
+    String name = "chars_" + format + "_types_preserved";
+    String table = String.join(".", CATALOG_NAME, SCHEMA_NAME, name);
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, v VARCHAR(3), c CHAR(5)) USING %s PARTITIONED BY (v, c)"
+                + " LOCATION '%s'",
+            table, format, dir.resolve(name).toUri()));
+    spark.sql("INSERT INTO " + table + " VALUES (1, 'xyz', 'ab'), (2, 'uvw', 'zz')");
+
+    assertThat(spark.sql("SELECT * FROM " + table).collectAsList())
+        .containsExactlyInAnyOrder(
+            RowFactory.create(1, "xyz", "ab   "), RowFactory.create(2, "uvw", "zz   "));
+    assertThat(spark.sql("SELECT id FROM " + table + " WHERE v = 'uvw'").collectAsList())
+        .containsExactly(RowFactory.create(2));
+    assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (3, 'long', 'ab')"))
+        .hasStackTraceContaining("char/varchar type length limitation");
+  }
+
+  /**
+   * CHAR and VARCHAR columns of a file-source table, partitioned by both columns or not, can be
    * written, read and filtered, with CHAR padded to its length, and DESCRIBE shows the declared
    * types.
    */
@@ -1097,14 +1127,21 @@ public class UCProxySuite {
     spark.sql(
         String.format(
             "CREATE TABLE %s (id INT, v VARCHAR(3), c CHAR(5)) USING %s %s LOCATION '%s'",
-            table, format, isPartitioned ? "PARTITIONED BY (c)" : "", dir.resolve(name).toUri()));
-    spark.sql("INSERT INTO " + table + " VALUES (1, 'xyz', 'ab')");
+            table,
+            format,
+            isPartitioned ? "PARTITIONED BY (v, c)" : "",
+            dir.resolve(name).toUri()));
+    spark.sql("INSERT INTO " + table + " VALUES (1, 'xyz', 'ab'), (2, 'uvw', 'zz')");
 
     assertThat(spark.sql("SELECT * FROM " + table).collectAsList())
-        .containsExactly(RowFactory.create(1, "xyz", "ab   "));
+        .containsExactlyInAnyOrder(
+            RowFactory.create(1, "xyz", "ab   "), RowFactory.create(2, "uvw", "zz   "));
     assertThat(spark.sql("SELECT id FROM " + table + " WHERE c = 'ab'").collectAsList())
         .containsExactly(RowFactory.create(1));
-    assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (2, 'long', 'ab')"))
+    assertThat(spark.sql("SELECT id FROM " + table + " WHERE v = 'uvw'").collectAsList())
+        .containsExactly(RowFactory.create(2));
+    assertThat(spark.sql("SELECT id FROM " + table + " WHERE c = 'qq'").collectAsList()).isEmpty();
+    assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (3, 'long', 'ab')"))
         .hasStackTraceContaining("char/varchar type length limitation");
     assertThat(
             spark
