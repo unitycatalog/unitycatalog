@@ -326,11 +326,14 @@ class ExternalLocationRepositoryTest {
   @Test
   void abandonedRegisteredTableCleanupKeepsItsReservation() {
     UUID task = seedCleanupTask("s3://other/path/table", ManagedResourceType.REGISTERED_TABLE);
+    List<UUID> others =
+        List.of(seedCleanupTask("s3://other/path/a"), seedCleanupTask("s3://other/path/b"));
     forceChange("delete");
 
     repositories.getCredentialRepository().deleteCredential("other_role", /* force= */ true);
 
     assertThat(findTask(task).getCompletedAt()).isNotNull();
+    assertThat(others).allSatisfy(other -> assertThat(findTask(other)).isNull());
     assertThat(repositories.getStorageCleanupTaskRepository().claim(LEASE, Duration.ZERO))
         .isEmpty();
   }
