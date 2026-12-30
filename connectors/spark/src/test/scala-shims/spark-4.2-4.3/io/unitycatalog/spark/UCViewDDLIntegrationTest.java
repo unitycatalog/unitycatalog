@@ -273,9 +273,10 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(getServerTable(VIEW_FULL_NAME).getTableType()).isEqualTo(TableType.VIEW);
   }
 
-  /** Reads CHAR/VARCHAR columns through a view Spark created and two a REST client created. */
+  /** Reads CHAR/VARCHAR columns through a view Spark replaced and two REST-created views. */
   @SneakyThrows
   private void verifyCharVarcharViews() {
+    String sqlView = VIEW_FULL_NAME;
     String src = CATALOG_NAME + "." + SCHEMA_NAME + ".char_src";
     // The defaults check that CREATE VIEW accepts a CHAR column that has one.
     sql(
@@ -284,8 +285,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         src, testDirectoryRoot.resolve("char_src").toUri());
     sql("INSERT INTO %s (tags) VALUES (array('ab'))", src);
 
-    String sqlView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_sql_char";
-    sql("CREATE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
+    sql("CREATE OR REPLACE VIEW %s AS SELECT c, v, tags FROM %s", sqlView, src);
     // As for the table, the literal is padded to CHAR(5).
     verifyCharView(sqlView, "hi   ", List.of("hi", "hi   "));
     assertThat(sql("SELECT tags FROM %s", sqlView))
@@ -299,7 +299,8 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     } finally {
       session.conf().unset("spark.sql.preserveCharVarcharTypeInfo");
     }
-    assertThat(getServerTable(sqlView).getColumns())
+    List<ColumnInfo> columns = getServerTable(sqlView).getColumns();
+    assertThat(columns)
         .extracting(ColumnInfo::getTypeText)
         .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
     assertThat(sql("DESCRIBE %s", sqlView))
@@ -315,9 +316,7 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", sqlView);
     TableInfo altered = getServerTable(sqlView);
     assertThat(altered.getProperties()).containsEntry("k", "v");
-    assertThat(altered.getColumns())
-        .extracting(ColumnInfo::getTypeText)
-        .containsExactly("char(5)", "varchar(5)", "array<char(3)>");
+    assertThat(altered.getColumns()).isEqualTo(columns);
 
     String nestedView = CATALOG_NAME + "." + SCHEMA_NAME + ".v_over_view";
     sql("CREATE VIEW %s AS SELECT c, v FROM %s", nestedView, sqlView);

@@ -425,7 +425,32 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       stored: util.List[ColumnInfo]): Boolean = {
     def schema(columns: util.List[ColumnInfo]) =
       Option(columns).map(_.asScala.toSeq).getOrElse(Seq.empty).map { c =>
-        (c.getName, c.getTypeText, withoutMarker(c.getTypeJson), c.getNullable, c.getComment)
+        def parse(json: String): Option[Column] =
+          try Some(UCColumnConversions.parseColumnJson(json))
+          catch { case NonFatal(e) => logDebug("Cannot parse column type_json", e); None }
+        val json = c.getTypeJson
+        val marked = Option(json).filter(_.contains(CharVarcharMarker)).flatMap(parse)
+          .filter(col => !CharVarcharUtils.hasCharVarchar(col.dataType) &&
+            Option(col.metadataInJSON).exists(metadataMapper.readTree(_).has(CharVarcharMarker)))
+        // Compare equivalent declarations without rewriting an existing STRING plus marker.
+        val restored = if (columns eq stored) marked.flatMap { col =>
+          val raw = restoreCharVarcharColumn(col)
+          Option.when(raw.dataType != col.dataType)(raw)
+        } else None
+        if ((columns eq requested) && marked.isDefined &&
+            Option(stored).exists(_.asScala.exists { previous =>
+              previous.getName == c.getName && Option(previous.getTypeJson).flatMap(parse)
+                .exists(col => CharVarcharUtils.hasCharVarchar(col.dataType))
+            })) {
+          throw new IllegalArgumentException(
+            s"Cannot restore the declared CHAR/VARCHAR type of view column ${c.getName}")
+        }
+        val (typeText, typeJson) = restored.map { col =>
+          val withComment = Column.create(col.name, col.dataType, col.nullable,
+            Option(c.getComment).getOrElse(col.comment), col.metadataInJSON)
+          (col.dataType.catalogString, UCColumnConversions.buildColumnJson(withComment))
+        }.getOrElse((c.getTypeText, withoutMarker(json)))
+        (c.getName, typeText, typeJson, c.getNullable, c.getComment)
       }
     schema(requested) != schema(stored)
   }
@@ -466,14 +491,17 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   // Spark does not expose CHAR_VARCHAR_TYPE_STRING_METADATA_KEY outside org.apache.spark.sql.
-  private val CharVarcharMarker = "__CHAR_VARCHAR_TYPE_STRING"
-  private val metadataMapper = new ObjectMapper()
+  private val CharVarcharMarker = CharVarcharView.Marker
+  private val metadataMapper = CharVarcharView.MetadataMapper
 
   private def withoutMarker(typeJson: String): String =
     if (typeJson == null || !typeJson.contains(CharVarcharMarker)) typeJson
     else try metadataMapper.readTree(typeJson) match {
       case obj: ObjectNode => obj.get("metadata") match {
-        case meta: ObjectNode if meta.remove(CharVarcharMarker) != null => obj.toString
+        case meta: ObjectNode if meta.has(CharVarcharMarker) &&
+            CharVarcharUtils.hasCharVarchar(DataType.fromJson(obj.get("type").toString)) =>
+          meta.remove(CharVarcharMarker)
+          obj.toString
         case _ => typeJson
       }
       case _ => typeJson
@@ -486,7 +514,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     try metadataMapper.readTree(metaJson) match {
       case meta: ObjectNode =>
         Option(meta.get(CharVarcharMarker)).filter(_.isTextual).flatMap { marker =>
-          restoreCharVarcharType(col.dataType, DataType.fromDDL(marker.asText()))
+          restoreCharVarcharType(col.dataType, CharVarcharView.parseMarkerType(marker.asText()))
         }.filter(_ != col.dataType).map { restored =>
           meta.remove(CharVarcharMarker)
           Column.create(col.name, restored, col.nullable, col.comment, meta.toString)
@@ -505,9 +533,6 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     (current, raw) match {
       case (c: StringType, r: CharType) if c == r.toStringType => Some(r)
       case (c: StringType, r: VarcharType) if c == r.toStringType => Some(r)
-      // Under TIMESTAMP_NTZ, the marker's timestamp parses as TimestampNTZType.
-      case (TimestampType, TimestampNTZType) if SQLConf.get.timestampType == TimestampNTZType =>
-        Some(TimestampType)
       case (ArrayType(ce, containsNull), ArrayType(re, _)) =>
         restoreCharVarcharType(ce, re).map(ArrayType(_, containsNull))
       case (MapType(ck, cv, valueContainsNull), MapType(rk, rv, _)) =>
@@ -528,16 +553,47 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
  * `columns()` maps them to STRING + marker (as Spark's session catalog does); with
  * `preserveCharVarcharTypeInfo=true` it returns stored columns unchanged. */
 private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
+  import CharVarcharView._
+
   def declaredColumns: Array[Column] = super.columns()
-  // Not built from `schema()`, which also parses the metadata of columns this does not convert.
+
   override def columns(): Array[Column] =
     if (SQLConf.get.preserveCharVarcharTypeInfo) declaredColumns
     else declaredColumns.map {
       case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
-        val metadata = Option(c.metadataInJSON).map(Metadata.fromJson).getOrElse(Metadata.empty)
-        val field = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
-          new StructType().add(c.name, c.dataType, c.nullable, metadata)).head
-        Column.create(c.name, field.dataType, c.nullable, c.comment, field.metadata.json)
+        val metadata = Option(c.metadataInJSON)
+          .map(MetadataMapper.readTree(_).asInstanceOf[ObjectNode])
+          .getOrElse(MetadataMapper.createObjectNode())
+        metadata.put(Marker, markerType(c.dataType))
+        Column.create(c.name, CharVarcharUtils.replaceCharVarcharWithString(c.dataType),
+          c.nullable, c.comment, metadata.toString)
       case c => c
     }
+}
+
+private[spark] object CharVarcharView {
+  val Marker = "__CHAR_VARCHAR_TYPE_STRING"
+  val MetadataMapper = new ObjectMapper()
+
+  private val markerConf = {
+    val conf = new SQLConf()
+    conf.setConfString("spark.sql.timestampType", "TIMESTAMP_LTZ")
+    conf
+  }
+
+  // A marker comes from catalog type text, where `timestamp` always means LTZ.
+  def parseMarkerType(marker: String): DataType =
+    SQLConf.withExistingConf(markerConf)(DataType.fromDDL(marker))
+
+  // Spark's catalogString leaves struct field names unquoted, which can make the marker unreadable.
+  private def markerType(dt: DataType): String = dt match {
+    case ArrayType(element, _) => s"array<${markerType(element)}>"
+    case MapType(key, value, _) => s"map<${markerType(key)},${markerType(value)}>"
+    case s: StructType =>
+      s.fields.map { field =>
+        val name = org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIfNeeded(field.name)
+        s"$name:${markerType(field.dataType)}"
+      }.mkString("struct<", ",", ">")
+    case _ => dt.catalogString
+  }
 }
