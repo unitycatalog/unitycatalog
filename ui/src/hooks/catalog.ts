@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CLIENT } from '../context/client';
 import { route, isError, assertNever } from '../utils/openapi';
+import { listAllPages } from '../utils/listAllPages';
 import type {
   paths as CatalogApi,
   components as CatalogComponent,
@@ -19,24 +20,30 @@ export interface CatalogInterface
 export function useListCatalogs() {
   return useQuery<SuccessResponseBody<CatalogApi, '/catalogs', 'get'>>({
     queryKey: ['listCatalogs'],
-    queryFn: async () => {
-      const response = await (route as Route<CatalogApi>)({
-        client: CLIENT,
-        request: {
-          path: '/catalogs',
-          method: 'get',
-        },
-        errorMessage: 'Failed to fetch catalogs',
-      }).call();
-      if (isError(response)) {
-        // NOTE:
-        // When an expected error occurs, as defined in the OpenAPI specification, the following line will
-        // be executed. This block serves as a placeholder for expected errors.
-        return assertNever(response.data.status);
-      } else {
-        return response.data;
-      }
-    },
+    queryFn: () =>
+      listAllPages('catalogs', async (page_token) => {
+        const response = await (route as Route<CatalogApi>)({
+          client: CLIENT,
+          request: {
+            path: '/catalogs',
+            method: 'get',
+            params: {
+              query: {
+                page_token,
+              },
+            },
+          },
+          errorMessage: 'Failed to fetch catalogs',
+        }).call();
+        if (isError(response)) {
+          // NOTE:
+          // When an expected error occurs, as defined in the OpenAPI specification, the following line will
+          // be executed. This block serves as a placeholder for expected errors.
+          return assertNever(response.data.status);
+        } else {
+          return response.data;
+        }
+      }),
   });
 }
 

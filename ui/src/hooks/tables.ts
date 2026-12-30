@@ -6,6 +6,7 @@ import {
 } from '@tanstack/react-query';
 import { CLIENT } from '../context/client';
 import { route, isError, assertNever } from '../utils/openapi';
+import { listAllPages } from '../utils/listAllPages';
 import type {
   paths as CatalogApi,
   components as CatalogComponent,
@@ -35,30 +36,32 @@ export function useListTables({
 }: UseListTablesArgs) {
   return useQuery<SuccessResponseBody<CatalogApi, '/tables', 'get'>>({
     queryKey: ['listTables', catalog_name, schema_name],
-    queryFn: async () => {
-      const response = await (route as Route<CatalogApi>)({
-        client: CLIENT,
-        request: {
-          path: '/tables',
-          method: 'get',
-          params: {
-            query: {
-              catalog_name,
-              schema_name,
+    queryFn: () =>
+      listAllPages('tables', async (page_token) => {
+        const response = await (route as Route<CatalogApi>)({
+          client: CLIENT,
+          request: {
+            path: '/tables',
+            method: 'get',
+            params: {
+              query: {
+                catalog_name,
+                schema_name,
+                page_token,
+              },
             },
           },
-        },
-        errorMessage: 'Failed to list tables',
-      }).call();
-      if (isError(response)) {
-        // NOTE:
-        // When an expected error occurs, as defined in the OpenAPI specification, the following line will
-        // be executed. This block serves as a placeholder for expected errors.
-        return assertNever(response.data.status);
-      } else {
-        return response.data;
-      }
-    },
+          errorMessage: 'Failed to list tables',
+        }).call();
+        if (isError(response)) {
+          // NOTE:
+          // When an expected error occurs, as defined in the OpenAPI specification, the following line will
+          // be executed. This block serves as a placeholder for expected errors.
+          return assertNever(response.data.status);
+        } else {
+          return response.data;
+        }
+      }),
     ...options,
   });
 }
