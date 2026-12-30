@@ -806,9 +806,24 @@ class DatabricksFunctionClient(BaseFunctionClient):
                 value = _spark_scalar_result_to_text(result.collect()[0][0])
                 return FunctionExecutionResult(format="SCALAR", value=value)
             else:
+                import pandas as pd
+
                 row_limit = UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT.get()
                 truncated = result.count() > row_limit
-                pdf = result.limit(row_limit).toPandas()
+                limited = result.limit(row_limit)
+                # Each cell gets the text a scalar result of its type gets. toPandas() is not used:
+                # it turns an ARRAY into a numpy array, whose text drops the middle of a long
+                # array and rounds doubles to 8 digits, and a BIGINT column with a NULL into
+                # doubles, which lose digits beyond 2**53.
+                types = [field.dataType for field in limited.schema.fields]
+                rows = [
+                    [
+                        _spark_scalar_result_to_text(_shortest_floats(value, data_type))
+                        for value, data_type in zip(row, types, strict=True)
+                    ]
+                    for row in limited.collect()
+                ]
+                pdf = pd.DataFrame(rows, columns=limited.columns)
                 csv_buffer = StringIO()
                 pdf.to_csv(csv_buffer, index=False)
                 return FunctionExecutionResult(
@@ -948,6 +963,31 @@ def is_scalar(function: "FunctionInfo") -> bool:
     from databricks.sdk.service.catalog import ColumnTypeName
 
     return function.data_type != ColumnTypeName.TABLE_TYPE
+
+
+def _shortest_floats(value: Any, data_type: Any) -> Any:
+    """
+    Returns the value with each FLOAT in it replaced by the double with the shortest text that names
+    the same FLOAT. `collect()` widens a FLOAT to a double, so 0.1 comes as 0.10000000149011612.
+    """
+    import numpy as np
+    from pyspark.sql import Row
+    from pyspark.sql.types import ArrayType, FloatType, MapType, StructType
+
+    if value is None:
+        return None
+    if isinstance(data_type, FloatType):
+        return float(str(np.float32(value)))
+    if isinstance(data_type, ArrayType):
+        return [_shortest_floats(v, data_type.elementType) for v in value]
+    if isinstance(data_type, MapType) and isinstance(data_type.keyType, FloatType):
+        value = {_shortest_floats(k, data_type.keyType): v for k, v in value.items()}
+    if isinstance(data_type, MapType):
+        return {k: _shortest_floats(v, data_type.valueType) for k, v in value.items()}
+    if isinstance(data_type, StructType):
+        values = [_shortest_floats(v, f.dataType) for v, f in zip(value, data_type, strict=True)]
+        return Row(*data_type.names)(*values)
+    return value
 
 
 def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
