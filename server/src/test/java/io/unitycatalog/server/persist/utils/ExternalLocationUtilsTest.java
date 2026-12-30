@@ -1217,15 +1217,17 @@ public class ExternalLocationUtilsTest {
       }
     }
 
-    // The tables that can be large have no index on the location, so a plain one skips them.
+    // The tables that can be large have no index on the location, so a plain one skips them, and
+    // reads only the managed tables that are outside managed storage as written.
     statistics.clear();
     externalLocationUtils.getClientCredentialForPath(plainPath);
     assertThat(statistics.getQueries())
         .noneMatch(
-            query ->
-                query.contains("TableInfoDAO")
-                    || query.contains("StagingTableDAO")
-                    || query.contains("RegisteredModelInfoDAO"));
+            query -> query.contains("StagingTableDAO") || query.contains("RegisteredModelInfoDAO"))
+        .filteredOn(query -> query.contains("TableInfoDAO"))
+        .singleElement()
+        .asString()
+        .contains("type='MANAGED'", "url NOT LIKE '%!_!_unitystorage%'");
   }
 
   /** An escaped location is also compared with plain stored ones, which SQL narrows down. */
@@ -1356,9 +1358,46 @@ public class ExternalLocationUtilsTest {
     }
   }
 
-  /** A stored location with a trailing slash is still the resource that its own paths belong to. */
-  @Test
-  public void azurePathUnderLocationStoredWithTrailingSlashIsAccepted() {
+  /** A managed table registered outside catalog and schema locations is managed storage too. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket,/ext/%61",
+    "s3://bucket,/ext/a/",
+    "gs://bucket,/ext/%61",
+    "abfss://c@account.dfs.core.windows.net,/ext/%61"
+  })
+  public void plainPathCannotReachRegisteredTableStoredInAnotherSpelling(
+      String bucket, String stored) {
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("registered")
+            .type("MANAGED")
+            .url(bucket + stored)
+            .build());
+    session.getTransaction().commit();
+
+    for (String path : List.of("/ext/a", "/ext/a/t")) {
+      NormalizedURL url = NormalizedURL.from(bucket + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> externalLocationUtils.getClientCredentialForPath(url));
+    }
+    assertThat(
+            externalLocationUtils.getClientCredentialForPath(
+                NormalizedURL.from(bucket + "/ext/ab")))
+        .isEmpty();
+  }
+
+  /**
+   * A location that an earlier release stored in a form that is not normalized is still the
+   * resource that its own paths, and the paths above it, belong to.
+   */
+  @ParameterizedTest
+  @CsvSource({"/data/a/,/files/f/", "/data//a,/files//f", "/data/./a,/files/./f"})
+  public void azurePathOfLocationStoredInAnotherFormIsAccepted(String table, String location) {
     String root = "abfss://c@account.dfs.core.windows.net";
     session.beginTransaction();
     session.persist(
@@ -1366,17 +1405,18 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("orders")
             .type("EXTERNAL")
-            .url(root + "/data/a/")
+            .url(root + table)
             .build());
     session.persist(
         ExternalLocationDAO.builder()
             .id(UUID.randomUUID())
             .name("location")
-            .url(root + "/files/")
+            .url(root + location)
             .credentialId(createCredential())
             .build());
     session.getTransaction().commit();
-    for (String path : List.of("/data/a", "/data/a/t", "/files", "/files/t")) {
+    for (String path :
+        List.of("/data", "/data/a", "/data/a/t", "/files", "/files/f", "/files/f/t")) {
       NormalizedURL url = NormalizedURL.from(root + path);
       assertThatCode(() -> externalLocationUtils.validatePathAccess(url))
           .as(path)
@@ -1386,7 +1426,7 @@ public class ExternalLocationUtilsTest {
           .doesNotThrowAnyException();
     }
     // Another spelling of the same storage is still refused.
-    for (String path : List.of("/data/%61", "/data/%61/t", "/file%73/t")) {
+    for (String path : List.of("/data/%61", "/data/%61/t", "/files/%66/t")) {
       NormalizedURL url = NormalizedURL.from(root + path);
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(url))
           .as(path)

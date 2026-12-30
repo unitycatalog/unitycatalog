@@ -204,21 +204,31 @@ public class ExternalLocationUtils {
   private static final List<DaoClassInfo> MANAGED_STORAGE_AND_TABLE_DAO_INFOS =
       Stream.concat(MANAGED_STORAGE_DAO_INFOS.stream(), Stream.of(MANAGED_TABLE_DAO_INFO)).toList();
 
-  /** Catalogs and schemas, whose locations contain the managed storage allocated under them. */
-  private static final List<DaoClassInfo> MANAGED_STORAGE_CONTAINER_DAO_INFOS =
-      MANAGED_SECURABLE_TYPE_CONTAINERS.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList();
+  /**
+   * Managed storage that a location without an escape, a query or a fragment can be a different
+   * spelling of: catalogs and schemas, whose locations contain the managed storage allocated under
+   * them, and managed tables that were registered at a location outside it.
+   */
+  private static final List<DaoClassInfo> MANAGED_STORAGE_ROOT_DAO_INFOS =
+      Stream.concat(
+              MANAGED_SECURABLE_TYPE_CONTAINERS.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get),
+              Stream.of(outsideManagedStorage(MANAGED_TABLE_DAO_INFO)))
+          .toList();
 
   /** Tables, volumes and models, without those that are in managed storage as written. */
   private static final List<DaoClassInfo> DATA_OUTSIDE_MANAGED_STORAGE_DAO_INFOS =
       DATA_SECURABLE_TYPES.stream()
           .map(SECURABLE_TYPE_TO_DAO_MAP::get)
-          .map(
-              type ->
-                  new DaoClassInfo(
-                      type.clazz,
-                      type.urlFieldName,
-                      type.urlFieldName + " NOT LIKE '%!_!_unitystorage%' ESCAPE '!'"))
+          .map(ExternalLocationUtils::outsideManagedStorage)
           .toList();
+
+  private static DaoClassInfo outsideManagedStorage(DaoClassInfo type) {
+    String filter = type.filterCondition.isEmpty() ? "" : type.filterCondition + " AND ";
+    return new DaoClassInfo(
+        type.clazz,
+        type.urlFieldName,
+        filter + type.urlFieldName + " NOT LIKE '%!_!_unitystorage%' ESCAPE '!'");
+  }
 
   /**
    * LIKE patterns, with {@code !} as the escape character, of stored cloud locations that can name
@@ -682,9 +692,10 @@ public class ExternalLocationUtils {
    * for a new external table or volume; this covers the ones stored before it did.
    *
    * <p>The server allocates managed storage by adding plain segments to a catalog, schema or
-   * default storage location. So only those can be a different spelling of a location without an
-   * escape, a query or a fragment, and tables, staging tables and models, which can be many, are
-   * read only for a location with one.
+   * default storage location. So for a {@linkplain #isPlainLocation plain} location, only those and
+   * the managed tables registered outside them are compared. The other tables, staging tables and
+   * models, which can be many, are read only for a location with an escape, a query or a fragment,
+   * or with a capital letter in an Azure container or host.
    *
    * @throws BaseException with PERMISSION_DENIED if the location overlaps managed storage
    */
@@ -696,7 +707,7 @@ public class ExternalLocationUtils {
               session,
               url,
               isPlainLocation(url)
-                  ? MANAGED_STORAGE_CONTAINER_DAO_INFOS
+                  ? MANAGED_STORAGE_ROOT_DAO_INFOS
                   : MANAGED_STORAGE_AND_TABLE_DAO_INFOS)) {
             throw new BaseException(
                 ErrorCode.PERMISSION_DENIED,

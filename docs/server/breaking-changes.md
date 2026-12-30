@@ -19,9 +19,13 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 
 - On S3, GCS and Azure, two locations can be written differently and still name the same storage, for example
   `s3://bucket/data/%61` and `s3://bucket/data/a`. An existing external table or volume that overlaps managed storage in
-  this way no longer gets credentials: client requests for table, volume or path credentials return `PERMISSION_DENIED`.
-  Its files and its stored location are not changed. Move its data to a location outside managed storage and create the
-  table or volume again there.
+  this way no longer gets credentials. Managed storage includes the managed Iceberg tables that were registered at their
+  existing location. The files and the stored location of the external table or volume are not changed. Move its data to
+  a location outside managed storage and create the table or volume again there.
+- For such a table or volume, these requests return `PERMISSION_DENIED`: temporary table, volume and path credentials,
+  the table credentials of the `/delta/v1` API, and `loadTable` and `loadCredentials` of the Iceberg REST API.
+  `loadTable` returns the metadata and the credentials together, so an Iceberg client can't open the table at all.
+  OpenSharing recipients get no credentials for it either.
 - Creating such an external table or volume now returns `INVALID_ARGUMENT`. So does creating a catalog, schema, managed
   table or registered model whose managed storage would overlap an existing table, volume or model stored in a different
   spelling.
