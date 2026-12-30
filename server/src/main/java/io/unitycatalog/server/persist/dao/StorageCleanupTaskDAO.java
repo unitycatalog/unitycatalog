@@ -70,6 +70,9 @@ public class StorageCleanupTaskDAO extends IdentifiableDAO {
    * The storage credential to clean up with when no external location covers the storage location.
    * Set, with the two fields below, when the covering external location is deleted or moved away
    * with force. An ID rather than a copy, so a rotated credential still applies.
+   *
+   * <p>Not a foreign key: the ID stays when the credential is deleted with force, so that a cleanup
+   * still running then fails, rather than fall back to the server's own configuration.
    */
   @Column(name = "credential_id")
   private UUID credentialId;
