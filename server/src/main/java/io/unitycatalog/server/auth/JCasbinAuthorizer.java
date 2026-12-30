@@ -81,6 +81,9 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   private static final String OWNER_LOOKUP_INDEX = "idx_casbin_rule_resource";
   private static final String OWNER_LOOKUP_INDEX_SQL =
       "CREATE INDEX " + OWNER_LOOKUP_INDEX + " ON casbin_rule (ptype, v1, v2)";
+  private static final String POLICY_ID_SEQUENCE_SQL =
+      "DO $$ BEGIN IF to_regclass(format('%I.casbin_rule', current_schema())) IS NULL THEN"
+          + " CREATE SEQUENCE IF NOT EXISTS casbin_sequence; END IF; END $$";
   private static final int HIERARCHY_PARENT_INDEX = 0;
   private static final int HIERARCHY_CHILD_INDEX = 1;
   private static final List<String> GROUPING_POLICIES = List.of("g", HIERARCHY_POLICY);
@@ -106,6 +109,7 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
           @Override
           protected void migrate() throws SQLException {
             try {
+              ensurePolicyIdSequence(conn);
               super.migrate();
               ensureOwnerLookupIndex(conn);
             } catch (SQLException | RuntimeException e) {
@@ -144,6 +148,20 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
           "Casbin policy refresh is disabled. Authorization changes made through another server"
               + " instance will not be seen by this one, so running more than one instance against"
               + " this database is unsafe.");
+    }
+  }
+
+  /**
+   * Creates the sequence that numbers casbin_rule rows on PostgreSQL when the current schema has no
+   * casbin_rule yet. The adapter skips the sequence if any schema of the database has a table of
+   * that name, and its CREATE TABLE in the current schema then fails on the missing sequence.
+   */
+  private static void ensurePolicyIdSequence(Connection connection) throws SQLException {
+    if (!"PostgreSQL".equals(connection.getMetaData().getDatabaseProductName())) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(POLICY_ID_SEQUENCE_SQL);
     }
   }
 

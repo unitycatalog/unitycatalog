@@ -117,6 +117,34 @@ public class JCasbinAuthorizerTest {
   }
 
   @Test
+  void startsInASecondSchemaOfAPostgresqlDatabase() throws Exception {
+    assumeTrue(testDatabase.jdbcUrl().startsWith("jdbc:postgresql:"), "only PostgreSQL");
+    // setUp created casbin_rule in the default schema, as another server in this database would.
+    try (Connection connection = testDatabase.dataSource().getConnection();
+        Statement statement = connection.createStatement()) {
+      statement.execute("CREATE SCHEMA uc_second");
+    }
+    Properties hibernateProperties = testDatabase.hibernateProperties();
+    hibernateProperties.setProperty(
+        "hibernate.connection.url", testDatabase.jdbcUrl() + "?currentSchema=uc_second");
+    HibernateConfigurator secondSchema =
+        testDatabase.openHibernateConfigurator(hibernateProperties);
+    UUID principal = UUID.randomUUID();
+    UUID resource = UUID.randomUUID();
+    try (JCasbinAuthorizer second = new JCasbinAuthorizer(secondSchema, serverProperties)) {
+      second.grantAuthorization(principal, resource, Privileges.OWNER);
+    }
+    // A restart finds its own table and grant, and the first schema does not see them.
+    try (JCasbinAuthorizer restarted = new JCasbinAuthorizer(secondSchema, serverProperties)) {
+      assertThat(restarted.listAuthorizations(principal, resource))
+          .containsExactly(Privileges.OWNER);
+    }
+    try (JCasbinAuthorizer first = new JCasbinAuthorizer(hibernateConfigurator, serverProperties)) {
+      assertThat(first.listAuthorizations(principal, resource)).isEmpty();
+    }
+  }
+
+  @Test
   void startupIndexesExistingOwnerPolicies() throws Exception {
     UUID principal = UUID.randomUUID();
     UUID resource = UUID.randomUUID();
