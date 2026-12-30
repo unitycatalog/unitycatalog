@@ -481,11 +481,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         metadataService.readTableMetadata(
             NormalizedURL.from(state.metadataLocation()), tableLocation);
     if (refsOnly) {
-      tableMetadata =
-          TableMetadata.buildFrom(tableMetadata)
-              .withMetadataLocation(tableMetadata.metadataFileLocation())
-              .suppressHistoricalSnapshots()
-              .build();
+      tableMetadata = withReferencedSnapshotsOnly(tableMetadata);
     }
     Map<String, String> config =
         credentialPrivileges.isEmpty()
@@ -501,6 +497,24 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .add(HttpHeaderNames.ETAG, etag)
             .build(),
         LoadTableResponse.builder().withTableMetadata(tableMetadata).addAllConfig(config).build());
+  }
+
+  /**
+   * Leaves out the snapshots no ref points at. The statistics files of those snapshots stay listed:
+   * the table still references them, and a client that lists the files a table uses, such as orphan
+   * file removal, reads them from here.
+   */
+  private static TableMetadata withReferencedSnapshotsOnly(TableMetadata metadata) {
+    TableMetadata.Builder builder =
+        TableMetadata.buildFrom(metadata)
+            .withMetadataLocation(metadata.metadataFileLocation())
+            .suppressHistoricalSnapshots();
+    // Suppressing a snapshot also removes its statistics.
+    metadata.statisticsFiles().forEach(builder::setStatistics);
+    metadata.partitionStatisticsFiles().forEach(builder::setPartitionStatistics);
+    // Iceberg records those edits as changes, and refuses to build metadata that has both changes
+    // and a metadata location.
+    return builder.discardChanges().build();
   }
 
   @Get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/credentials")
