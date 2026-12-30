@@ -2527,6 +2527,37 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             Map.entry("location", storageRoot),
             Map.entry("comment", "notes"),
             Map.entry("purpose", "demo"));
+
+    // A comment over the Iceberg API's limits is a 400 on create and on update. The create leaves
+    // no namespace, and the update applies nothing: the property sent with it keeps its old value.
+    // The length counts UTF-16 code units, and each of these emoji is two.
+    String longestEmojiComment = Character.toString(0x1F600).repeat(32768);
+    Map<String, String> beforeComment = namespaceProperties("located");
+    for (String comment : List.of("a\0b", "x".repeat(65537), longestEmojiComment + "x")) {
+      Map<String, String> properties = Map.of("comment", comment, "purpose", "changed");
+      assertErrorType(
+          postJson(
+              TEST_BASE_PREFIX + "/namespaces",
+              IcebergObjectMapper.mapper()
+                  .writeValueAsString(
+                      Map.of(
+                          "namespace", List.of("unstorable_comment"), "properties", properties))),
+          400,
+          BadRequestException.class);
+      assertErrorType(
+          client.get(TEST_BASE_PREFIX + "/namespaces/unstorable_comment").aggregate().join(),
+          404,
+          NoSuchNamespaceException.class);
+      assertErrorType(
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", properties))),
+          400,
+          BadRequestException.class);
+      assertThat(namespaceProperties("located")).isEqualTo(beforeComment);
+      assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+          .isEqualTo("notes");
+    }
     updated = updateNamespace(propertiesPath, "{\"removals\": [\"purpose\"]}");
     assertThat(updated.removed()).containsExactly("purpose");
     assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
@@ -2553,6 +2584,18 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             "{\"updates\": {\"location\": \"s3://bucket/new\"}}"),
         404,
         NoSuchNamespaceException.class);
+
+    // A comment of exactly 65,536 UTF-16 code units is stored whole, though it is 131,072 bytes in
+    // UTF-8.
+    updated =
+        updateNamespace(
+            propertiesPath,
+            IcebergObjectMapper.mapper()
+                .writeValueAsString(Map.of("updates", Map.of("comment", longestEmojiComment))));
+    assertThat(updated.updated()).containsExactly("comment");
+    assertThat(namespaceProperties("located")).containsEntry("comment", longestEmojiComment);
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isEqualTo(longestEmojiComment);
 
     // Removing the comment clears it; removing it again reports it missing.
     updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
