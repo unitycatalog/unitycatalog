@@ -15,6 +15,7 @@ import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -103,6 +104,9 @@ public class UCColumnConversionsSuite {
   @ParameterizedTest(name = "{0}")
   @MethodSource("storedViewColumns")
   public void testStoredViewColumnLoadsAndIsWrittenBackUnchanged(String ddl, String typeJson) {
+    // Only the view support for Spark 4.2 and later uses this form, and Spark 4.0 cannot parse it.
+    Assumptions.assumeTrue(
+        BaseSparkIntegrationTest.isSparkAtLeast(4, 2), "Unity Catalog views need Spark 4.2");
     Column column = parse(typeJson);
 
     assertThat(column.dataType()).isEqualTo(DataType.fromDDL(ddl));
