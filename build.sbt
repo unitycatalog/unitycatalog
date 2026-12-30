@@ -430,6 +430,12 @@ lazy val server = (project in file("server"))
       // registers GlobalOpenTelemetry.
       "io.opentelemetry.instrumentation" % "opentelemetry-armeria-1.3" %
         s"$openTelemetryInstrumentationVersion-alpha",
+      // Use an exporter compatible with the new semconv. Keep the versions of its Google Cloud
+      // and SDK dependencies selected by google-cloud-storage.
+      ("com.google.cloud.opentelemetry" % "exporter-metrics" % "0.37.0")
+        .exclude("com.google.cloud", "google-cloud-core")
+        .exclude("com.google.cloud", "google-cloud-monitoring")
+        .exclude("io.opentelemetry", "opentelemetry-sdk-metrics"),
       "org.apache.commons" % "commons-lang3" % "3.19.0",
 
       // Netty dependencies. Armeria 1.33+ requires Netty 4.2; 4.2.x OpenSSL engine

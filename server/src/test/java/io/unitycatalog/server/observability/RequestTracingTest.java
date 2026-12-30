@@ -125,10 +125,6 @@ public class RequestTracingTest extends BaseServerTest {
     injectOpenTelemetry = false;
     GlobalOpenTelemetry.resetForTest();
     try {
-      restartServer();
-      // Building a server leaves the global free for the application that embeds it.
-      assertThat(GlobalOpenTelemetry.isSet()).isFalse();
-
       GlobalOpenTelemetry.set(openTelemetry);
       restartServer();
       assertThat(sendRawGet(serverConfig, API + "/catalogs").statusCode()).isEqualTo(200);

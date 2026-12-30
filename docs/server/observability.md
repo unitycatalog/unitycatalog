@@ -198,10 +198,12 @@ GET /api/2.1/unity-catalog/catalogs/{name}
 
 Most route patterns match the paths in the API specification, but some differ. For example, the
 specification's `/permissions/{securable_type}/{full_name}` has one route per securable type, such as
-`/permissions/catalog/{name}`.
+`/permissions/catalog/{name}`. The span of a request that finds no route is named after its method
+only.
 
-`url.path` is the request's path. Like the request log, it leaves out the activation codes of
-[OpenSharing](opensharing.md) links.
+`url.path` carries the concrete request path, not the route pattern, with the same
+[OpenSharing path redaction](opensharing.md) as the request log. `url.query` carries the concrete
+query string when present. OpenTelemetry redacts values for its default set of query parameters.
 
 !!! note "OpenTelemetry Java agent"
     The OpenTelemetry Java agent traces Netty and Armeria itself, and its span takes the server's

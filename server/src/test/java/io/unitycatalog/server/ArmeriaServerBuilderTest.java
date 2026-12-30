@@ -173,6 +173,22 @@ public class ArmeriaServerBuilderTest {
   }
 
   @Test
+  public void requestThatFindsNoRouteIsNamedAfterItsMethod() throws IOException {
+    List<SpanData> spans = spansOf(newBuilder(findAvailablePort()), "/elsewhere/name");
+
+    assertThat(spans).extracting(SpanData::getName).containsExactly("GET");
+  }
+
+  @Test
+  public void googleCloudMetricsExporterLinksWithTracing() {
+    var filter =
+        com.google.cloud.opentelemetry.metric.MetricConfiguration
+            .DEFAULT_RESOURCE_ATTRIBUTES_FILTER;
+    assertThat(filter.test(AttributeKey.stringKey("service.name"))).isTrue();
+    assertThat(filter.test(AttributeKey.stringKey("service.namespace"))).isTrue();
+  }
+
+  @Test
   public void requestSpanIsCurrentInAuthChecksAndHandlers() throws IOException {
     // The auth checks and the handler each run on the blocking pool, with an event loop hop
     // between.

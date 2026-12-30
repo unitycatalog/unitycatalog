@@ -466,8 +466,7 @@ public class ArmeriaServerBuilder {
     ArmeriaServerTelemetry telemetry =
         ArmeriaServerTelemetry.builder(openTelemetry)
             .addAttributesExtractor(new RequestSpanAttributes())
-            .setSpanNameExtractorCustomizer(
-                unused -> ctx -> ctx.method().name() + " " + openApiRoute(ctx))
+            .setSpanNameExtractorCustomizer(unused -> ArmeriaServerBuilder::requestSpanName)
             .build();
     // Armeria carries its own context to the blocking pool and the event loop, but not
     // OpenTelemetry's. This decorator runs inside the span's scope and makes the span current
@@ -486,6 +485,12 @@ public class ArmeriaServerBuilder {
   private static final AttributeKey<String> HTTP_ROUTE = AttributeKey.stringKey("http.route");
   private static final AttributeKey<String> URL_PATH = AttributeKey.stringKey("url.path");
   private static final Pattern PATH_PARAMETER = Pattern.compile("/:([^/]+)");
+
+  /** The method and route, or only the method for a request that finds no route. */
+  private static String requestSpanName(ServiceRequestContext ctx) {
+    String method = ctx.method().name();
+    return ctx.config().route().isFallback() ? method : method + " " + openApiRoute(ctx);
+  }
 
   /** The matched route with path parameters as {@code {name}}, e.g. {@code /catalogs/{name}}. */
   static String openApiRoute(ServiceRequestContext ctx) {
