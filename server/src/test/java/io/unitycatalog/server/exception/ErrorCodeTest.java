@@ -17,6 +17,7 @@ import static io.unitycatalog.server.delta.model.DeltaErrorType.RESOURCE_EXHAUST
 import static io.unitycatalog.server.delta.model.DeltaErrorType.SERVICE_UNAVAILABLE_EXCEPTION;
 import static io.unitycatalog.server.delta.model.DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION;
 import static io.unitycatalog.server.delta.model.DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION;
+import static io.unitycatalog.server.exception.BaseExceptionHandler.INTERNAL_ERROR_MESSAGE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -25,6 +26,7 @@ import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.unboundid.scim2.common.exceptions.ServerErrorException;
 import io.unitycatalog.server.delta.model.DeltaErrorType;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -132,23 +134,39 @@ public class ErrorCodeTest {
   public void everyApiReportsTheErrorCode(ErrorCode errorCode) throws Exception {
     Responses expected = expectedResponses(errorCode);
     BaseException exception = new BaseException(errorCode, "error message");
+    boolean masked =
+        errorCode.getHttpStatus().isServerError() && errorCode != ErrorCode.UNIMPLEMENTED;
+    String expectedMessage = masked ? INTERNAL_ERROR_MESSAGE : "error message";
 
     AggregatedHttpResponse uc = errorResponse(GlobalExceptionHandler.INSTANCE, exception);
     assertThat(uc.status().code()).isEqualTo(expected.ucStatus());
     assertThat(MAPPER.readTree(uc.contentUtf8()).path("error_code").asText())
         .isEqualTo(errorCode.name());
+    assertThat(MAPPER.readTree(uc.contentUtf8()).path("message").asText())
+        .isEqualTo(expectedMessage);
+    if (masked) {
+      assertThat(uc.contentUtf8()).doesNotContain("error message");
+    }
 
     AggregatedHttpResponse iceberg = errorResponse(IcebergRestExceptionHandler.INSTANCE, exception);
     ErrorResponse icebergError = ErrorResponseParser.fromJson(iceberg.contentUtf8());
     assertThat(iceberg.status().code()).isEqualTo(expected.icebergStatus());
     assertThat(icebergError.code()).isEqualTo(expected.icebergStatus());
     assertThat(icebergError.type()).isEqualTo(expected.icebergType().getSimpleName());
+    assertThat(icebergError.message()).isEqualTo(expectedMessage);
+    if (masked) {
+      assertThat(iceberg.contentUtf8()).doesNotContain("error message");
+    }
 
     AggregatedHttpResponse delta = errorResponse(DeltaApiExceptionHandler.INSTANCE, exception);
     JsonNode deltaError = MAPPER.readTree(delta.contentUtf8()).path("error");
     assertThat(delta.status().code()).isEqualTo(expected.deltaStatus());
     assertThat(deltaError.path("code").asInt()).isEqualTo(expected.deltaStatus());
     assertThat(deltaError.path("type").asText()).isEqualTo(expected.deltaType().getValue());
+    assertThat(deltaError.path("message").asText()).isEqualTo(expectedMessage);
+    if (masked) {
+      assertThat(delta.contentUtf8()).doesNotContain("error message");
+    }
   }
 
   @Test
@@ -168,7 +186,7 @@ public class ErrorCodeTest {
         AggregatedHttpResponse response = errorResponse(handler, failure);
         assertThat(response.status().code()).isEqualTo(500);
         assertThat(response.contentUtf8())
-            .contains("Failed to access storage.")
+            .contains(INTERNAL_ERROR_MESSAGE)
             .doesNotContain("storage.example.com");
       }
     }
@@ -177,6 +195,92 @@ public class ErrorCodeTest {
     assertThat(errorResponse(GlobalExceptionHandler.INSTANCE, chosen).status().code())
         .isEqualTo(404);
     assertThat(StorageExceptions.isStorageFailure(new RuntimeException(chosen))).isFalse();
+  }
+
+  @Test
+  public void scim5xxDetailIsMasked() {
+    Scim2RuntimeException scimError =
+        new Scim2RuntimeException(new ServerErrorException("db down"));
+    AggregatedHttpResponse response = errorResponse(GlobalExceptionHandler.INSTANCE, scimError);
+    assertThat(response.status().code()).isEqualTo(500);
+    assertThat(response.contentUtf8())
+        .contains(INTERNAL_ERROR_MESSAGE)
+        .doesNotContain("db down");
+  }
+
+  @Test
+  public void scimNon5xxErrorKeepsItsDetail() {
+    Scim2RuntimeException scimError =
+        new Scim2RuntimeException(
+            new com.unboundid.scim2.common.exceptions.BadRequestException(
+                "Invalid user name"));
+    AggregatedHttpResponse response = errorResponse(GlobalExceptionHandler.INSTANCE, scimError);
+    assertThat(response.status().code()).isEqualTo(400);
+    assertThat(response.contentUtf8()).contains("Invalid user name");
+  }
+
+  /** Throws from a named frame so the stack-trace assertion can distinguish it from the mask. */
+  private static BaseException throwFromNamedFrame() {
+    return new BaseException(ErrorCode.INTERNAL, "secret detail");
+  }
+
+  @Test
+  public void maskedErrorPreservesOriginalStackTrace() throws Exception {
+    GlobalExceptionHandler.INSTANCE.setIncludeStackTrace(true);
+    try {
+      AggregatedHttpResponse response =
+          errorResponse(GlobalExceptionHandler.INSTANCE, throwFromNamedFrame());
+      JsonNode json = MAPPER.readTree(response.contentUtf8());
+      assertThat(json.path("message").asText()).isEqualTo(INTERNAL_ERROR_MESSAGE);
+      assertThat(json.path("stack_trace").asText())
+          .contains("throwFromNamedFrame")
+          .doesNotContain("maskServerError");
+    } finally {
+      GlobalExceptionHandler.INSTANCE.setIncludeStackTrace(false);
+    }
+  }
+
+  @Test
+  public void unexpectedExceptionIsMaskedWithAndWithoutStackTrace() throws Exception {
+    RuntimeException unexpected = new RuntimeException("jdbc driver internals");
+
+    // UC REST: stack_trace is a string field on the top-level body.
+    AggregatedHttpResponse ucOff = errorResponse(GlobalExceptionHandler.INSTANCE, unexpected);
+    assertThat(ucOff.status().code()).isEqualTo(500);
+    JsonNode ucOffJson = MAPPER.readTree(ucOff.contentUtf8());
+    assertThat(ucOffJson.path("message").asText()).isEqualTo(INTERNAL_ERROR_MESSAGE);
+    assertThat(ucOffJson.has("stack_trace")).isFalse();
+    assertThat(ucOff.contentUtf8()).doesNotContain("jdbc driver internals");
+
+    GlobalExceptionHandler.INSTANCE.setIncludeStackTrace(true);
+    try {
+      AggregatedHttpResponse ucOn = errorResponse(GlobalExceptionHandler.INSTANCE, unexpected);
+      JsonNode ucOnJson = MAPPER.readTree(ucOn.contentUtf8());
+      assertThat(ucOnJson.path("message").asText()).isEqualTo(INTERNAL_ERROR_MESSAGE);
+      assertThat(ucOnJson.has("stack_trace")).isTrue();
+      assertThat(ucOn.contentUtf8()).doesNotContain("jdbc driver internals");
+    } finally {
+      GlobalExceptionHandler.INSTANCE.setIncludeStackTrace(false);
+    }
+
+    // Delta: stack is a list field inside the error object.
+    AggregatedHttpResponse deltaOff = errorResponse(DeltaApiExceptionHandler.INSTANCE, unexpected);
+    assertThat(deltaOff.status().code()).isEqualTo(500);
+    JsonNode deltaOffError = MAPPER.readTree(deltaOff.contentUtf8()).path("error");
+    assertThat(deltaOffError.path("message").asText()).isEqualTo(INTERNAL_ERROR_MESSAGE);
+    assertThat(deltaOff.contentUtf8()).doesNotContain("jdbc driver internals");
+
+    DeltaApiExceptionHandler.INSTANCE.setIncludeStackTrace(true);
+    try {
+      AggregatedHttpResponse deltaOn =
+          errorResponse(DeltaApiExceptionHandler.INSTANCE, unexpected);
+      JsonNode deltaOnError = MAPPER.readTree(deltaOn.contentUtf8()).path("error");
+      assertThat(deltaOnError.path("message").asText()).isEqualTo(INTERNAL_ERROR_MESSAGE);
+      assertThat(deltaOnError.path("stack").isArray()).isTrue();
+      assertThat(deltaOn.contentUtf8()).doesNotContain("jdbc driver internals");
+    } finally {
+      DeltaApiExceptionHandler.INSTANCE.setIncludeStackTrace(false);
+    }
   }
 
   private static AggregatedHttpResponse errorResponse(

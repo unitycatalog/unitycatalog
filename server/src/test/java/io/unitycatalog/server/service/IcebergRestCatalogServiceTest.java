@@ -1422,7 +1422,7 @@ public class IcebergRestCatalogServiceTest {
 
     assertThat(error.code()).isEqualTo(500);
     assertThat(error.type()).isEqualTo("ServiceFailureException");
-    assertThat(error.message()).isEqualTo("Could not update this table");
+    assertThat(error.message()).isEqualTo("Internal server error");
     verifyNothingWritten();
   }
 
