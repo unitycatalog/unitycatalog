@@ -35,7 +35,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Date;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -1325,7 +1324,7 @@ public class DeltaCommitRepository {
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
       tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
-      tableInfoDAO.setUpdatedAt(new Date());
+      tableInfoDAO.setUpdatedAt(TableRepository.nextUpdatedAt(tableInfoDAO));
     }
     DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
     if (commit.getMetadata() != null || uniformFields.isPresent()) {

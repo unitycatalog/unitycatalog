@@ -49,7 +49,8 @@ data stored in Unity Catalog through a controlled mechanism.
     `USE_SCHEMA` on the levels above it, or metastore ownership. It also requires a Unity Catalog
     server that supports view updates through `updateTable` (0.9.0 or later). If another client changes
     the view while the statement runs, the statement can fail with "was changed concurrently"; run it
-    again. See [Metric Views](../usage/metric-views.md).
+    again. `SHOW TBLPROPERTIES` and `SHOW CREATE TABLE` list `io.unitycatalog.view.loadedUpdatedAt`,
+    which the connector uses for this check and does not store. See [Metric Views](../usage/metric-views.md).
 
 ## Download and Configure Unity Catalog for Apache Spark
 

@@ -11,6 +11,9 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.delta.model.DeltaAssertTableUUID;
+import io.unitycatalog.server.delta.model.DeltaSetPropertiesUpdate;
+import io.unitycatalog.server.delta.model.DeltaUpdateTableRequest;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
@@ -31,13 +34,17 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Path;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -204,6 +211,66 @@ class TableRepositoryTest {
       resume.countDown();
       executor.shutdownNow();
     }
+  }
+
+  /**
+   * Each change stores a later updated_at than the stored one, also when the clock is behind it.
+   */
+  @Test
+  void everyChangeAdvancesUpdatedAt() {
+    TableRepository tables = repositories.getTableRepository();
+    UUID sourceId = UUID.fromString(tables.getTable(SOURCE).getTableId());
+    assertAdvancesUpdatedAt(
+        VIEW,
+        VIEW,
+        () -> tables.updateTable(VIEW, new UpdateTable().comment("changed"), true, () -> {}));
+    assertAdvancesUpdatedAt(
+        SOURCE,
+        SOURCE,
+        () ->
+            tables.updateTableForDelta(
+                "c",
+                "s",
+                "source",
+                new DeltaUpdateTableRequest()
+                    .addRequirementsItem(new DeltaAssertTableUUID().uuid(sourceId))
+                    .addUpdatesItem(new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))));
+    assertAdvancesUpdatedAt(
+        SOURCE, "c.s.renamed", () -> tables.renameTable("c", "s", "source", "renamed"));
+
+    setTableColumn("c.s.renamed", "dataSourceFormat", DataSourceFormat.ICEBERG.toString());
+    assertAdvancesUpdatedAt(
+        "c.s.renamed",
+        "c.s.renamed",
+        () ->
+            tables.commitIcebergTable(
+                "c",
+                "s",
+                "renamed",
+                /* expectedMetadataLocation= */ null,
+                NormalizedURL.from(tempDir.resolve("v1.metadata.json").toUri()),
+                COLUMNS,
+                Map.of()));
+  }
+
+  private void assertAdvancesUpdatedAt(String name, String nameAfter, Runnable change) {
+    long stored = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1);
+    setTableColumn(name, "updatedAt", new Date(stored));
+    change.run();
+    assertThat(repositories.getTableRepository().getTable(nameAfter).getUpdatedAt())
+        .isEqualTo(stored + 1);
+  }
+
+  private void setTableColumn(String name, String attribute, Object value) {
+    UUID id = UUID.fromString(repositories.getTableRepository().getTable(name).getTableId());
+    TransactionManager.executeWithTransaction(
+        testDatabase.sessionFactory(),
+        session -> {
+          TestDatabase.setColumn(session, TableInfoDAO.class, id, attribute, value);
+          return null;
+        },
+        "Failed to set " + attribute,
+        /* readOnly= */ false);
   }
 
   /** A commit that fails after the view writes, in the ownership hook, rolls all of them back. */

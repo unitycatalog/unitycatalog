@@ -927,6 +927,22 @@ public class UCViewProxySuite {
     assertThat(captureUpdate("v1").getExpectedUpdatedAt()).isEqualTo(1L);
   }
 
+  /** A view built from a loaded one, as ALTER VIEW does, is based on the row of that load. */
+  @Test
+  public void testReplaceViewSendsTheUpdatedAtOfTheLoadedView() throws Exception {
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(2L));
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    stubGetTable("v1", plainViewRow().createdAt(1L).updatedAt(3L));
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loaded);
+
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getExpectedUpdatedAt()).isEqualTo(2L);
+    assertThat(update.getProperties()).doesNotContainKey(UCTableProperties.VIEW_LOADED_UPDATED_AT);
+  }
+
   /** A FAILED_PRECONDITION on an object that is still a view is not a missing view. */
   @Test
   public void testReplaceViewRethrowsFailedPreconditionWhenStillAView() throws Exception {

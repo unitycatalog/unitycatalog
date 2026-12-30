@@ -472,7 +472,7 @@ public class TableRepository {
           boolean clearedUniformMetadata =
               hadUniformMetadata && dao.getIcebergMetadataLocation() == null;
           if (collected.updates().changesTableMetadata() || clearedUniformMetadata) {
-            dao.setUpdatedAt(new Date());
+            dao.setUpdatedAt(nextUpdatedAt(dao));
             dao.setUpdatedBy(callerId);
           }
           session.merge(dao);
@@ -818,7 +818,7 @@ public class TableRepository {
           properties.flush(session, dao.getId());
 
           dao.setIcebergMetadataLocation(newMetadataLocation.toString());
-          dao.setUpdatedAt(new Date());
+          dao.setUpdatedAt(nextUpdatedAt(dao));
           dao.setUpdatedBy(callerId);
           session.merge(dao);
           return null;
@@ -1697,8 +1697,12 @@ public class TableRepository {
         .orElse(0L);
   }
 
-  /** Now, but always after the stored time, so two updates in one millisecond differ. */
-  private static Date nextUpdatedAt(TableInfoDAO dao) {
+  /**
+   * Now, but always after the stored time, so two updates in one millisecond differ. Every write of
+   * updated_at uses it, with the row locked, since expected_updated_at and the Delta etag rely on
+   * it.
+   */
+  static Date nextUpdatedAt(TableInfoDAO dao) {
     return new Date(Math.max(System.currentTimeMillis(), lastChangedAt(dao) + 1));
   }
 

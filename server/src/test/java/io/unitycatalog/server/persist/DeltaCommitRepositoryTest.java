@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
@@ -102,6 +103,28 @@ public class DeltaCommitRepositoryTest {
         .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
         .hasMessageContaining(TableProperties.UC_TABLE_ID);
     assertThat(properties(tables)).isEqualTo(before);
+  }
+
+  /** The new time is later than the stored one, also when the clock is behind it. */
+  @Test
+  public void metadataCommitAdvancesUpdatedAt() {
+    long stored = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1);
+    TransactionManager.executeWithTransaction(
+        testDatabase.sessionFactory(),
+        session -> {
+          TestDatabase.setColumn(
+              session, TableInfoDAO.class, tableId, "updatedAt", new Date(stored));
+          return null;
+        },
+        "Failed to set updatedAt",
+        /* readOnly= */ false);
+
+    repositories
+        .getDeltaCommitRepository()
+        .postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
+
+    assertThat(repositories.getTableRepository().getTable("c.s.t").getUpdatedAt())
+        .isEqualTo(stored + 1);
   }
 
   private static Stream<Arguments> invalidSchemaColumns() {

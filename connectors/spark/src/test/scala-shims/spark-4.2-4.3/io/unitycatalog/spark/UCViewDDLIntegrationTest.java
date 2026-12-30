@@ -423,6 +423,70 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .hasMessageContaining("was changed concurrently");
   }
 
+  /** As above, but the other client replaces the view before {@code replaceView} reads it. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "ALTER VIEW %s UNSET TBLPROPERTIES ('k')",
+        "ALTER VIEW %s AS SELECT id FROM employees WHERE id = 1",
+        "ALTER VIEW %s WITH SCHEMA TYPE EVOLUTION"
+      })
+  public void testAlterViewFailsWhenViewIsReplacedBeforeTheRead(String staleStatement) {
+    createSessionAndView();
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM employees", VIEW_FULL_NAME);
+    AtomicReference<TableInfo> concurrent = new AtomicReference<>();
+    runBeforeNextReplaceView(
+        () -> {
+          sql("CREATE OR REPLACE VIEW %s AS SELECT name AS person FROM employees", VIEW_FULL_NAME);
+          concurrent.set(getServerTable(VIEW_FULL_NAME));
+        });
+
+    Throwable failure = catchThrowable(() -> sql(staleStatement, VIEW_FULL_NAME));
+
+    assertThat(concurrent.get()).as("the concurrent replace ran").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(concurrent.get());
+    assertThat(failure)
+        .isInstanceOf(ConcurrentModificationException.class)
+        .hasMessageContaining("was changed concurrently");
+  }
+
+  /**
+   * {@code SHOW CREATE TABLE} prints the time of the load as a property. Running that DDL again
+   * later works, and the property is not stored.
+   */
+  @Test
+  public void testReplaceViewIgnoresTheLoadTimeInCopiedDdl() {
+    createSessionAndView();
+    String ddl = sql("SHOW CREATE TABLE %s", VIEW_FULL_NAME).get(0).getString(0);
+    assertThat(ddl).startsWith("CREATE VIEW").contains(UCTableProperties.VIEW_LOADED_UPDATED_AT);
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+
+    session.sql(ddl.replaceFirst("CREATE VIEW", "CREATE OR REPLACE VIEW"));
+
+    assertThat(getServerTable(VIEW_FULL_NAME).getProperties())
+        .doesNotContainKeys("k", UCTableProperties.VIEW_LOADED_UPDATED_AT);
+  }
+
+  /** Runs {@code action} once, after Spark loaded the view and before the connector reads it. */
+  private void runBeforeNextReplaceView(Runnable action) {
+    UCSingleCatalog catalog =
+        (UCSingleCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+    UCProxy proxy = spy(catalog.ucProxy());
+    AtomicReference<Runnable> pending = new AtomicReference<>(action);
+    doAnswer(
+            invocation -> {
+              Runnable next = pending.getAndSet(null);
+              if (next != null) {
+                next.run();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(proxy)
+        .replaceView(any(), any());
+    catalog.ucProxy_$eq(proxy);
+  }
+
   /** Runs {@code action} once, between the connector's read of the view and its update. */
   @SneakyThrows
   private void runBeforeNextViewUpdate(Runnable action) {

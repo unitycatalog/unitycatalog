@@ -31,6 +31,7 @@ import io.unitycatalog.server.base.table.BaseTableCRUDTest;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.ManagedResourceType;
+import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
@@ -38,9 +39,11 @@ import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
+import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
+import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.util.List;
@@ -882,5 +885,42 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         ErrorCode.TABLE_NOT_FOUND,
         "Table not found");
     assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
+  }
+
+  /**
+   * A table takes a matching expected_updated_at for a rename and an owner change, not a stale one.
+   */
+  @Test
+  public void testUpdateTableWithExpectedUpdatedAt() throws Exception {
+    String owner = "new_owner@example.com";
+    new Repositories(
+            hibernateConfigurator.getSessionFactory(), new ServerProperties(serverProperties))
+        .getUserRepository()
+        .createUser(CreateUser.builder().name(owner).email(owner).active(true).build());
+    String prefix = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".";
+    TableInfo created =
+        createTestingTable("conditional", TableType.MANAGED, Optional.empty(), tableOperations);
+
+    TableInfo renamed =
+        localTablesApi.updateTable(
+            prefix + "conditional",
+            new UpdateTable()
+                .newName("conditional_renamed")
+                .expectedUpdatedAt(created.getUpdatedAt()));
+    assertThat(renamed.getName()).isEqualTo("conditional_renamed");
+    String fullName = prefix + "conditional_renamed";
+    TableInfo owned =
+        localTablesApi.updateTable(
+            fullName, new UpdateTable().owner(owner).expectedUpdatedAt(renamed.getUpdatedAt()));
+    assertThat(owned.getOwner()).isEqualTo(owner);
+
+    TestUtils.assertApiException(
+        () ->
+            localTablesApi.updateTable(
+                fullName,
+                new UpdateTable().newName("again").expectedUpdatedAt(renamed.getUpdatedAt())),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        fullName + " changed concurrently");
+    assertThat(tableOperations.getTable(fullName)).isEqualTo(owned);
   }
 }
