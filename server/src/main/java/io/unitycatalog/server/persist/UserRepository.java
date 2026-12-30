@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -39,6 +40,14 @@ public class UserRepository {
   }
 
   public User createUser(CreateUser createUser) {
+    return createUser(createUser, session -> {});
+  }
+
+  /**
+   * Creates a user and runs {@code inTransaction} after the insert, in the same transaction, so
+   * that both commit or neither does.
+   */
+  public User createUser(CreateUser createUser, Consumer<Session> inTransaction) {
     // Lower-casing can lengthen an address (the dotted capital I becomes two characters).
     String email = Names.lower(createUser.getEmail());
     ValidationUtils.validateEmailLength(email);
@@ -79,6 +88,7 @@ public class UserRepository {
                   new UniqueViolations.Conflict(
                       ErrorCode.ALREADY_EXISTS,
                       "User already exists with external id: " + user.getExternalId())));
+          inTransaction.accept(session);
           return user;
         },
         "Failed to create user",

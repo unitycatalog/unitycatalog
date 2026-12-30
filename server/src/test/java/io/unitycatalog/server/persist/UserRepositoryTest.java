@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -19,7 +20,6 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
-import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.testdatabase.TempDatabase;
@@ -44,6 +44,7 @@ class UserRepositoryTest {
 
   private static SessionFactory sessionFactory;
   private static UserRepository userRepository;
+  private static OwnershipRepository ownershipRepository;
   @TempDatabase private static TestDatabase testDatabase;
 
   @BeforeAll
@@ -320,9 +321,10 @@ class UserRepositoryTest {
 
     bootstrap(userRepository, metastoreId).initializeAdmin(authorizer);
 
-    var admin = userRepository.getUserByEmail("admin");
-    verify(authorizer)
-        .grantAuthorization(UUID.fromString(admin.getId()), metastoreId, Privileges.OWNER);
+    assertThat(userRepository.getUserByEmail("admin").getName()).isEqualTo("Admin");
+    // The OWNER grant is saved with the admin; the live authorizer loads it after the commit.
+    verify(ownershipRepository).initializeOwner(any(Session.class), eq(metastoreId), eq("admin"));
+    verify(authorizer).loadOwner(metastoreId);
   }
 
   @Test
@@ -336,7 +338,7 @@ class UserRepositoryTest {
                 bootstrap(failing, UUID.randomUUID())
                     .initializeAdmin(mock(UnityCatalogAuthorizer.class)))
         .isSameAs(lookupError);
-    verify(failing, never()).createUser(any());
+    verify(failing, never()).createUser(any(), any());
   }
 
   @Test
@@ -383,6 +385,9 @@ class UserRepositoryTest {
     Repositories repositories = mock(Repositories.class);
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastoreRepository);
+    // This database has no casbin_rule table; UnityAccessUtilTest checks the saved grant.
+    ownershipRepository = mock(OwnershipRepository.class);
+    when(repositories.getOwnershipRepository()).thenReturn(ownershipRepository);
     return new UnityAccessUtil(repositories);
   }
 
