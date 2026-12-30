@@ -122,9 +122,28 @@ public class DeltaKernelUtils {
       } else {
         // External table: write Delta log directly to storage, no UC commit coordination needed.
         // commit() throws on failure, so no explicit version check is needed.
-        commitResult =
+        CreateTableTransactionBuilder txBuilder =
             TableManager.buildCreateTableTransaction(
-                    toKernelPath(tablePath), tableSchema, ENGINE_INFO)
+                toKernelPath(tablePath), tableSchema, ENGINE_INFO);
+        if (userProperties != null) {
+          // withTableProperties rejects a delta.* key Kernel does not know, and build() is what
+          // looks for a table at the path. Build once without the properties and discard the
+          // result, so that a table already there is reported first: table create only registers
+          // it, and it may use delta.* properties Kernel does not know.
+          txBuilder.build(engine);
+          // These mark a catalog-managed table, which an external table never is.
+          for (String key : userProperties.keySet()) {
+            // Kernel matches a feature name in any case.
+            if (key.equalsIgnoreCase(UCCatalogManagedClient.UC_TABLE_ID_KEY)
+                || key.equalsIgnoreCase("delta.feature.catalogManaged")) {
+              throw new CliException("Property '" + key + "' cannot be set on an external table");
+            }
+          }
+          // Engines read properties such as delta.appendOnly from the Delta log, not Unity Catalog.
+          txBuilder.withTableProperties(userProperties);
+        }
+        commitResult =
+            txBuilder
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(

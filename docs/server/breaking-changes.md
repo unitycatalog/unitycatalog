@@ -4,6 +4,17 @@ When upgrading across several releases, read every section after your current ve
 For database preparation and rollback, see [Upgrading the database schema](upgrades.md). For other changes and full
 release details, see the [GitHub release notes](https://github.com/unitycatalog/unitycatalog/releases).
 
+## 0.9.0
+
+### Breaking changes
+
+**Repeated JSON keys are rejected.**
+
+- The Unity Catalog, auth and SCIM APIs, and the `delta/preview/commits` route, now return HTTP 400
+  `INVALID_ARGUMENT` when a request body repeats a JSON key inside one object. Before, the server kept the last value.
+  Fix clients that send the same key twice in one object. The same key in different objects is still accepted.
+- The Iceberg REST and `/delta/v1` APIs are unchanged and do not reject repeated keys.
+
 ## 0.8.0
 
 ### Breaking changes
@@ -14,6 +25,19 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   `bin/start-uc-server --upgrade-schema`. Helm runs the upgrade in an init container.
 - A database from before 0.7.0 must first be started on 0.7.0. Do not run 0.7.0 and 0.8.0 servers together;
   restore the backup to go back. See [schema upgrades](upgrades.md).
+
+**User emails are lower case and unique.**
+
+- Schema step V33 lower-cases `uc_users.email` and adds a unique key. The upgrade refuses, and changes nothing, while
+  two or more users share an email address ignoring case. This includes exact duplicates and groups of three or more.
+  Stop all servers, run `bin/start-uc-server --fix-duplicates` to rename all but one user of each group, then run
+  the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key). If that command renamed a
+  user, rotate the token signing key before you start the servers, because tokens name the user by email.
+- Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `owner`,
+  `created_by` and `updated_by` values keep the case they were stored with.
+- With OPA authorization, the caller's email in the decision input (`input.principal.email`) is the stored,
+  lower-case address. Policy data that names a user by a mixed-case email (`Bob@x.com`) no longer matches it:
+  lower-case those emails before you upgrade, or compare them with `lower(...)` in the policy.
 
 **Some older databases need repair before upgrading.**
 

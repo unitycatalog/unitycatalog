@@ -1,1 +1,2 @@
-+ index uc_group_members.uc_group_members_user_idx unique=false column=user_id#1
+- column uc_credentials.comment type=varchar size=255 nullable=YES default=null
++ column uc_credentials.comment type=mediumtext size=16777215 nullable=YES default=null

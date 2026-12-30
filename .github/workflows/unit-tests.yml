@@ -197,6 +197,16 @@ jobs:
         with:
           # HEAD^1, the first parent of the merge commit, is the code this change starts from.
           fetch-depth: 2
+      - name: Fetch the release tags
+        # A shared migration helper is frozen once a released step uses it, read from these tags.
+        # Retried, since a fetch can hang on the network; the step fails after the last attempt.
+        run: |
+          for attempt in 1 2 3; do
+            timeout 120 git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*' && exit 0
+            echo "Fetching the release tags failed (attempt $attempt of 3)." >&2
+            sleep 10
+          done
+          exit 1
       - name: Check merged migration steps
         env:
           # The base branch name tells the script whether the pull request targets a release branch.
