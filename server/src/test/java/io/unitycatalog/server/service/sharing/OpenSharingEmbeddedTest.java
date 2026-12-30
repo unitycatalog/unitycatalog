@@ -70,6 +70,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   private static final String ADD_FILES =
       "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.files\","
           + " \"type\": \"VOLUME\", \"sharedAs\": \"sales.files\"}}]}";
+  private static final String ADD_EVENTS =
+      "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.events\","
+          + " \"type\": \"TABLE\", \"sharedAs\": \"sales.events\"}}]}";
   private static final String COMMENT = "{\"comment\": \"x\"}";
   private static final String SCIM_USERS = "/api/1.0/unity-control/scim2/Users";
   private static final String DEACTIVATE =
@@ -127,6 +130,14 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
             + "\", \"columns\": ["
             + column
             + "]}");
+    // Admin creates the managed Iceberg table main.sales.events with UC's Iceberg REST catalog.
+    expect(
+        200,
+        admin,
+        HttpMethod.POST,
+        UC + "/iceberg/v1/catalogs/main/namespaces/sales/tables",
+        "{\"name\": \"events\", \"schema\": {\"type\": \"struct\", \"schema-id\": 0, \"fields\":"
+            + " [{\"id\": 1, \"name\": \"id\", \"required\": true, \"type\": \"long\"}]}}");
     // Admin creates the external volume main.sales.files.
     expect(
         200,
@@ -191,6 +202,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
         scenario(
             "recipientSeesSharedVolumeWhileShareOwnerCanReadIt",
             this::recipientSeesSharedVolumeWhileShareOwnerCanReadIt),
+        scenario(
+            "recipientLoadsSharedIcebergTableWhileShareOwnerCanReadIt",
+            this::recipientLoadsSharedIcebergTableWhileShareOwnerCanReadIt),
         scenario(
             "useRecipientReadsAndRedeemsAnotherOwnersActivationLink",
             this::useRecipientReadsAndRedeemsAnotherOwnersActivationLink),
@@ -934,6 +948,76 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expect(404, token, HttpMethod.POST, credentials, null);
     // The listing shows what was shared, so it still names the volume.
     assertThat(names(expect(200, token, HttpMethod.GET, volumes, null))).containsExactly("files");
+  }
+
+  private void recipientLoadsSharedIcebergTableWhileShareOwnerCanReadIt() {
+    grant("metastore", "metastore", "CREATE SHARE");
+    grant("metastore", "metastore", "CREATE RECIPIENT");
+    grant("catalog", "main", "USE CATALOG");
+    grant("schema", "main.sales", "USE SCHEMA");
+    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("sales"));
+    // Sharing an Iceberg table takes SELECT on it, as for a Delta table.
+    expect(403, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales", ADD_EVENTS);
+    grant("table", "main.sales.events", "SELECT");
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales", ADD_EVENTS);
+    JsonNode acme =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/recipients", recipient("acme"));
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales/permissions", shareWith("acme"));
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    JsonNode profile = expect(200, null, HttpMethod.GET, activation, null);
+    // The profile file names the Iceberg REST catalog, under the protocol's endpoint.
+    assertThat(profile.path("icebergEndpoint").asText())
+        .isEqualTo(PUBLIC_URL + PROTOCOL + "/iceberg");
+    String token = profile.path("bearerToken").asText();
+
+    // The protocol reports the table as an Iceberg table.
+    assertThat(
+            expect(
+                    200,
+                    token,
+                    HttpMethod.GET,
+                    PROTOCOL + "/shares/sales/schemas/sales/tables/events",
+                    null)
+                .path("format"))
+        .hasToString("[\"iceberg\"]");
+    String iceberg = PROTOCOL + "/iceberg/v1";
+    // In the Iceberg REST catalog, the share is a warehouse.
+    assertThat(
+            expect(200, token, HttpMethod.GET, iceberg + "/config?warehouse=sales", null)
+                .path("overrides")
+                .path("prefix")
+                .asText())
+        .isEqualTo("shares/sales");
+    String tables = iceberg + "/shares/sales/namespaces/sales/tables";
+    // Its schema lists the table.
+    assertThat(
+            expect(200, token, HttpMethod.GET, tables, null)
+                .path("identifiers")
+                .findValuesAsText("name"))
+        .containsExactly("events");
+    // Loading the table returns the metadata UC's own Iceberg REST catalog has for it.
+    JsonNode own =
+        expect(
+            200,
+            admin,
+            HttpMethod.GET,
+            UC + "/iceberg/v1/catalogs/main/namespaces/sales/tables/events",
+            null);
+    JsonNode shared = expect(200, token, HttpMethod.GET, tables + "/events", null);
+    // The same file, which UC's own catalog names by its local path.
+    assertThat(URI.create(shared.path("metadata-location").asText()).getPath())
+        .isEqualTo(own.path("metadata-location").asText());
+    assertThat(shared.path("metadata").path("table-uuid").asText())
+        .isEqualTo(own.path("metadata").path("table-uuid").asText());
+    // A client may ask for only the snapshots a branch or tag refers to; the table has none yet.
+    JsonNode referenced =
+        expect(200, token, HttpMethod.GET, tables + "/events?snapshots=refs", null);
+    assertThat(referenced.path("metadata-location")).isEqualTo(shared.path("metadata-location"));
+    assertThat(referenced.path("metadata").path("snapshots")).isEmpty();
+
+    // The table is resolved with the share owner's access, so a recipient loses it with them.
+    revoke("table", "main.sales.events", "SELECT");
+    expect(404, token, HttpMethod.GET, tables + "/events", null);
   }
 
   private void useRecipientReadsAndRedeemsAnotherOwnersActivationLink() throws IOException {
