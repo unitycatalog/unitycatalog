@@ -77,6 +77,7 @@ JSON_ARGUMENT_PARAMS = {
     "day": ("date", "date"),
     "at": ("timestamp", "timestamp"),
     "amount": ("decimal(10,2)", "decimal(10,2)"),
+    "account_id": ("decimal(38,0)", "decimal(38,0)"),
 }
 
 JSON_ARGUMENTS = {
@@ -86,6 +87,8 @@ JSON_ARGUMENTS = {
     "day": "2024-01-02",
     "at": "2024-01-02T03:04:05Z",
     "amount": 12.5,
+    # More digits than a float or a 64-bit integer holds.
+    "account_id": 123456789012345678901234567,
 }
 
 # Python values that a caller can pass in place of the JSON values in JSON_ARGUMENTS.

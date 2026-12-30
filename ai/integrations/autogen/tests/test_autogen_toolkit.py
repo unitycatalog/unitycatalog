@@ -380,6 +380,7 @@ async def test_toolkit_with_invalid_function_input(dbx_client):
     ],
     ids=["databricks", "oss"],
 )
+@pytest.mark.filterwarnings("error:Pydantic serializer warnings")
 @pytest.mark.asyncio
 async def test_tool_sends_arguments_as_json_values(function_info, encoded):
     client = mock.create_autospec(BaseFunctionClient, instance=True)

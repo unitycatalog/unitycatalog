@@ -236,7 +236,6 @@ def test_convert_to_json_value_rejects_circular_references():
             },
             Dict[str, Optional[Union[List[Optional[int]], Tuple[Optional[int], ...]]]],
         ),
-        ("decimal(10,2)", Union[float, decimal.Decimal]),
         ("double", float),
         ("float", float),
         ("long", int),
@@ -852,6 +851,74 @@ def test_param_info_to_pydantic_type_binary_null_default_accepts_null_and_base64
 
     assert TypeAdapter(field_type).validate_python(None) is None
     assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
+LARGE_INTEGER = 123456789012345678901234567
+DECIMAL_ARRAY = {"type": "array", "elementType": "decimal(38,0)", "containsNull": True}
+LARGE_DECIMAL_ARGUMENTS = [
+    ("DECIMAL", "decimal(38,0)", "decimal(38,0)", LARGE_INTEGER),
+    ("DECIMAL", "decimal", "decimal", LARGE_INTEGER),
+    ("ARRAY", "array<decimal(38,0)>", DECIMAL_ARRAY, [LARGE_INTEGER]),
+    (
+        "MAP",
+        "map<string,decimal(38,0)>",
+        {
+            "type": "map",
+            "keyType": "string",
+            "valueType": "decimal(38,0)",
+            "valueContainsNull": True,
+        },
+        {"k": LARGE_INTEGER},
+    ),
+    (
+        "STRUCT",
+        "struct<a:decimal(38,0),b:array<decimal(38,0)>>",
+        {
+            "type": "struct",
+            "fields": [
+                {"name": "a", "type": "decimal(38,0)", "nullable": True, "metadata": {}},
+                {"name": "b", "type": DECIMAL_ARRAY, "nullable": True, "metadata": {}},
+            ],
+        },
+        {"a": LARGE_INTEGER, "b": [LARGE_INTEGER]},
+    ),
+]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(("type_name", "type_text", "type_json", "value"), LARGE_DECIMAL_ARGUMENTS)
+def test_generate_function_input_params_schema_keeps_large_decimal_integers(
+    type_name, type_text, type_json, value
+):
+    function_info = generate_function_info(
+        [typed_param(type_name, type_text, type_json, False, None)]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    # The arguments of a tool call as the framework parses them from the model's JSON.
+    validated = model.model_validate(json.loads(json.dumps({"x": value})))
+
+    assert to_tool_call_parameters({"x": validated.x}) == {"x": value}
+    assert validated.model_dump(by_alias=True) == {"x": value}
+    assert json.loads(validated.model_dump_json(by_alias=True)) == {"x": value}
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("value", [True, 12.5, "12.50", decimal.Decimal("12.50"), "abc", None])
+def test_uc_type_json_to_pydantic_type_decimal_handles_other_values_as_before(value):
+    decimal_type = TypeAdapter(uc_type_json_to_pydantic_type("decimal(10,2)").pydantic_type)
+    plain_type = TypeAdapter(Union[decimal.Decimal, float])
+
+    assert decimal_type.json_schema() == plain_type.json_schema()
+    try:
+        expected = plain_type.validate_python(value)
+    except ValidationError:
+        with pytest.raises(ValidationError):
+            decimal_type.validate_python(value)
+        return
+    validated = decimal_type.validate_python(value)
+    assert (type(validated), validated) == (type(expected), expected)
+    assert decimal_type.dump_json(validated) == plain_type.dump_json(expected)
 
 
 def test_param_info_to_pydantic_type_invalid_json():
