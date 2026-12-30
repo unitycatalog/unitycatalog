@@ -2768,6 +2768,33 @@ def test_local_execution_returns_result_of_function_that_prints():
     assert (result.value, result.error) == (3, None)
 
 
+def test_local_execution_with_keyword_function_name():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="return",
+        full_name="catalog.schema.return",
+        data_type=ColumnTypeName.STRING,
+        full_data_type="STRING",
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition='return "ok"',
+        input_params=FunctionParameterInfos(parameters=[]),
+    )
+    client.get_function = MagicMock(return_value=info)
+
+    result = client.execute_function("catalog.schema.return", {})
+    source = client.get_function_source("catalog.schema.return")
+    namespace = {}
+    func = client.get_function_as_callable("catalog.schema.return", namespace=namespace)
+
+    assert (result.value, result.error) == ("ok", None)
+    assert "def _uc_return(" in source
+    assert namespace["_uc_return"] is func
+    assert "return" not in namespace
+    assert func() == "ok"
+
+
 @pytest.mark.parametrize(
     ("data_type", "type_text", "routine_definition", "expected"),
     [

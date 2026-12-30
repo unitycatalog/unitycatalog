@@ -886,6 +886,10 @@ class DatabricksFunctionClient(BaseFunctionClient):
         is stored within Unity Catalog. This function can only parse and extract the full callable
         definition for Python functions and cannot be used on SQL or TABLE functions.
 
+        If the function name is a Python keyword, such as `return`, the definition uses an
+        `_uc_` prefix, for example `def _uc_return(...)`, since a Python function cannot be
+        named `return`. The catalog name is unchanged.
+
         Args:
             function_name: The name of the function to retrieve the Python callable definition for.
 
@@ -908,6 +912,10 @@ class DatabricksFunctionClient(BaseFunctionClient):
         Returns the Python callable for an EXTERNAL Python function that is stored within Unity Catalog.
         This function can only parse and extract the full callable definition for Python functions and
         cannot be used on SQL or TABLE functions.
+
+        If the function name is a Python keyword, such as `return`, the callable is named with
+        an `_uc_` prefix, for example `_uc_return`, and that is the name it is registered under
+        in `namespace`. The catalog name is unchanged.
 
         Args:
             function_name: The name of the function to retrieve the Python callable for.
