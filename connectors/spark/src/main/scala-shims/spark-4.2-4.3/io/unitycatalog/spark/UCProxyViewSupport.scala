@@ -435,7 +435,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     DependencyList.of(sparkDeps)
   }
 
-  /** Compares view columns, ignoring server-filled fields and Spark's CHAR/VARCHAR marker. */
+  /**
+   * Compares view columns, ignoring server-filled fields and redundant CHAR/VARCHAR markers.
+   * Rejects an unresolved marker for a stored CHAR/VARCHAR column when replacing a view whose
+   * definition is unchanged.
+   */
   private def columnsDiffer(
       requested: util.List[ColumnInfo],
       stored: util.List[ColumnInfo]): Boolean = {
@@ -448,12 +452,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         val marked = Option(json).filter(_.contains(CharVarcharMarker)).flatMap(parse)
           .filter(col => !CharVarcharUtils.hasCharVarchar(col.dataType) &&
             Option(col.metadataInJSON).exists(metadataMapper.readTree(_).has(CharVarcharMarker)))
-        // Compare equivalent declarations without rewriting an existing STRING plus marker.
-        val restored = if (columns eq stored) marked.flatMap { col =>
+        // Compare equivalent declarations on both sides without rewriting STRING plus marker.
+        val restored = marked.flatMap { col =>
           val raw = restoreCharVarcharColumn(col)
           Option.when(raw.dataType != col.dataType)(raw)
-        } else None
-        if ((columns eq requested) && marked.isDefined &&
+        }
+        if ((columns eq requested) && marked.isDefined && restored.isEmpty &&
             Option(stored).exists(_.asScala.exists { previous =>
               previous.getName == c.getName && Option(previous.getTypeJson).flatMap(parse)
                 .exists(col => CharVarcharUtils.hasCharVarchar(col.dataType))

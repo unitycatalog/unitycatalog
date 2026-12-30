@@ -1919,6 +1919,38 @@ public class UCViewProxySuite {
         Identifier.of(NAMESPACE, "v1"),
         rebuildView(loadedMarkedView, loadedMarkedView.columns(), withExtraProp(loadedMarkedView)));
     assertThat(captureUpdate("v1").getColumns()).isNullOrEmpty();
+
+    // A loaded CharVarcharView keeps its raw STRING+marker column, so compare both sides equally.
+    Column charCol = Column.create("a", DataType.fromDDL("char(5)"), true);
+    Column markedB =
+        Column.create(
+            "b", DataTypes.StringType, true, null, "{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(3)\"}");
+    TableInfo mixedView =
+        plainViewRow()
+            .name("v_mixed")
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("a")
+                        .typeName(ColumnTypeName.CHAR)
+                        .typeText("char(5)")
+                        .nullable(true)
+                        .typeJson(UCColumnConversions.buildColumnJson(charCol))
+                        .position(0),
+                    new ColumnInfo()
+                        .name("b")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("string")
+                        .nullable(true)
+                        .typeJson(UCColumnConversions.buildColumnJson(markedB))
+                        .position(1)));
+    stubGetTable("v_mixed", mixedView);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v_mixed"), any(UpdateTable.class)))
+        .thenReturn(mixedView);
+    View loadedMixed = proxyViews.loadView(Identifier.of(NAMESPACE, "v_mixed"));
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v_mixed"), loadedMixed);
+    assertThat(captureUpdate("v_mixed").getColumns()).isNullOrEmpty();
   }
 
   @Test
