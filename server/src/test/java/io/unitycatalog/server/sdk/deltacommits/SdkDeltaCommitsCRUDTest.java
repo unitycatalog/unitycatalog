@@ -793,9 +793,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * createTable registers a table at version 0, so its first commit must be version 1. A managed
-   * table without a staging table, such as the sample database's, may have filesystem-only commits
-   * and can still start at a later version.
+   * The first catalog commit of a managed table must be version 1, also for a table without a
+   * staging table row, such as the sample database's.
    */
   @Test
   public void testFirstCommitVersion() throws ApiException {
@@ -819,9 +818,13 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
           .executeUpdate();
       session.getTransaction().commit();
     }
-    DeltaCommit commit5 = createCommitObject(tableInfo.getTableId(), 5L, loc);
-    deltaCommitsApi.commit(commit5);
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, /* expectedCommits= */ commit5);
+    checkCommitInvalidParameter(
+        5L,
+        c -> {},
+        "Commit version must be the next version after the latest commit 0, but got 5");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+    deltaCommitsApi.commit(commit1);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
   }
 
   @Test
@@ -1125,6 +1128,37 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
       DeltaCommit commit =
           createCommitObject(tableInfo.getTableId(), i, tableInfo.getStorageLocation());
       deltaCommitsApi.commit(commit);
+    }
+  }
+
+  /**
+   * A commit whose metadata carries a property the database cannot store is a 400. The commit is
+   * not recorded and the table keeps the properties it had. The null-value case is covered on the
+   * UC REST paths.
+   */
+  @Test
+  public void testCommitRejectsUnstorableProperties() throws ApiException {
+    String tableId = tableInfo.getTableId();
+    DeltaCommit commit1 = createCommitObject(tableId, 1L, tableInfo.getStorageLocation());
+    commit1.getMetadata().setProperties(constructProperties(tableId, false, Map.of("kept", "v")));
+    deltaCommitsApi.commit(commit1);
+    Map<String, String> before =
+        tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties();
+    assertThat(before.get("kept")).isEqualTo("v");
+
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> properties = unstorable.properties();
+      if (properties.containsValue(null)) {
+        continue;
+      }
+      properties.put("kept", "changed");
+      DeltaCommit commit2 = createCommitObject(tableId, 2L, tableInfo.getStorageLocation());
+      commit2.getMetadata().setProperties(constructProperties(tableId, false, properties));
+      assertApiException(
+          () -> deltaCommitsApi.commit(commit2), ErrorCode.INVALID_ARGUMENT, unstorable.message());
+      assertThat(tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties())
+          .isEqualTo(before);
+      assertThat(commitVersions(UUID.fromString(tableId))).isEqualTo(List.of(1L));
     }
   }
 

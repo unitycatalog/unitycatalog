@@ -12,6 +12,7 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
@@ -114,7 +115,7 @@ class CredentialRepositoryTest {
   }
 
   @Test
-  void testS3CompatibleCredentialStaysManageableWithoutTheKey() {
+  void testCredentialChangesWithoutTheEncryptionKey() {
     // Created with a key; the server then restarts without one, as the server builds its store
     // from the properties.
     credentialRepository.addCredential(
@@ -122,6 +123,12 @@ class CredentialRepositoryTest {
             .name("compat")
             .purpose(CredentialPurpose.STORAGE)
             .s3CompatibleAccessKey(s3Compatible("value")));
+    repositoryWithKey(Optional.of(TestUtils.CREDENTIAL_ENCRYPTION_KEY))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("gcp")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem())));
     ServerProperties noKey = new ServerProperties(new Properties());
     CredentialRepository withoutKey =
         new CredentialRepository(
@@ -145,6 +152,8 @@ class CredentialRepositoryTest {
     assertThat(renamed.getComment()).isEqualTo("comment");
     assertThat(renamed.getS3CompatibleAccessKey().getAccessKeyId()).isEqualTo("key-id");
     // A new secret needs the key to be stored, whether in a new credential or an updated one.
+    Map<String, String> before = storedCredentials();
+    assertThat(before.get("gcp")).contains("\"private_key\":\"v1:");
     for (ThrowingCallable change :
         List.<ThrowingCallable>of(
             () ->
@@ -156,13 +165,23 @@ class CredentialRepositoryTest {
             () ->
                 withoutKey.updateCredential(
                     "renamed",
-                    new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("other"))))) {
+                    new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("other"))),
+            () ->
+                withoutKey.updateCredential(
+                    "gcp",
+                    new UpdateCredentialRequest()
+                        .newName("renamed_gcp")
+                        .gcpServiceAccountKey(
+                            gcpKey(TestUtils.generatePkcs8PrivateKeyPem())
+                                .email("other@project.iam.gserviceaccount.com")
+                                .privateKeyId("other"))))) {
       assertThatThrownBy(change)
           .isInstanceOf(BaseException.class)
           .hasMessageContaining("server.credential-encryption-key")
           .extracting(e -> ((BaseException) e).getErrorCode())
           .isEqualTo(ErrorCode.FAILED_PRECONDITION);
     }
+    assertThat(storedCredentials()).isEqualTo(before);
     withoutKey.deleteCredential("renamed", /* force= */ false);
     assertThatThrownBy(() -> withoutKey.getCredential("renamed"))
         .isInstanceOf(BaseException.class)
@@ -191,6 +210,27 @@ class CredentialRepositoryTest {
                 .listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
                 .getCredentials())
         .isEmpty();
+  }
+
+  @Test
+  void testLongCommentsAreStored() {
+    AwsIamRoleRequest role = new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r");
+    assertThat(
+            credentialRepository
+                .addCredential(
+                    new CreateCredentialRequest()
+                        .name("commented")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .awsIamRole(role)
+                        .comment(TestUtils.LONG_COMMENT))
+                .getComment())
+        .isEqualTo(TestUtils.LONG_COMMENT);
+    assertThat(credentialRepository.getCredential("commented").getComment())
+        .isEqualTo(TestUtils.LONG_COMMENT);
+    credentialRepository.updateCredential(
+        "commented", new UpdateCredentialRequest().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
+    assertThat(credentialRepository.getCredential("commented").getComment())
+        .isEqualTo(TestUtils.MULTI_BYTE_LONG_COMMENT);
   }
 
   private static S3CompatibleAccessKeyRequest s3Compatible(String secret) {
@@ -313,6 +353,80 @@ class CredentialRepositoryTest {
     assertThat(secretStore.stored).hasSize(2);
   }
 
+  private static GcpServiceAccountKeyRequest gcpKey(String privateKey) {
+    return new GcpServiceAccountKeyRequest()
+        .email("sa@project.iam.gserviceaccount.com")
+        .privateKeyId("key-id")
+        .privateKey(privateKey);
+  }
+
+  @Test
+  void invalidCredentialTypeTakesPrecedenceOverNameConflict() {
+    for (String name : List.of("source", "taken")) {
+      credentialRepository.addCredential(
+          new CreateCredentialRequest()
+              .name(name)
+              .purpose(CredentialPurpose.STORAGE)
+              .s3CompatibleAccessKey(s3Compatible("value")));
+    }
+    var update =
+        new UpdateCredentialRequest()
+            .newName("taken")
+            .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()));
+    assertThatThrownBy(() -> credentialRepository.updateCredential("source", update))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("is not a gcp_service_account_key credential");
+  }
+
+  @Test
+  void replacingGcpKeyRemovesTheOldSecretReference() {
+    var key = gcpKey(TestUtils.generatePkcs8PrivateKeyPem());
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("gcp")
+            .purpose(CredentialPurpose.STORAGE)
+            .gcpServiceAccountKey(key));
+    assertThat(storedCredentials().get("gcp")).contains("test:0");
+    String fingerprint;
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      fingerprint =
+          credentialRepository.getCredentialDAO(session, "gcp").getCredentialFingerprint();
+    }
+
+    String replacement = TestUtils.generatePkcs8PrivateKeyPem();
+    for (var invalid :
+        List.of(
+            Map.entry("email is required", gcpKey(replacement).email("")),
+            Map.entry("PKCS#8", gcpKey("invalid")),
+            Map.entry("private_key_id is required", gcpKey(replacement).privateKeyId(null)))) {
+      assertThatThrownBy(
+              () ->
+                  credentialRepository.updateCredential(
+                      "gcp",
+                      new UpdateCredentialRequest().gcpServiceAccountKey(invalid.getValue())))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining(invalid.getKey());
+      try (Session session = testDatabase.sessionFactory().openSession()) {
+        assertThat(
+                credentialRepository.getCredentialDAO(session, "gcp").getGcpPrivateKey(secretStore))
+            .isEqualTo(key.getPrivateKey());
+      }
+    }
+
+    credentialRepository.updateCredential(
+        "gcp", new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey(replacement)));
+    assertThat(storedCredentials().get("gcp")).doesNotContain("test:0", "BEGIN");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      var updated = credentialRepository.getCredentialDAO(session, "gcp");
+      assertThat(updated.getCredentialFingerprint()).isNotEqualTo(fingerprint);
+      assertThat(updated.getGcpPrivateKey(secretStore)).isEqualTo(replacement);
+    }
+  }
+
   private CredentialRepository repositoryWithKey(Optional<String> key) {
     return new CredentialRepository(
         repositories,
@@ -342,6 +456,16 @@ class CredentialRepositoryTest {
                         .email("sa@project.iam.gserviceaccount.com")
                         .privateKeyId("key-id")
                         .privateKey(TestUtils.generatePkcs8PrivateKeyPem())));
+    repositoryWithKey(key)
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("d_azure_credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret("azure-secret")));
     // An IAM role holds no secret, so it is never reported.
     repositoryWithKey(key)
         .addCredential(
@@ -352,14 +476,14 @@ class CredentialRepositoryTest {
 
     assertThat(repositoryWithKey(key).findUnreadableSecrets()).isEmpty();
     assertThat(repositoryWithKey(Optional.empty()).findUnreadableSecrets())
-        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential", "d_azure_credential")
         .allSatisfy(
             (name, failure) ->
                 assertThat(failure.getMessage()).contains("no server.credential-encryption-key"));
     assertThat(
             repositoryWithKey(Optional.of(Base64.getEncoder().encodeToString(new byte[32])))
                 .findUnreadableSecrets())
-        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential", "d_azure_credential")
         .allSatisfy(
             (name, failure) -> assertThat(failure.getMessage()).contains("encrypted with key"));
   }
@@ -405,6 +529,16 @@ class CredentialRepositoryTest {
                         .email("sa@project.iam.gserviceaccount.com")
                         .privateKeyId("key-id")
                         .privateKey(privateKey)));
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("azure")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret("azure-secret-value")));
     // Stored with a key the rotated server does not have: left as it is, and reported.
     repositoryWithKey(Optional.of(lostKey))
         .addCredential(
@@ -425,11 +559,14 @@ class CredentialRepositoryTest {
     Map<String, String> before = storedCredentials();
 
     CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
-    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(2);
+    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(3);
     Map<String, String> after = storedCredentials();
     String newKeyId = after.get("s3").split("\"secret_access_key\":\"v1:")[1].substring(0, 8);
     assertThat(after.get("s3")).isNotEqualTo(before.get("s3")).contains("key-id");
     assertThat(after.get("gcp")).contains("\"private_key\":\"v1:" + newKeyId + ":");
+    assertThat(after.get("azure"))
+        .isNotEqualTo(before.get("azure"))
+        .contains("\"client_secret\":\"v1:" + newKeyId + ":");
     assertThat(after.get("lost")).isEqualTo(before.get("lost"));
     assertThat(after.get("broken")).isEqualTo("not json");
     // A second start changes nothing.
@@ -452,6 +589,8 @@ class CredentialRepositoryTest {
           .isEqualTo("value");
       assertThat(newKeyOnly.getCredentialDAO(session, "gcp").getGcpPrivateKey(store))
           .isEqualTo(privateKey);
+      assertThat(newKeyOnly.getCredentialDAO(session, "azure").getAzureClientSecret(store))
+          .isEqualTo("azure-secret-value");
     }
   }
 

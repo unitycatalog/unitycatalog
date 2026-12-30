@@ -25,6 +25,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -126,11 +127,18 @@ public class CatalogRepository {
     List<CatalogInfoDAO> catalogInfoDAOList =
         LISTING_HELPER.listEntity(session, maxResults, pageToken, null);
     String nextPageToken = LISTING_HELPER.getNextPageToken(catalogInfoDAOList, maxResults);
+    Map<UUID, List<PropertyDAO>> propertiesByCatalogId =
+        PropertyRepository.findPropertiesByEntityIds(
+            session,
+            catalogInfoDAOList.stream().map(CatalogInfoDAO::getId).toList(),
+            Constants.CATALOG);
     List<CatalogInfo> result = new ArrayList<>();
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
       RepositoryUtils.attachProperties(
-          catalogInfo, CatalogInfo::setProperties, catalogInfo.getId(), Constants.CATALOG, session);
+          catalogInfo,
+          CatalogInfo::setProperties,
+          propertiesByCatalogId.getOrDefault(catalogInfoDAO.getId(), List.of()));
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
@@ -211,12 +219,18 @@ public class CatalogRepository {
             catalogInfoDAO.setComment(updateCatalog.getComment());
           }
           if (updateCatalog.getProperties() != null && !updateCatalog.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(
+                    session, catalogInfoDAO.getId(), Constants.CATALOG);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateCatalog.getProperties(),
+                    stored,
+                    catalogInfoDAO.getId(),
+                    Constants.CATALOG);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(
-                    updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);

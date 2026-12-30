@@ -40,7 +40,9 @@ lazy val openSharingDependencies = Set(
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
 // must not need a Failsafe API that the pinned version lacks.
 lazy val icebergVersion = "1.12.0"
-lazy val jacksonVersion = "2.18.10"
+lazy val jacksonVersion = "2.21.10"
+// jackson-annotations is published as major.minor only from 2.20 onward (2.21.10 does not exist).
+lazy val jacksonAnnotationsVersion = "2.21"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
 lazy val log4jVersion = "2.26.1"
 lazy val awsSdkV1Version = "1.12.797"
@@ -194,7 +196,7 @@ lazy val controlApi = (project in file("target/control/java"))
     skipReleaseSettings,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
       "org.apache.httpcomponents" % "httpclient" % orgApacheHttpVersion,
@@ -239,7 +241,7 @@ lazy val client = (project in file("clients/java"))
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
     Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
@@ -400,6 +402,8 @@ lazy val apiDocs = (project in file("api"))
 lazy val buildSampleDatabase = taskKey[Unit]("Build the sample database etc/db/h2db.mv.db")
 
 lazy val server = (project in file("server"))
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(client % "test->test")
   // Server and control models are added as provided to avoid them being added as maven dependencies
   // This is because the server and control models are included in the server jar
@@ -436,7 +440,7 @@ lazy val server = (project in file("server"))
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
       // Jackson dependencies
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
@@ -508,7 +512,7 @@ lazy val server = (project in file("server"))
       // Embedded OpenSharing: shares and recipients, and the Delta Sharing protocol. It runs on the
       // Hibernate and the Armeria server above, and brings Delta Kernel's defaults, Parquet, and
       // Hadoop's S3, Azure and GCS file systems, which read the shared tables.
-      "io.opensharing" % "opensharing-server-core" % "0.1.1",
+      "io.opensharing" % "opensharing-server-core" % "0.2.0",
 
       // Auth dependencies
       "com.unboundid.product.scim2" % "scim2-sdk-common" % "3.2.0",
@@ -575,7 +579,7 @@ lazy val server = (project in file("server"))
       "io.netty" % "netty-all" % nettyVersion,
       "io.netty" % "netty-tcnative-classes" % nettyTcnativeVersion,
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonVersion,
@@ -623,7 +627,7 @@ lazy val serverModels = (project in file("server") / "target" / "models")
     Compile / compile / javacOptions ++= javacRelease17,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
     ),
     // Generate model codes from both all.yaml and delta.yaml into the same output directory.
     // Both use "resteasy" for minimal server-side models (no client SDK dependencies).
@@ -667,7 +671,7 @@ lazy val controlModels = (project in file("server") / "target" / "controlmodels"
     Compile / compile / javacOptions ++= javacRelease17,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
     ),
     // OpenAPI generation configs for generating model codes from the spec
     openApiInputSpec := (file(".") / "api" / "control.yaml").toString,
@@ -693,6 +697,8 @@ lazy val controlModels = (project in file("server") / "target" / "controlmodels"
   )
 
 lazy val cli = (project in file("examples") / "cli")
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(server % "test->test")
   .dependsOn(serverModels)
   .dependsOn(client % "compile->compile;test->test")
@@ -844,6 +850,8 @@ lazy val serverShaded = (project in file("server-shaded"))
   )
 
 lazy val spark = (project in file("connectors/spark"))
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(client, hadoop)
   .enablePlugins(CheckstylePlugin)
   .settings(
@@ -902,6 +910,7 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
     ),
@@ -928,6 +937,7 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
     ),
@@ -1026,6 +1036,7 @@ lazy val integrationTests = (project in file("integration-tests"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
@@ -1062,6 +1073,51 @@ def testOnDatabase(database: String): String =
   s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; test"""
 addCommandAlias("testPostgres18", testOnDatabase("POSTGRES_18"))
 addCommandAlias("testMySQL8", testOnDatabase("MYSQL_8"))
+
+// A test configuration per Docker database, for the projects whose tests use the server's test
+// database. Each runs Test's suites with Test's classes and settings, so one compile serves all
+// three databases; it sets UC_TEST_DATABASE and writes its reports to target/<config>-test-reports.
+lazy val Postgres18Test = config("postgres18").extend(Test).hide
+lazy val MySQL8Test = config("mysql8").extend(Test).hide
+lazy val databaseTestConfigs = Seq(Postgres18Test -> "POSTGRES_18", MySQL8Test -> "MYSQL_8")
+
+lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
+  case (testConfig, database) =>
+    // Test's fork options (working directory, JVM options and any other override a project makes,
+    // such as cli running from the repo root) are the base. The database goes into the fork's
+    // environment here and not into envVars, so that `set every Test / envVars` (testOnDatabase,
+    // testAllDatabases) cannot override it.
+    inConfig(testConfig)(Defaults.testTasks :+ (forkOptions := {
+      val base = (Test / forkOptions).value
+      base.withEnvVars(base.envVars + ("UC_TEST_DATABASE" -> database))
+    })) ++
+      Seq(
+        // Test's suites come from sbt-jupiter-interface; sbt's discovery finds no JUnit 5 tests.
+        testConfig / definedTests := (Test / definedTests).value,
+        // Test's JUnit XML listener would write this configuration's reports into
+        // target/test-reports, where the H2 run of the same suite writes its own.
+        testConfig / testListeners :=
+          (Test / testListeners).value.filterNot(_.isInstanceOf[JUnitXmlTestsListener]),
+      ) ++
+      // Adds a JUnit XML listener that writes to this configuration's testReportsDirectory, which
+      // the default would name target/<config>-reports.
+      inConfig(testConfig)(
+        JUnitXmlReportPlugin.autoImport.testReportSettings :+
+          (testReportsDirectory := target.value / s"${testConfig.name}-test-reports")) ++
+      TestParallelization.settingsFor(testConfig)
+}
+
+// Every project's tests on H2 and the database projects' tests on PostgreSQL and MySQL, in one sbt.
+// They run at the same time only with TEST_PARALLELISM set, as dev/run-tests.py does. The plain
+// test runs on H2 whatever UC_TEST_DATABASE the shell has, and from the root project whichever
+// project the session has selected.
+addCommandAlias(
+  "testAllDatabases",
+  ("""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "H2") ; """ +
+    ("root/Test/test" +: (for {
+      (testConfig, _) <- databaseTestConfigs
+      project <- Seq("server", "cli", "spark")
+    } yield s"$project/${testConfig.id}/test")).mkString("all ", " ", "")))
 
 // Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
 // every database. PostgreSQL and MySQL need Docker.

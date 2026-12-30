@@ -80,14 +80,17 @@ public class DeltaCreateTableMapperTest {
 
   @ParameterizedTest(name = "{1}")
   @MethodSource("protocolsMissingAVersion")
-  public void externalTableRequiresBothProtocolVersions(DeltaProtocol protocol, String message) {
-    DeltaCreateTableRequest req = baseExternalRequest().protocol(protocol);
-    assertThatThrownBy(
-            () -> DeltaCreateTableMapper.toCreateTable("cat", "sch", req, new ServerProperties()))
-        .isInstanceOf(BaseException.class)
-        .hasMessage(message)
-        .extracting("errorCode")
-        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  public void externalAndManagedTablesRequireBothProtocolVersions(
+      DeltaProtocol protocol, String message) {
+    for (DeltaCreateTableRequest req : List.of(baseExternalRequest(), baseManagedRequest())) {
+      req.protocol(protocol);
+      assertThatThrownBy(
+              () -> DeltaCreateTableMapper.toCreateTable("cat", "sch", req, new ServerProperties()))
+          .isInstanceOf(BaseException.class)
+          .hasMessage(message)
+          .extracting("errorCode")
+          .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    }
   }
 
   static Stream<Arguments> protocolsMissingAVersion() {
