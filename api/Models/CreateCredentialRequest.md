@@ -8,6 +8,7 @@
 | **aws\_iam\_role** | [**AwsIamRoleRequest**](AwsIamRoleRequest.md) |  | [optional] [default to null] |
 | **s3\_compatible\_access\_key** | [**S3CompatibleAccessKeyRequest**](S3CompatibleAccessKeyRequest.md) |  | [optional] [default to null] |
 | **gcp\_service\_account\_key** | [**GcpServiceAccountKeyRequest**](GcpServiceAccountKeyRequest.md) |  | [optional] [default to null] |
+| **gcp\_service\_account** | [**GcpServiceAccountRequest**](GcpServiceAccountRequest.md) |  | [optional] [default to null] |
 | **azure\_service\_principal** | [**AzureServicePrincipalRequest**](AzureServicePrincipalRequest.md) |  | [optional] [default to null] |
 | **purpose** | [**CredentialPurpose**](CredentialPurpose.md) |  | [default to null] |
 

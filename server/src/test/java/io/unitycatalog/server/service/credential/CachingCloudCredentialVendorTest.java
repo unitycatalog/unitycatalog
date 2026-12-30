@@ -204,8 +204,14 @@ public class CachingCloudCredentialVendorTest {
 
   /** A context for a GCP service account key credential. */
   private static CredentialContext gcpCtx(UUID credentialId, String fingerprint) {
+    return gcpCtx(CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY, credentialId, fingerprint);
+  }
+
+  /** A context for a GCP credential of the given type. */
+  private static CredentialContext gcpCtx(
+      CredentialDAO.CredentialType type, UUID credentialId, String fingerprint) {
     CredentialDAO dao = mock(CredentialDAO.class);
-    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY);
+    when(dao.getCredentialType()).thenReturn(type);
     when(dao.getId()).thenReturn(credentialId);
     when(dao.getCredentialFingerprint()).thenReturn(fingerprint);
     // As the real DAO does for a credential of another type.
@@ -284,6 +290,25 @@ public class CachingCloudCredentialVendorTest {
             "another Azure credential",
             azureCtx(AZURE_SP_ID, "fingerprint-1"),
             azureCtx(UUID.fromString("00000000-0000-0000-0000-0000000000dd"), "fingerprint-1")),
+        Arguments.of(
+            "GCP service account instead of gcs.* settings",
+            perBucket("gs://bucket/tableG"),
+            gcpCtx(
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT, GCP_KEY_ID, "sa-fingerprint-1")),
+        Arguments.of(
+            "GCP service account email updated",
+            gcpCtx(
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT, GCP_KEY_ID, "sa-fingerprint-1"),
+            gcpCtx(
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT, GCP_KEY_ID, "sa-fingerprint-2")),
+        Arguments.of(
+            "another GCP service account credential",
+            gcpCtx(
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT, GCP_KEY_ID, "sa-fingerprint-1"),
+            gcpCtx(
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT,
+                UUID.fromString("00000000-0000-0000-0000-0000000000bb"),
+                "sa-fingerprint-1")),
         Arguments.of(
             "location sharing a prefix",
             perBucket("s3://bucket/data"),

@@ -117,6 +117,11 @@ public enum CliParams {
       "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
           + " credential",
       "gcp_service_account_key_file"),
+  GCP_SERVICE_ACCOUNT_EMAIL(
+      "gcp_service_account_email",
+      "The email of the Google Cloud service account to impersonate for a gcp_service_account"
+          + " credential",
+      "gcp_service_account_email"),
   AZURE_DIRECTORY_ID(
       "azure_directory_id",
       "The Microsoft Entra ID directory (tenant) ID of an azure_service_principal credential",
