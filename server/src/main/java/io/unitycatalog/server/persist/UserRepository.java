@@ -7,13 +7,20 @@ import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
+import io.unitycatalog.server.utils.Names;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -32,11 +39,14 @@ public class UserRepository {
   }
 
   public User createUser(CreateUser createUser) {
+    // Lower-casing can lengthen an address (the dotted capital I becomes two characters).
+    String email = Names.lower(createUser.getEmail());
+    ValidationUtils.validateEmailLength(email);
     User user =
         new User()
             .id(UUID.randomUUID().toString())
             .name(createUser.getName())
-            .email(createUser.getEmail())
+            .email(email)
             .externalId(createUser.getExternalId())
             .state(
                 Boolean.FALSE.equals(createUser.getActive())
@@ -58,6 +68,17 @@ public class UserRepository {
                 "User already exists with external id: " + user.getExternalId());
           }
           session.persist(UserDAO.from(user));
+          // Check-then-insert lets two requests pass the checks together; the keys decide the race.
+          UniqueViolations.flushOrAlreadyExists(
+              session,
+              Map.of(
+                  "uc_users_email_key",
+                  new UniqueViolations.Conflict(
+                      ErrorCode.ALREADY_EXISTS, "User already exists: " + user.getEmail()),
+                  "uc_users_external_id_key",
+                  new UniqueViolations.Conflict(
+                      ErrorCode.ALREADY_EXISTS,
+                      "User already exists with external id: " + user.getExternalId())));
           return user;
         },
         "Failed to create user",
@@ -157,9 +178,10 @@ public class UserRepository {
         /* readOnly= */ true);
   }
 
+  /** Emails are stored lower-case, so whatever case the caller has finds the user. */
   public UserDAO getUserByEmail(Session session, String email) {
     Query<UserDAO> query = session.createQuery("FROM UserDAO WHERE email = :email", UserDAO.class);
-    query.setParameter("email", email);
+    query.setParameter("email", Names.lower(email));
     query.setMaxResults(1);
     return query.uniqueResult();
   }
@@ -180,11 +202,13 @@ public class UserRepository {
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
           }
+          Map<String, Object> changes = new HashMap<>();
           if (updateUser.getName() != null) {
-            userDAO.setName(updateUser.getName());
+            changes.put("name", updateUser.getName());
           }
           if (updateUser.getActive() != null) {
-            userDAO.setState(
+            changes.put(
+                "state",
                 updateUser.getActive()
                     ? User.StateEnum.ENABLED.toString()
                     : User.StateEnum.DISABLED.toString());
@@ -198,9 +222,11 @@ public class UserRepository {
                   ErrorCode.ALREADY_EXISTS,
                   "User already exists with external id: " + updateUser.getExternalId());
             }
-            userDAO.setExternalId(updateUser.getExternalId());
+            changes.put("externalId", updateUser.getExternalId());
           }
-          session.merge(userDAO);
+          if (!changes.isEmpty()) {
+            lockAndUpdate(session, userDAO, id, changes);
+          }
           return userDAO.toUser();
         },
         "Failed to update user",
@@ -245,11 +271,10 @@ public class UserRepository {
         session -> {
           UserDAO userDAO = getUserById(session, id);
           if (userDAO != null) {
-            userDAO.setState(User.StateEnum.DISABLED.toString());
-            session.merge(userDAO);
-            // Write the user row before the memberships: a group add reads it and then adds a
-            // membership, so the other order can deadlock with that add.
-            session.flush();
+            lockAndUpdate(
+                session, userDAO, id, Map.of("state", User.StateEnum.DISABLED.toString()));
+            // The user row is locked and written above, before the memberships: a group add reads
+            // it and then adds a membership, so the other order can deadlock with that add.
             session
                 .createMutationQuery("DELETE FROM GroupMemberDAO WHERE userId = :userId")
                 .setParameter("userId", userDAO.getId())
@@ -262,6 +287,28 @@ public class UserRepository {
         },
         "Failed to delete user",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Locks the user row and writes the {@code changes} the locked row does not already hold. Users
+   * are addressed by id alone, so the id is the whole key. A change that equals the locked value is
+   * left out, so a request that waited for a write of the same values issues no update that changes
+   * no column.
+   */
+  private void lockAndUpdate(
+      Session session, UserDAO userDAO, String id, Map<String, Object> changes) {
+    Supplier<BaseException> notFound =
+        () -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
+    UserDAO locked =
+        RepositoryUtils.lockByKey(
+            session, UserDAO.class, userDAO.getId(), Map.of(), "user " + id, notFound);
+    Map<String, Object> remaining = new HashMap<>(changes);
+    remaining.remove("name", locked.getName());
+    remaining.remove("state", locked.getState());
+    remaining.remove("externalId", locked.getExternalId());
+    if (!remaining.isEmpty()) {
+      RepositoryUtils.updateByKey(session, locked, Map.of(), remaining, notFound);
+    }
   }
 
   public UUID findPrincipalId() {
