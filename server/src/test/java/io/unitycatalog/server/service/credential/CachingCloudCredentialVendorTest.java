@@ -198,6 +198,9 @@ public class CachingCloudCredentialVendorTest {
 
   private static final NormalizedURL GCS_LOC = NormalizedURL.from("gs://bucket/tableG");
   private static final UUID GCP_KEY_ID = UUID.fromString("00000000-0000-0000-0000-0000000000aa");
+  private static final NormalizedURL ADLS_LOC =
+      NormalizedURL.from("abfss://container@acct.dfs.core.windows.net/tableA");
+  private static final UUID AZURE_SP_ID = UUID.fromString("00000000-0000-0000-0000-0000000000cc");
 
   /** A context for a GCP service account key credential. */
   private static CredentialContext gcpCtx(UUID credentialId, String fingerprint) {
@@ -209,6 +212,17 @@ public class CachingCloudCredentialVendorTest {
     when(dao.getAwsIamRoleResponse())
         .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
     return CredentialContext.create(GCS_LOC, READ_ONLY, Optional.of(dao));
+  }
+
+  /** A context for an Azure service principal credential. */
+  private static CredentialContext azureCtx(UUID credentialId, String fingerprint) {
+    CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL);
+    when(dao.getId()).thenReturn(credentialId);
+    when(dao.getCredentialFingerprint()).thenReturn(fingerprint);
+    when(dao.getAwsIamRoleResponse())
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
+    return CredentialContext.create(ADLS_LOC, READ_ONLY, Optional.of(dao));
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -256,6 +270,20 @@ public class CachingCloudCredentialVendorTest {
             "another GCP credential",
             gcpCtx(GCP_KEY_ID, "fingerprint-1"),
             gcpCtx(UUID.fromString("00000000-0000-0000-0000-0000000000bb"), "fingerprint-1")),
+        // A token cached for the server's adls.* settings must not satisfy a stored Azure
+        // service principal credential, and replaced/different credentials stay isolated.
+        Arguments.of(
+            "Azure credential instead of adls.* settings",
+            perBucket("abfss://container@acct.dfs.core.windows.net/tableA"),
+            azureCtx(AZURE_SP_ID, "fingerprint-1")),
+        Arguments.of(
+            "Azure secret replaced",
+            azureCtx(AZURE_SP_ID, "fingerprint-1"),
+            azureCtx(AZURE_SP_ID, "fingerprint-2")),
+        Arguments.of(
+            "another Azure credential",
+            azureCtx(AZURE_SP_ID, "fingerprint-1"),
+            azureCtx(UUID.fromString("00000000-0000-0000-0000-0000000000dd"), "fingerprint-1")),
         Arguments.of(
             "location sharing a prefix",
             perBucket("s3://bucket/data"),
