@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.DataSourceFormat;
@@ -1130,6 +1131,49 @@ public class StorageLocationValidatorTest {
                     NormalizedURL.from("gs://unconfigured-bucket" + path),
                     2048,
                     Extent.OBJECT_OR_PREFIX))
+        .doesNotThrowAnyException();
+  }
+
+  @Test
+  public void testAbfsUnderAzureServicePrincipalIsRejectedAtCreateTime() {
+    CredentialDAO azureSp =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("azure-sp")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret("test-secret")),
+            "test-user",
+            SECRET_STORE);
+    StorageLocationValidator withAzureSp = validatorFor(Optional.of(azureSp));
+    NormalizedURL abfsPath =
+        NormalizedURL.from("abfs://container@account.dfs.core.windows.net/data/t1");
+    NormalizedURL abfssPath =
+        NormalizedURL.from("abfss://container@account.dfs.core.windows.net/data/t1");
+
+    for (Runnable check :
+        List.<Runnable>of(
+            () -> withAzureSp.validateLocation(null, abfsPath, 2048, Extent.PREFIX),
+            () -> withAzureSp.validateCatalogStorageRoot(null, abfsPath),
+            () -> withAzureSp.validateSchemaStorageRoot(null, abfsPath),
+            () -> withAzureSp.validateModelLocation(null, abfsPath))) {
+      assertThatThrownBy(check::run)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> {
+                assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                assertThat(e).hasMessageContaining("abfss://");
+              });
+    }
+    assertThatCode(() -> withAzureSp.validateLocation(null, abfssPath, 2048, Extent.PREFIX))
+        .doesNotThrowAnyException();
+    assertThatCode(
+            () ->
+                validatorFor(Optional.empty())
+                    .validateLocation(null, abfsPath, 2048, Extent.PREFIX))
         .doesNotThrowAnyException();
   }
 }
