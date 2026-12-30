@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("@tanstack/react-router", () => import("@/test/tanstack-router-mock"));
@@ -130,5 +130,75 @@ describe("CatalogTree", () => {
     const link = await screen.findByRole("link", { name: /mv1/ });
     expect(link).toHaveAttribute("href", "/catalog/main/default/view/mv1");
     expect(link).toHaveClass("bg-accent");
+  });
+
+  it("scopes the active table highlight to catalog, schema, and name", async () => {
+    setParams({ catalog: "main", schema: "dev", table: "events" });
+    renderWithProviders(<CatalogTree />, {
+      rpc: {
+        catalogs: {
+          listCatalogs: () => ({
+            catalogs: [{ name: "main" }, { name: "other" }],
+          }),
+        },
+        schemas: {
+          listSchemas: ({ catalog }) => ({
+            schemas:
+              catalog?.name === "main"
+                ? [{ name: "dev" }, { name: "prod" }]
+                : [{ name: "dev" }],
+          }),
+        },
+        tables: {
+          listTables: ({ schema }) => ({
+            tables:
+              schema?.catalogName === "main" && schema?.name === "dev"
+                ? [{ name: "events" }, { name: "users" }]
+                : [{ name: "events" }],
+          }),
+        },
+      },
+    });
+
+    const prodLink = await screen.findByRole("link", { name: "prod" });
+    await userEvent.click(
+      within(prodLink.parentElement!).getByRole("button", { name: "Expand" }),
+    );
+
+    const otherLink = screen.getByRole("link", { name: "other" });
+    await userEvent.click(
+      within(otherLink.parentElement!).getByRole("button", { name: "Expand" }),
+    );
+    const otherDevLink = await within(otherLink.closest("li")!).findByRole(
+      "link",
+      { name: "dev" },
+    );
+    await userEvent.click(
+      within(otherDevLink.parentElement!).getByRole("button", {
+        name: "Expand",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByRole("link", { name: "events" })).toHaveLength(3);
+    });
+
+    const eventsLinks = screen.getAllByRole("link", { name: "events" });
+    const devEvents = eventsLinks.find(
+      (link) => link.getAttribute("href") === "/catalog/main/dev/table/events",
+    );
+    const prodEvents = eventsLinks.find(
+      (link) => link.getAttribute("href") === "/catalog/main/prod/table/events",
+    );
+    const otherEvents = eventsLinks.find(
+      (link) => link.getAttribute("href") === "/catalog/other/dev/table/events",
+    );
+    const devUsers = screen.getByRole("link", { name: "users" });
+
+    expect(devEvents).toHaveClass("bg-accent");
+    expect(devUsers).toHaveAttribute("href", "/catalog/main/dev/table/users");
+    expect(devUsers).not.toHaveClass("bg-accent");
+    expect(prodEvents).not.toHaveClass("bg-accent");
+    expect(otherEvents).not.toHaveClass("bg-accent");
   });
 });
