@@ -3,6 +3,7 @@ package io.unitycatalog.server.mcp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -413,6 +414,7 @@ class McpProtocolTest {
         callEnvelope("ontology_search", "{\"search_query\":\"too many words\"}").path("result");
     var structured = result.path("structuredContent");
     assertThat(structured.path("results")).isEmpty();
+    assertThat(structured.path("partial")).isEqualTo(BooleanNode.FALSE);
     assertThat(structured.path("hint").asText())
         .contains("Every term", "fewer", "broader", "1 to 3")
         .doesNotContain("more specific");
