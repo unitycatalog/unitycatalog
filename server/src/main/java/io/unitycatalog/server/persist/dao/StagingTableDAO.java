@@ -39,6 +39,10 @@ public class StagingTableDAO extends IdentifiableDAO {
   @Column(name = "staging_location", length = MAX_STORAGE_LOCATION_LENGTH, nullable = false)
   private String stagingLocation;
 
+  /** The format the table was staged for, or null for a row created before it was recorded. */
+  @Column(name = "data_source_format")
+  private String dataSourceFormat;
+
   @Column(name = "created_at", nullable = false)
   private Date createdAt;
 

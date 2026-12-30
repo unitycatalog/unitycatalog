@@ -37,13 +37,18 @@ import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Function;
 import lombok.SneakyThrows;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -287,6 +292,49 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                 TestUtils.SCHEMA_NAME2,
                 managedTableRequest("tbl_wrong_id", stagingForWrongId).properties(wrongIdProps)),
         TableProperties.UC_TABLE_ID);
+
+    // -------- staging table created for an Iceberg table rejected --------
+    String icebergName = "tbl_staged_for_iceberg";
+    String icebergLocation =
+        new IcebergRestClient(serverConfig)
+            .createTable(
+                TestUtils.CATALOG_NAME2,
+                TestUtils.SCHEMA_NAME2,
+                CreateTableRequest.builder()
+                    .withName(icebergName)
+                    .withSchema(
+                        new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+                    .stageCreate()
+                    .build())
+            .tableMetadata()
+            .location();
+    UUID icebergStagingId =
+        hibernateConfigurator
+            .getSessionFactory()
+            .fromTransaction(
+                session ->
+                    session
+                        .createQuery(
+                            "SELECT id FROM StagingTableDAO WHERE stagingLocation = :location",
+                            UUID.class)
+                        .setParameter("location", icebergLocation)
+                        .getSingleResult());
+    assertDeltaInvalidParam(
+        () ->
+            deltaTablesApi.createTable(
+                TestUtils.CATALOG_NAME2,
+                TestUtils.SCHEMA_NAME2,
+                managedTableRequest(
+                    icebergName,
+                    new DeltaStagingTableResponse()
+                        .location(icebergLocation)
+                        .tableId(icebergStagingId))),
+        "was created for format ICEBERG, not DELTA");
+    TestUtils.assertDeltaApiException(
+        () ->
+            deltaTablesApi.loadTable(TestUtils.CATALOG_NAME2, TestUtils.SCHEMA_NAME2, icebergName),
+        DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
+        icebergName);
 
     // -------- partition-columns happy case --------
     DeltaStagingTableResponse stagingPart = createStaging("tbl_part");

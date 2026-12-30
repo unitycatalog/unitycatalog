@@ -1,0 +1,1 @@
++ column uc_staging_tables.data_source_format type=character varying size=255 nullable=YES default=null
