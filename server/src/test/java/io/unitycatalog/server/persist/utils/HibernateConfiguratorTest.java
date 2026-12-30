@@ -2,6 +2,7 @@ package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 import io.opensharing.runtime.OpenSharing;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
@@ -11,6 +12,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -76,6 +80,100 @@ class HibernateConfiguratorTest {
     try (HibernateConfigurator configurator = new HibernateConfigurator(h2Properties())) {
       assertThat(configurator.getDataSource().getMaximumPoolSize()).isEqualTo(20);
     }
+  }
+
+  /**
+   * Hibernate passes each hibernate.connection.&lt;name&gt; that is not one of its own settings to
+   * the JDBC driver, such as sslmode for PostgreSQL. The pool must too: H2 reads MODE this way.
+   */
+  @Test
+  void passesOtherConnectionPropertiesToTheDriver() throws Exception {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.MODE", "PostgreSQL");
+
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
+        Connection connection = configurator.getDataSource().getConnection();
+        Statement statement = connection.createStatement();
+        ResultSet mode =
+            statement.executeQuery(
+                "SELECT SETTING_VALUE FROM INFORMATION_SCHEMA.SETTINGS"
+                    + " WHERE SETTING_NAME = 'MODE'")) {
+      assertThat(mode.next()).isTrue();
+      assertThat(mode.getString(1)).isEqualTo("PostgreSQL");
+    }
+  }
+
+  @Test
+  void passesOnlyDriverPropertiesFromTheConnectionSettings() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.sslmode", "verify-full");
+    properties.setProperty("hibernate.connection.sslrootcert", "/etc/uc/root.crt");
+    properties.setProperty("hibernate.connection.pool_size", "4");
+    properties.setProperty("hibernate.connection.min_pool_size", "1");
+    properties.setProperty("hibernate.connection.initial_pool_size", "1");
+    properties.setProperty("hibernate.connection.pool_validation_interval", "30");
+    properties.setProperty("hibernate.connection.init_sql", "SELECT 1");
+    properties.setProperty("hibernate.connection.creator_factory_class", "example.Factory");
+    properties.setProperty("hibernate.connection.isolation", "2");
+    properties.setProperty("hibernate.connection.autocommit", "true");
+    properties.setProperty("hibernate.connection.password", "secret");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("sslmode", "verify-full"), entry("sslrootcert", "/etc/uc/root.crt"));
+  }
+
+  /** The pool fails on a property that the data source class has no setter for. */
+  @Test
+  void passesNoConnectionPropertyToADataSourceClass() throws Exception {
+    Properties properties = h2Properties();
+    String url = (String) properties.remove("hibernate.connection.url");
+    properties.remove("hibernate.connection.driver_class");
+    properties.setProperty("hibernate.hikari.dataSourceClassName", "org.h2.jdbcx.JdbcDataSource");
+    properties.setProperty("hibernate.hikari.dataSource.URL", url);
+    properties.setProperty("hibernate.connection.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("URL", url));
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
+        Connection connection = configurator.getDataSource().getConnection()) {
+      assertThat(connection.isValid(5)).isTrue();
+    }
+  }
+
+  @Test
+  void passesNoConnectionPropertyToADataSourceInstance() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.hikari.dataSource", "org.h2.jdbcx.JdbcDataSource");
+    properties.setProperty("hibernate.connection.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties()).isEmpty();
+  }
+
+  /** H2 and MySQL ignore the case of property names, and H2 refuses one that is set twice. */
+  @Test
+  void comparesConnectionPropertyNamesIgnoringCase() throws Exception {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.PASSWORD", "other");
+    properties.setProperty("hibernate.connection.Pool_Size", "4");
+    properties.setProperty("hibernate.connection.mode", "MySQL");
+    properties.setProperty("hibernate.hikari.dataSource.MODE", "PostgreSQL");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("MODE", "PostgreSQL"));
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties);
+        Connection connection = configurator.getDataSource().getConnection()) {
+      assertThat(connection.isValid(5)).isTrue();
+    }
+  }
+
+  @Test
+  void prefersTheHikariDataSourcePropertyToTheConnectionProperty() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.sslmode", "require");
+    properties.setProperty("hibernate.hikari.dataSource.sslmode", "verify-full");
+
+    assertThat(HibernateConfigurator.hikariConfig(properties).getDataSourceProperties())
+        .containsOnly(entry("sslmode", "verify-full"));
   }
 
   @Test

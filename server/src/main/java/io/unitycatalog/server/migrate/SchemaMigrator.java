@@ -335,8 +335,9 @@ public final class SchemaMigrator implements AutoCloseable {
    * connects, and a check must change nothing. Sets {@code IFEXISTS=TRUE} on each H2 file URL the
    * pool may use ({@code hibernate.connection.url}, or the data source class's URL property), also
    * behind a wrapping driver, replacing an {@code IFEXISTS} the URL sets, and removing one that a
-   * data source property sets (H2 reads those as settings of the URL, and refuses a different
-   * value). Returns whether there was one.
+   * data source property or a {@code hibernate.connection} property sets (the pool passes both to
+   * H2, which reads them as settings of the URL, and refuses a different value). Returns whether
+   * there was one.
    */
   private static boolean openH2OnlyIfItExists(Properties hibernateProperties) {
     boolean h2File = false;
@@ -349,8 +350,8 @@ public final class SchemaMigrator implements AutoCloseable {
     }
     if (h2File) {
       for (String key : hibernateProperties.stringPropertyNames()) {
-        if (key.startsWith(HIKARI_DATA_SOURCE)
-            && key.substring(HIKARI_DATA_SOURCE.length()).equalsIgnoreCase("ifexists")) {
+        if (key.equalsIgnoreCase(HIKARI_DATA_SOURCE + "ifexists")
+            || key.equalsIgnoreCase("hibernate.connection.ifexists")) {
           hibernateProperties.remove(key);
         }
       }

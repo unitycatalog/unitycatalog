@@ -285,8 +285,56 @@ public class HibernateConfigurator implements AutoCloseable {
     if (hikariConfig.getPoolName() == null) {
       hikariConfig.setPoolName("unity-catalog");
     }
+    // Hibernate's own pool gave the driver every other hibernate.connection.<name> as <name>, such
+    // as sslmode or sslrootcert, so this pool does too. hibernate.hikari.dataSource.<name> wins.
+    // A data source class gets only its own hibernate.hikari.dataSource.<name> properties: the pool
+    // does not use hibernate.connection.url for it either, and fails on a name the class has no
+    // setter for.
+    if (hikariConfig.getDataSourceClassName() != null || hikariConfig.getDataSource() != null) {
+      return hikariConfig;
+    }
+    // MySQL and H2 ignore the case of these names, so PASSWORD is password, and mode is MODE.
+    Set<String> hikariNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    hikariNames.addAll(hikariConfig.getDataSourceProperties().stringPropertyNames());
+    for (String name : hibernateProperties.stringPropertyNames()) {
+      if (!name.startsWith(CONNECTION_PREFIX)) {
+        continue;
+      }
+      String driverName = name.substring(CONNECTION_PREFIX.length());
+      if (!NOT_DRIVER_PROPERTIES.contains(driverName.toLowerCase(Locale.ROOT))
+          && !hikariNames.contains(driverName)) {
+        hikariConfig.addDataSourceProperty(driverName, hibernateProperties.getProperty(name));
+      }
+    }
     return hikariConfig;
   }
+
+  private static final String CONNECTION_PREFIX = "hibernate.connection.";
+
+  /**
+   * The hibernate.connection names that are Hibernate's own settings, or that the pool sets itself
+   * (the user name and password), and so are not passed to the driver. In lower case.
+   */
+  private static final Set<String> NOT_DRIVER_PROPERTIES =
+      Set.of(
+          "autocommit",
+          "creator_factory_class",
+          "datasource",
+          "driver_class",
+          "handling_mode",
+          "init_sql",
+          "initial_pool_size",
+          "isolation",
+          "login_timeout",
+          "min_pool_size",
+          "password",
+          "pool_size",
+          "pool_validation_interval",
+          "provider_class",
+          "provider_disables_autocommit",
+          "url",
+          "user",
+          "username");
 
   /**
    * Prefers {@code hibernate.connection.username} and falls back to {@code
