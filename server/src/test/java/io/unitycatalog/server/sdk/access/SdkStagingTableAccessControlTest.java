@@ -19,8 +19,6 @@ import java.util.Locale;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Access control tests for staging tables that require authorization to be enabled.
@@ -266,92 +264,100 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
         .isEqualTo(staging.id());
   }
 
-  /** A user created again with the creator's email does not own the creator's staging table. */
-  @ParameterizedTest
-  @EnumSource(CreatorRecord.class)
-  public void testRecreatedEmailCannotFinalizeTheDeletedUsersStagingTable(CreatorRecord record)
-      throws Exception {
-    String email = "user_e@example.com";
-    String userId = createUserWithStagingRights(email).getId();
-    StagingHandle staging =
-        createStaging(
-            createTestUserServerConfig(email),
-            TestUtils.CATALOG_NAME,
-            TestUtils.SCHEMA_NAME,
-            TestUtils.TABLE_NAME);
-    if (record == CreatorRecord.WITH_ID) {
-      // A new staging table stores its creator's user id.
-      assertThat(
-              CreatorRecord.storedCreatorIds(
-                  hibernateConfigurator.getSessionFactory(), StagingTableDAO.class))
-          .containsExactly(UUID.fromString(userId));
-    }
-    record.apply(hibernateConfigurator.getSessionFactory(), "uc_staging_tables");
-    usersApi.deleteUser(userId);
-    createUserWithStagingRights(email);
+  /**
+   * A user created again with the creator's email does not own the creator's staging table, for
+   * each way a staging table records its creator.
+   */
+  @Test
+  public void testRecreatedEmailCannotFinalizeTheDeletedUsersStagingTable() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "user_e_" + record.suffix() + "@example.com";
+      String table = TestUtils.TABLE_NAME + "_e_" + record.suffix();
+      String userId = createUserWithStagingRights(email).getId();
+      StagingHandle staging =
+          createStaging(
+              createTestUserServerConfig(email),
+              TestUtils.CATALOG_NAME,
+              TestUtils.SCHEMA_NAME,
+              table);
+      if (record == CreatorRecord.WITH_ID) {
+        // A new staging table stores its creator's user id.
+        assertThat(
+                CreatorRecord.storedCreatorId(
+                    hibernateConfigurator.getSessionFactory(), StagingTableDAO.class, staging.id()))
+            .isEqualTo(UUID.fromString(userId));
+      }
+      record.apply(hibernateConfigurator.getSessionFactory(), StagingTableDAO.class, staging.id());
+      usersApi.deleteUser(userId);
+      createUserWithStagingRights(email);
 
-    assertDeniedInSurfaceFormat(
-        () ->
-            finalizeManagedTable(createTestUserServerConfig(email), staging, TestUtils.TABLE_NAME),
-        "User attempts to create table on a staging location without ownership");
+      assertDeniedInSurfaceFormat(
+          () -> finalizeManagedTable(createTestUserServerConfig(email), staging, table),
+          "User attempts to create table on a staging location without ownership");
+    }
   }
 
-  /** A creator whose email was changed still finalizes their staging table under the new email. */
-  @ParameterizedTest
-  @EnumSource(CreatorRecord.class)
-  public void testRenamedCreatorCanStillFinalizeTheirStagingTable(CreatorRecord record)
-      throws Exception {
-    String email = "user_g@example.com";
-    String newEmail = "user_g_renamed@example.com";
-    String userId = createUserWithStagingRights(email).getId();
-    StagingHandle staging =
-        createStaging(
-            createTestUserServerConfig(email),
-            TestUtils.CATALOG_NAME,
-            TestUtils.SCHEMA_NAME,
-            TestUtils.TABLE_NAME);
-    // Another user's staging table, which the rename must leave to that user.
-    String otherEmail = "user_h@example.com";
-    String otherTable = TestUtils.TABLE_NAME + "_other";
-    createUserWithStagingRights(otherEmail);
-    StagingHandle otherStaging =
-        createStaging(
-            createTestUserServerConfig(otherEmail),
-            TestUtils.CATALOG_NAME,
-            TestUtils.SCHEMA_NAME,
-            otherTable);
-    record.apply(hibernateConfigurator.getSessionFactory(), "uc_staging_tables");
-    usersApi.updateUser(
-        userId,
-        new UserResource().id(userId).emails(List.of(new Email().value(newEmail).primary(true))));
+  /**
+   * A creator whose email was changed still finalizes their staging table under the new email, for
+   * each way a staging table records its creator.
+   */
+  @Test
+  public void testRenamedCreatorCanStillFinalizeTheirStagingTable() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "user_g_" + record.suffix() + "@example.com";
+      String newEmail = "user_g_renamed_" + record.suffix() + "@example.com";
+      String table = TestUtils.TABLE_NAME + "_g_" + record.suffix();
+      String userId = createUserWithStagingRights(email).getId();
+      StagingHandle staging =
+          createStaging(
+              createTestUserServerConfig(email),
+              TestUtils.CATALOG_NAME,
+              TestUtils.SCHEMA_NAME,
+              table);
+      // Another user's staging table, which the rename must leave to that user.
+      String otherEmail = "user_h_" + record.suffix() + "@example.com";
+      String otherTable = TestUtils.TABLE_NAME + "_h_" + record.suffix();
+      createUserWithStagingRights(otherEmail);
+      StagingHandle otherStaging =
+          createStaging(
+              createTestUserServerConfig(otherEmail),
+              TestUtils.CATALOG_NAME,
+              TestUtils.SCHEMA_NAME,
+              otherTable);
+      record.apply(hibernateConfigurator.getSessionFactory(), StagingTableDAO.class, staging.id());
+      record.apply(
+          hibernateConfigurator.getSessionFactory(), StagingTableDAO.class, otherStaging.id());
+      usersApi.updateUser(
+          userId,
+          new UserResource().id(userId).emails(List.of(new Email().value(newEmail).primary(true))));
 
-    // The new email replaces the old one, and the pinned id doesn't write the old one back. An
-    // upper-case email isn't the old email exactly, so it stays; the id makes the row the user's.
-    String creator =
-        hibernateConfigurator
-            .getSessionFactory()
-            .fromTransaction(
-                session ->
-                    session
-                        .createQuery(
-                            "SELECT createdBy FROM StagingTableDAO WHERE name = :name",
-                            String.class)
-                        .setParameter("name", TestUtils.TABLE_NAME)
-                        .uniqueResult());
-    assertThat(creator)
-        .isEqualTo(
-            record == CreatorRecord.UPPER_CASE_EMAIL_ONLY
-                ? email.toUpperCase(Locale.ROOT)
-                : newEmail);
-    assertThat(
-            finalizeManagedTable(
-                    createTestUserServerConfig(newEmail), staging, TestUtils.TABLE_NAME)
-                .tableId())
-        .isEqualTo(staging.id());
-    assertThat(
-            finalizeManagedTable(createTestUserServerConfig(otherEmail), otherStaging, otherTable)
-                .tableId())
-        .isEqualTo(otherStaging.id());
+      // The new email replaces the old one, and the pinned id doesn't write the old one back. An
+      // upper-case email isn't the old email exactly, so it stays; the id makes the row the
+      // user's.
+      String creator =
+          hibernateConfigurator
+              .getSessionFactory()
+              .fromTransaction(
+                  session ->
+                      session
+                          .createQuery(
+                              "SELECT createdBy FROM StagingTableDAO WHERE name = :name",
+                              String.class)
+                          .setParameter("name", table)
+                          .uniqueResult());
+      assertThat(creator)
+          .isEqualTo(
+              record == CreatorRecord.UPPER_CASE_EMAIL_ONLY
+                  ? email.toUpperCase(Locale.ROOT)
+                  : newEmail);
+      assertThat(
+              finalizeManagedTable(createTestUserServerConfig(newEmail), staging, table).tableId())
+          .isEqualTo(staging.id());
+      assertThat(
+              finalizeManagedTable(createTestUserServerConfig(otherEmail), otherStaging, otherTable)
+                  .tableId())
+          .isEqualTo(otherStaging.id());
+    }
   }
 
   /** A staging table from before created_by_id existed has only the creator's email. */

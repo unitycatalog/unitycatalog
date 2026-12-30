@@ -50,6 +50,27 @@ def runs(paths: list, patterns: list) -> bool:
     return not all(is_ignored(path, patterns) for path in paths)
 
 
+def job_text(workflow: str, job: str) -> str:
+    """The lines of one top-level job of the workflow file."""
+    text = (WORKFLOWS / workflow).read_text()
+    match = re.search(rf"^  {re.escape(job)}:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+    assert match, f"{workflow} has no job {job}"
+    return match.group(1)
+
+
+def check_license_versions() -> None:
+    """The license job audits the Spark and Delta versions of the first spark-tests row."""
+    first_row = re.search(r'- spark-version: "([^"]+)"\n\s+delta-version: "([^"]+)"',
+                          job_text("unit-tests.yml", "spark-tests"))
+    assert first_row, "unit-tests.yml: no first spark-tests row with Spark and Delta versions"
+    command = re.search(r"-DsparkVersion=(\S+) -DdeltaVersion=(\S+) licenseCheck",
+                        job_text("unit-tests.yml", "license-check"))
+    assert command, "unit-tests.yml: license-check does not pass -DsparkVersion and -DdeltaVersion"
+    assert command.groups() == first_row.groups(), (
+        f"license-check runs with Spark {command.group(1)} and Delta {command.group(2)}, but the "
+        f"first spark-tests row has Spark {first_row.group(1)} and Delta {first_row.group(2)}")
+
+
 def main() -> None:
     [unit] = ignore_lists("unit-tests.yml")
     [python_client] = ignore_lists("python-client-tests.yml")
@@ -80,6 +101,7 @@ def main() -> None:
     for paths, unit_runs, cross_spark_runs in cases:
         assert runs(paths, unit) == unit_runs, f"unit-tests.yml on {paths}"
         assert runs(paths, cross_spark) == cross_spark_runs, f"cross-spark-build.yml on {paths}"
+    check_license_versions()
     print("paths-ignore checks passed")
 
 

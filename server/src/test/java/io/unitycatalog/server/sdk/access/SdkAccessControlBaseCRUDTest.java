@@ -60,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -598,8 +599,8 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
    */
   enum CreatorRecord {
     WITH_ID(null),
-    EMAIL_ONLY("created_by"),
-    UPPER_CASE_EMAIL_ONLY("UPPER(created_by)");
+    EMAIL_ONLY("createdBy"),
+    UPPER_CASE_EMAIL_ONLY("UPPER(createdBy)");
 
     private final String createdBy;
 
@@ -607,27 +608,38 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
       this.createdBy = createdBy;
     }
 
-    /** The creator ids that the rows of the entity {@code dao} store. */
-    static List<UUID> storedCreatorIds(SessionFactory sessionFactory, Class<?> dao) {
-      List<UUID> ids =
-          sessionFactory.fromTransaction(
-              session ->
-                  session
-                      .createQuery("SELECT createdById FROM " + dao.getSimpleName(), UUID.class)
-                      .getResultList());
-      return ids;
+    /** The creator id that the row {@code rowId} of the entity {@code dao} stores. */
+    static UUID storedCreatorId(SessionFactory sessionFactory, Class<?> dao, String rowId) {
+      return sessionFactory.fromTransaction(
+          session ->
+              session
+                  .createQuery(
+                      "SELECT createdById FROM " + dao.getSimpleName() + " WHERE id = :id",
+                      UUID.class)
+                  .setParameter("id", UUID.fromString(rowId))
+                  .uniqueResult());
     }
 
-    /** Makes every row of {@code table} record its creator this way. */
-    void apply(SessionFactory sessionFactory, String table) {
+    /** Makes the row {@code rowId} of the entity {@code dao} record its creator this way. */
+    void apply(SessionFactory sessionFactory, Class<?> dao, String rowId) {
       if (createdBy != null) {
         sessionFactory.inTransaction(
             session ->
                 session
-                    .createNativeMutationQuery(
-                        "UPDATE " + table + " SET created_by_id = NULL, created_by = " + createdBy)
+                    .createMutationQuery(
+                        "UPDATE "
+                            + dao.getSimpleName()
+                            + " SET createdById = NULL, createdBy = "
+                            + createdBy
+                            + " WHERE id = :id")
+                    .setParameter("id", UUID.fromString(rowId))
                     .executeUpdate());
       }
+    }
+
+    /** A lower-case name for the objects of this variant, which are distinct in one server. */
+    String suffix() {
+      return name().toLowerCase(Locale.ROOT);
     }
   }
 }

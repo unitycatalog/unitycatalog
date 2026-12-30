@@ -56,6 +56,7 @@ import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.AuthDecorator;
 import io.unitycatalog.server.service.CatalogService;
 import io.unitycatalog.server.service.TableService;
@@ -65,6 +66,7 @@ import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.sql.Connection;
 import java.time.Duration;
 import java.util.Date;
 import java.util.List;
@@ -541,6 +543,74 @@ public class OwnershipRepositoryTest {
                     .createQuery("FROM CatalogInfoDAO WHERE name = 'raced'", CatalogInfoDAO.class)
                     .list());
     assertThat(raced).isEmpty();
+  }
+
+  @Test
+  void createRefusedWhenEmailMovedAfterTheSessionLoadedTheUser() {
+    admitAs(FIRST_OWNER, firstId);
+
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          // A create loads the admitted user first, as findCreatorId does.
+          repositories.getUserRepository().getUserById(session, firstId.toString());
+          sessionFactory.inTransaction(
+              other -> other.get(UserDAO.class, firstId).setEmail("first-moved@localhost"));
+
+          assertThatThrownBy(
+                  () ->
+                      repositories
+                          .getOwnershipRepository()
+                          .initializeOwner(session, UUID.randomUUID(), FIRST_OWNER))
+              .isInstanceOfSatisfying(
+                  BaseException.class,
+                  e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+          return null;
+        },
+        "create",
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  @Test
+  void createLockTimeoutOnTheAdmittedUserIsUnavailable() {
+    admitAs(FIRST_OWNER, firstId);
+    SessionFactory impatient =
+        database
+            .openHibernateConfigurator(database.hibernatePropertiesWithLockTimeout(50))
+            .getSessionFactory();
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(UserDAO.class, firstId, LockMode.PESSIMISTIC_WRITE);
+        assertThatExceptionOfType(BaseException.class)
+            .isThrownBy(
+                () ->
+                    TransactionManager.executeWithTransaction(
+                        impatient,
+                        session -> {
+                          repositories
+                              .getOwnershipRepository()
+                              .initializeOwner(session, UUID.randomUUID(), FIRST_OWNER);
+                          return null;
+                        },
+                        "create",
+                        /* readOnly= */ false,
+                        Optional.of(Connection.TRANSACTION_READ_COMMITTED)))
+            .extracting(BaseException::getErrorCode)
+            .isEqualTo(ErrorCode.UNAVAILABLE);
+      } finally {
+        transaction.rollback();
+      }
+    }
+  }
+
+  private void admitAs(String email, UUID principalId) {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(email).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, principalId);
   }
 
   @ParameterizedTest

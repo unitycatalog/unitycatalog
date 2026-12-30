@@ -539,54 +539,70 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         .isEqualTo(ModelVersionStatus.READY);
   }
 
-  @ParameterizedTest
-  @EnumSource(CreatorRecord.class)
-  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion(CreatorRecord record)
-      throws Exception {
-    ModelVersionInfo pending = createPendingVersionAsPublisher();
-    if (record == CreatorRecord.WITH_ID) {
-      // A new version stores its creator's user id.
-      assertThat(
-              CreatorRecord.storedCreatorIds(
-                  hibernateConfigurator.getSessionFactory(), ModelVersionInfoDAO.class))
-          .containsExactly(UUID.fromString(userId(PRINCIPAL_2)));
-    }
-    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
-    FinalizeModelVersion finalize =
-        new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(pending.getVersion());
-    usersApi.deleteUser(userId(PRINCIPAL_2));
-    createTestUser(PRINCIPAL_2, "Different Person");
-    grantPublisherRights();
+  /**
+   * A user created again with the creator's email cannot finalize the creator's version, for each
+   * way a version records its creator.
+   */
+  @Test
+  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "publisher-" + record.suffix() + "@localhost";
+      String id = createPublisher(email);
+      ModelVersionInfo pending =
+          publisherVersions(email).createModelVersion(createVersionRequest());
+      if (record == CreatorRecord.WITH_ID) {
+        // A new version stores its creator's user id.
+        assertThat(
+                CreatorRecord.storedCreatorId(
+                    hibernateConfigurator.getSessionFactory(),
+                    ModelVersionInfoDAO.class,
+                    pending.getId()))
+            .isEqualTo(UUID.fromString(id));
+      }
+      record.apply(
+          hibernateConfigurator.getSessionFactory(), ModelVersionInfoDAO.class, pending.getId());
+      FinalizeModelVersion finalize =
+          new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(pending.getVersion());
+      usersApi.deleteUser(id);
+      createPublisher(email);
 
-    assertApiException(
-        () ->
-            publisherVersions.finalizeModelVersion(MODEL_FULL_NAME, pending.getVersion(), finalize),
-        ErrorCode.PERMISSION_DENIED,
-        "Only model version creator can finalize model version");
+      assertApiException(
+          () ->
+              publisherVersions(email)
+                  .finalizeModelVersion(MODEL_FULL_NAME, pending.getVersion(), finalize),
+          ErrorCode.PERMISSION_DENIED,
+          "Only model version creator can finalize model version");
+    }
   }
 
-  @ParameterizedTest
-  @EnumSource(CreatorRecord.class)
-  public void renamedCreatorCanStillFinalizeTheirVersion(CreatorRecord record) throws Exception {
-    ModelVersionInfo pending = createPendingVersionAsPublisher();
-    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
-    String id = userId(PRINCIPAL_2);
-    String newEmail = "renamed-publisher@localhost";
-    usersApi.updateUser(
-        id, new UserResource().id(id).emails(List.of(new Email().value(newEmail).primary(true))));
-    ModelVersionsApi renamed =
-        new ModelVersionsApi(TestUtils.createApiClient(createTestUserServerConfig(newEmail)));
+  /**
+   * A creator whose email was changed still finalizes their version under the new email, for each
+   * way a version records its creator.
+   */
+  @Test
+  public void renamedCreatorCanStillFinalizeTheirVersion() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "publisher-" + record.suffix() + "@localhost";
+      String id = createPublisher(email);
+      ModelVersionInfo pending =
+          publisherVersions(email).createModelVersion(createVersionRequest());
+      record.apply(
+          hibernateConfigurator.getSessionFactory(), ModelVersionInfoDAO.class, pending.getId());
+      String newEmail = "renamed-publisher-" + record.suffix() + "@localhost";
+      usersApi.updateUser(
+          id, new UserResource().id(id).emails(List.of(new Email().value(newEmail).primary(true))));
 
-    assertThat(
-            renamed
-                .finalizeModelVersion(
-                    MODEL_FULL_NAME,
-                    pending.getVersion(),
-                    new FinalizeModelVersion()
-                        .fullName(MODEL_FULL_NAME)
-                        .version(pending.getVersion()))
-                .getStatus())
-        .isEqualTo(ModelVersionStatus.READY);
+      assertThat(
+              publisherVersions(newEmail)
+                  .finalizeModelVersion(
+                      MODEL_FULL_NAME,
+                      pending.getVersion(),
+                      new FinalizeModelVersion()
+                          .fullName(MODEL_FULL_NAME)
+                          .version(pending.getVersion()))
+                  .getStatus())
+          .isEqualTo(ModelVersionStatus.READY);
+    }
   }
 
   @Test
@@ -719,13 +735,25 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
   }
 
   private void grantPublisherRights() throws Exception {
-    grantPermissions(PRINCIPAL_2, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
-    grantPermissions(PRINCIPAL_2, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    grantPublisherRights(PRINCIPAL_2);
+  }
+
+  private void grantPublisherRights(String email) throws Exception {
+    grantPermissions(email, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(email, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
     grantPermissions(
-        PRINCIPAL_2,
-        SecurableType.REGISTERED_MODEL,
-        MODEL_FULL_NAME,
-        Privileges.CREATE_MODEL_VERSION);
+        email, SecurableType.REGISTERED_MODEL, MODEL_FULL_NAME, Privileges.CREATE_MODEL_VERSION);
+  }
+
+  /** Creates a user that may publish versions of the test model and returns its id. */
+  private String createPublisher(String email) throws Exception {
+    String id = createTestUser(email, "Publisher").getId();
+    grantPublisherRights(email);
+    return id;
+  }
+
+  private ModelVersionsApi publisherVersions(String email) {
+    return new ModelVersionsApi(TestUtils.createApiClient(createTestUserServerConfig(email)));
   }
 
   private String userId(String email) throws Exception {

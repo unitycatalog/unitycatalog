@@ -152,14 +152,26 @@ public class UserRepository {
 
   /**
    * Loads the user with a shared lock, held to the end of the transaction, so an email change
-   * (which {@link #lockUserById} locks for writing) waits until the transaction ends.
+   * (which {@link #lockUserById} locks for writing) waits until the transaction ends. A lock that
+   * is not acquired in time is UNAVAILABLE.
    */
   UserDAO getUserByIdForShare(Session session, UUID id) {
-    return session
-        .createQuery("FROM UserDAO WHERE id = :id", UserDAO.class)
-        .setParameter("id", id)
-        .setHibernateLockMode(LockMode.PESSIMISTIC_READ)
-        .uniqueResult();
+    return RepositoryUtils.unavailableOnLockFailure(
+        "user " + id,
+        () -> {
+          UserDAO user =
+              session
+                  .createQuery("FROM UserDAO WHERE id = :id", UserDAO.class)
+                  .setParameter("id", id)
+                  .setHibernateLockMode(LockMode.PESSIMISTIC_READ)
+                  .uniqueResult();
+          if (user != null) {
+            // A user already in the session is returned as it was first read, which may predate an
+            // email change committed since.
+            session.refresh(user, LockMode.PESSIMISTIC_READ);
+          }
+          return user;
+        });
   }
 
   /**
@@ -265,9 +277,6 @@ public class UserRepository {
         sessionFactory,
         session -> {
           UserDAO userDAO = lockUserById(session, id);
-          if (userDAO == null) {
-            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-          }
           String email = Names.lower(updateUser.getEmail());
           // Check before changing anything: a query after a change flushes it outside
           // flushOrAlreadyExists, which would report a lost race as a server error.
@@ -321,14 +330,10 @@ public class UserRepository {
         sessionFactory,
         session -> {
           UserDAO userDAO = lockUserById(session, id);
-          if (userDAO != null) {
-            pinCreatorIds(session, userDAO);
-            session.remove(userDAO);
-            LOGGER.info("Deleted user: {}", id);
-            return null;
-          } else {
-            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-          }
+          pinCreatorIds(session, userDAO);
+          session.remove(userDAO);
+          LOGGER.info("Deleted user: {}", id);
+          return null;
         },
         "Failed to delete user",
         /* readOnly= */ false);
