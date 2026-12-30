@@ -5,6 +5,7 @@ import decimal
 import io
 import json
 import logging
+import math
 import os
 import pickle
 import pickletools
@@ -173,19 +174,13 @@ _MIN_CONTAINER_BYTES = 64
 _MIN_ITEM_BYTES = 8
 
 
-# The most CPU time, in seconds, that inserting the keys of all dicts of a result may take. A key is
-# compared with the keys that share its hash and passes the slots that other keys took, so the
-# function, which can write the result file itself, can choose keys that each take time in
-# proportion to the number of keys before them. Loading those would hang the calling process.
-# Millions of other keys take a second or two.
-_MAX_KEY_INSERT_SECONDS = 10.0
-
-# The number of keys inserted between two checks of that time, for a dict without a Decimal key.
+# The number of keys inserted between two checks of the CPU time that inserting the keys of all
+# dicts of a result takes, for a dict without a Decimal key. A key is compared with the keys that
+# share its hash and passes the slots that other keys took, so the function, which can write the
+# result file itself, can choose keys that each take time in proportion to the number of keys
+# before them. Loading those would hang the calling process. Millions of other keys take a second
+# or two.
 _KEYS_PER_CHECK = 16
-
-_SLOW_KEYS_MESSAGE = (
-    f"inserting the keys of its dicts takes more than {_MAX_KEY_INSERT_SECONDS:g} seconds"
-)
 
 # The most bits of an int key in a dict that also has a Decimal key. Python converts the int to a
 # Decimal to compare the two, which takes time that grows with the square of its size: about 16
@@ -238,6 +233,14 @@ def _result_too_large_message(memory_limit: int) -> str:
     )
 
 
+def _slow_keys_message(cpu_time_limit: int) -> str:
+    return (
+        "The function's result can't be loaded: inserting the keys of its dicts takes more CPU "
+        f"time than EXECUTOR_MAX_CPU_TIME_LIMIT ({cpu_time_limit} seconds) allows; return a "
+        "smaller value or raise EXECUTOR_MAX_CPU_TIME_LIMIT"
+    )
+
+
 class _ResultUnpickler(pickle.Unpickler):
     """
     Unpickles the function's return value without running code from the function: the file is
@@ -264,7 +267,11 @@ def _shortened(name: str) -> str:
     return name[: _MAX_NAME_CHARS_IN_MESSAGE - 3] + "..."
 
 
-def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
+def _scan_result(
+    pickled_result: BinaryIO,
+    memory_limit: int,
+    cpu_time_limit: int = EXECUTOR_MAX_CPU_TIME_LIMIT.default_value,
+) -> None:
     """
     Raises `pickle.UnpicklingError` for a class that `_ResultUnpickler` doesn't load, and for an
     opcode that the runner never writes: one that loads a copyreg extension without
@@ -282,7 +289,8 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
 
     Raises `_ResultLimitError` for keys that the load can't insert in bounded time, outside the
     execution timeout: it inserts the keys of each dict into a dict of its own, in the order that
-    the load does, and stops when that has taken `_MAX_KEY_INSERT_SECONDS` in all. It refuses a
+    the load does, and stops when that has taken `cpu_time_limit` seconds of CPU time in all, the
+    limit that the function had to build the same dicts. It refuses a
     long int key next to a Decimal key before it compares them, since that one comparison can take
     minutes. It also refuses a set or frozenset, and a list, tuple or dict as a dict key, none of
     which can be sent as JSON.
@@ -303,6 +311,8 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     # The memory of the dicts in `_Container.keys`, and the CPU time spent on filling them.
     key_bytes = 0
     key_seconds = 0.0
+    # The same values as for RLIMIT_CPU in the subprocess: -1 is no limit, and 0 acts as 1.
+    max_key_seconds = math.inf if cpu_time_limit < 0 else max(cpu_time_limit, 1)
     values: list[Any] = []
     # The positions in `values` of the values with a depth of their own, in increasing order, and
     # those depths.
@@ -353,10 +363,8 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
             now = time.thread_time()
             key_seconds += now - start
             start = now
-            if key_seconds > _MAX_KEY_INSERT_SECONDS:
-                raise _ResultLimitError(
-                    f"The function's result can't be loaded: {_SLOW_KEYS_MESSAGE}"
-                )
+            if key_seconds > max_key_seconds:
+                raise _ResultLimitError(_slow_keys_message(cpu_time_limit))
             new_size = sys.getsizeof(inserted)
             if new_size != size:
                 key_bytes += new_size - size
@@ -377,8 +385,9 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
             raise _ResultLimitError(
                 "The function's result holds more lists, tuples, dicts and items in them "
                 f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
-                f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set and "
-                f"{_MIN_ITEM_BYTES} for each item; return a smaller value or raise "
+                f"{_MIN_CONTAINER_BYTES} bytes for each list, tuple, dict or set, "
+                f"{_MIN_ITEM_BYTES} for each item and the tables that hold the keys of dicts; "
+                "return a smaller value or raise "
                 "EXECUTOR_MAX_MEMORY_LIMIT"
             )
 
@@ -746,7 +755,11 @@ if __name__ == "__main__":
     return script
 
 
-def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | None, str | None]:
+def _read_result(
+    result_path: str,
+    memory_limit: int,
+    cpu_time_limit: int = EXECUTOR_MAX_CPU_TIME_LIMIT.default_value,
+) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
@@ -765,7 +778,7 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
     items in them. Other values can take about ten times the bytes that write them: a 2-character
     string is written in 4 bytes and takes 43. The scan also rejects nesting deeper than
     `_MAX_RESULT_DEPTH` before the load, since hashing a tuple as a dict key or set item recurses
-    without a limit.
+    without a limit, and dicts whose keys take more than `cpu_time_limit` seconds to insert.
     """
     max_bytes = memory_limit * MB_CONVERSION
     try:
@@ -784,7 +797,7 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
             return _read_error_record(contents)
         with io.BytesIO(contents) as f:
             f.seek(len(_SUCCESS_HEADER))
-            _scan_result(f, memory_limit)
+            _scan_result(f, memory_limit, cpu_time_limit)
             f.seek(len(_SUCCESS_HEADER))
             result = _ResultUnpickler(f).load()
     except _ResultLimitError as e:
@@ -920,7 +933,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             timeout=timeout,
             env=env,
         )
-        result_data, read_error = _read_result(result_path, memory_limit)
+        result_data, read_error = _read_result(result_path, memory_limit, cpu_time_limit)
     except subprocess.TimeoutExpired:
         return False, TIMEOUT_ERROR_MESSAGE
     finally:

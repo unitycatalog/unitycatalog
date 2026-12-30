@@ -626,7 +626,8 @@ def _list_of_empty_lists(count: int) -> bytes:
 _TOO_MANY_CONTAINERS_ERROR = (
     "The function's result holds more lists, tuples, dicts and items in them than "
     "EXECUTOR_MAX_MEMORY_LIMIT ({} MB) allows, counting 64 bytes for each list, tuple, dict or "
-    "set and 8 for each item; return a smaller value or raise EXECUTOR_MAX_MEMORY_LIMIT"
+    "set, 8 for each item and the tables that hold the keys of dicts; return a smaller value or "
+    "raise EXECUTOR_MAX_MEMORY_LIMIT"
 )
 
 
@@ -1312,11 +1313,14 @@ def _pickled_probe_chain(length: int, updates: int) -> bytes:
 
 
 def _read_result_in_child_process(result_path: Path) -> str:
-    """The repr of what `_read_result` returns, read with a timeout so that a hang is an error."""
+    """
+    The repr of what `_read_result` returns with a CPU time limit of 1 second, read with a timeout
+    so that a hang is an error.
+    """
     reader = (
         "import sys\n"
         "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
-        "print(repr(_read_result(sys.argv[1], 100)))\n"
+        "print(repr(_read_result(sys.argv[1], 100, 1)))\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", reader, str(result_path)],
@@ -1337,8 +1341,9 @@ _NO_JSON_FORM_ERROR = (
     "dict keys of these types"
 )
 _SLOW_KEYS_ERROR = (
-    "The function's result can't be loaded: inserting the keys of its dicts takes more than "
-    "10 seconds"
+    "The function's result can't be loaded: inserting the keys of its dicts takes more CPU time "
+    "than EXECUTOR_MAX_CPU_TIME_LIMIT ({} seconds) allows; return a smaller value or raise "
+    "EXECUTOR_MAX_CPU_TIME_LIMIT"
 )
 _LONG_INT_AND_DECIMAL_KEYS_ERROR = (
     "The function's result can't be loaded: the result holds an int key of more than 4096 bits "
@@ -1351,13 +1356,13 @@ _LONG_INT_AND_DECIMAL_KEYS_ERROR = (
     [
         (
             b"}(" + b"".join(_pickled_long(n) + b"N" for n in _EQUAL_HASH_INTS) + b"u",
-            _SLOW_KEYS_ERROR,
+            _SLOW_KEYS_ERROR.format(1),
         ),
         (
             b"}(" + _EQUAL_HASH_KEYS["Decimal"].replace(b"\x85R", b"\x85RN") + b"u",
-            _SLOW_KEYS_ERROR,
+            _SLOW_KEYS_ERROR.format(1),
         ),
-        (_pickled_probe_chain(600_000, 2_000_000), _SLOW_KEYS_ERROR),
+        (_pickled_probe_chain(600_000, 2_000_000), _SLOW_KEYS_ERROR.format(1)),
         (
             b"\x8f(" + _EQUAL_HASH_KEYS["int"] + b"\x90",
             _NO_JSON_FORM_ERROR.format("value", "set"),
@@ -1529,6 +1534,20 @@ def test_keys_of_finished_dicts_do_not_count_against_the_limit():
     _scan_result(rows, 1)
 
 
+def test_keys_of_dicts_in_an_unfinished_tuple_count_against_the_limit():
+    # A tuple takes all its items at once, unlike a list, which takes 1000 at a time. Until then
+    # each dict is on the stack, where a later opcode could still add keys to it.
+    rows = io.BytesIO()
+    pickler = pickle.Pickler(rows, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump(tuple({"id": n} for n in range(8_000)))
+    rows.seek(0)
+    with pytest.raises(_ResultLimitError, match="the tables that hold the keys of dicts"):
+        _scan_result(rows, 1)
+    rows.seek(0)
+    _scan_result(rows, 3)
+
+
 @pytest.mark.parametrize(
     "pickled_values",
     [b"(" + b"N" * 300_000, b"(N" * 300_000],
@@ -1548,3 +1567,51 @@ def test_scan_takes_no_more_memory_than_the_limit(pickled_values):
     finally:
         tracemalloc.stop()
     assert peak < 1.25 * 1024 * 1024
+
+
+@pytest.mark.parametrize(("key_type", "pickled_key"), [("list", b"]"), ("dict", b"}")])
+def test_list_or_dict_as_a_dict_key_is_an_error_without_being_loaded(
+    tmp_path, key_type, pickled_key
+):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05}' + pickled_key + b"Ns.")
+    error = _NO_JSON_FORM_ERROR.format("dict key", key_type)
+    assert _read_result(str(result_path), 100) == ({"success": False, "error": error}, None)
+
+
+def _scan_dicts_of_one_key(dicts: int, cpu_time_limit: int) -> None:
+    pickled_result = io.BytesIO()
+    pickler = pickle.Pickler(pickled_result, pickle.HIGHEST_PROTOCOL)
+    pickler.fast = True
+    pickler.dump([{n: None} for n in range(dicts)])
+    pickled_result.seek(0)
+    _scan_result(pickled_result, 100, cpu_time_limit)
+
+
+@pytest.mark.parametrize(("cpu_time_limit", "seconds"), [(10, 10), (20, 20), (0, 1)])
+def test_time_of_inserting_keys_counts_for_all_dicts_together(monkeypatch, cpu_time_limit, seconds):
+    # Each read of the clock moves it one second, so inserting the key of each dict takes one.
+    monkeypatch.setattr(local_subprocess.time, "thread_time", iter(range(1000)).__next__)
+    _scan_dicts_of_one_key(seconds, cpu_time_limit)
+    with pytest.raises(_ResultLimitError) as e:
+        _scan_dicts_of_one_key(seconds + 1, cpu_time_limit)
+    assert str(e.value) == _SLOW_KEYS_ERROR.format(cpu_time_limit)
+
+
+def test_time_of_inserting_keys_is_not_limited_without_a_cpu_time_limit(monkeypatch):
+    # -1 is `resource.RLIM_INFINITY`, no limit on the CPU time of the subprocess.
+    monkeypatch.setattr(local_subprocess.time, "thread_time", iter(range(1000)).__next__)
+    _scan_dicts_of_one_key(100, -1)
+
+
+def test_cpu_time_limit_bounds_the_time_of_inserting_keys(monkeypatch):
+    monkeypatch.setenv("EXECUTOR_MAX_CPU_TIME_LIMIT", "30")
+    limits = []
+
+    def read_result(result_path, memory_limit, cpu_time_limit):
+        limits.append(cpu_time_limit)
+        return {"success": True, "result": 1}, None
+
+    monkeypatch.setattr(local_subprocess, "_read_result", read_result)
+    assert run_in_sandbox_subprocess("def f():\n    return 1\n", {}) == (True, 1)
+    assert limits == [30]
