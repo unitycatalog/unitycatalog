@@ -1,9 +1,13 @@
 package io.unitycatalog.server.persist.utils;
 
 import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
+import com.google.cloud.storage.StorageException;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -123,18 +127,12 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
             .client(boundPrefix)
             .deleteObjects(request -> request.bucket(bucket).delete(d -> d.objects(objects)));
     if (response.hasErrors()) {
-      // The exception carries only the count, so log why S3 refused (for example AccessDenied or
-      // SlowDown) to make a stuck cleanup possible to diagnose.
-      LOGGER.warn(
-          "S3 did not delete {} of {} objects under {}; first errors: {}",
-          response.errors().size(),
+      throw deletionFailure(
+          "S3",
           objects.size(),
-          boundPrefix,
           response.errors().stream()
-              .limit(MAX_LOGGED_DELETE_ERRORS)
               .map(error -> error.key() + " (" + error.code() + ": " + error.message() + ")")
-              .collect(Collectors.joining(", ")));
-      throw new BulkDeletionFailureException(response.errors().size());
+              .toList());
     }
   }
 
@@ -145,11 +143,44 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
    */
   private void deleteGcsObjects(GCSFileIO gcsFileIO, List<String> locations) {
     String bucket = boundBucket();
-    List<BlobId> objects =
-        objectKeys(locations).stream().map(key -> BlobId.of(bucket, key)).toList();
-    // The result is ignored, as GCSFileIO does: it is also false for an object that is already
-    // gone.
-    gcsFileIO.client(boundPrefix).delete(objects);
+    List<String> keys = objectKeys(locations);
+    // Storage.delete(Iterable) returns false both for an object that is already gone and for a
+    // failed delete. A batch result returns false only for a missing object and throws otherwise.
+    StorageBatch batch = gcsFileIO.client(boundPrefix).batch();
+    Map<String, StorageBatchResult<Boolean>> results = new LinkedHashMap<>();
+    for (String key : keys) {
+      results.put(key, batch.delete(BlobId.of(bucket, key)));
+    }
+    batch.submit();
+    List<String> errors = new ArrayList<>();
+    results.forEach(
+        (key, result) -> {
+          try {
+            result.get();
+          } catch (StorageException e) {
+            errors.add(key + " (" + e.getCode() + ": " + e.getMessage() + ")");
+          }
+        });
+    if (!errors.isEmpty()) {
+      throw deletionFailure("GCS", keys.size(), errors);
+    }
+  }
+
+  /**
+   * Logs the first errors and returns the exception to throw. The exception carries only the count,
+   * so the log is what makes a stuck cleanup possible to diagnose (for example a missing delete
+   * permission or throttling).
+   */
+  private BulkDeletionFailureException deletionFailure(
+      String storageName, int requested, List<String> errors) {
+    LOGGER.warn(
+        "{} did not delete {} of {} objects under {}; first errors: {}",
+        storageName,
+        errors.size(),
+        requested,
+        boundPrefix,
+        errors.stream().limit(MAX_LOGGED_DELETE_ERRORS).collect(Collectors.joining(", ")));
+    return new BulkDeletionFailureException(errors.size());
   }
 
   private String boundBucket() {

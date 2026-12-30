@@ -24,6 +24,8 @@ import com.azure.storage.file.datalake.DataLakeFileSystemClient;
 import com.azure.storage.file.datalake.models.PathItem;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
@@ -602,6 +604,7 @@ public class FileOperationsTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked")
   public void testGetCleanupFileIOForGcsUsesFreshCredentials() {
     StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
     long expiration = 1900000000000L;
@@ -618,8 +621,10 @@ public class FileOperationsTest {
     String prefix = path + "/";
 
     Storage storage = mock(Storage.class);
-    List<BlobId> expectedDelete =
-        List.of(BlobId.of("bucket", prefix.substring("gs://bucket/".length()) + "data"));
+    StorageBatch batch = mock(StorageBatch.class);
+    BlobId expectedDelete = BlobId.of("bucket", prefix.substring("gs://bucket/".length()) + "data");
+    when(storage.batch()).thenReturn(batch);
+    when(batch.delete(expectedDelete)).thenReturn(mock(StorageBatchResult.class));
     try (MockedConstruction<GCSFileIO> gcsFiles =
         mockConstruction(
             GCSFileIO.class,
@@ -652,7 +657,8 @@ public class FileOperationsTest {
             .initialize(
                 argThat(config -> config.entrySet().containsAll(expectedConfig.entrySet())));
         verify(gcs).listPrefix(prefix);
-        verify(storage, times(attempt + 1)).delete(expectedDelete);
+        verify(batch, times(attempt + 1)).delete(expectedDelete);
+        verify(batch, times(attempt + 1)).submit();
         verify(gcs, never()).deleteFiles(any());
         verify(gcs, never()).deleteFile(any(String.class));
         verify(gcs).close();
