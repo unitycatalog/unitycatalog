@@ -1537,6 +1537,9 @@ def _python_type_annotation(python_type: type) -> str:
     module are qualified while `Decimal` and `Variant` are not, so the definition needs only
     `import datetime`, `from decimal import Decimal` and `from unitycatalog.ai.core.types import Variant`.
     """
+    if python_type is type(None):
+        # `NoneType` is not a built-in name, so an annotation cannot use it without an import.
+        return "None"
     if python_type.__module__ == "datetime":
         return f"datetime.{python_type.__name__}"
     return python_type.__name__
