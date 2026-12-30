@@ -445,6 +445,13 @@ jobs:
           out="$(helm template uc helm --set 'server.deployment.extraEnv[0].name=aws.secretKey' \
             --set 'server.deployment.extraEnv[0].value=x' --show-only templates/server/deployment.yaml)"
           [ "$(grep -c -- '- name: aws.secretKey$' <<<"$out")" -eq 2 ]
+          # Several entries with different names and properties are accepted, in both containers. FOO is not a property
+          # name, so it does not clash with foo, whose variable is UC_FOO.
+          out="$(helm template uc helm --show-only templates/server/deployment.yaml --set-json \
+            'server.deployment.extraEnv=[{"name":"FOO","value":"x"},{"name":"foo","value":"y"},{"name":"aws.secretKey","value":"z"}]')"
+          for name in FOO foo aws.secretKey; do
+            [ "$(grep -c -- "- name: $name\$" <<<"$out")" -eq 2 ]
+          done
           # The line breaks that end a multi-line value are kept, whether or not envFrom follows it.
           for opts in env both; do
             args=(--set-json 'server.deployment.extraEnv=[{"name":"MULTI","value":"first\nsecond\n\n"}]')
