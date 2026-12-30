@@ -13,6 +13,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.OAuthInvalidRequestException;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -54,6 +56,8 @@ class JwksOperationsTest {
   private int jwksStatus = 403;
   private String jwksRedirect;
   private boolean isJwksStalled;
+  private volatile CountDownLatch jwksReleased;
+  private final CountDownLatch jwksEntered = new CountDownLatch(1);
   private final AtomicInteger discoveryRequests = new AtomicInteger();
   private final AtomicInteger jwksRequests = new AtomicInteger();
   private final AtomicInteger redirectRequests = new AtomicInteger();
@@ -103,6 +107,14 @@ class JwksOperationsTest {
           jwksRequests.incrementAndGet();
           if (isJwksStalled) {
             return;
+          }
+          if (jwksReleased != null) {
+            jwksEntered.countDown();
+            try {
+              jwksReleased.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              throw new IOException(e);
+            }
           }
           byte[] body = jwksBody.getBytes(StandardCharsets.UTF_8);
           exchange.getResponseHeaders().set("Content-Type", "application/json");
@@ -184,7 +196,9 @@ class JwksOperationsTest {
         "{\"keys\":[]}",
         "{\"keys\":[{}]}",
         "{\"keys\":[{\"kid\":\"key-1\"}]}",
-        "{\"keys\":[1]}"
+        "{\"keys\":[1]}",
+        "{\"keys\":[null]}",
+        "{\"keys\":[{\"kid\":\"key-1\",\"kty\":1}]}"
       })
   void verifierForIssuerAndKey_keepsBrokenKeySetsInternalDuringCooldown(String brokenKeySet) {
     respondWithDiscovery(issuer + "/jwks");
@@ -349,6 +363,53 @@ class JwksOperationsTest {
       assertThat(discoveryRequests).hasValue(1);
       assertThat(jwksRequests).hasValue(1);
     } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void verifierForIssuerAndKey_findsSecondNewKeyFromConcurrentRefresh() throws Exception {
+    respondWithDiscovery(issuer + "/jwks");
+    respondWithKey("key-0", signingKey);
+    jwksOperations.verifierForIssuerAndKey(issuer, "key-0", "RS256");
+    assertThat(jwksRequests).hasValue(1);
+
+    // The issuer now publishes two new keys at once.
+    jwksBody =
+        String.format(
+            "{\"keys\":[%s,%s,%s]}",
+            jwkJson("key-0", signingKey),
+            jwkJson("key-1", signingKey),
+            jwkJson("key-2", rotatedSigningKey));
+    elapsedNanos.set(Duration.ofSeconds(6).toNanos());
+    jwksReleased = new CountDownLatch(1);
+    var threads = new CopyOnWriteArrayList<Thread>();
+    var executor =
+        Executors.newFixedThreadPool(
+            2,
+            r -> {
+              Thread t = new Thread(r);
+              t.setDaemon(true);
+              threads.add(t);
+              return t;
+            });
+    try {
+      Future<?> first =
+          executor.submit(() -> jwksOperations.verifierForIssuerAndKey(issuer, "key-1", "RS256"));
+      assertThat(jwksEntered.await(10, TimeUnit.SECONDS)).isTrue();
+      Future<?> second =
+          executor.submit(() -> jwksOperations.verifierForIssuerAndKey(issuer, "key-2", "RS256"));
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (threads.size() < 2 || threads.get(1).getState() != Thread.State.BLOCKED) {
+        assertThat(System.nanoTime()).isLessThan(deadline);
+        Thread.sleep(10);
+      }
+      jwksReleased.countDown();
+      first.get(10, TimeUnit.SECONDS);
+      assertThat(second.get(10, TimeUnit.SECONDS)).isNotNull();
+      assertThat(jwksRequests).hasValue(2);
+    } finally {
+      jwksReleased.countDown();
       executor.shutdownNow();
     }
   }
