@@ -216,6 +216,10 @@ query string when present. OpenTelemetry redacts values for its default set of q
     -Dotel.instrumentation.netty.enabled=false -Dotel.instrumentation.armeria.enabled=false
     ```
 
+    This needs version 2.23.0 or later of the agent; with an older one, these flags leave requests
+    with no span at all. They also turn off the agent's spans for outgoing Netty and Armeria
+    requests, such as calls to OPA or to an identity provider's JWKS endpoint.
+
 ## Integration examples
 
 ### Prometheus scrape configuration

@@ -123,6 +123,8 @@ public class RequestTracingTest extends BaseServerTest {
   @Test
   public void withoutAnInjectedSdkTheGlobalOneRecordsSpans() throws Exception {
     injectOpenTelemetry = false;
+    // Tracing must not depend on the observability port.
+    observabilityEnabled = false;
     GlobalOpenTelemetry.resetForTest();
     try {
       GlobalOpenTelemetry.set(openTelemetry);
