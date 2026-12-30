@@ -272,14 +272,15 @@ public class ExternalLocationUtils {
    * External tables, volumes, and registered models are reached only through the data securable
    * that owns the path, never through the external location that holds managed storage. Managed
    * table storage is always refused by {@link #validateNotManagedTable}. The request as written and
-   * its decoded form, which credential scopes and local file access use, must have the same owner:
+   * its storage form, which credential scopes and file access use (the literal path of a cloud
+   * location, the decoded path of a local file), must have the same owner:
    *
    * <ul>
-   *   <li>A path under a data securable is accepted only if its decoded form stays inside that
-   *       securable's decoded location.
+   *   <li>A path under a data securable is accepted only if its storage form stays inside that
+   *       securable's storage form.
    *   <li>Any other path is denied when either form has a {@code __unitystorage} segment, is above
    *       a catalog or schema managed location, is at, under, or above an uncommitted staging
-   *       location, or decodes to a path above a registered model. Older uncommitted staging
+   *       location, or has a storage form above a registered model. Older uncommitted staging
    *       locations were stored outside {@code __unitystorage}. Dropped managed tables stay covered
    *       by their cleanup reservation.
    * </ul>
@@ -320,8 +321,8 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Whether the path reaches managed storage as written or decoded. A stored location spelled
-   * differently from the request is found through its decoded path.
+   * Whether the path reaches managed storage as written or in its storage form. A stored location
+   * spelled differently from the request is found through its storage form.
    */
   private static boolean overlapsManagedStorage(Session session, NormalizedURL url) {
     return hasManagedStorageSegment(url)
@@ -351,7 +352,7 @@ public class ExternalLocationUtils {
         .anyMatch(Constants.MANAGED_STORAGE_PREFIX::equals);
   }
 
-  /** Checks the decoded Azure identity before a stored spelling can receive credentials. */
+  /** Rejects an Azure path that another storage resource reaches through an abfs/abfss alias. */
   private void validateAzurePathIdentity(Session session, NormalizedURL url) {
     URI uri = url.toUri();
     UriScheme scheme = UriScheme.fromURI(uri);
@@ -365,22 +366,6 @@ public class ExternalLocationUtils {
             .map(SECURABLE_TYPE_TO_DAO_MAP::get)
             .toList(),
         true)) {
-      throw new BaseException(
-          ErrorCode.PERMISSION_DENIED,
-          "Azure path spelling resolves to a different storage resource.");
-    }
-    NormalizedURL canonical;
-    try {
-      String path = new URI(null, null, uri.getPath(), null).toASCIIString();
-      canonical = NormalizedURL.from(uri.getScheme() + "://" + uri.getRawAuthority() + path);
-    } catch (URISyntaxException e) {
-      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
-    }
-    if (canonical.equals(url)) {
-      return;
-    }
-    Map<SecurableType, UUID> canonicalIds = getMapResourceIdsForPath(session, canonical);
-    if (!canonicalIds.isEmpty() && !canonicalIds.equals(getMapResourceIdsForPath(session, url))) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "Azure path spelling resolves to a different storage resource.");
@@ -1272,7 +1257,7 @@ public class ExternalLocationUtils {
         session, parents, NormalizedURL.from(location.getUrl()), Optional.of(location.getId()));
   }
 
-  /** Filesystem aliases and decoded cloud escapes can hide an occupied storage directory. */
+  /** Filesystem aliases, local escapes and Azure scheme aliases can hide an occupied directory. */
   private static void validateNoRegistrationAliases(Session session, NormalizedURL path) {
     List<DaoClassInfo> types =
         Stream.concat(
@@ -1431,17 +1416,19 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * The characters through which {@link #storageIdentity} can change a normalized S3 or GCS
-   * location: an escape is decoded, and a query or fragment is dropped. The alias scan reads every
-   * stored location that contains one, so a new fold in {@link #storageIdentity} must add its
-   * marker here.
+   * The characters that the alias scan treats as a possible difference between a normalized S3 or
+   * GCS location and its {@link #storageIdentity}. The scan reads every stored location that
+   * contains one, so a new fold in {@link #storageIdentity} must add its marker here. Cloud paths
+   * are literal, so these locations are their own identity too; the scan stays conservative with
+   * them.
    */
   @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
 
   /**
-   * Credential policies, Azure prefix cleanup and local file access use the decoded path. An Azure
-   * host names its account in any case, so it is compared in lower case; the container and path are
-   * not. Keep {@link #STORAGE_IDENTITY_MARKERS} in sync.
+   * The location as credential policies, Azure prefix cleanup and file access read it: the literal
+   * path of a cloud location, the decoded path of a local file, and {@code abfs} for both Azure
+   * schemes. An Azure host names its account in any case, so it is compared in lower case; the
+   * container and path are not. Keep {@link #STORAGE_IDENTITY_MARKERS} in sync.
    */
   @VisibleForTesting
   static NormalizedURL storageIdentity(NormalizedURL location) {

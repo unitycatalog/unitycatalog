@@ -431,17 +431,20 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
             managedSchema.getStorageLocation(),
             staging.getStagingLocation(),
             staging.getStagingLocation() + "/_delta_log",
-            managedRoot + "/__unitystorage/other",
-            managedRoot + "/%5F%5Funitystorage/other"),
+            managedRoot + "/__unitystorage/other"),
         List.of(
             new TestCase(locationOwnerTempCredsApi, Set.of()),
             new TestCase(readWriteTempCredsApi, Set.of()),
             new TestCase(readOnlyTempCredsApi, Set.of()),
             new TestCase(createTableTempCredsApi, Set.of())));
     // The rest of the storage root follows external location privileges, including a name that
-    // only contains __unitystorage.
+    // only contains __unitystorage. A cloud path is literal, so %5F%5Funitystorage is another
+    // directory, not an escaped spelling of __unitystorage.
     testPathCredentials(
-        List.of(managedRoot + "/other", managedRoot + "/not__unitystorage"),
+        List.of(
+            managedRoot + "/other",
+            managedRoot + "/not__unitystorage",
+            managedRoot + "/%5F%5Funitystorage/other"),
         List.of(
             new TestCase(locationOwnerTempCredsApi, TestCase.ALL_OPERATIONS),
             new TestCase(readWriteTempCredsApi, TestCase.READ_WRITE),
@@ -496,16 +499,19 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
     String managedLocation = managedTable.getStorageLocation();
     clearInvocations(mockCloudCredentialVendor);
     testPathCredentials(
-        List.of(
-            managedLocation,
-            managedLocation + "/_delta_log",
-            managedLocation.replace("__unitystorage", "%5F%5Funitystorage")),
+        List.of(managedLocation, managedLocation + "/_delta_log"),
         List.of(
             new TestCase(new TemporaryCredentialsApi(tableVolumeCreatorApiClient), Set.of()),
             new TestCase(readWriteTempCredsApi, Set.of()),
             new TestCase(locationOwnerTempCredsApi, Set.of()),
             new TestCase(adminTempCredsApi, Set.of())));
     verify(mockCloudCredentialVendor, never()).vendCredential(any());
+    // A cloud path is literal, so %5F%5Funitystorage is another directory under the storage root,
+    // not another spelling of the managed table's location.
+    testPathCredentials(
+        List.of(managedLocation.replace("__unitystorage", "%5F%5Funitystorage")),
+        List.of(new TestCase(locationOwnerTempCredsApi, TestCase.ALL_OPERATIONS)));
+    clearInvocations(mockCloudCredentialVendor);
     for (ApiClient client : List.of(tableVolumeCreatorApiClient, readWriteUserApiClient)) {
       assertValidTemporaryCredentials(
           new TemporaryCredentialsApi(client)

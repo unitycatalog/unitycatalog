@@ -123,14 +123,14 @@ public class GcpCredentialVendorTest {
   }
 
   /**
-   * A percent-encoded dot or slash is decoded into the object name, never resolved as a path. This
-   * checks the condition the server emits; how Google matches it against object names is not
-   * covered here.
+   * A percent escape in a gs:// location is part of the literal object name, never decoded or
+   * resolved as a path. This checks the condition the server emits; how Google matches it against
+   * object names is not covered here.
    */
   @ParameterizedTest
   @CsvSource({
-    "gs://test-bucket/data/%2e%2e/other/table, data/../other/table",
-    "gs://test-bucket/data%2Fother/table, data/other/table",
+    "gs://test-bucket/data/%2e%2e/other/table, data/%2e%2e/other/table",
+    "gs://test-bucket/data%2Fother/table, data%2Fother/table",
   })
   public void testEncodedPathCharactersStayLiteralInTheBoundary(
       String location, String objectPath) {
@@ -160,8 +160,7 @@ public class GcpCredentialVendorTest {
 
   @Test
   public void testQuoteInPathCannotInjectCelOperators() {
-    // gs://test-bucket/team/data') || ('1'=='1
-    String location = "gs://test-bucket/team/data')%20%7C%7C%20('1'%3D%3D'1";
+    String location = "gs://test-bucket/team/data') || ('1'=='1";
 
     assertThat(availabilityConditionFor(location))
         .isEqualTo(expectedCondition("test-bucket", "team/data') || ('1'=='1"));
@@ -169,8 +168,7 @@ public class GcpCredentialVendorTest {
 
   @Test
   public void testDoubleQuoteInPathCannotInjectCelOperators() {
-    // gs://test-bucket/team/data") || ("1"=="1
-    String location = "gs://test-bucket/team/data%22)%20%7C%7C%20(%221%22%3D%3D%221";
+    String location = "gs://test-bucket/team/data\") || (\"1\"==\"1";
 
     assertThat(availabilityConditionFor(location))
         .isEqualTo(expectedCondition("test-bucket", "team/data\\\") || (\\\"1\\\"==\\\"1"));
@@ -180,9 +178,7 @@ public class GcpCredentialVendorTest {
   @ValueSource(ints = {1, 2, 3, 4})
   public void testBackslashesCannotConsumeTheDoubleQuoteEscape(int backslashCount) {
     String location =
-        "gs://test-bucket/team/data"
-            + "%5C".repeat(backslashCount)
-            + "%22)%20%7C%7C%20(%221%22%3D%3D%221";
+        "gs://test-bucket/team/data" + "\\".repeat(backslashCount) + "\") || (\"1\"==\"1";
     String escapedPath =
         "team/data" + "\\".repeat(backslashCount * 2 + 1) + "\") || (\\\"1\\\"==\\\"1";
 
@@ -194,22 +190,22 @@ public class GcpCredentialVendorTest {
   public void testCelEscapeSequencesInPathStayLiteral() {
     String escapedPath = "team/\\\\n\\\\x27\\\\" + "u0027";
 
-    assertThat(availabilityConditionFor("gs://test-bucket/team/%5Cn%5Cx27%5Cu0027"))
+    assertThat(availabilityConditionFor("gs://test-bucket/team/\\n\\x27\\" + "u0027"))
         .isEqualTo(expectedCondition("test-bucket", escapedPath));
   }
 
   @Test
-  public void testCelControlCharactersAreEscaped() {
-    String location = "gs://test-bucket/team/%07%08%0C%0A%0D%09%0Bdata";
-
-    assertThat(availabilityConditionFor(location))
-        .isEqualTo(expectedCondition("test-bucket", "team/\\a\\b\\f\\n\\r\\t\\vdata"));
+  public void testControlCharactersAreRejected() {
+    assertThatThrownBy(() -> ruleFor("gs://test-bucket/team/\u0007\b\f\n\r\t\u000Bdata"))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("control characters")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   @Test
   public void testUnicodePathIsPreserved() {
-    assertThat(
-            availabilityConditionFor("gs://test-bucket/caf%C3%A9/%E8%B3%87%E6%96%99/%F0%9F%92%BE"))
+    assertThat(availabilityConditionFor("gs://test-bucket/café/資料/💾"))
         .isEqualTo(expectedCondition("test-bucket", "café/資料/💾"));
   }
 
@@ -250,8 +246,7 @@ public class GcpCredentialVendorTest {
       return true;
     } catch (BaseException e) {
       assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
-      // An escaped root character is three bytes of an object name, so far above the boundary the
-      // object names of a managed table can be the first limit the root breaks.
+      // The object names of a managed table can break the root before the boundary condition does.
       assertThat(e.getMessage())
           .containsAnyOf("its GCS access boundary condition is", "the GCS object names of");
       return false;
@@ -264,8 +259,8 @@ public class GcpCredentialVendorTest {
     MANAGED_STORAGE_SCHEMA_PREFIX + ", test-bucket, r",
     MANAGED_STORAGE_CATALOG_PREFIX + ", test-bucket0, r",
     MANAGED_STORAGE_SCHEMA_PREFIX + ", test-bucket0, r",
-    MANAGED_STORAGE_CATALOG_PREFIX + ", test-bucket, %22",
-    MANAGED_STORAGE_SCHEMA_PREFIX + ", test-bucket, %5C"
+    MANAGED_STORAGE_CATALOG_PREFIX + ", test-bucket, \"",
+    MANAGED_STORAGE_SCHEMA_PREFIX + ", test-bucket, \\"
   })
   public void testGcsStorageRootIsAcceptedExactlyWhenManagedCredentialsCanBeVended(
       String prefix, String bucket, String pathChar) {

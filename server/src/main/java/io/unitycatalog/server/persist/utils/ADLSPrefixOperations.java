@@ -6,6 +6,8 @@ import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.ListPathsOptions;
 import com.azure.storage.file.datalake.models.PathItem;
 import io.unitycatalog.server.utils.CooperativeDeadline;
+import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.UriScheme;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -34,28 +36,24 @@ final class ADLSPrefixOperations implements SupportsPrefixOperations {
 
   /**
    * @param fileIO credentialed FileIO owned and closed by these prefix operations
-   * @param boundPrefix absolute ADLS directory URL, including its trailing slash
+   * @param location ADLS directory location as stored; its literal path is the directory
    * @param deadline shared attempt deadline and shutdown interruption check
    */
-  ADLSPrefixOperations(ADLSFileIO fileIO, String boundPrefix, CooperativeDeadline deadline) {
-    URI uri = URI.create(boundPrefix);
-    String path = uri.getPath();
-    if (!("abfs".equals(uri.getScheme()) || "abfss".equals(uri.getScheme()))
-        || uri.getRawAuthority() == null
-        || uri.getRawQuery() != null
-        || uri.getRawFragment() != null
-        || path == null
-        || path.chars().allMatch(character -> character == '/')
-        || !path.endsWith("/")
-        || !uri.normalize().equals(uri)
+  ADLSPrefixOperations(ADLSFileIO fileIO, NormalizedURL location, CooperativeDeadline deadline) {
+    URI uri = location.toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    String authority = uri.getRawAuthority();
+    String path = location.getStoragePath();
+    if (!(scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+        || authority == null
+        || location.isCloudStorageRoot()
         || hasDotSegment(path)) {
-      throw new IllegalArgumentException(
-          "Bound prefix must identify an ADLS directory ending in '/'");
+      throw new IllegalArgumentException("Bound location must identify an ADLS directory");
     }
     this.fileIO = Objects.requireNonNull(fileIO, "fileIO");
-    this.boundPrefix = boundPrefix;
-    this.directory = path.substring(1, path.length() - 1);
-    this.containerRoot = uri.getScheme() + "://" + uri.getRawAuthority() + "/";
+    this.boundPrefix = location + "/";
+    this.directory = path.substring(1);
+    this.containerRoot = uri.getScheme() + "://" + authority + "/";
     this.deadline = Objects.requireNonNull(deadline, "deadline");
   }
 

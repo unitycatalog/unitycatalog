@@ -57,14 +57,15 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
 
   @Override
   protected FinalizedTable finalizeManagedTable(
-      ServerConfig config, StagingHandle staging, String name) throws Exception {
+      ServerConfig config, String catalog, String schema, StagingHandle staging, String name)
+      throws Exception {
     TableInfo info =
         new TablesApi(TestUtils.createApiClient(config))
             .createTable(
                 new CreateTable()
                     .name(name)
-                    .catalogName(TestUtils.CATALOG_NAME)
-                    .schemaName(TestUtils.SCHEMA_NAME)
+                    .catalogName(catalog)
+                    .schemaName(schema)
                     .columns(COLUMNS)
                     .tableType(TableType.MANAGED)
                     .dataSourceFormat(DataSourceFormat.DELTA)

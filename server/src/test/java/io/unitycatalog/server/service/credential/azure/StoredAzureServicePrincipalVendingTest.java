@@ -106,23 +106,20 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getResponseBody()).contains("UNIMPLEMENTED");
             });
 
-    // A percent-encoded request spelling that aliases the stored external location fails closed
-    // with HTTP 403 (PERMISSION_DENIED) instead of falling back to adls.*.
-    assertThatThrownBy(
-            () ->
-                temporaryCredentialsApi.generateTemporaryPathCredentials(
+    // A percent escape is part of the literal folder name, so %64ata is not the stored data
+    // location and the request uses the static adls.* configuration.
+    assertThat(
+            temporaryCredentialsApi
+                .generateTemporaryPathCredentials(
                     new GenerateTemporaryPathCredential()
                         .url("abfss://uc-container@uctestacct.dfs.core.windows.net/%64ata/table1")
-                        .operation(PathOperation.PATH_READ)))
-        .isInstanceOfSatisfying(
-            ApiException.class,
-            e -> {
-              assertThat(e.getCode()).isEqualTo(403);
-              assertThat(e.getResponseBody()).contains("PERMISSION_DENIED");
-            });
+                        .operation(PathOperation.PATH_READ))
+                .getAzureUserDelegationSas()
+                .getSasToken())
+        .isEqualTo("static-tenant/static-client/static-secret");
 
-    // A percent-encoded stored external location also fails closed on a decoded request spelling
-    // rather than falling back to static adls.* configuration.
+    // A stored location with an escape names that literal folder: the same spelling is covered, and
+    // the decoded spelling is another folder that uses static adls.* configuration.
     String encodedLocation = "abfss://uc-container@uctestacct.dfs.core.windows.net/root%2Dencoded";
     new ExternalLocationsApi(TestUtils.createApiClient(serverConfig))
         .createExternalLocation(
@@ -142,18 +139,15 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getCode()).isEqualTo(501);
               assertThat(e.getResponseBody()).contains("UNIMPLEMENTED");
             });
-    assertThatThrownBy(
-            () ->
-                temporaryCredentialsApi.generateTemporaryPathCredentials(
+    assertThat(
+            temporaryCredentialsApi
+                .generateTemporaryPathCredentials(
                     new GenerateTemporaryPathCredential()
                         .url(
                             "abfss://uc-container@uctestacct.dfs.core.windows.net/root-encoded/table1")
-                        .operation(PathOperation.PATH_READ)))
-        .isInstanceOfSatisfying(
-            ApiException.class,
-            e -> {
-              assertThat(e.getCode()).isEqualTo(403);
-              assertThat(e.getResponseBody()).contains("PERMISSION_DENIED");
-            });
+                        .operation(PathOperation.PATH_READ))
+                .getAzureUserDelegationSas()
+                .getSasToken())
+        .isEqualTo("static-tenant/static-client/static-secret");
   }
 }

@@ -147,7 +147,7 @@ public class FileOperationsImpl implements FileOperations {
         fileIO.initialize(
             serverFileIOConfig(
                 rootPath, CredentialContext.READ_WRITE, CredentialUse.cleanup(resourceId)));
-        yield new ADLSPrefixOperations(fileIO, rootPath + "/", deadline);
+        yield new ADLSPrefixOperations(fileIO, rootPath, deadline);
       }
     };
   }
