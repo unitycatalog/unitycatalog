@@ -431,6 +431,8 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
     assertCreateVersionRacingAModelRenameIsNotFound();
     assertDropRacingAVersionCreateSeesTheVersion();
     assertForceCascadeRacingAVersionCreateSeesTheVersion();
+    assertForceDeleteBlockedByAVersionWriteIsUnavailable();
+    assertForceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked();
   }
 
   /**
@@ -513,9 +515,7 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
   }
 
   /** A force delete that cannot lock a version fails as UNAVAILABLE and deletes nothing. */
-  @Test
-  public void forceDeleteBlockedByAVersionWriteIsUnavailable() throws Exception {
-    createCatalogAndSchema();
+  private void assertForceDeleteBlockedByAVersionWriteIsUnavailable() throws Exception {
     UUID id = UUID.fromString(createModel("locked_version").getId());
     UUID versionId =
         UUID.fromString(
@@ -541,7 +541,10 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
-          .hasMessageContaining("Concurrent modification in progress on");
+          .hasMessage(
+              "Concurrent modification in progress on model version "
+                  + modelFullName("locked_version")
+                  + "/1; retry the request.");
       transaction.rollback();
     }
 
@@ -554,9 +557,8 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
    * A force delete fails closed when a listed version is deleted while the cascade waits: nothing
    * is deleted, including the version the cascade had already removed, and no cleanup is queued.
    */
-  @Test
-  public void forceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked() throws Exception {
-    createCatalogAndSchema();
+  private void assertForceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked()
+      throws Exception {
     UUID id = UUID.fromString(createModel("vanished_version").getId());
     List<UUID> versionIds = new ArrayList<>();
     for (int i = 0; i < 2; i++) {
@@ -655,12 +657,6 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
         "Schema not found");
 
     assertThat(countChildren(RegisteredModelInfoDAO.class, "schemaId", id)).isZero();
-  }
-
-  /** Creates the catalog and schema for a test that does not run inside {@link #testModelCRUD}. */
-  private void createCatalogAndSchema() throws ApiException {
-    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
-    schemaOperations.createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME));
   }
 
   /** Creates a model in the catalog and schema that {@link #testModelCRUD} leaves in place. */

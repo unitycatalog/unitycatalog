@@ -211,6 +211,12 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertUpdateRacingARenameIsNotFound();
     assertPropertiesUpdateRacingADropIsNotFound();
     assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
+
+    // Drops that race a concurrent write, each on its own catalog.
+    assertDropRacingARenameDoesNotDeleteTheRenamedSchema();
+    assertForceDeleteFailsClosedWhenATableWasRenamedWhileItWasBlocked();
+    assertForceDeleteFailsClosedWhenATableWasDroppedWhileItWasBlocked();
+    assertForceDeleteDoesNotWaitForARowOfAnotherSchema();
   }
 
   /** Creates a catalog and its schema {@link TestUtils#SCHEMA_NAME}, and returns the schema id. */
@@ -223,22 +229,23 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
   }
 
   /** A drop that waits for a concurrent rename must not delete the renamed schema. */
-  @Test
-  public void dropRacingARenameDoesNotDeleteTheRenamedSchema() throws Exception {
-    UUID id = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedSchema() throws Exception {
+    String catalog = "drop_rename_race";
+    UUID id = createRaceSchema(catalog);
 
     TestUtils.assertApiException(
         () ->
             runBlockedByHeldWrite(
                 held -> setColumn(held, SchemaInfoDAO.class, id, "name", "renamed_schema"),
                 () -> {
-                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.empty());
+                  schemaOperations.deleteSchema(
+                      catalog + "." + TestUtils.SCHEMA_NAME, Optional.empty());
                   return null;
                 }),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");
 
-    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".renamed_schema").getSchemaId())
+    assertThat(schemaOperations.getSchema(catalog + ".renamed_schema").getSchemaId())
         .isEqualTo(id.toString());
   }
 
@@ -438,9 +445,10 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
    * renamed table is either no longer found under its listed name or was never listed, and nothing
    * is deleted.
    */
-  @Test
-  public void forceDeleteFailsClosedWhenATableWasRenamedWhileItWasBlocked() throws Exception {
-    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+  private void assertForceDeleteFailsClosedWhenATableWasRenamedWhileItWasBlocked()
+      throws Exception {
+    String schemaFullName = "cascade_rename." + TestUtils.SCHEMA_NAME;
+    UUID schemaId = createRaceSchema("cascade_rename");
     // A full first page of tables plus "z_last", the one renamed while the delete waits.
     List<UUID> ids = new ArrayList<>();
     for (int i = 0; i < PagedListingHelper.DEFAULT_PAGE_SIZE; i++) {
@@ -457,13 +465,13 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                   setColumn(held, TableInfoDAO.class, ids.get(0), "comment", "held");
                 },
                 () -> {
-                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+                  schemaOperations.deleteSchema(schemaFullName, Optional.of(true));
                   return null;
                 }),
         ErrorCode.UNAVAILABLE,
-        "Concurrent modification in progress on schema " + TestUtils.SCHEMA_FULL_NAME);
+        "Concurrent modification in progress on schema " + schemaFullName);
 
-    assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME).getSchemaId())
+    assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
         .isEqualTo(schemaId.toString());
     assertThat(tableNames(schemaId))
         .hasSize(PagedListingHelper.DEFAULT_PAGE_SIZE + 1)
@@ -471,12 +479,17 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
         .doesNotContain("z_last");
   }
 
-  /** A force schema delete fails closed when a table was dropped while the delete waited. */
-  @Test
-  public void forceDeleteFailsClosedWhenATableWasDroppedWhileItWasBlocked() throws Exception {
-    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
-    UUID dropped = insertTable(schemaId, "dropped");
-    insertTable(schemaId, "kept");
+  /**
+   * A force schema delete fails closed when a table was dropped while the delete waited. The
+   * dropped table sorts after the kept one, so the cascade has deleted the kept table by then and
+   * must roll that delete back.
+   */
+  private void assertForceDeleteFailsClosedWhenATableWasDroppedWhileItWasBlocked()
+      throws Exception {
+    String schemaFullName = "cascade_drop." + TestUtils.SCHEMA_NAME;
+    UUID schemaId = createRaceSchema("cascade_drop");
+    UUID dropped = insertTable(schemaId, "z_dropped");
+    insertTable(schemaId, "a_kept");
 
     TestUtils.assertApiException(
         () ->
@@ -486,26 +499,25 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                         .setParameter("id", dropped)
                         .executeUpdate(),
                 () -> {
-                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+                  schemaOperations.deleteSchema(schemaFullName, Optional.of(true));
                   return null;
                 }),
         ErrorCode.UNAVAILABLE,
-        "Concurrent modification in progress on schema " + TestUtils.SCHEMA_FULL_NAME);
+        "Concurrent modification in progress on schema " + schemaFullName);
 
-    assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME).getSchemaId())
+    assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
         .isEqualTo(schemaId.toString());
-    assertThat(tableNames(schemaId)).containsExactly("kept");
+    assertThat(tableNames(schemaId)).containsExactly("a_kept");
   }
 
   /** A force delete of one schema does not wait for a lock held on a table of another schema. */
-  @Test
-  public void forceDeleteDoesNotWaitForARowOfAnotherSchema() throws Exception {
-    UUID schemaA = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+  private void assertForceDeleteDoesNotWaitForARowOfAnotherSchema() throws Exception {
+    String catalog = "other_schema";
+    UUID schemaA = createRaceSchema(catalog);
     UUID schemaB =
         UUID.fromString(
             schemaOperations
-                .createSchema(
-                    new CreateSchema().name("schema_b").catalogName(TestUtils.CATALOG_NAME))
+                .createSchema(new CreateSchema().name("schema_b").catalogName(catalog))
                 .getSchemaId());
     insertTable(schemaA, "a_table");
     UUID bTable = insertTable(schemaB, "b_table");
@@ -518,7 +530,8 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
       try {
         Callable<Void> forceDelete =
             () -> {
-              schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+              schemaOperations.deleteSchema(
+                  catalog + "." + TestUtils.SCHEMA_NAME, Optional.of(true));
               return null;
             };
         executor.submit(forceDelete).get(10, TimeUnit.SECONDS);
