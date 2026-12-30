@@ -55,6 +55,7 @@ public class SchemaRepository {
 
   public SchemaInfo createSchema(CreateSchema createSchema) {
     ValidationUtils.validateSqlObjectName(createSchema.getName());
+    validateComment(createSchema.getComment());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     NormalizedURL storageRoot = NormalizedURL.from(createSchema.getStorageRoot());
 
@@ -111,6 +112,24 @@ public class SchemaRepository {
         "Failed to create schema",
         /* readOnly= */ false,
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Checks a requested schema comment against the limits of the comment column, so that a comment
+   * it cannot store is a 400 rather than a server error. PostgreSQL cannot store a NUL character,
+   * and the column is {@link SchemaInfoDAO#MAX_COMMENT_LENGTH} long on H2 and PostgreSQL. The same
+   * limits apply on every database.
+   */
+  private static void validateComment(String comment) {
+    if (comment == null) {
+      return;
+    }
+    ValidationUtils.checkArgument(
+        comment.indexOf('\0') < 0, "Schema comment cannot contain the NUL character (\\u0000)");
+    ValidationUtils.checkArgument(
+        comment.length() <= SchemaInfoDAO.MAX_COMMENT_LENGTH,
+        "Schema comment cannot be longer than %s UTF-16 code units",
+        SchemaInfoDAO.MAX_COMMENT_LENGTH);
   }
 
   private void addNamespaceData(SchemaInfo schemaInfo, String catalogName) {
@@ -376,6 +395,7 @@ public class SchemaRepository {
     if (newName != null) {
       ValidationUtils.validateSqlObjectName(newName);
     }
+    validateComment(updateSchema.getComment());
     CatalogAndSchemaNames names = splitSchemaFullName(fullName);
     boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();

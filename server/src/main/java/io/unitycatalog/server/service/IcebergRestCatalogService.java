@@ -342,10 +342,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   /**
    * Applies the Iceberg API's limits on a namespace comment: no NUL character, and at most {@link
    * SchemaInfoDAO#MAX_COMMENT_LENGTH} UTF-16 code units. The comment is written to the schema's
-   * comment column rather than as a property, so the property checks do not cover it. These are
-   * limits of this API, not of what each database can store: a schema comment set through the UC
-   * REST API is not checked here, so there H2 keeps a NUL character, PostgreSQL fails on one with a
-   * server error, and MySQL keeps a longer comment (see docs/usage/api/iceberg.md).
+   * comment column rather than as a property, so the property checks do not cover it. The UC REST
+   * API has the same limits on a schema comment, which {@link SchemaRepository} checks.
    */
   private static void validateNamespaceComment(String comment) {
     if (comment == null) {
