@@ -42,6 +42,10 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
+{{- /* Earlier charts ignored server.hibernateConfigOverride, so applying it now could switch an upgrade to stale settings. */}}
+{{- if .Values.server.hibernateConfigOverride -}}
+{{- fail "server.hibernateConfigOverride was ignored by earlier charts and is not supported. Remove it, or move it on purpose to server.db.overrideConfig, set server.db.type to that database, and keep passwords in a Secret." -}}
+{{- end }}
 {{- if .Values.server.db.overrideConfig -}}
 {{ .Values.server.db.overrideConfig }}
 {{- else if eq .Values.server.db.type "file" -}}
