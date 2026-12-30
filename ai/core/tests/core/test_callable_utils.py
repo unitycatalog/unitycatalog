@@ -443,6 +443,48 @@ Bye.
     assert namespace["render_note"]("Bo") == "Hi Bo,\nBye.\n"
 
 
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("keyword_name", ["return", "class"])
+def test_keyword_function_name_gets_prefix(build_definition, keyword_name):
+    function_info = FunctionInfo(
+        name=keyword_name,
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='    return "ok"',
+    )
+    namespace = {}
+
+    definition = build_definition(function_info)
+    exec(definition, namespace)
+
+    assert f"def _uc_{keyword_name}(" in definition
+    assert namespace[f"_uc_{keyword_name}"]() == "ok"
+
+
+def test_keyword_function_name_client_lookup():
+    from unitycatalog.ai.core.client import UnitycatalogFunctionClient
+
+    client = UnitycatalogFunctionClient.__new__(UnitycatalogFunctionClient)
+    client.func_cache = {}
+    function_info = FunctionInfo(
+        name="return",
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='    return "ok"',
+    )
+
+    func = client._get_callable(function_info)
+
+    assert func() == "ok"
+    assert client.func_cache["test_catalog.test_schema.return"] is func
+
+
 def stored_letter(name: str) -> str:
     """
     Renders a letter.

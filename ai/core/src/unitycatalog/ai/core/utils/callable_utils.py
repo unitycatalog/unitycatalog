@@ -5,6 +5,7 @@ import functools
 import inspect
 import itertools
 import json
+import keyword
 import math
 import re
 import sys
@@ -1820,6 +1821,17 @@ def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
     return repr(converted)
 
 
+def generated_function_name(name: str) -> str:
+    """
+    Returns the Python symbol name for a catalog function.
+
+    A catalog name that is a Python keyword, such as ``return`` or ``class``, cannot be
+    used in a ``def`` statement, so it gets an ``_uc_`` prefix. The catalog name itself
+    is unchanged and remains the lookup key.
+    """
+    return f"_uc_{name}" if keyword.iskeyword(name) else name
+
+
 def dynamically_construct_python_function(
     function_info: "FunctionInfo",
 ) -> str:
@@ -1853,7 +1865,9 @@ def dynamically_construct_python_function(
         for param, param_type, default in zip(params, param_types, defaults, strict=True)
     ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
-    function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
+    function_head = (
+        f"{generated_function_name(function_info.name)}({', '.join(param_names)}) -> {return_type}"
+    )
     func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
@@ -1895,6 +1909,6 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
     param_names = []
     if function_info.input_params and function_info.input_params.parameters:
         param_names = [param.name for param in function_info.input_params.parameters]
-    function_head = f"{function_info.name}({', '.join(param_names)})"
+    function_head = f"{generated_function_name(function_info.name)}({', '.join(param_names)})"
     body = shift_stored_body(function_info.routine_definition)
     return f"def {function_head}:\n{body}\n"
