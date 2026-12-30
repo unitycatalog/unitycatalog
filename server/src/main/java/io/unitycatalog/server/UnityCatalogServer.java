@@ -85,6 +85,10 @@ public class UnityCatalogServer implements AutoCloseable {
   private final SecurityContext securityContext;
   private final HibernateConfigurator hibernateConfigurator;
   private final BlockingTaskExecutor blockingTaskExecutor;
+  private final int port;
+
+  /** Null when observability is disabled. */
+  private final Integer observabilityPort;
 
   /** How long tasks interrupted at the end of the shutdown drain get to stop. */
   private static final Duration INTERRUPTED_TASK_GRACE = Duration.ofMillis(500);
@@ -133,6 +137,8 @@ public class UnityCatalogServer implements AutoCloseable {
   private UnityCatalogServer(UnityCatalogServer.Builder unityCatalogServerBuilder) {
     setDefaults(unityCatalogServerBuilder);
     unityCatalogServerBuilder.serverProperties.validateProperties();
+    this.port = unityCatalogServerBuilder.port;
+    this.observabilityPort = unityCatalogServerBuilder.observabilityPort;
     this.shutdownTimeout = unityCatalogServerBuilder.serverProperties.getShutdownTimeout();
     Path configurationFolder = unityCatalogServerBuilder.configurationFolder;
     SecurityConfiguration securityConfiguration =
@@ -685,6 +691,17 @@ public class UnityCatalogServer implements AutoCloseable {
     // Registered after start() so that close() can't run during a start; a SIGTERM while starting
     // exits without it.
     unityCatalogServer.closeOnJvmShutdown();
+    // Printed, not logged: the shipped Log4j configuration writes only to etc/logs/server.log.
+    System.out.println(
+        listeningMessage(unityCatalogServer.port, unityCatalogServer.observabilityPort));
+  }
+
+  /** The console line for a started server; {@code observabilityPort} is null when disabled. */
+  static String listeningMessage(int port, Integer observabilityPort) {
+    String message = "Unity Catalog server is listening on port " + port;
+    return observabilityPort == null
+        ? message + "."
+        : message + " (observability on port " + observabilityPort + ").";
   }
 
   /**

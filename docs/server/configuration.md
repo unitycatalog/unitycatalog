@@ -35,6 +35,8 @@ should see:
 #                      __/ |                                __/ | #
 #                     |___/           v<version>           |___/  #
 ###################################################################
+
+Unity Catalog server is listening on port 8080.
 ```
 
 !!! note "Server version string"

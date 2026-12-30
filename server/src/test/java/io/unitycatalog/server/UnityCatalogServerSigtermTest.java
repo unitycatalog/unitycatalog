@@ -107,15 +107,31 @@ class UnityCatalogServerSigtermTest {
     }
   }
 
-  /** Covers that main() registers the shutdown hook, which the other test does itself. */
+  /**
+   * Covers that main() prints the ports it listens on and registers the shutdown hook, which the
+   * other test does itself.
+   */
   @Test
   void sigtermStopsServerStartedByMain() throws Exception {
     writeConfiguration();
     for (int attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
       // A start that fails to bind its port logs the stop line too.
       Files.deleteIfExists(serverLog());
-      int port = findAvailablePort();
-      try (Child child = startChild(MainServer.class, "-p", String.valueOf(port))) {
+      int port;
+      int observabilityPort;
+      // Both open at once, so that the ports differ.
+      try (ServerSocket api = new ServerSocket(0);
+          ServerSocket observability = new ServerSocket(0)) {
+        port = api.getLocalPort();
+        observabilityPort = observability.getLocalPort();
+      }
+      try (Child child =
+          startChild(
+              MainServer.class,
+              "-p",
+              String.valueOf(port),
+              "--obs-port",
+              String.valueOf(observabilityPort))) {
         if (child.awaitLineOrEof(READY_LINE).isEmpty()) {
           child.outputReader.join(5000);
           assertThat(child.output)
@@ -123,6 +139,10 @@ class UnityCatalogServerSigtermTest {
               .anyMatch(line -> line.contains(ServerPortBindException.class.getName()));
           continue;
         }
+        String listening = "Unity Catalog server is listening on port " + port;
+        assertThat(child.output)
+            .contains(listening + " (observability on port " + observabilityPort + ").");
+        assertThat(UnityCatalogServer.listeningMessage(port, null)).isEqualTo(listening + ".");
 
         child.sendSigterm();
 
