@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import re
+import symtable
 import sys
 import warnings
 from dataclasses import dataclass
@@ -619,6 +620,66 @@ def _leading_imports(body: str) -> list[ast.stmt]:
     return imports[: ends[-1]] if ends else []
 
 
+def _names_read_in_functions(source: str) -> set[str]:
+    """
+    Returns the names that the functions in `source` look up outside of `source`'s functions when
+    they are called. Names read only when the source runs, such as decorators, do not count.
+    """
+
+    def names_of(table: symtable.SymbolTable) -> set[str]:
+        names = set()
+        if table.get_type() == "function":
+            names = {
+                symbol.get_name()
+                for symbol in table.get_symbols()
+                if symbol.is_referenced() and symbol.is_global()
+            }
+        return names.union(*map(names_of, table.get_children()))
+
+    return names_of(symtable.symtable(source, "<helpers>", "exec"))
+
+
+def _reject_same_named_functions(
+    functions: list[Callable[..., Any]], primary_metadata: FunctionMetadata
+) -> None:
+    """
+    Raises a ValueError if two of `functions` come from different modules, have the same name and
+    are called by that name. The in-lined definitions share one scope, so the last one would
+    silently replace the others. Names that only decorators and base classes use are fine, since
+    those are looked up before the next definition replaces them.
+    """
+    owners = {}
+    clashes = {}
+    called = set()
+    for func in functions:
+        source = dedent_code("".join(inspect.getsourcelines(func)[0]))
+        try:
+            statements = ast.parse(source).body
+            called |= _names_read_in_functions(source)
+        except SyntaxError:
+            continue
+        module = getattr(func, "__module__", None)
+        for name in set().union(*map(_bound_names, statements)):
+            other_module, other_source = owners.setdefault(name, (module, source))
+            if module != other_module and source != other_source:
+                clashes[name] = (other_module, module)
+    if not clashes:
+        return
+    try:
+        body = ast.parse(primary_metadata.function_body)
+    except SyntaxError:
+        return
+    own_names = _local_names(body.body) | set(primary_metadata.signature.parameters)
+    called |= {node.id for node in ast.walk(body) if isinstance(node, ast.Name)} - own_names
+    for name, modules in clashes.items():
+        if name in called:
+            raise ValueError(
+                f"Two different functions named '{name}' are passed in `functions`, from the "
+                f"modules '{modules[0]}' and '{modules[1]}'. The wrapped function can only hold "
+                "one function of each name. Rename one of them."
+            )
+
+
 def inline_wrapped_functions(
     functions: list[Callable[..., Any]], primary_metadata: FunctionMetadata
 ) -> str:
@@ -630,6 +691,9 @@ def inline_wrapped_functions(
     Args:
         functions: List of callables to in-line.
         primary_metadata: The metadata of the primary function.
+
+    Raises:
+        ValueError: If two functions from different modules share a name that is called.
     """
     body = primary_metadata.function_body
     imports = _leading_imports(body)
@@ -641,6 +705,7 @@ def inline_wrapped_functions(
     helpers = extract_wrapped_functions(
         functions, {*primary_metadata.signature.parameters, *imported}, assigned
     )
+    _reject_same_named_functions(functions, primary_metadata)
     if not imports:
         return helpers + "\n" + body
     lines = body.split("\n")
