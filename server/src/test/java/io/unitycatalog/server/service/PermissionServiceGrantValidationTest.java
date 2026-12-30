@@ -34,6 +34,7 @@ import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.CredentialRepository;
 import io.unitycatalog.server.persist.ExternalLocationRepository;
 import io.unitycatalog.server.persist.FunctionRepository;
+import io.unitycatalog.server.persist.GroupRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.ModelRepository;
 import io.unitycatalog.server.persist.Repositories;
@@ -75,6 +76,7 @@ public class PermissionServiceGrantValidationTest {
   @BeforeEach
   public void setUp() {
     UserRepository users = mock();
+    GroupRepository groups = mock();
     MetastoreRepository metastores = mock();
     CatalogRepository catalogs = mock();
     SchemaRepository schemas = mock();
@@ -85,6 +87,7 @@ public class PermissionServiceGrantValidationTest {
     ExternalLocationRepository externalLocations = mock();
     CredentialRepository credentials = mock();
     when(repositories.getUserRepository()).thenReturn(users);
+    when(repositories.getGroupRepository()).thenReturn(groups);
     when(repositories.getMetastoreRepository()).thenReturn(metastores);
     when(repositories.getCatalogRepository()).thenReturn(catalogs);
     when(repositories.getSchemaRepository()).thenReturn(schemas);
