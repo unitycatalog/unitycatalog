@@ -91,15 +91,23 @@ class FunctionBodyExtractor(ast.NodeVisitor):
         if not body:
             return
 
-        source_lines = self.source_code.splitlines(keepends=True)
+        # Split at "\n" only, as `ast` counts lines. `str.splitlines` also splits at characters such
+        # as a form feed or U+2028, which can be inside a string literal or a comment.
+        source_lines = self.source_code.split("\n")
         start_lineno = body[0].lineno
+        if decorators := getattr(body[0], "decorator_list", []):
+            # The line of a decorated definition is its `def` or `class` line, below its decorators,
+            # and the line of a decorator is that of its expression, which can be below the `@`.
+            start_lineno = decorators[0].lineno
+            while not source_lines[start_lineno - 1].lstrip().startswith("@"):
+                start_lineno -= 1
         while start_lineno > 1 and source_lines[start_lineno - 2].strip() == "\\":
             start_lineno -= 1
         end_lineno = body[-1].end_lineno
 
         function_body_lines = source_lines[start_lineno - 1 : end_lineno]
 
-        self.function_body = dedent_code("".join(function_body_lines)).rstrip("\n")
+        self.function_body = dedent_code("\n".join(function_body_lines)).rstrip("\n")
 
         indents = [stmt.col_offset for stmt in body if stmt.col_offset is not None]
         if indents:
