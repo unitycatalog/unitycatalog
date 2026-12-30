@@ -418,6 +418,11 @@ server:
     #
     # Do not put secrets here: a secret in `server.properties` is deprecated.
     #
+    # With `auth.enabled` and `server.db.type: postgresql` or `mysql`, the chart sets
+    # `server.authorization.policy-refresh=true`, unless `server.config.override` is set. A value set
+    # here wins, so `server.authorization.policy-refresh: "false"` turns the refresh off. See
+    # [the Helm guide](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/helm.md).
+    #
     extraProperties:
 
   # -- (string) Server hibernate configuration template override

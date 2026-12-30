@@ -424,8 +424,11 @@ Authorization decisions use an in-memory Casbin policy loaded from the shared `c
 A grant or revoke written on one server process is not visible to other processes until they reload
 that table.
 
-Refresh is **off by default**. For any multi-instance deployment that shares one database (HA,
-rolling updates, horizontal scale), set:
+Refresh is **off by default** in the server. The Helm chart turns it on when `auth.enabled` is true and
+the database is PostgreSQL or MySQL, unless `server.config.override` is set. Setting the property to
+`"false"` under `server.config.extraProperties` turns it off again; see
+[Use PostgreSQL](helm.md#use-postgresql) in the Helm guide. For any other multi-instance deployment
+that shares one database (HA, rolling updates, horizontal scale), set:
 
 ```properties
 server.authorization.policy-refresh=true

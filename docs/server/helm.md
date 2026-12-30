@@ -72,17 +72,34 @@ server:
       passwordSecretKey: password
 ```
 
-With authentication on (`auth.enabled: true`), PostgreSQL also needs `server.authorization.policy-refresh: "true"` under
-`server.config.extraProperties`. Replicas share the database, so a grant or revoke made through one server must reach
-the others. See
+With authentication on (`auth.enabled: true`), the chart sets `server.authorization.policy-refresh=true` for
+PostgreSQL and MySQL, even with one replica. A grant or revoke made through one server must reach every other server
+on the same database, and the chart can't see all of them: an autoscaler can add replicas, another release can use the
+same database, and a rolling update runs old and new pods together. See
 [Multiple server instances](auth.md#multiple-server-instances).
+
+The refresh can slow down some requests. Before a server returns 403 or leaves items out of a list, it checks the
+database for new grants, at most once per second by default. Such a request, including a list that returns 200, can
+wait up to about a second, plus the time of the query. These waits occupy request workers. If all workers are busy,
+unrelated requests can also queue and wait longer. To tune this, set these properties under
+`server.config.extraProperties`:
+
+- `server.authorization.policy-refresh-min-probe-interval` (default `PT1S`): the minimum time between these checks. A
+  lower value shortens the wait and adds database queries; `PT0S` removes the wait.
+- `server.authorization.policy-refresh-interval` (default `PT1M`): how often each server also checks in the background.
+
+If only one server ever uses the database, and the update strategy is the default `Recreate`, you can turn the refresh
+off:
 
 ```yaml
 server:
   config:
     extraProperties:
-      server.authorization.policy-refresh: "true"
+      server.authorization.policy-refresh: "false"
 ```
+
+When `server.config.override` is set, the chart leaves out this default, so set
+`server.authorization.policy-refresh=true` in the override or under `server.config.extraProperties`.
 
 ```sh
 helm upgrade --install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-chart \
@@ -122,7 +139,7 @@ server:
 ```
 
 `server.db.mysqlConfig.extraParams` adds parameters to the JDBC URL, for example `sslMode`. With authentication on,
-set `server.authorization.policy-refresh: "true"` as for PostgreSQL.
+the chart turns on policy refresh as for PostgreSQL.
 
 ## Health checks
 
