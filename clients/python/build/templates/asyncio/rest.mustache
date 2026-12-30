@@ -1,6 +1,9 @@
 {{! Copied from OpenAPI Generator v7.11.0 (python/asyncio/rest.mustache), which creates the aiohttp
     ClientSession lazily on the first request so ApiClient can be constructed outside a running event loop.
-    Delete this override when sbt-openapi-generator in project/plugins.sbt is upgraded, see
+    Unlike v7.11.0, it also sends the JSON body of a GET request, which getCommits has.
+    When upgrading sbt-openapi-generator in project/plugins.sbt, keep the GET-body change until the
+    upstream template sends it too: run test_get_commits_sends_its_request_body in
+    clients/python/tests/test_api_client.py before removing this override. See
     https://github.com/unitycatalog/unitycatalog/issues/2026 for what else that upgrade needs. }}
 # coding: utf-8
 
@@ -135,8 +138,9 @@ class RESTClientObject:
         if self.proxy_headers:
             args["proxy_headers"] = self.proxy_headers
 
-        # For `POST`, `PUT`, `PATCH`, `OPTIONS`, `DELETE`
-        if method in ['POST', 'PUT', 'PATCH', 'OPTIONS', 'DELETE']:
+        # For `POST`, `PUT`, `PATCH`, `OPTIONS`, `DELETE`, and a `GET` with a body: getCommits sends its
+        # parameters as a JSON body on a GET, which the v7.11.0 template drops.
+        if method in ['POST', 'PUT', 'PATCH', 'OPTIONS', 'DELETE'] or (method == 'GET' and body is not None):
             if re.search('json', headers['Content-Type'], re.IGNORECASE):
                 if body is not None:
                     body = json.dumps(body)
