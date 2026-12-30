@@ -3,6 +3,7 @@ import React, { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useNotification } from '../../utils/NotificationContext';
 import { useDeleteModelVersion } from '../../hooks/models';
+import { routePath } from '../../utils/routes';
 
 interface DeleteModelVersionModalProps {
   open: boolean;
@@ -43,7 +44,7 @@ export function DeleteModelVersionModal({
             `Model version ${version} successfully deleted`,
             'success',
           );
-          navigate(`/models/${catalog}/${schema}/${model}`);
+          navigate(routePath('/models', catalog, schema, model));
         },
       },
     );

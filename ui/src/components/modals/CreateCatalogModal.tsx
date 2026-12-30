@@ -7,6 +7,7 @@ import { useCallback, useRef } from 'react';
 import TextArea from 'antd/es/input/TextArea';
 import { useNavigate } from 'react-router-dom';
 import { useNotification } from '../../utils/NotificationContext';
+import { routePath } from '../../utils/routes';
 
 interface CreateCatalogModalProps {
   open: boolean;
@@ -48,7 +49,7 @@ export function CreateCatalogModal({
               setNotification(error.message, 'error');
             },
             onSuccess: (catalog) => {
-              navigate(`/data/${catalog.name}`);
+              navigate(routePath('/data', catalog.name));
             },
           });
         }}

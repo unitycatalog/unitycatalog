@@ -42,6 +42,9 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.URLEncoder;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +97,55 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       return session.get(StagingTableDAO.class, UUID.fromString(tableId));
     }
+  }
+
+  @Test
+  public void testLongestMultiByteNamesFitTheRequestLine() throws Exception {
+    // Each part URL-encodes to 2,295 bytes, so the full name alone exceeds Netty's default limits.
+    String name = "中".repeat(255);
+    catalogOperations.createCatalog(new CreateCatalog().name(name));
+    schemaOperations.createSchema(new CreateSchema().name(name).catalogName(name));
+    TableInfo created =
+        localTablesApi.createTable(
+            createTableRequest(name, columns).catalogName(name).schemaName(name));
+    String path =
+        "/api/2.1/unity-catalog/tables/"
+            + URLEncoder.encode(name + "." + name + "." + name, StandardCharsets.UTF_8);
+
+    // Raw HTTP/1.1, so the request line is what carries the path
+    HttpResponse<String> get = TestUtils.sendRawGet(serverConfig, path);
+    assertThat(get.statusCode()).isEqualTo(200);
+    assertThat(get.body()).contains(created.getTableId());
+    assertThat(TestUtils.sendRaw(serverConfig, "DELETE", path, Optional.empty()).statusCode())
+        .isEqualTo(200);
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRawGet(serverConfig, path), ErrorCode.TABLE_NOT_FOUND, name);
+  }
+
+  @Test
+  public void testRawSemicolonInPathIsRejected() throws Exception {
+    TableInfo prefixTable = createExternalTable("a");
+    TableInfo semicolonTable = createExternalTable("a;b");
+    String prefixPath = "/api/2.1/unity-catalog/tables/" + TestUtils.SCHEMA_FULL_NAME + ".a";
+
+    // Armeria would drop ";b" and delete table "a"
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRaw(serverConfig, "DELETE", prefixPath + ";b", Optional.empty()),
+        ErrorCode.INVALID_ARGUMENT,
+        "must be encoded as %3B");
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath).body())
+        .contains(prefixTable.getTableId());
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath + "%3Bb").body())
+        .contains(semicolonTable.getTableId());
+
+    assertThat(
+            TestUtils.sendRaw(serverConfig, "DELETE", prefixPath + "%3Bb", Optional.empty())
+                .statusCode())
+        .isEqualTo(200);
+    assertThat(TestUtils.sendRawGet(serverConfig, prefixPath).body())
+        .contains(prefixTable.getTableId());
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRawGet(serverConfig, prefixPath + "%3Bb"), ErrorCode.TABLE_NOT_FOUND, "a;b");
   }
 
   @Test
@@ -876,7 +928,7 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Invalid name 'bad.name': a name can contain only");
+        "Invalid name 'bad.name': a name cannot contain a period");
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
         ErrorCode.TABLE_NOT_FOUND,

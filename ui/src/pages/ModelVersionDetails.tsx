@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import DescriptionBox from '../components/DescriptionBox';
 import { Flex, Table, TableProps, Typography } from 'antd';
@@ -10,6 +10,7 @@ import { formatTimestamp } from '../utils/formatTimestamp';
 import VersionActionsDropdown from '../components/models/VersionActionsDropdown';
 import { useNotification } from '../utils/NotificationContext';
 import { EditVersionDescriptionModal } from '../components/modals/EditVersionDescriptionModal';
+import { routePath, useNameParams } from '../utils/routes';
 
 interface DataType {
   versionKey: string;
@@ -17,7 +18,7 @@ interface DataType {
 }
 
 export default function ModelVersionDetails() {
-  const { catalog, schema, model, version } = useParams();
+  const { catalog, schema, model, version } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!model) throw new Error('Model name is required');
@@ -92,16 +93,20 @@ export default function ModelVersionDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           {
-            title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+            title: (
+              <Link to={routePath('/data', catalog, schema)}>{schema}</Link>
+            ),
             key: '_schema',
           },
           {
             title: (
-              <Link to={`/models/${catalog}/${schema}/${model}`}>{model}</Link>
+              <Link to={routePath('/models', catalog, schema, model)}>
+                {model}
+              </Link>
             ),
             key: '_model',
           },

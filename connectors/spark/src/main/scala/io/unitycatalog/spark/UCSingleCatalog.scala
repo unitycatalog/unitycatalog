@@ -765,11 +765,7 @@ class UCSingleCatalog
    * isPathIdentifier.
    */
   private def isDeltaOrIcebergPathTable(ident: Identifier): Boolean =
-    isDeltaOrIcebergPath(ident) && isAbsolutePath(ident.name())
-
-  private def isAbsolutePath(name: String): Boolean =
-    try new Path(name).isAbsolute
-    catch { case _: IllegalArgumentException => false }
+    isDeltaOrIcebergPath(ident) && UCSingleCatalog.isAbsolutePath(ident.name())
 
   /**
    * Only catalog-managed Delta tables can be replaced, so a replace that asks for an external table
@@ -1015,9 +1011,14 @@ object UCSingleCatalog extends Logging {
   private def isManagedTable(properties: util.Map[String, String], ident: Identifier): Boolean = {
     val hasExternalClause = properties.containsKey(TableCatalog.PROP_EXTERNAL)
     val hasLocationClause = properties.containsKey(TableCatalog.PROP_LOCATION)
-    val isPathTable = ident.namespace().length == 1 && new Path(ident.name()).isAbsolute
+    val isPathTable = ident.namespace().length == 1 && isAbsolutePath(ident.name())
     !hasExternalClause && !hasLocationClause && !isPathTable
   }
+
+  /** A name that is not a valid Hadoop path, such as `ab:cd`, is not an absolute path. */
+  private def isAbsolutePath(name: String): Boolean =
+    try new Path(name).isAbsolute
+    catch { case _: IllegalArgumentException => false }
 
   /**
    * Rejects a nested namespace. An empty namespace passes.

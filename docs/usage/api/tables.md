@@ -115,7 +115,7 @@ print(response.text)
 The response covers registered tables, views and metric views. It contains `false` for a
 missing catalog, schema or table, or a staging-only table. Use three nonempty name parts.
 If the initial lookup finds a table, the request accepts its stored name. If the lookup finds
-no table, each name part must satisfy current naming rules.
+no table, each name part must satisfy the current [naming rules](index.md#naming-rules).
 
 On a secured server, the example sends the bearer token in the `Authorization` header. You can
 also send a valid session cookie with `requests.get(url, cookies={"UC_TOKEN": token})`.

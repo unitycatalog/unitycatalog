@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
 import { DeploymentUnitOutlined } from '@ant-design/icons';
@@ -16,9 +16,10 @@ import ModelActionsDropdown from '../components/models/ModelActionsDropdown';
 import { useNotification } from '../utils/NotificationContext';
 import { EditModelDescriptionModal } from '../components/modals/EditModelDescriptionModal';
 import DescriptionBox from '../components/DescriptionBox';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function ModelDetails() {
-  const { catalog, schema, model } = useParams();
+  const { catalog, schema, model } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!model) throw new Error('Model name is required');
@@ -56,11 +57,13 @@ export default function ModelDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           {
-            title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+            title: (
+              <Link to={routePath('/data', catalog, schema)}>{schema}</Link>
+            ),
             key: '_schema',
           },
           { title: model, key: '_model' },
@@ -79,7 +82,14 @@ export default function ModelDetails() {
               showSearch={false}
               onRowClick={(record) =>
                 navigate(
-                  `/models/${record.catalog_name}/${record.schema_name}/${record.model_name}/versions/${record.version}`,
+                  routePath(
+                    '/models',
+                    record.catalog_name,
+                    record.schema_name,
+                    record.model_name,
+                    'versions',
+                    record.version,
+                  ),
                 )
               }
               rowKey={(record) => `model-version-${record.id}`}

@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { useListVolumes } from '../../hooks/volumes';
 import { ReactNode } from 'react';
 import { FolderOutlined } from '@ant-design/icons';
+import { routePath } from '../../utils/routes';
 
 interface VolumesListProps {
   catalog: string;
@@ -31,7 +32,12 @@ export default function VolumesList({
       filters={filters}
       onRowClick={(record) =>
         navigate(
-          `/volumes/${record.catalog_name}/${record.schema_name}/${record.name}`,
+          routePath(
+            '/volumes',
+            record.catalog_name,
+            record.schema_name,
+            record.name,
+          ),
         )
       }
       rowKey={(record) => `volume-${record.volume_id}`}

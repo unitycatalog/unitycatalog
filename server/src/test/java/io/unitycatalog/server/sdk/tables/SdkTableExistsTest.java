@@ -80,6 +80,7 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
         List.of(
             "missing_catalog.missing_schema.missing_table",
             TestUtils.CATALOG_NAME + ".missing_schema.missing_table",
+            TestUtils.SCHEMA_FULL_NAME + ".issue$absent",
             TestUtils.TABLE_FULL_NAME)) {
       assertExists(missingName, false);
     }
@@ -154,15 +155,15 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
           SchemaInfoDAO schema = session.get(SchemaInfoDAO.class, table.getSchemaId());
           switch (type) {
             case CATALOG -> {
-              parts[0] += "+archive";
+              parts[0] += " archive";
               session.get(CatalogInfoDAO.class, schema.getCatalogId()).setName(parts[0]);
             }
             case SCHEMA -> {
-              parts[1] += "+archive";
+              parts[1] += " archive";
               schema.setName(parts[1]);
             }
             case TABLE -> {
-              parts[2] += "+archive";
+              parts[2] += " archive";
               table.setName(parts[2]);
             }
             default -> throw new IllegalArgumentException("Unexpected scope: " + type);
@@ -282,7 +283,8 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
 
   private void assertExists(String fullName, boolean expected) throws Exception {
     assertThat(tablesApi.tableExists(fullName).getTableExists()).isEqualTo(expected);
-    HttpResponse<String> response = sendRawGet(serverConfig, TABLES_PATH + fullName + "/exists");
+    HttpResponse<String> response =
+        sendRawGet(serverConfig, TABLES_PATH + fullName.replace(" ", "%20") + "/exists");
     assertThat(response.statusCode()).isEqualTo(200);
     assertThat(MAPPER.readTree(response.body()))
         .isEqualTo(MAPPER.createObjectNode().put("table_exists", expected));

@@ -4,6 +4,7 @@ import ListLayout from '../layouts/ListLayout';
 import { formatTimestamp } from '../../utils/formatTimestamp';
 import { useNavigate } from 'react-router-dom';
 import { DatabaseOutlined } from '@ant-design/icons';
+import { routePath } from '../../utils/routes';
 
 interface SchemasListProps {
   catalog: string;
@@ -18,7 +19,9 @@ export default function SchemasList({ catalog }: SchemasListProps) {
       loading={isLoading}
       title={<Typography.Title level={4}>Schemas</Typography.Title>}
       data={data?.schemas}
-      onRowClick={(record) => navigate(`/data/${catalog}/${record.name}`)}
+      onRowClick={(record) =>
+        navigate(routePath('/data', catalog, record.name))
+      }
       rowKey={(record) => `schema-${record.schema_id}`}
       columns={[
         {

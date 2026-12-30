@@ -9,8 +9,10 @@ import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateSchema;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -56,6 +58,38 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
 
     // Test schema update and deletion scenarios
     testTableAfterSchemaUpdateAndDeletion();
+  }
+
+  @Test
+  public void testTableNameWithSpecialCharacters() throws IOException, ApiException {
+    // "a%41" decodes to "aA", so a lookup or delete that decodes twice would hit this table
+    String decodedFullName = TestUtils.SCHEMA_FULL_NAME + ".aA";
+    TableInfo decodedTable = createExternalTable("aA");
+
+    for (String tableName : List.of("issue$components", "issue#1", "a?b", "a;b", "a%41")) {
+      String tableFullName = TestUtils.SCHEMA_FULL_NAME + "." + tableName;
+      TableInfo createdTable = createExternalTable(tableName);
+      assertThat(createdTable.getName()).isEqualTo(tableName);
+
+      // The full name is a path parameter, so each character has to survive URL encoding
+      TableInfo retrievedTable = tableOperations.getTable(tableFullName);
+      assertThat(retrievedTable.getTableId()).isEqualTo(createdTable.getTableId());
+      assertThat(retrievedTable.getName()).isEqualTo(tableName);
+
+      tableOperations.deleteTable(tableFullName);
+      TestUtils.assertApiException(
+          () -> tableOperations.getTable(tableFullName), ErrorCode.TABLE_NOT_FOUND, tableName);
+      assertThat(tableOperations.getTable(decodedFullName).getTableId())
+          .isEqualTo(decodedTable.getTableId());
+    }
+  }
+
+  protected TableInfo createExternalTable(String name) throws IOException, ApiException {
+    return createTestingTable(
+        name,
+        TableType.EXTERNAL,
+        Optional.of(Files.createTempDirectory(testDirectoryRoot, "table").toString()),
+        tableOperations);
   }
 
   private void verifyTableInfo(TableInfo retrievedTable, TableInfo expectedTable) {

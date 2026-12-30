@@ -4,6 +4,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::proto::uc::v1::{CallRequest, CallResponse, UnityProxyService};
 use crate::services::UiRpc;
+use crate::upstream::path_segment;
 
 // Auth, SCIM, and permission replies are small, so the proxy reads less than
 // the typed services do.
@@ -26,11 +27,11 @@ impl UnityProxyService for UiRpc {
             reqwest::Method::from_bytes(request.method.to_uppercase().as_bytes())
                 .map_err(|_| ConnectError::invalid_argument("method is invalid"))?
         };
-        if !is_allowed_call(&method, request.path) {
+        let Some(path) = allowed_path(&method, request.path) else {
             return Err(ConnectError::permission_denied("proxy call is not allowed"));
-        }
+        };
 
-        let mut upstream = self.upstream.builder(method, request.path);
+        let mut upstream = self.upstream.builder(method, &path);
         let query: Vec<_> = request
             .query
             .iter()
@@ -68,16 +69,27 @@ impl UnityProxyService for UiRpc {
     }
 }
 
-fn is_allowed_call(method: &reqwest::Method, path: &str) -> bool {
-    matches!(
+/// Returns the upstream path for an allowed call, or `None` if the proxy does
+/// not forward it.
+fn allowed_path(method: &reqwest::Method, path: &str) -> Option<String> {
+    let is_control_call = matches!(
         (method, path),
         (&reqwest::Method::GET, "/api/1.0/unity-control/scim2/Me")
             | (&reqwest::Method::POST, "/api/1.0/unity-control/auth/tokens")
             | (&reqwest::Method::POST, "/api/1.0/unity-control/auth/logout")
-    ) || (method == reqwest::Method::GET && is_permissions_path(path))
+    );
+    if is_control_call {
+        Some(path.to_string())
+    } else if method == reqwest::Method::GET {
+        permissions_path(path)
+    } else {
+        None
+    }
 }
 
-fn is_permissions_path(path: &str) -> bool {
+/// Checks each part of the decoded full name against the UC name rule, then
+/// re-encodes the name so the upstream path holds exactly what was checked.
+fn permissions_path(path: &str) -> Option<String> {
     const PREFIX: &str = "/api/2.1/unity-catalog/permissions/";
     const TYPES: &[&str] = &[
         "catalog",
@@ -87,19 +99,17 @@ fn is_permissions_path(path: &str) -> bool {
         "function",
         "registered_model",
     ];
-    let Some((securable_type, full_name)) = path
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.split_once('/'))
-    else {
-        return false;
-    };
-    let Ok(full_name) = percent_decode_str(full_name).decode_utf8() else {
-        return false;
-    };
-    TYPES.contains(&securable_type)
-        && !full_name.is_empty()
-        && !full_name.contains("..")
-        && full_name
+    let (securable_type, full_name) = path.strip_prefix(PREFIX)?.split_once('/')?;
+    let full_name = percent_decode_str(full_name).decode_utf8().ok()?;
+    (TYPES.contains(&securable_type) && full_name.split('.').all(is_securable_name))
+        .then(|| format!("{PREFIX}{securable_type}/{}", path_segment(&full_name)))
+}
+
+/// Matches ValidationUtils.validateSqlObjectName: 1 to 255 UTF-16 code units,
+/// with no period, space, forward slash, or ASCII control character.
+fn is_securable_name(name: &str) -> bool {
+    (1..=255).contains(&name.encode_utf16().count())
+        && !name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_@-.".contains(character))
+            .any(|character| matches!(character, '.' | ' ' | '/') || character.is_ascii_control())
 }

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { useGetTable } from '../hooks/tables';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
@@ -7,9 +7,10 @@ import ColumnsList from '../components/tables/ColumnsList';
 import TableSidebar from '../components/tables/TablesSidebar';
 import { TableOutlined } from '@ant-design/icons';
 import TableActionsDropdown from '../components/tables/TableActionsDropdown';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function TableDetails() {
-  const { catalog, schema, table } = useParams();
+  const { catalog, schema, table } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!table) throw new Error('Table name is required');
@@ -38,11 +39,11 @@ export default function TableDetails() {
       breadcrumbs={[
         { title: <Link to="/">Catalogs</Link>, key: '_home' },
         {
-          title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+          title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
           key: '_catalog',
         },
         {
-          title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+          title: <Link to={routePath('/data', catalog, schema)}>{schema}</Link>,
           key: '_schema',
         },
         { title: table, key: '_table' },

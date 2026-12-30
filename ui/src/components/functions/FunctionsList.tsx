@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { ReactNode } from 'react';
 import { useListFunctions } from '../../hooks/functions';
 import { FunctionOutlined } from '@ant-design/icons';
+import { routePath } from '../../utils/routes';
 
 interface FunctionsListProps {
   catalog: string;
@@ -31,7 +32,12 @@ export default function FunctionsList({
       filters={filters}
       onRowClick={(record) =>
         navigate(
-          `/functions/${record.catalog_name}/${record.schema_name}/${record.name}`,
+          routePath(
+            '/functions',
+            record.catalog_name,
+            record.schema_name,
+            record.name,
+          ),
         )
       }
       rowKey={(record) => `function-${record.function_id}`}

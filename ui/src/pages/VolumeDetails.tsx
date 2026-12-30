@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Typography } from 'antd';
 import DescriptionBox from '../components/DescriptionBox';
@@ -9,9 +9,10 @@ import { FolderOutlined } from '@ant-design/icons';
 import VolumeActionsDropdown from '../components/volumes/VolumeActionsDropdown';
 import { EditVolumeDescriptionModal } from '../components/modals/EditVolumeDescriptionModal';
 import { useNotification } from '../utils/NotificationContext';
+import { routePath, useNameParams } from '../utils/routes';
 
 export default function VolumeDetails() {
-  const { catalog, schema, volume } = useParams();
+  const { catalog, schema, volume } = useNameParams();
   if (!catalog) throw new Error('Catalog name is required');
   if (!schema) throw new Error('Schema name is required');
   if (!volume) throw new Error('Volume name is required');
@@ -44,11 +45,13 @@ export default function VolumeDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           {
-            title: <Link to={`/data/${catalog}/${schema}`}>{schema}</Link>,
+            title: (
+              <Link to={routePath('/data', catalog, schema)}>{schema}</Link>
+            ),
             key: '_schema',
           },
           { title: volume, key: '_volume' },

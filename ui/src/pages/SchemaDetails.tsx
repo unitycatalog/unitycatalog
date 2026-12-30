@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import DetailsLayout from '../components/layouts/DetailsLayout';
 import { Flex, Radio, Typography } from 'antd';
 import DescriptionBox from '../components/DescriptionBox';
@@ -14,6 +14,7 @@ import SchemaActionsDropdown from '../components/schemas/SchemaActionDropdown';
 import { EditSchemaDescriptionModal } from '../components/modals/EditSchemaDescriptionModal';
 import { useNotification } from '../utils/NotificationContext';
 import ModelsList from '../components/models/ModelsList';
+import { routePath, useNameParams } from '../utils/routes';
 
 export enum SchemaTabs {
   Tables = 'Tables',
@@ -30,7 +31,7 @@ const SCHEMA_TABS_MAP = {
 };
 
 export default function SchemaDetails() {
-  const { catalog, schema } = useParams();
+  const { catalog, schema } = useNameParams();
   const location = useLocation();
   const [activeTab, setActiveTab] = useState(
     location?.state ? location.state.tab : SchemaTabs.Tables,
@@ -71,7 +72,7 @@ export default function SchemaDetails() {
         breadcrumbs={[
           { title: <Link to="/">Catalogs</Link>, key: '_home' },
           {
-            title: <Link to={`/data/${catalog}`}>{catalog}</Link>,
+            title: <Link to={routePath('/data', catalog)}>{catalog}</Link>,
             key: '_catalog',
           },
           { title: schema, key: '_schema' },
