@@ -1248,7 +1248,8 @@ private[spark] class UCProxy(
     val sortedPartitionCols = partitionCols.sortBy(_.getPartitionIndex.intValue)
     // Spark's file sources read and write a table as its data columns followed by its partition
     // columns, the order Spark's own catalog stores. Other formats keep the declared order.
-    val fields = (if (UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)) {
+    val isFileSource = UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)
+    val fields = (if (isFileSource) {
       dataCols ++ sortedPartitionCols
     } else {
       columns
@@ -1318,8 +1319,10 @@ private[spark] class UCProxy(
     )
     // Spark separates table lookup and data source resolution. To support Spark native data
     // sources, here we return the `V1Table` which only contains the table metadata. Spark will
-    // resolve the data source and create scan node later.
-    asV1Table(sparkTable)
+    // resolve the data source and create scan node later. File sources read CHAR and VARCHAR as
+    // STRING and need the catalog table to hold them that way, as Spark's session catalog does.
+    // Other formats keep the declared types.
+    if (isFileSource) V1TableWithCharVarchar(sparkTable) else asV1Table(sparkTable)
   }
 
   private[spark] def toStructField(col: ColumnInfo): StructField =
@@ -1524,17 +1527,26 @@ private[spark] class UCProxy(
   /**
    * Drops the relation Spark caches for a table this catalog loads as a [[V1Table]], so the next
    * read uses the table's current location. Spark caches that relation under the table's name and,
-   * unlike for its built-in session catalog, never drops it when a catalog plugin drops, creates
-   * or refreshes the table. Only the active session's entry is dropped: another session that read
-   * the table keeps reading its old location until it refreshes the table.
+   * unlike for its built-in session catalog, never drops it when a catalog plugin drops, creates,
+   * renames or refreshes the table. Only the active session's entry is dropped: another session
+   * that read the table keeps reading its old location until it refreshes the table. Clears the
+   * name as given and, when different, its lowercased form.
    */
   override def invalidateTable(ident: Identifier): Unit = {
     if (UCSingleCatalog.isAddressableTableName(ident)) {
       SparkSession.getActiveSession match {
         case Some(spark) =>
-          // Must match the identifier `loadV1Table` builds, which Spark keys the relation by.
-          spark.sessionState.catalog.invalidateCachedTable(
-            QualifiedTableName(name(), ident.namespace().head, ident.name()))
+          // Spark keys the relation by the identifier `loadV1Table` builds from the names the
+          // server returns: as written here, or lowercased if the server stores them that way.
+          val catalog = name()
+          val schema = ident.namespace().head
+          val table = ident.name()
+          val exact = QualifiedTableName(catalog, schema, table)
+          val lower = QualifiedTableName(
+            catalog.toLowerCase(Locale.ROOT),
+            schema.toLowerCase(Locale.ROOT),
+            table.toLowerCase(Locale.ROOT))
+          Seq(exact, lower).distinct.foreach(spark.sessionState.catalog.invalidateCachedTable)
         case None =>
           logWarning(
             s"No active SparkSession, so the cached relation of table $ident was not invalidated.")
@@ -1545,14 +1557,21 @@ private[spark] class UCProxy(
   /**
    * Renames a table of any type or format within its schema through UC REST `updateTable` with
    * `new_name`. The rename only changes the name in UC: the table ID and storage location stay the
-   * same.
+   * same. Drops the active session's cached relations of both names, as [[invalidateTable]] does.
    */
-  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit =
+  override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit = {
     renameInSchema(
       oldIdent,
       newIdent,
       new NoSuchTableException(oldIdent),
       new TableAlreadyExistsException(_))
+    // SQL ALTER TABLE invalidates the source itself, but a direct catalog call does not.
+    invalidateTable(oldIdent)
+    // The session may have read another table under the new name before it was dropped elsewhere.
+    // The target may be written as `table`, `schema.table` or `catalog.schema.table`, so take the
+    // schema from the source.
+    invalidateTable(Identifier.of(oldIdent.namespace(), newIdent.name()))
+  }
 
   /**
    * Renames a table or view within its schema through UC REST `updateTable` with `new_name`.
