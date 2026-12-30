@@ -8,6 +8,13 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 
 ### Breaking changes
 
+**Duplicate column names are rejected.**
+
+- Creating a table or view, changing the columns of a view, and changing a schema through the `delta/preview/commits`
+  route now return HTTP 400 `INVALID_ARGUMENT` when two columns have the same name. Before, the server stored both.
+  For Delta tables, names that differ only in case also count as the same name.
+- Tables and views that are already stored are unchanged.
+
 **Repeated JSON keys are rejected.**
 
 - The Unity Catalog, auth and SCIM APIs, and the `delta/preview/commits` route, now return HTTP 400

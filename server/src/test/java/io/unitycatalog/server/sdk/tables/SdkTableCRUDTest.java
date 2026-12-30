@@ -369,6 +369,24 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
+  public void testCreateTableRejectsDuplicateColumnName() throws Exception {
+    assertCreateTableRejected(
+        createTableRequest("csv_duplicate", List.of(validColumn("id", 0), validColumn("id", 1)))
+            .dataSourceFormat(DataSourceFormat.CSV),
+        "Duplicate column name: id");
+
+    List<ColumnInfo> differentCase = List.of(validColumn("id", 0), validColumn("ID", 1));
+    assertCreateTableRejectsColumns(
+        "delta_different_case", differentCase, "Duplicate column name (case-insensitive): ID");
+    // Spark can use a CSV table like this with spark.sql.caseSensitive=true.
+    TableInfo csvTable =
+        localTablesApi.createTable(
+            createTableRequest("csv_different_case", differentCase)
+                .dataSourceFormat(DataSourceFormat.CSV));
+    assertThat(csvTable.getColumns()).extracting(ColumnInfo::getName).containsExactly("id", "ID");
+  }
+
+  @Test
   public void testCreateTableChecksColumnsBeforeTableExists() throws Exception {
     // The column check runs before the existence check, so this is a 400, not a 409.
     localTablesApi.createTable(createTableRequest("existing_table", List.of(validColumn("id", 0))));

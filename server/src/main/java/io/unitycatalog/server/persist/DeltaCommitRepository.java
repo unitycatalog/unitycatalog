@@ -1370,6 +1370,9 @@ public class DeltaCommitRepository {
     }
 
     if (metadata.getSchema() != null) {
+      // Checked here, not in validateCommit, so that an already accepted commit can be replayed.
+      Optional.ofNullable(metadata.getSchema().getColumns())
+          .ifPresent(columns -> ColumnUtils.validateUniqueNames(columns, DataSourceFormat.DELTA));
       // Update columns - clear existing and add new to trigger orphan removal
       List<ColumnInfoDAO> newColumns = ColumnInfoDAO.fromList(metadata.getSchema().getColumns());
       tableInfoDAO.getColumns().clear();

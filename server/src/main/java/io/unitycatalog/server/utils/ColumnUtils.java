@@ -242,6 +242,24 @@ public class ColumnUtils {
     }
   }
 
+  /**
+   * Rejects two columns with the same name. Case is ignored for {@link DataSourceFormat#DELTA}, as
+   * in {@link #validateStructType}; Spark can use names that differ only in case in other formats.
+   * Call this after {@link #validateRequiredFields}, which rejects a column without a name.
+   */
+  public static void validateUniqueNames(List<ColumnInfo> columns, DataSourceFormat format) {
+    boolean ignoreCase = format == DataSourceFormat.DELTA;
+    Set<String> seen = new HashSet<>();
+    for (ColumnInfo column : columns) {
+      String name = column.getName();
+      if (!seen.add(ignoreCase ? name.toLowerCase(Locale.ROOT) : name)) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            "Duplicate column name" + (ignoreCase ? " (case-insensitive)" : "") + ": " + name);
+      }
+    }
+  }
+
   private static BaseException invalidTypeJson(ColumnInfo column, String message) {
     return invalidTypeJson(column, message, null);
   }

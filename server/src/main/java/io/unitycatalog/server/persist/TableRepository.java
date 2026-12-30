@@ -1155,6 +1155,7 @@ public class TableRepository {
           ColumnUtils.validateTypeJson(c, format);
           ColumnUtils.validateRequiredFields(c);
         });
+    ColumnUtils.validateUniqueNames(columnInfos, format);
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);
@@ -1612,6 +1613,7 @@ public class TableRepository {
                 ColumnUtils.validateTypeJson(c, /* format= */ null);
                 ColumnUtils.validateRequiredFields(c);
               });
+      ColumnUtils.validateUniqueNames(updateTable.getColumns(), /* format= */ null);
     }
     return TransactionManager.executeWithTransaction(
         sessionFactory,

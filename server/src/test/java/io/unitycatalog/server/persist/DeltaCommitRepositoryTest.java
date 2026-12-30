@@ -123,6 +123,26 @@ public class DeltaCommitRepositoryTest {
   }
 
   @Test
+  public void metadataCommitWithDuplicateColumnNameIsRejected() {
+    assertInvalidSchemaCommitRejected(
+        schema(column(), column().name("C").position(1)),
+        "Duplicate column name (case-insensitive): C");
+  }
+
+  @Test
+  public void replayedCommitWithDuplicateColumnNameIsAccepted() {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    DeltaCommit commit = commit(1L, new DeltaMetadata().schema(schema(column())));
+    commits.postCommit(commit);
+    List<ColumnInfo> before = columns();
+
+    // Older servers accepted duplicate names, so a client may still send such a commit again.
+    commit.getMetadata().setSchema(schema(column(), column().position(1)));
+    commits.postCommit(commit);
+    assertThat(columns()).isEqualTo(before);
+  }
+
+  @Test
   public void metadataCommitWithInvalidSecondSchemaColumnIncludesIndex() {
     assertInvalidSchemaCommitRejected(
         schema(column(), column().name(null).position(1)),
