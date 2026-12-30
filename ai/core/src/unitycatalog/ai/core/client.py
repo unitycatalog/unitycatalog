@@ -24,6 +24,7 @@ from unitycatalog.ai.core.executor.local import (
 from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.callable_utils import (
     dynamically_construct_python_function,
+    execution_function_name,
     get_callable_definition,
 )
 from unitycatalog.ai.core.utils.callable_utils_oss import (
@@ -1116,7 +1117,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             return cached_func
         namespace = {}
         exec(python_function, namespace)
-        func = namespace[function_info.name]
+        func = namespace[execution_function_name(function_info.name)]
         func._uc_source = python_function
         self.func_cache[function_info.full_name] = func
         return func
