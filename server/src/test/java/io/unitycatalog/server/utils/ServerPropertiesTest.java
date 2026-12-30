@@ -11,6 +11,7 @@ import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -617,6 +618,36 @@ public class ServerPropertiesTest {
     } finally {
       Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
     }
+  }
+
+  @Test
+  public void testFileWithUtf8ByteOrderMarkIsRead(@TempDir Path dir) throws IOException {
+    // Windows editors and PowerShell can start a UTF-8 file with a byte order mark.
+    byte[] text = "server.authorization=enable\n".getBytes(StandardCharsets.UTF_8);
+    byte[] content = new byte[text.length + 3];
+    content[0] = (byte) 0xEF;
+    content[1] = (byte) 0xBB;
+    content[2] = (byte) 0xBF;
+    System.arraycopy(text, 0, content, 3, text.length);
+    Path file = Files.write(dir.resolve("server.properties"), content);
+
+    ServerProperties serverProperties = new ServerProperties(file.toString(), Map.of());
+
+    assertThat(serverProperties.isAuthorizationEnabled()).isTrue();
+  }
+
+  @Test
+  public void testUtf16FileIsRefused(@TempDir Path dir) throws IOException {
+    // What PowerShell 5 writes for `"server.authorization=enable" > server.properties`.
+    Path file =
+        Files.write(
+            dir.resolve("server.properties"),
+            "\uFEFFserver.authorization=enable\r\n".getBytes(StandardCharsets.UTF_16LE));
+
+    assertThatThrownBy(() -> new ServerProperties(file.toString(), Map.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(file.toAbsolutePath().toString())
+        .hasMessageContaining("UTF-8");
   }
 
   @Test
