@@ -158,6 +158,81 @@ module path instead.
 {{- end }}
 
 {{/*
+The env and envFrom of the server and upgrade-schema containers: the chart's entries and then
+server.deployment.extraEnv, in one env list, since a second env key would replace the first and the secrets with it.
+Takes a dict:
+- root: the chart's root context.
+- envTemplates: the names of the templates that render the chart's entries for this container, in order.
+The render fails when extraEnv or extraEnvFrom is not a list, when an extraEnv entry sets a name the chart sets or an
+earlier entry set, a property name whose UC_ variable the chart sets, or two names of one property: the server reads the
+variable named as the property before the UC_ one. The keys of an extraEnvFrom source are not known at render time, so
+they are not checked. Only the leading line break is stripped: trailing ones can belong to a multi-line value, so
+callers must not trim.
+*/}}
+{{- define "unitycatalog.server.containerEnv" -}}
+{{- include "unitycatalog.server.containerEnvBody" . | trimPrefix "\n" }}
+{{- end }}
+
+{{- define "unitycatalog.server.containerEnvBody" -}}
+{{- $deployment := .root.Values.server.deployment }}
+{{- $env := list }}
+{{- range .envTemplates }}
+{{- $env = append $env (include . $.root | trim) }}
+{{- end }}
+{{- $env = join "\n" (compact $env) }}
+{{- $chartNames := list }}
+{{- range fromYamlArray (default "[]" $env) }}
+{{- $chartNames = append $chartNames .name }}
+{{- end }}
+{{- /* The extraEnv names so far, by the variable each one sets: the UC_ one for a property name. */}}
+{{- $names := dict }}
+{{- range $field := list "extraEnv" "extraEnvFrom" }}
+{{- $entries := index $deployment $field }}
+{{- if not (or (kindIs "invalid" $entries) (kindIs "slice" $entries)) }}
+{{- fail (printf "server.deployment.%s must be a list" $field) }}
+{{- end }}
+{{- end }}
+{{- range $deployment.extraEnv }}
+{{- if not (kindIs "map" .) }}
+{{- fail "each server.deployment.extraEnv entry must be a map with a name and a value or valueFrom" }}
+{{- end }}
+{{- $name := required "each server.deployment.extraEnv entry needs a name" .name }}
+{{- if not (kindIs "string" $name) }}
+{{- fail (printf "server.deployment.extraEnv has the name %v, which must be a string: quote it" $name) }}
+{{- end }}
+{{- if has $name $chartNames }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" $name) }}
+{{- end }}
+{{- /* Property names have lower case letters, so an upper case name is never one. */}}
+{{- $ucName := printf "UC_%s" (regexReplaceAll "[^A-Z0-9]" (upper $name) "_") }}
+{{- if and (regexMatch "[a-z]" $name) (has $ucName $chartNames) }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which maps to %s, which the chart sets from its other values" $name $ucName) }}
+{{- end }}
+{{- $variable := ternary $ucName $name (regexMatch "[a-z]" $name) }}
+{{- with get $names $variable }}
+{{- if eq . $name }}
+{{- fail (printf "server.deployment.extraEnv sets %s more than once" $name) }}
+{{- end }}
+{{- fail (printf "server.deployment.extraEnv sets both %s and %s, which are the same server property" . $name) }}
+{{- end }}
+{{- $_ := set $names $variable $name }}
+{{- end }}
+{{- if or $env $deployment.extraEnv }}
+env:
+{{- with $env }}
+{{ . | indent 2 }}
+{{- end }}
+{{- with $deployment.extraEnv }}
+{{ toYaml . | indent 2 }}
+{{- end }}
+{{- end }}
+{{- with $deployment.extraEnvFrom }}
+envFrom:
+{{ toYaml . | indent 2 }}
+{{- end }}
+{{- end }}
+
+{{/*
 File DB PVC name}}
 */}}
 {{- define "unitycatalog.server.db.filePvcName" -}}

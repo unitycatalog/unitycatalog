@@ -233,3 +233,6 @@ Run `helm show readme oci://registry-1.docker.io/unitycatalog/unitycatalog-chart
 of the version you install, and `helm show values` with the same arguments for every value. They cover
 authentication (`auth.*`), cloud storage credentials, and resources. See [Auth](auth.md) for how
 authentication works.
+
+To pass the server another environment variable, such as a property the chart has no value for, use
+`server.deployment.extraEnv` and `server.deployment.extraEnvFrom`.

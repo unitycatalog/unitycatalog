@@ -87,14 +87,17 @@ To rotate:
    instance and restart them all, so each one can read secrets stored with it:
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
+    new_key="$(cat uc-credential-encryption.new.key)" &&
+      export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="${new_key:?is empty},${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
     ```
 
-3. On every instance, make the new key current and move the old key into the previous keys, then restart them:
+3. On every instance, make the new key current and move the old key into the previous keys, then restart them. If the
+   commands here or in step 2 fail, they change neither variable: fix the cause and run them again before you go on.
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.new.key)"
+    old_key="$(cat uc-credential-encryption.key)" && new_key="$(cat uc-credential-encryption.new.key)" &&
+      export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="${old_key:?is empty},${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}" \
+        UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="${new_key:?is empty}"
     ```
 
    The first instance to restart re-encrypts the stored secrets with the new key. An instance that skipped step 2
