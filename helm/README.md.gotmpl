@@ -50,8 +50,9 @@ server:
 
 ## Storage credentials that need an encryption key
 `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+server encrypts their secret values with in its database. Values stored with a key cannot be read
+without it, so keep each key until no stored value uses it. Create the initial key and store it in
+a Secret:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
@@ -65,6 +66,73 @@ server:
   credentialEncryptionKeySecret:
     name: uc-credential-encryption
 ```
+
+To rotate the key, put the new key in a second Secret and change the chart's values to use it. The
+first Secret is never edited, so it keeps the old key. Every server must run a version later than
+0.8.0. Read the
+[rotation guide](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key)
+first: it explains how a rotation works and what the log messages mean. Finish any earlier rotation,
+note which credentials already log `Cannot read the stored secret`, and then follow these steps instead
+of the guide's. They assume a release named `unitycatalog` in the current namespace and the chart's
+default Secret entry names. Pass the release's other values to each `helm upgrade` too. If other
+servers share the database, run step 1 once and use that new key everywhere; do not generate another
+key. For another Helm release, copy the second Secret to its namespace if it is in a different
+namespace, and set the same values in steps 2, 3, and 5. For a server outside Helm, save the new key
+from step 1 as `uc-credential-encryption.new.key` and follow steps 2, 3, 5, and 6 of the guide.
+Finish each of steps 2, 3, and 5 across every server sharing the database before starting the next
+step.
+
+After each of steps 2 to 5, before the next one, check every server that changed in that step (in
+steps 2, 3, and 5, every server sharing the database; in step 4, the restarted release). For each
+Helm release, wait until `kubectl rollout status` succeeds and `kubectl get pods` shows no
+`Terminating` server pod: with `RollingUpdate`, `kubectl rollout status` can succeed while an old
+pod still runs. For each non-Helm server, wait for its restart to finish. Then check that every
+restarted server logged `Unity Catalog server started`, which needs `server.logLevel` `info` or
+`debug` on chart releases, and look in its log for `Cannot read the stored secret` and
+`Could not lock the stored credential values to re-encrypt them after 3 attempts`.
+
+1. Create the second Secret, with the new key as `encryptionKey` and both keys as `previousKeys`, a
+   comma-separated list. Add to the list any other key that a stored secret may still use. In a later
+   rotation, read `old` from the Secret in use by then, and give the new Secret an unused name:
+
+    ```sh
+    old="$(kubectl get secret uc-credential-encryption -o jsonpath='{.data.encryptionKey}' | base64 -d)"
+    new="$(openssl rand -base64 32)"
+    kubectl create secret generic uc-credential-encryption-2 \
+      --from-literal=encryptionKey="${new:?}" --from-literal=previousKeys="${new:?},${old:?}"
+    ```
+
+2. Set `server.credentialEncryptionPreviousKeysSecret.name` to `uc-credential-encryption-2` with
+   `helm upgrade`, so that every server can read secrets stored with the new key. With the default
+   `Recreate` update strategy, you can combine steps 2 and 3 only if no other instance shares the
+   database. `RollingUpdate` runs old and new pods at the same time, even with one replica.
+3. Set `server.credentialEncryptionKeySecret.name` to `uc-credential-encryption-2` too, with
+   `helm upgrade` but without `--atomic` (`--rollback-on-failure` in Helm 4). The server
+   re-encrypts the stored secrets with the new key when it starts. From here on, do not
+   `helm rollback` to a revision from before this step: its pods encrypt with the old key again,
+   and may not have the new one.
+4. Once no server sharing the database still uses the old key as its current key, restart the pods
+   once more to re-encrypt anything that an old pod or server stored during step 3. Restarting one
+   release is enough. Repeat this if a pod logs
+   `Could not lock the stored credential values to re-encrypt them after 3 attempts`:
+
+    ```sh
+    kubectl rollout restart deployment/unitycatalog-server
+    kubectl rollout status deployment/unitycatalog-server
+    ```
+
+5. Set `server.credentialEncryptionPreviousKeysSecret.name` to an empty value with `helm upgrade`.
+   If any server logs a new `Cannot read the stored secret` warning, restore the previous keys on
+   all of them and repeat step 4.
+6. Keep the old Secret (and any earlier Secret whose backups you still keep) for as long as you keep
+   a database backup taken before step 5.
+
+Do not edit a Secret in place: that can destroy the only copy of a key, and running pods keep the old
+values until you restart them as in step 4, because `helm upgrade` restarts them only when the rendered
+pod changes. A pod cannot start while the chart names a Secret or an entry that does not exist, so
+before you delete one that no stored secret or kept backup needs, remove its name from every release's
+values with `helm upgrade` (and from any other deployment that uses it) and wait for their rollouts
+to finish.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.
