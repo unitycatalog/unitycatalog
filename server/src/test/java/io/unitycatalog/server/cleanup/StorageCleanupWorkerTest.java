@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -288,6 +289,47 @@ class StorageCleanupWorkerTest {
             new CleanupFailureReport(
                 "Storage cleanup failed: IllegalArgumentException", RETRY_BACKOFF));
     verify(taskRepository).finish(nextId, LEASE_TOKEN);
+  }
+
+  /** As in a storage outage: the poll must not try the whole backlog. */
+  @Test
+  @Timeout(10)
+  void pollStopsAfterSeveralFailuresInARow() {
+    int limit = StorageCleanupWorker.MAX_CONSECUTIVE_FAILURES;
+    setReadyTasks(limit + 1);
+    doThrow(new IllegalArgumentException("secret")).when(fileIO).deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    verify(taskRepository, times(limit)).claim(LEASE_DURATION, INITIAL_DELAY);
+    verify(taskRepository, times(limit)).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+  }
+
+  @Test
+  @Timeout(10)
+  void pollCountsFailuresAgainAfterASuccess() {
+    int limit = StorageCleanupWorker.MAX_CONSECUTIVE_FAILURES;
+    int tasks = 2 * limit - 1;
+    setReadyTasks(tasks);
+    AtomicInteger deletes = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              // Only the middle task succeeds, so neither side reaches the limit.
+              if (deletes.incrementAndGet() != limit) {
+                throw new IllegalArgumentException("secret");
+              }
+              return null;
+            })
+        .when(fileIO)
+        .deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any())).thenReturn(true);
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(true);
+
+    worker.pollQuietly(mock(ScheduledExecutorService.class));
+
+    assertThat(deletes).hasValue(tasks);
+    verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
   }
 
   /** The task may be ready again at once, so claiming on could repeat it without an end. */
@@ -704,6 +746,15 @@ class StorageCleanupWorkerTest {
                     type == ManagedResourceType.REGISTERED_TABLE
                         ? location.substring(0, location.lastIndexOf('/'))
                         : null)));
+  }
+
+  /** Returns the same claim {@code count} times, then none. */
+  private void setReadyTasks(int count) {
+    Optional<Claim> claim = taskRepository.claim(LEASE_DURATION, INITIAL_DELAY);
+    AtomicInteger claims = new AtomicInteger();
+    when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+        .thenAnswer(invocation -> claims.getAndIncrement() < count ? claim : Optional.empty());
+    clearInvocations(taskRepository);
   }
 
   private void verifyFailure(String error) {

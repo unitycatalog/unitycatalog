@@ -36,6 +36,9 @@ import org.slf4j.LoggerFactory;
 public final class StorageCleanupWorker implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(StorageCleanupWorker.class);
 
+  /** Failures in a row that end a poll: the cause is then likely shared, not one bad task. */
+  static final int MAX_CONSECUTIVE_FAILURES = 5;
+
   private final CleanupTaskRepository taskRepository;
   private final FileOperations fileOperations;
   private final Clock clock;
@@ -104,18 +107,30 @@ public final class StorageCleanupWorker implements AutoCloseable {
   }
 
   /**
-   * Cleans ready tasks one after another until none is ready, an attempt loses its lease, or {@code
-   * owner} shuts down. Taking only one task per poll would let a backlog of more drops than polls
-   * grow without bound. A failed attempt does not end the poll: its task waits for the retry
-   * backoff, so the next claim takes another one. An attempt that lost its lease left its task
-   * ready, so claiming on could take the same task again in a tight loop. The owner is checked
-   * rather than the interrupt flag, which a cancelled attempt clears.
+   * Cleans ready tasks one after another until none is ready, an attempt loses its lease, {@link
+   * #MAX_CONSECUTIVE_FAILURES} attempts in a row fail, or {@code owner} shuts down. Taking only one
+   * task per poll would let a backlog of more drops than polls grow without bound. A failed attempt
+   * does not end the poll: its task waits for the retry backoff, so the next claim takes another
+   * one. Several failures in a row do end it, so that a storage outage or a revoked credential does
+   * not send the whole backlog to storage in one poll; the next poll goes on with the tasks behind
+   * them. An attempt that lost its lease left its task ready, so claiming on could take the same
+   * task again in a tight loop. The owner is checked rather than the interrupt flag, which a
+   * cancelled attempt clears.
    */
   void pollQuietly(ScheduledExecutorService owner) {
     try {
+      int consecutiveFailures = 0;
       while (!owner.isShutdown()) {
         Attempt attempt = attempt();
         if (attempt == Attempt.NONE || attempt == Attempt.LEASE_LOST) {
+          return;
+        }
+        consecutiveFailures = attempt == Attempt.FAILED ? consecutiveFailures + 1 : 0;
+        if (consecutiveFailures == MAX_CONSECUTIVE_FAILURES) {
+          LOGGER.warn(
+              "Storage cleanup poll stopped after {} failures in a row; will continue on the next"
+                  + " interval",
+              consecutiveFailures);
           return;
         }
       }
