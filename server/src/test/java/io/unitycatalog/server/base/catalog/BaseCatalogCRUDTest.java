@@ -148,10 +148,11 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertCatalogNotExists(catalogList, CATALOG_NEW_NAME);
     assertCatalogNotExists(catalogList, COMMON_ENTITY_NAME);
 
-    // Updates that race a concurrent write, each on its own catalogs.
+    // Updates that race a concurrent write, each on its own catalogs. The gap lock case goes first
+    // because it needs the property table empty.
+    assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock();
     assertRenameKeepsAConcurrentCommentEdit();
     assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
-    assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock();
     assertUpdateRacingARenameIsNotFound();
 
     // Drops that race a concurrent write, each on its own catalogs.
@@ -236,8 +237,17 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
    * at READ COMMITTED takes no gap locks. Reverting only the isolation level is caught by {@link
    * #assertPropertiesUpdateReplacesConcurrentlyCommittedProperties}. On H2 and PostgreSQL, which
    * have no gap locks, this only checks that the update completes.
+   *
+   * <p>The gap lock covers only the gap around the held side's id, so the property table must be
+   * empty for the other catalog's insert to land in it. The test removes its catalogs afterwards.
    */
   private void assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock() throws Exception {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session.createQuery("select count(p) from PropertyDAO p", Long.class).uniqueResult())
+          .as("property rows before the gap lock case")
+          .isZero();
+    }
     UUID first = UUID.fromString(catalogOperations.createCatalog(newCatalog("gap_a")).getId());
     catalogOperations.createCatalog(newCatalog("gap_b"));
     ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -274,6 +284,8 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     } finally {
       executor.shutdownNow();
     }
+    catalogOperations.deleteCatalog("gap_a", Optional.of(false));
+    catalogOperations.deleteCatalog("gap_b", Optional.of(false));
   }
 
   /** A force delete that waits for a schema create deletes the new schema with the catalog. */

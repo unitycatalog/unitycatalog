@@ -29,6 +29,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -360,7 +361,9 @@ public class ExternalLocationUtils {
     if (hasStorageAlias(
         session,
         url,
-        DATA_SECURABLE_TYPES.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList(),
+        EXTERNAL_LOCATION_AND_DATA_SECURABLE_TYPES.stream()
+            .map(SECURABLE_TYPE_TO_DAO_MAP::get)
+            .toList(),
         true)) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
@@ -631,6 +634,19 @@ public class ExternalLocationUtils {
                 /* includeSubdir= */ false)
             .stream()
             .toList();
+    // Every spelling of the path must find the same location, so refuse it when another stored
+    // location covers it under another spelling.
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+        && hasStorageAlias(
+            session,
+            url,
+            List.of(SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.EXTERNAL_LOCATION)),
+            /* includeSubdir= */ false)) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Azure path spelling resolves to a different storage resource.");
+    }
     if (externalLocationDAOs.isEmpty()) {
       // Not found
       return Optional.empty();
@@ -1423,16 +1439,23 @@ public class ExternalLocationUtils {
   @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
 
   /**
-   * Credential policies, Azure prefix cleanup and local file access use the decoded path. Keep
-   * {@link #STORAGE_IDENTITY_MARKERS} in sync.
+   * Credential policies, Azure prefix cleanup and local file access use the decoded path. An Azure
+   * host names its account in any case, so it is compared in lower case; the container and path are
+   * not. Keep {@link #STORAGE_IDENTITY_MARKERS} in sync.
    */
   @VisibleForTesting
   static NormalizedURL storageIdentity(NormalizedURL location) {
     URI uri = location.toUri();
-    String scheme = uri.getScheme().startsWith("abfs") ? "abfs" : uri.getScheme();
+    boolean isAzure = uri.getScheme().startsWith("abfs");
+    String authority = uri.getAuthority();
+    if (isAzure && authority != null) {
+      int host = authority.lastIndexOf('@') + 1;
+      authority = authority.substring(0, host) + authority.substring(host).toLowerCase(Locale.ROOT);
+    }
     try {
       return NormalizedURL.from(
-          new URI(scheme, uri.getAuthority(), uri.getPath(), null, null).normalize());
+          new URI(isAzure ? "abfs" : uri.getScheme(), authority, uri.getPath(), null, null)
+              .normalize());
     } catch (URISyntaxException e) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid cloud storage path.", e);
     }
