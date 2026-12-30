@@ -687,8 +687,10 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 
 ## SCIM provisioning
 
-Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
-metastore owner can call it.
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. The metastore
+owner and an identity provider with a [SCIM token](#give-an-identity-provider-a-scim-token) can call
+it. An identity provider sees and changes only its own groups; see
+[Users and groups an identity provider owns](#users-and-groups-an-identity-provider-owns).
 
 * `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
   of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
@@ -778,7 +780,10 @@ Users and groups that existed before the upgrade are owned by `admin`.
 - A group has two member lists: the identity provider's and the admin's. A user is a member if it is in either. Each
   side adds, removes and replaces members only in its own list, so the identity provider's push never removes a
   member the admin added. The admin sees both lists in the owner extension (`idpMembers`, `adminMembers`); the
-  identity provider's `members` shows only its own list.
+  identity provider's `members` shows only its own list. The admin's `members` joins both lists, so on an identity
+  provider's group the admin can add and remove members but not replace them (400): writing back the members it read
+  would keep them after the identity provider removes them. Removing a member only the identity provider added
+  changes nothing, as for any user who is not in the admin's list.
 
 ### Try to log in with no user in the local database
 
