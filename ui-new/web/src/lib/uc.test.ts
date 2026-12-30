@@ -5,8 +5,16 @@ vi.mock("@/lib/transport", () => ({
 }));
 
 import { proxyClient } from "@/lib/transport";
-import { prettyJson, splitFullName, ucCall, ucJson, UCError } from "@/lib/uc";
+import {
+  enumLabel,
+  prettyJson,
+  splitFullName,
+  ucCall,
+  ucJson,
+  UCError,
+} from "@/lib/uc";
 import { setToken } from "@/lib/session";
+import { TableType, TableTypeSchema } from "@/gen/uc/v1/table_pb";
 
 const call = proxyClient.call as unknown as Mock;
 
@@ -99,5 +107,13 @@ describe("helpers", () => {
   it("prettyJson pretty-prints valid JSON and passes through invalid", () => {
     expect(prettyJson('{"a":1}')).toBe('{\n  "a": 1\n}');
     expect(prettyJson("not json")).toBe("not json");
+  });
+
+  it("enumLabel omits UNSPECIFIED (0), undefined, and unknown values", () => {
+    expect(enumLabel(TableTypeSchema, TableType.UNSPECIFIED)).toBeUndefined();
+    expect(enumLabel(TableTypeSchema, undefined)).toBeUndefined();
+    expect(enumLabel(TableTypeSchema, TableType.MANAGED)).toBe("MANAGED");
+    expect(enumLabel(TableTypeSchema, TableType.VIEW)).toBe("VIEW");
+    expect(enumLabel(TableTypeSchema, 99 as TableType)).toBeUndefined();
   });
 });

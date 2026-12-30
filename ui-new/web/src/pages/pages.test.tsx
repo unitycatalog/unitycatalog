@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
 import { ModelService, ModelVersionStatus } from "@/gen/uc/v1/model_pb";
@@ -183,6 +183,11 @@ async function clickTabs() {
   );
 }
 
+async function metaValue(label: string) {
+  const dt = await screen.findByText(label, { selector: "dt" });
+  return dt.nextElementSibling;
+}
+
 describe("CatalogsList", () => {
   it("lists catalogs", async () => {
     renderWithProviders(<CatalogsList />, options);
@@ -236,15 +241,85 @@ describe("TableDetails", () => {
       <TableDetails catalog="main" schema="default" table="events" />,
       options,
     );
-    expect(
-      await screen.findByRole("heading", { name: "events" }),
-    ).toBeInTheDocument();
+    const heading = await screen.findByRole("heading", { name: "events" });
     // Badges + columns come from the async table fetch.
-    expect(await screen.findByText("MANAGED")).toBeInTheDocument();
+    const header = within(heading.parentElement!);
+    expect(await header.findByText("MANAGED")).toBeInTheDocument();
+    expect(header.getByText("DELTA")).toBeInTheDocument();
     expect(screen.getByText("clickstream")).toBeInTheDocument();
     expect(screen.getByText("id")).toBeInTheDocument();
-    await clickTabs();
+    await userEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(await metaValue("Type")).toHaveTextContent(/^MANAGED$/);
+    expect(await metaValue("Format")).toHaveTextContent(/^DELTA$/);
+    await userEvent.click(screen.getByRole("tab", { name: "Permissions" }));
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
+  });
+
+  it("omits UNSPECIFIED format for a SQL view", async () => {
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="active_users" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          tables: {
+            ...rpc.tables,
+            getTable: () => ({
+              table: {
+                ...identity,
+                name: "active_users",
+                tableType: TableType.VIEW,
+                dataSourceFormat: DataSourceFormat.UNSPECIFIED,
+                columns: [],
+              },
+            }),
+          },
+        },
+      },
+    );
+    const heading = await screen.findByRole("heading", {
+      name: "active_users",
+    });
+    const header = within(heading.parentElement!);
+    expect(await header.findByText("VIEW")).toBeInTheDocument();
+    expect(header.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(await metaValue("Type")).toHaveTextContent(/^VIEW$/);
+    expect(await metaValue("Format")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+  });
+
+  it("omits UNSPECIFIED table type and format", async () => {
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="unknown_tbl" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          tables: {
+            ...rpc.tables,
+            getTable: () => ({
+              table: {
+                ...identity,
+                name: "unknown_tbl",
+                tableType: TableType.UNSPECIFIED,
+                dataSourceFormat: DataSourceFormat.UNSPECIFIED,
+                columns: [],
+              },
+            }),
+          },
+        },
+      },
+    );
+    const detailsTab = await screen.findByRole("tab", { name: "Details" });
+    const header = within(
+      screen.getByRole("heading", { name: "unknown_tbl" }).parentElement!,
+    );
+    expect(header.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+    await userEvent.click(detailsTab);
+    expect(await metaValue("Type")).toHaveTextContent(/^—$/);
+    expect(await metaValue("Format")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
   });
 });
 
@@ -346,14 +421,48 @@ describe("VolumeDetails", () => {
       <VolumeDetails catalog="main" schema="default" volume="vol" />,
       options,
     );
-    expect(
-      await screen.findByRole("heading", { name: "vol" }),
-    ).toBeInTheDocument();
+    const heading = await screen.findByRole("heading", { name: "vol" });
+    const header = within(heading.parentElement!);
+    expect(await header.findByText("MANAGED")).toBeInTheDocument();
+    expect(header.getByText("VOLUME")).toBeInTheDocument();
     // Storage location lives on the Details tab.
     await userEvent.click(await screen.findByRole("tab", { name: "Details" }));
+    expect(await metaValue("Type")).toHaveTextContent(/^MANAGED$/);
     await waitFor(() => expect(screen.getByText("s3://x")).toBeInTheDocument());
     await userEvent.click(screen.getByRole("tab", { name: "Permissions" }));
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
+  });
+
+  it("omits UNSPECIFIED volume type", async () => {
+    renderWithProviders(
+      <VolumeDetails catalog="main" schema="default" volume="vol" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          volumes: {
+            ...rpc.volumes,
+            getVolume: () => ({
+              volume: {
+                ...identity,
+                name: "vol",
+                volumeType: VolumeType.UNSPECIFIED,
+                storageLocation: "s3://x",
+              },
+            }),
+          },
+        },
+      },
+    );
+    const detailsTab = await screen.findByRole("tab", { name: "Details" });
+    const header = within(
+      screen.getByRole("heading", { name: "vol" }).parentElement!,
+    );
+    expect(header.getByText("VOLUME")).toBeInTheDocument();
+    expect(header.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+    await userEvent.click(detailsTab);
+    expect(await metaValue("Type")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
   });
 });
 
@@ -370,6 +479,82 @@ describe("FunctionDetails", () => {
     await clickTabs();
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
   });
+
+  it("renders parameter and return types from enumLabel when text is empty", async () => {
+    renderWithProviders(
+      <FunctionDetails catalog="main" schema="default" ucFunction="fn" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          functions: {
+            ...rpc.functions,
+            getFunction: () => ({
+              function: {
+                ...identity,
+                name: "fn",
+                fullDataType: "",
+                dataType: ColumnTypeName.DOUBLE,
+                inputParameters: [
+                  {
+                    name: "a",
+                    typeText: "",
+                    typeName: ColumnTypeName.STRING,
+                    position: 0,
+                  },
+                ],
+              },
+            }),
+          },
+        },
+      },
+    );
+    const param = await screen.findByText("a");
+    expect(
+      within(param.closest("tr")!).getAllByRole("cell")[2],
+    ).toHaveTextContent(/^STRING$/);
+    await userEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(await metaValue("Return type")).toHaveTextContent(/^DOUBLE$/);
+  });
+
+  it("omits UNSPECIFIED parameter and return types", async () => {
+    renderWithProviders(
+      <FunctionDetails catalog="main" schema="default" ucFunction="fn" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          functions: {
+            ...rpc.functions,
+            getFunction: () => ({
+              function: {
+                ...identity,
+                name: "fn",
+                fullDataType: "",
+                dataType: ColumnTypeName.UNSPECIFIED,
+                inputParameters: [
+                  {
+                    name: "b",
+                    typeText: "",
+                    typeName: ColumnTypeName.UNSPECIFIED,
+                    position: 0,
+                  },
+                ],
+              },
+            }),
+          },
+        },
+      },
+    );
+    const param = await screen.findByText("b");
+    expect(
+      within(param.closest("tr")!).getAllByRole("cell")[2],
+    ).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(await metaValue("Return type")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+  });
 });
 
 describe("ModelDetails", () => {
@@ -381,12 +566,46 @@ describe("ModelDetails", () => {
     expect(
       await screen.findByRole("heading", { name: "mdl" }),
     ).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: "v1" })).toHaveAttribute(
+    const versionLink = await screen.findByRole("link", { name: "v1" });
+    expect(versionLink).toHaveAttribute(
       "href",
       "/catalog/main/default/model/mdl/version/1",
     );
+    expect(
+      within(versionLink.closest("tr")!).getAllByRole("cell")[1],
+    ).toHaveTextContent(/^READY$/);
     await clickTabs();
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
+  });
+
+  it("omits UNSPECIFIED model version status", async () => {
+    renderWithProviders(
+      <ModelDetails catalog="main" schema="default" model="mdl" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          models: {
+            ...rpc.models,
+            listModelVersions: () => ({
+              versions: [
+                {
+                  ...identity,
+                  modelName: "mdl",
+                  version: 1n,
+                  status: ModelVersionStatus.UNSPECIFIED,
+                },
+              ],
+            }),
+          },
+        },
+      },
+    );
+    const versionLink = await screen.findByRole("link", { name: "v1" });
+    expect(
+      within(versionLink.closest("tr")!).getAllByRole("cell")[1],
+    ).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
   });
 });
 
@@ -443,6 +662,43 @@ describe("ModelVersionDetails", () => {
       options,
     );
     expect(await screen.findByText("s3://m")).toBeInTheDocument();
+    const header = within(
+      screen.getByRole("heading", { name: /mdl.*v1/ }).parentElement!,
+    );
+    expect(header.getByText("READY")).toBeInTheDocument();
+    expect(await metaValue("Status")).toHaveTextContent(/^READY$/);
+  });
+
+  it("omits UNSPECIFIED version status", async () => {
+    renderWithProviders(
+      <ModelVersionDetails
+        catalog="main"
+        schema="default"
+        model="mdl"
+        version="1"
+      />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          models: {
+            ...rpc.models,
+            getModelVersion: () => ({
+              modelVersion: {
+                ...identity,
+                modelName: "mdl",
+                version: 1n,
+                status: ModelVersionStatus.UNSPECIFIED,
+                source: "s3://m",
+              },
+            }),
+          },
+        },
+      },
+    );
+    expect(await screen.findByText("s3://m")).toBeInTheDocument();
+    expect(await metaValue("Status")).toHaveTextContent(/^—$/);
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
   });
 
   // Renders a pending version created by ada@example.com whose finalize fails.
