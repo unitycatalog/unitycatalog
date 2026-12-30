@@ -70,8 +70,9 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
   }
 
   @Test
-  public void testCreateExternalVolumeRejectsCloudStorageRoot() throws ApiException {
-    CreateVolumeRequestContent request =
+  public void testCreateVolumeRejectsInvalidRequests() throws ApiException {
+    // An external volume cannot be the root of a bucket.
+    CreateVolumeRequestContent rootLocation =
         new CreateVolumeRequestContent()
             .name("root_location_volume")
             .catalogName(TestUtils.CATALOG_NAME)
@@ -80,19 +81,16 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
             .storageLocation("s3://bucket/");
 
     assertThatExceptionOfType(ApiException.class)
-        .isThrownBy(() -> volumeOperations.createVolume(request))
+        .isThrownBy(() -> volumeOperations.createVolume(rootLocation))
         .satisfies(
             exception ->
                 assertThat(exception.getCode())
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
-  }
 
-  /** A create without a volume_type is an INVALID_ARGUMENT, and creates no volume. */
-  @Test
-  public void testCreateVolumeRequiresVolumeType() {
-    CreateVolumeRequestContent request =
+    // A create without a volume_type is refused and creates no volume.
+    CreateVolumeRequestContent noVolumeType =
         new CreateVolumeRequestContent()
             .name("no_type_volume")
             .catalogName(TestUtils.CATALOG_NAME)
@@ -101,7 +99,7 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
     String fullName = TestUtils.SCHEMA_FULL_NAME + ".no_type_volume";
 
     TestUtils.assertApiException(
-        () -> volumeOperations.createVolume(request),
+        () -> volumeOperations.createVolume(noVolumeType),
         ErrorCode.INVALID_ARGUMENT,
         "volume_type is required.");
     TestUtils.assertApiException(
