@@ -1,0 +1,25 @@
+# The bridge service that docker-compose.yaml and docker-compose-remote.yaml
+# extend. Each sets UC_SERVER and UI_AUTH_ENABLED and declares the cargo_config
+# secret, which extends doesn't carry over, so run one of those files, not this.
+services:
+  bridge:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+      args:
+        CARGO_REGISTRY_URL: "${CARGO_REGISTRY_URL:-}"
+        NPM_REGISTRY_URL: "${NPM_REGISTRY_URL:-}"
+      secrets:
+        - cargo_config
+    restart: unless-stopped
+    # Lets an in-flight RPC reach the bridge's 30-second Unity Catalog timeout.
+    stop_grace_period: 35s
+    environment:
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      OKTA_AUTH_ENABLED: "${OKTA_AUTH_ENABLED:-false}"
+      KEYCLOAK_AUTH_ENABLED: "${KEYCLOAK_AUTH_ENABLED:-false}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    # The bridge serves the SPA as well as its RPCs, so this is the UI's port.
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${UI_PORT:-3000}:8081"
+    init: true
