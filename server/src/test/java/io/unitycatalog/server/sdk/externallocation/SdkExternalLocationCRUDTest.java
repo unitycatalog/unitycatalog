@@ -1,5 +1,8 @@
 package io.unitycatalog.server.sdk.externallocation;
 
+import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
+import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.linecorp.armeria.client.WebClient;
@@ -8,9 +11,12 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
+import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.ExternalLocationInfo;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.S3CompatibleSettings;
+import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.client.model.UpdateExternalLocation;
 import io.unitycatalog.server.base.ServerConfig;
@@ -22,16 +28,23 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.base.volume.VolumeOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.storagecredential.SdkCredentialOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -179,6 +192,189 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
           .contains(ErrorCode.INVALID_ARGUMENT.name())
           .contains(request.getValue());
     }
+  }
+
+  /**
+   * Runs the base scenario, then the races between a write and an operation that waits for it. Each
+   * case has its own location at its own URL, so none overlaps another or the scenario's.
+   */
+  @Test
+  @Override
+  public void testExternalLocationCRUD() throws Exception {
+    super.testExternalLocationCRUD();
+
+    assertDropRacingARenameDoesNotDeleteTheRenamedExternalLocation();
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertCommentUpdateReturnsTheConcurrentlyChangedCredentialName();
+    assertCommentUpdateReturnsTheNameOfAConcurrentlyCreatedCredential();
+    assertUpdateRacingARenameIsNotFound();
+    assertDeleteWaitingBehindAWriteSeesATableItCreated();
+  }
+
+  /** A drop that waits for a concurrent rename must not delete the renamed external location. */
+  private void assertDropRacingARenameDoesNotDeleteTheRenamedExternalLocation() throws Exception {
+    UUID id = UUID.fromString(create("drop_race", raceUrl("drop_race")).getId());
+    externalLocationsToDelete.remove("drop_race");
+    externalLocationsToDelete.add("drop_race_renamed");
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    TestDatabase.setColumn(
+                        held, ExternalLocationDAO.class, id, "name", "drop_race_renamed"),
+                () -> {
+                  externalLocationOperations.deleteExternalLocation("drop_race", Optional.empty());
+                  return null;
+                }),
+        ErrorCode.NOT_FOUND,
+        "External location not found");
+
+    assertThat(externalLocationOperations.getExternalLocation("drop_race_renamed").getId())
+        .isEqualTo(id.toString());
+  }
+
+  /** A rename that waits for a concurrent edit of another column keeps that edit. */
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
+    UUID id = UUID.fromString(create("edit_race", raceUrl("edit_race")).getId());
+    externalLocationsToDelete.remove("edit_race");
+    externalLocationsToDelete.add("edited");
+
+    runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(held, ExternalLocationDAO.class, id, "comment", "held comment"),
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                "edit_race", new UpdateExternalLocation().newName("edited")));
+
+    ExternalLocationInfo renamed = externalLocationOperations.getExternalLocation("edited");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  /** A comment-only update that waits for a concurrent credential change names that credential. */
+  private void assertCommentUpdateReturnsTheConcurrentlyChangedCredentialName() throws Exception {
+    UUID id = UUID.fromString(create("cred_race", raceUrl("cred_race")).getId());
+    UUID anotherCredentialId = UUID.fromString(anotherCredentialInfo.getId());
+
+    ExternalLocationInfo updated =
+        runBlockedByHeldWrite(
+            held ->
+                TestDatabase.setColumn(
+                    held, ExternalLocationDAO.class, id, "credentialId", anotherCredentialId),
+            () ->
+                externalLocationOperations.updateExternalLocation(
+                    "cred_race", new UpdateExternalLocation().comment("patched")));
+
+    assertThat(updated.getCredentialId()).isEqualTo(anotherCredentialInfo.getId());
+    assertThat(updated.getCredentialName()).isEqualTo(ANOTHER_CREDENTIAL_NAME);
+    assertThat(updated.getComment()).isEqualTo("patched");
+    ExternalLocationInfo stored = externalLocationOperations.getExternalLocation("cred_race");
+    assertThat(stored.getComment()).isEqualTo("patched");
+    assertThat(stored.getCredentialName()).isEqualTo(ANOTHER_CREDENTIAL_NAME);
+  }
+
+  /** A comment-only update that waits for a credential created after it started names that one. */
+  private void assertCommentUpdateReturnsTheNameOfAConcurrentlyCreatedCredential()
+      throws Exception {
+    UUID id = UUID.fromString(create("new_cred_race", raceUrl("new_cred_race")).getId());
+    CredentialDAO newCredential =
+        CredentialDAO.from(
+            new io.unitycatalog.server.model.CreateCredentialRequest()
+                .name(NEW_CREDENTIAL_NAME)
+                .purpose(io.unitycatalog.server.model.CredentialPurpose.STORAGE)
+                .awsIamRole(
+                    new io.unitycatalog.server.model.AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
+            "test-user",
+            new EncryptedCredentialSecretStore(Optional.empty()));
+
+    ExternalLocationInfo updated =
+        runBlockedByHeldWrite(
+            held -> {
+              held.persist(newCredential);
+              TestDatabase.setColumn(
+                  held, ExternalLocationDAO.class, id, "credentialId", newCredential.getId());
+            },
+            () ->
+                externalLocationOperations.updateExternalLocation(
+                    "new_cred_race", new UpdateExternalLocation().comment("patched")));
+
+    assertThat(updated.getCredentialId()).isEqualTo(newCredential.getId().toString());
+    assertThat(updated.getCredentialName()).isEqualTo(NEW_CREDENTIAL_NAME);
+    assertThat(updated.getComment()).isEqualTo("patched");
+    ExternalLocationInfo stored = externalLocationOperations.getExternalLocation("new_cred_race");
+    assertThat(stored.getComment()).isEqualTo("patched");
+    assertThat(stored.getCredentialName()).isEqualTo(NEW_CREDENTIAL_NAME);
+    credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.of(true));
+  }
+
+  /** An update that waits for a concurrent rename of the location misses it, changing nothing. */
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
+    UUID id = UUID.fromString(create("update_race", raceUrl("update_race")).getId());
+    externalLocationsToDelete.remove("update_race");
+    externalLocationsToDelete.add("update_race_renamed");
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    TestDatabase.setColumn(
+                        held, ExternalLocationDAO.class, id, "name", "update_race_renamed"),
+                () ->
+                    externalLocationOperations.updateExternalLocation(
+                        "update_race", new UpdateExternalLocation().comment("lost"))),
+        ErrorCode.NOT_FOUND,
+        "External location not found");
+
+    ExternalLocationInfo renamed =
+        externalLocationOperations.getExternalLocation("update_race_renamed");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isNull();
+  }
+
+  /** A delete sees the table inserted by a transaction that simulates a writer holding the row. */
+  private void assertDeleteWaitingBehindAWriteSeesATableItCreated() throws Exception {
+    String url = raceUrl("delete_race");
+    UUID id = UUID.fromString(create("delete_race", url).getId());
+    UUID tableId = UUID.randomUUID();
+    UUID schemaId =
+        UUID.fromString(schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NAME).getSchemaId());
+
+    assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  // Holds the location row, and creates a table under it in the same commit.
+                  TestDatabase.setColumn(held, ExternalLocationDAO.class, id, "comment", "held");
+                  held.persist(
+                      TableInfoDAO.builder()
+                          .id(tableId)
+                          .name("race_table")
+                          .schemaId(schemaId)
+                          .type(TableType.EXTERNAL.getValue())
+                          .dataSourceFormat(DataSourceFormat.DELTA.getValue())
+                          .url(url + "/t")
+                          .columnCount(0)
+                          .createdAt(new Date())
+                          .build());
+                },
+                () -> {
+                  delete("delete_race", Optional.of(false));
+                  return null;
+                }),
+        ErrorCode.INVALID_ARGUMENT,
+        "External location still used by table '" + tableId + "'");
+
+    assertThat(externalLocationOperations.getExternalLocation("delete_race").getId())
+        .isEqualTo(id.toString());
+    assertThat(
+            tableOperations.getTable(CATALOG_NAME + "." + SCHEMA_NAME + ".race_table").getTableId())
+        .isEqualTo(tableId.toString());
+  }
+
+  /** A URL of its own for a race case, outside every other location's. */
+  private String raceUrl(String name) {
+    return testUrl() + "/" + name;
   }
 
   /** The S3 endpoint vended for a path. */

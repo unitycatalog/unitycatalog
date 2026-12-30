@@ -63,10 +63,11 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   private static final String EXTERNAL_LOCATION_NAME = "uc_testexternallocation";
   private static final String NEW_EXTERNAL_LOCATION_NAME = EXTERNAL_LOCATION_NAME + "_new";
   private static final String CREDENTIAL_NAME = "uc_testcredential";
-  private static final String ANOTHER_CREDENTIAL_NAME = "uc_testcredential_another";
+  protected static final String ANOTHER_CREDENTIAL_NAME = "uc_testcredential_another";
   protected static final String COMPAT_CREDENTIAL_NAME = "uc_testcredential_compat";
   protected static final String ANOTHER_COMPAT_CREDENTIAL_NAME = "uc_testcredential_compat_another";
-  private static final String DUMMY_ROLE_ARN = "arn:aws:iam::123456789012:role/role-name";
+  protected static final String NEW_CREDENTIAL_NAME = "uc_testcredential_new";
+  protected static final String DUMMY_ROLE_ARN = "arn:aws:iam::123456789012:role/role-name";
   // A bucket the server assumes its own role for, so its STS session policy is checked.
   private static final String ROLE_BUCKET = "s3://uc-role-bucket";
   private static final String ROOTED_CATALOG_NAME = "uc_testrootedcatalog";
@@ -145,7 +146,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
     super.tearDown();
   }
 
-  private String testUrl() {
+  protected String testUrl() {
     return "file://" + testDir + "/unitycatalog-test";
   }
 
@@ -176,7 +177,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testExternalLocationCRUD() throws ApiException {
+  public void testExternalLocationCRUD() throws Exception {
     // Create an external location
     CreateExternalLocation createExternalLocation =
         new CreateExternalLocation()
