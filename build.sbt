@@ -40,7 +40,9 @@ lazy val openSharingDependencies = Set(
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
 // must not need a Failsafe API that the pinned version lacks.
 lazy val icebergVersion = "1.12.0"
-lazy val jacksonVersion = "2.18.10"
+lazy val jacksonVersion = "2.21.10"
+// jackson-annotations is published as major.minor only from 2.20 onward (2.21.10 does not exist).
+lazy val jacksonAnnotationsVersion = "2.21"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
 lazy val log4jVersion = "2.26.1"
 lazy val awsSdkV1Version = "1.12.797"
@@ -190,7 +192,7 @@ lazy val controlApi = (project in file("target/control/java"))
     skipReleaseSettings,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
       "org.apache.httpcomponents" % "httpclient" % orgApacheHttpVersion,
@@ -235,7 +237,7 @@ lazy val client = (project in file("clients/java"))
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
     Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
@@ -430,7 +432,7 @@ lazy val server = (project in file("server"))
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
       // Jackson dependencies
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
@@ -567,7 +569,7 @@ lazy val server = (project in file("server"))
       "io.netty" % "netty-all" % nettyVersion,
       "io.netty" % "netty-tcnative-classes" % nettyTcnativeVersion,
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonVersion,
@@ -615,7 +617,7 @@ lazy val serverModels = (project in file("server") / "target" / "models")
     Compile / compile / javacOptions ++= javacRelease17,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
     ),
     // Generate model codes from both all.yaml and delta.yaml into the same output directory.
     // Both use "resteasy" for minimal server-side models (no client SDK dependencies).
@@ -659,7 +661,7 @@ lazy val controlModels = (project in file("server") / "target" / "controlmodels"
     Compile / compile / javacOptions ++= javacRelease17,
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
-      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion,
     ),
     // OpenAPI generation configs for generating model codes from the spec
     openApiInputSpec := (file(".") / "api" / "control.yaml").toString,
@@ -898,6 +900,7 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
     ),
@@ -924,6 +927,7 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
     ),
@@ -1022,6 +1026,7 @@ lazy val integrationTests = (project in file("integration-tests"))
       "com.fasterxml.jackson.core" % "jackson-annotations" % sparkJacksonAnnotationsVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % sparkJacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
+      "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
