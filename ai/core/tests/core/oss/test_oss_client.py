@@ -2248,6 +2248,80 @@ def test_sync_call_from_task_woken_during_another_sync_sandbox_call_returns(
     assert first_value == (None if first_await == "sleep" else 3)
 
 
+def test_importing_the_client_leaves_asyncio_run_unchanged():
+    loops = []
+
+    async def record_loop():
+        loops.append(asyncio.get_running_loop())
+        return 1
+
+    assert asyncio.run(record_loop()) == 1
+    assert loops[0].is_closed(), "asyncio.run no longer closes the loop it ran on"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="loop_factory is new in Python 3.12")
+def test_importing_the_client_keeps_asyncio_run_loop_factory():
+    # uvicorn.run and uvloop.run start their loop this way.
+    assert asyncio.run(asyncio.sleep(0, result=1), loop_factory=asyncio.new_event_loop) == 1
+
+
+class UnpatchableLoop(asyncio.SelectorEventLoop):
+    """
+    A loop that runs one coroutine at a time, as uvloop's does: running another one to completion
+    while it is running raises "This event loop is already running".
+    """
+
+    _check_running = asyncio.BaseEventLoop._check_running
+    _run_once = asyncio.BaseEventLoop._run_once
+    run_forever = asyncio.BaseEventLoop.run_forever
+    run_until_complete = asyncio.BaseEventLoop.run_until_complete
+
+
+def run_on_unpatchable_loop(make_coroutine, timeout: float = 30):
+    loop = UnpatchableLoop()
+    try:
+        return loop.run_until_complete(asyncio.wait_for(make_coroutine(), timeout))
+    finally:
+        loop.close()
+
+
+def test_sync_methods_called_on_a_running_loop_that_cannot_nest_return():
+    name = f"{CATALOG}.{SCHEMA}.add"
+
+    async def call_sync_methods():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode="local"
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            stored_python_function(
+                name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+            ),
+        )
+        try:
+            function_info = client.get_function(name)
+            result = client.execute_function(name, {"a": 1, "b": 2})
+            return function_info.full_name, result.value
+        finally:
+            client.close()
+
+    assert run_on_unpatchable_loop(call_sync_methods) == (name, 3)
+
+
+def test_run_in_sandbox_called_on_a_running_loop_that_cannot_nest_returns(monkeypatch):
+    async def fake_sandbox(func, params):
+        await asyncio.sleep(0)
+        return True, func(**params)
+
+    monkeypatch.setattr("unitycatalog.ai.core.executor.local.run_in_sandbox_async", fake_sandbox)
+
+    async def call_run_in_sandbox():
+        return run_in_sandbox(lambda a: a + 1, {"a": 1})
+
+    assert run_on_unpatchable_loop(call_run_in_sandbox) == (True, 2)
+
+
 @pytest.mark.asyncio
 async def test_to_dict(uc_client):
     client_dict = uc_client.to_dict()
@@ -4093,6 +4167,12 @@ def function_client(host: str) -> UnitycatalogFunctionClient:
     return UnitycatalogFunctionClient(api_client=ApiClient(configuration=Configuration(host=host)))
 
 
+async def wait_until(condition: Callable[[], bool], timeout: float = 5) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+
+
 class CloseRecordingRESTClient(RESTClientObject):
     closed = []
     slow_close = False
@@ -4126,6 +4206,10 @@ async def test_close_releases_the_client_and_later_calls_raise(not_found_server,
             await client.close_async()
         else:
             await api_client.close()
+    if close == "close":
+        # A sync close on the loop that owns the original session can't wait for that session to
+        # close, since the loop runs the close only once the caller gives it control back.
+        await wait_until(lambda: len(CloseRecordingRESTClient.closed) == 2)
 
     assert len(CloseRecordingRESTClient.closed) == 2, "the original session was not closed"
     assert CloseRecordingRESTClient.closed.count(replaced_rest_client) == 1
@@ -4766,9 +4850,10 @@ def test_a_replaced_session_closed_from_its_own_loop_is_not_dropped(not_found_se
         )
         await response.read()
         holder["session"] = api_client.rest_client.pool_manager
-        # Shutdown runs on the loop that owns the session, so the session is closed by the time
-        # close returns.
+        # Shutdown runs on the loop that owns the session, so the session is closed on it once
+        # close returns and the loop runs again.
         UnitycatalogFunctionClient(api_client=api_client).close()
+        await wait_until(lambda: holder["session"].closed)
 
     asyncio.run(use_and_close_on_the_same_loop())
     assert holder["session"].closed, "the original session was dropped"

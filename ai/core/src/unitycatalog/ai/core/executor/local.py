@@ -32,6 +32,7 @@ from unitycatalog.ai.core.executor.common import (
     TIMEOUT_ERROR_MESSAGE,
     no_result_error_message,
 )
+from unitycatalog.ai.core.utils.async_utils import run_coroutine_sync
 
 _logger = logging.getLogger(__name__)
 
@@ -307,9 +308,8 @@ def run_in_sandbox(func: Callable[..., Any], params: dict[str, Any]) -> tuple[bo
     Executes the given function in a sandboxed subprocess using multiprocessing
     with resource limits and a restricted import mechanism.
 
-    This function first checks if an event loop is already running. If one is found
-    (e.g. in a Jupyter environment), it uses that loop's run_until_complete method;
-    otherwise, it creates a new event loop with asyncio.run().
+    It runs run_in_sandbox_async with run_coroutine_sync, so it also works from a thread
+    whose event loop is running (e.g. in a Jupyter environment).
 
     Parameters:
         func: The callable to execute.
@@ -320,15 +320,4 @@ def run_in_sandbox(func: Callable[..., Any], params: dict[str, Any]) -> tuple[bo
     """
     if not callable(func):
         raise TypeError("The provided function is not callable.")
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        # No running loop: create one and schedule the coroutine as a task.
-        loop = asyncio.new_event_loop()
-        try:
-            task = loop.create_task(run_in_sandbox_async(func, params))
-            return loop.run_until_complete(task)
-        finally:
-            loop.close()
-    else:
-        return loop.run_until_complete(run_in_sandbox_async(func, params))
+    return run_coroutine_sync(run_in_sandbox_async(func, params))
