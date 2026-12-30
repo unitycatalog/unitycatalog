@@ -326,11 +326,14 @@ public class MetadataService {
       NormalizedURL persistedTableLocation) {
     validateTableMetadataLocation(tableMetadata, persistedTableLocation);
     validateMetadataLocation(metadataLocation, persistedTableLocation);
+    metadataLocation.validateCloudStoragePath();
     try (FileIO fileIO =
         fileOperations.getFileIO(persistedTableLocation, CredentialContext.READ_WRITE)) {
       // The name is unique (UUID). TableMetadataParser.write uses OutputFile.create(), whose
       // existence check is a HEAD; some S3-compatible storage answers HEAD of a missing key with
       // 403 under a vended session that grants s3:ListBucket only with s3:prefix.
+      // validateCloudStoragePath() rejects cloud queries/fragments that S3FileIO would cut from
+      // the key, so the UUID file name yields a unique object key.
       TableMetadataParser.overwrite(
           tableMetadata, fileIO.newOutputFile(metadataLocation.toString()));
     }
@@ -568,6 +571,7 @@ public class MetadataService {
     validateTableMetadataLocation(tableMetadata, persistedTableLocation);
     NormalizedURL metadataLocation = newMetadataLocation(tableMetadata, version);
     validateMetadataLocation(metadataLocation, persistedTableLocation);
+    metadataLocation.validateCloudStoragePath();
     return metadataLocation;
   }
 

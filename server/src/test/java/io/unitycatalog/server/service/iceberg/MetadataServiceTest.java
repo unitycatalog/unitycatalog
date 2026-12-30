@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -522,6 +523,69 @@ public class MetadataServiceTest {
                     metadataWithWrongTableRoot, tableLocation))
         .isInstanceOf(RuntimeException.class)
         .hasMessageContaining("must match the persisted table location");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/metadata?x", "/metadata#x", "/metadata?", "/metadata#"})
+  public void newMetadataLocationRejectsCloudWriteMetadataPathWithQueryOrFragment(String suffix) {
+    NormalizedURL tableLocation = NormalizedURL.from("s3://bucket/table");
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            tableLocation.toString(),
+            Map.of(TableProperties.WRITE_METADATA_LOCATION, tableLocation + suffix));
+
+    assertThatThrownBy(() -> MetadataService.newMetadataLocation(metadata, 0, tableLocation))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure).hasMessageContaining("must not contain a query or a fragment");
+            });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"?x", "#x"})
+  public void writeTableMetadataRejectsCloudMetadataLocationWithQueryOrFragment(String suffix) {
+    NormalizedURL tableLocation = NormalizedURL.from("s3://bucket/table");
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            tableLocation.toString(),
+            Map.of());
+    NormalizedURL metadataLocation =
+        NormalizedURL.from(tableLocation + "/metadata/00000-a.metadata.json" + suffix);
+
+    assertThatThrownBy(
+            () -> metadataService.writeTableMetadata(metadata, metadataLocation, tableLocation))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure).hasMessageContaining("must not contain a query or a fragment");
+            });
+    verify(mockFileOperations, never()).getFileIO(any());
+    verify(mockFileOperations, never()).getFileIO(any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a#b", "a?b"})
+  public void newMetadataLocationAcceptsLocalPathWithQueryOrFragmentCharacters(
+      String directory, @TempDir Path root) {
+    assumeFalse(directory.contains("?") && File.separatorChar == '\\', "Windows rejects '?'");
+    Path tableRoot = root.resolve(directory);
+    NormalizedURL tableLocation = NormalizedURL.from(tableRoot.toUri());
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            tableLocation.toString(),
+            Map.of(TableProperties.WRITE_METADATA_LOCATION, tableLocation + "/metadata"));
+
+    assertThatCode(() -> MetadataService.newMetadataLocation(metadata, 0, tableLocation))
+        .doesNotThrowAnyException();
   }
 
   @Test
