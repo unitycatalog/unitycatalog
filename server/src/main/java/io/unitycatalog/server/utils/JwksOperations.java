@@ -144,7 +144,7 @@ public class JwksOperations {
     JwkProvider jwkProvider = loadJwkProvider(issuer);
     Jwk jwk;
     try {
-      jwk = jwkProvider.get(keyId);
+      jwk = findJwk(jwkProvider, keyId);
     } catch (JwkException e) {
       if (e instanceof NetworkException && !(e.getCause() instanceof RefreshRateLimitedException)) {
         LOGGER.warn("Failed to get signing key '{}' for issuer '{}'", keyId, issuer, e);
@@ -167,6 +167,22 @@ public class JwksOperations {
         .acceptIssuedAt(CLOCK_SKEW_SECONDS)
         .acceptNotBefore(CLOCK_SKEW_SECONDS)
         .build();
+  }
+
+  /**
+   * Looks up a key, and once more when the refresh was refused by the rate limit. A lookup that
+   * waited for another request's fetch is refused, but that fetch has by then cached the key set,
+   * so the second lookup finds the key if the set holds it.
+   */
+  private static Jwk findJwk(JwkProvider jwkProvider, String keyId) throws JwkException {
+    try {
+      return jwkProvider.get(keyId);
+    } catch (NetworkException e) {
+      if (!(e.getCause() instanceof RefreshRateLimitedException)) {
+        throw e;
+      }
+      return jwkProvider.get(keyId);
+    }
   }
 
   @SneakyThrows
@@ -374,7 +390,8 @@ public class JwksOperations {
       // jwks-rsa rejects the whole key set when one entry is not an object with a "kty".
       try {
         Jwk.fromValues(mapper.convertValue(key, new TypeReference<Map<String, Object>>() {}));
-      } catch (IllegalArgumentException e) {
+      } catch (IllegalArgumentException | ClassCastException | NullPointerException e) {
+        // jwks-rsa throws the last two for a null entry and for a kid or kty that is not a string.
         throw new IOException("Could not get signing keys: the response has an invalid key");
       }
     }
