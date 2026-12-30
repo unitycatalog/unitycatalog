@@ -1446,6 +1446,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         400,
         BadRequestException.class,
         "was created for format DELTA, not ICEBERG");
+    assertThat(Path.of(URI.create(deltaStaging.getStagingLocation())).resolve("metadata"))
+        .doesNotExist();
 
     // The rejected commits left both staging tables uncommitted.
     assertThat(
