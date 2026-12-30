@@ -74,19 +74,19 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step of a track, and refuse when they find some, changing nothing in that
 track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
 checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
-For example, for a database that is at version 39, where the pending step V40 makes schema names
+For example, for a database that is at version 40, where the pending step V41 makes schema names
 lower-case and unique:
 
 ```
-Schema: version 39 -> 40 (1 pending step)
+Schema: version 40 -> 41 (1 pending step)
 
   +------+-----------------------------------+----------+
   | Step | What it does                      | Status   |
   +------+-----------------------------------+----------+
-  | V40  | lowercase and unique schema names | will run |
+  | V41  | lowercase and unique schema names | will run |
   +------+-----------------------------------+----------+
 
-[x] Step V40 would leave existing rows that break a unique key
+[x] Step V41 would leave existing rows that break a unique key
   +-------------------------------+------------------+---------------+
   | unique key                    | duplicate groups | rows involved |
   +-------------------------------+------------------+---------------+
@@ -190,7 +190,7 @@ every case the renames already made stay.
 
 ### Object names become lower-case and unique
 
-Schema steps V37 to V44 make every object name lower-case and unique, one list per step:
+Schema steps V38 to V45 make every object name lower-case and unique, one list per step:
 
 | Names | Unique within |
 |---|---|
@@ -210,6 +210,15 @@ differ only in case in different catalogs or schemas are not duplicates, and nee
 the upgrade the server stores and returns every name in lower-case, and a request that names an
 object in any case finds it. Column names, function parameter names, comments and storage paths
 keep their case. `owner`, `created_by` and `updated_by` keep the case they were stored with.
+
+A name that is longer once lower-cased than its column (a few characters, such as `İ`, become two when
+lower-cased) cannot be stored, so the upgrade refuses before any step runs and names the column, how many
+values and the first one, with what to do about each column. A column is measured as its database counts
+it: in UTF-16 units on H2, in code points on PostgreSQL and MySQL. `--fix-duplicates` does not repair it. Stop
+every server and rename the object with the previous release, except for a view dependency (recreate the
+view with a shorter name), a staging table (the API cannot rename it, so shorten its row in
+`uc_staging_tables` with `UPDATE ... SET name = <shorter name> WHERE name = <the value shown>`) and a shared object (rename the Unity Catalog object it names, then remove
+it from the share and add it again). Then run the upgrade again.
 
 Before `--fix-duplicates` renames a catalog, schema, table, view or function, it lists the views
 whose recorded dependencies name that row. It does not rewrite their SQL, and after the upgrade the
@@ -496,6 +505,11 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 : Followed by a table with one row per key: the table, its columns, and how many groups and rows
   share a key value. Nothing was changed. See [Steps that add a unique key](#steps-that-add-a-unique-key):
   stop every server, run `bin/start-uc-server --fix-duplicates`, then run the command again.
+
+`Existing values would be too long for their column once lower-cased`
+: Followed by one line per column: the table and column, its width, how many values are too long and the
+  first one, then a `Fix:` line that says what to do for that column. Nothing was changed. Stop every server,
+  make those changes, then run the command again. See [Steps that add a unique key](#steps-that-add-a-unique-key).
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`
 : An object that is not the track's (Unity Catalog's or OpenSharing's) holds a name that the step needs, in a namespace that the

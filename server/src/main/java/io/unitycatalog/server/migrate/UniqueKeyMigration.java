@@ -7,9 +7,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.flywaydb.core.api.migration.BaseJavaMigration;
@@ -30,6 +32,9 @@ public abstract class UniqueKeyMigration extends BaseJavaMigration {
 
   /** PostgreSQL cuts a longer identifier (MySQL allows 64), and would then name it wrongly. */
   private static final int MAX_CONSTRAINT_NAME = 63;
+
+  /** The columns that hold a dotted full name, as {@code table.column}. */
+  private static final Set<String> FULL_NAME_COLUMNS = Set.of("os_shared_data_objects.full_name");
 
   /** How many rows one page of the lower-casing reads, and one batch of its UPDATE writes. */
   private static final int PAGE_SIZE = 1000;
@@ -204,6 +209,31 @@ public abstract class UniqueKeyMigration extends BaseJavaMigration {
   }
 
   /**
+   * A dotted name ({@code catalog.schema.table}) with each part lowercased on its own, as the steps
+   * lowercased each stored name. Lowercasing the whole string differs for a capital sigma that ends
+   * a part: alone it becomes {@code ς}, but before a {@code .} and a letter it becomes {@code σ}.
+   */
+  public static String lowercaseFullName(String value) {
+    if (value == null) {
+      return null;
+    }
+    return Arrays.stream(value.split("\\.", -1))
+        .map(UniqueKeyMigration::lowercase)
+        .collect(Collectors.joining("."));
+  }
+
+  /**
+   * The lower-cased {@code value} of {@code table.column}: part by part for a column that holds a
+   * full name, as {@link #lowercase} otherwise. Every step, check and repair that lower-cases a
+   * column goes through here, so that all agree on what two values that differ only in case are.
+   */
+  static String lowercase(String table, String column, String value) {
+    return FULL_NAME_COLUMNS.contains(table + "." + column)
+        ? lowercaseFullName(value)
+        : lowercase(value);
+  }
+
+  /**
    * Lower-cases the key's lowercased columns in Java, writing back the rows that change by primary
    * key. The database's own {@code LOWER} differs between databases and follows the locale.
    */
@@ -312,7 +342,7 @@ public abstract class UniqueKeyMigration extends BaseJavaMigration {
     int count = key.lowercase().size();
     for (int i = 0; i < count; i++) {
       String value = rs.getString(i + 2);
-      String lowered = lowercase(value);
+      String lowered = lowercase(key.table(), key.lowercase().get(i), value);
       changed |= !Objects.equals(value, lowered);
       update.setString(i + 1, lowered);
     }

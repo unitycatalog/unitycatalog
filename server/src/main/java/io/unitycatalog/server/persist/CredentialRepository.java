@@ -195,8 +195,15 @@ public class CredentialRepository {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
           }
 
-          // A GCP key can only be used for gs:// paths, so updates cannot switch to or from it.
+          // An Azure service principal can only be used for abfss:// paths, and its secret cannot
+          // be updated through this endpoint. A GCP key can only be used for gs:// paths, so
+          // updates cannot switch to or from it.
           if (requestedTypeCount == 1) {
+            ValidationUtils.checkArgument(
+                existingCredential.getCredentialType() != CredentialType.AZURE_SERVICE_PRINCIPAL,
+                "Storage credential '%s' is an azure_service_principal credential, so aws_iam_role,"
+                    + " s3_compatible_access_key, and gcp_service_account_key cannot be set on it.",
+                name);
             boolean isGcp =
                 existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY;
             ValidationUtils.checkArgument(
@@ -411,11 +418,7 @@ public class CredentialRepository {
         // In id order, so servers starting together lock the rows in the same order.
         .createQuery(
             "FROM CredentialDAO WHERE credentialType IN :types ORDER BY id", CredentialDAO.class)
-        .setParameterList(
-            "types",
-            List.of(
-                CredentialDAO.CredentialType.S3_COMPATIBLE,
-                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY))
+        .setParameterList("types", CredentialDAO.CredentialType.withStoredSecret())
         .list();
   }
 

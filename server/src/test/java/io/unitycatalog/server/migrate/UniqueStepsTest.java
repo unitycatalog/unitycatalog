@@ -423,6 +423,27 @@ class UniqueStepsTest {
   }
 
   /**
+   * A unique email that is too long once lower-cased (each İ lower-cases to two characters) breaks
+   * V33 after V32 has been applied, so the preflight refuses it before any step runs.
+   */
+  @Test
+  void refusesAnEmailTooLongOnceLowercasedBeforeAnyStep() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "31");
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO uc_users (id, name, email, state, created_at) VALUES (%s, 'Long', '%s',"
+                + " 'ENABLED', CURRENT_TIMESTAMP)")
+            .formatted(id(kind, 1), "İ".repeat(128)));
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("uc_users.email (255 characters): 1 value(s)");
+    assertThat(migrator.recordedVersion()).isEqualTo("31");
+  }
+
+  /**
    * When two users have the very same address, its rows stay with the address while one of them
    * still has it, and the fixer says so; they move with the last of them to lose the address. (The
    * fixer runs only on a known schema, where every carried-over column exists from the baseline
@@ -1236,8 +1257,8 @@ class UniqueStepsTest {
   }
 
   /**
-   * V37 to V44, the shipped steps that lower-case and key the object-name lists, on rows that break
-   * all eight keys ({@code db/unique-fixtures/<database>/V37.sql} holds them for every step): the
+   * V38 to V45, the shipped steps that lower-case and key the object-name lists, on rows that break
+   * all eight keys ({@code db/unique-fixtures/<database>/V38.sql} holds them for every step): the
    * upgrade refuses, {@code --fix-duplicates} renames one row of each group, and the upgrade then
    * lower-cases every name and keys the lists. The fixture also holds names that differ in case in
    * different parents, a function and a model with one name, and staging tables with one name; none
@@ -1254,7 +1275,7 @@ class UniqueStepsTest {
             UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
                 + "/"
                 + kind.folder()
-                + "/V37.sql"));
+                + "/V38.sql"));
 
     List<String> keys =
         List.of(
@@ -1378,6 +1399,156 @@ class UniqueStepsTest {
   }
 
   /**
+   * A name that gets longer when lower-cased ({@code İ} becomes two characters) must be refused
+   * before any step runs when the lower-cased name no longer fits its column, as a duplicate is.
+   */
+  @Test
+  void schemaNameExpansionIsRefusedBeforeAnyStep() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+    insertCatalog(kind, 1, "main", "NULL", "NULL", "NULL");
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_schemas (id, name, catalog_id) VALUES (%s, '%s', %s)"
+            .formatted(id(kind, 2), "İ".repeat(128), id(kind, 1)));
+
+    Throwable refused = catchThrowable(migrator::upgradeSchema);
+
+    assertThat(migrator.recordedVersion()).isEqualTo("36");
+    assertThat(refused)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("uc_schemas.name (255 characters): 1 value(s)")
+        .hasMessageContaining("rename it with the previous release");
+  }
+
+  /** A name that is exactly as long as its column once lower-cased (127 İ become 254) fits. */
+  @Test
+  void schemaNameThatFitsOnceLowercasedIsUpgraded() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+    insertCatalog(kind, 1, "main", "NULL", "NULL", "NULL");
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_schemas (id, name, catalog_id) VALUES (%s, '%s', %s)"
+            .formatted(id(kind, 2), "İ".repeat(127), id(kind, 1)));
+
+    migrator.upgradeSchema();
+
+    assertThat(rows("SELECT name FROM uc_schemas")).containsExactly("i̇".repeat(127));
+  }
+
+  /**
+   * H2 measures a VARCHAR in UTF-16 units, PostgreSQL and MySQL in code points. 127 characters
+   * outside the BMP then İ lower-case to 256 UTF-16 units but 129 code points, so only H2 refuses.
+   */
+  @Test
+  void expansionIsMeasuredInTheDatabasesOwnLengthUnit() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+    insertCatalog(kind, 1, "main", "NULL", "NULL", "NULL");
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_schemas (id, name, catalog_id) VALUES (%s, '%s', %s)"
+            .formatted(id(kind, 2), "𝐀".repeat(127) + "İ", id(kind, 1)));
+
+    if (kind == DatabaseKind.H2) {
+      assertThat(catchThrowable(migrator::upgradeSchema))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("uc_schemas.name (255 characters): 1 value(s)");
+      assertThat(migrator.recordedVersion()).isEqualTo("36");
+    } else {
+      migrator.upgradeSchema();
+      assertThat(rows("SELECT name FROM uc_schemas")).containsExactly("𝐀".repeat(127) + "i̇");
+    }
+  }
+
+  /** A value that only gets lower-cased, with no key, is refused too when it would not fit. */
+  @Test
+  void dependencyNameExpansionIsRefusedBeforeAnyStep() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO uc_dependencies (id, dependent_id, dependency_catalog, dependency_schema,"
+                + " dependency_name, dependency_type, dependent_type)"
+                + " VALUES (%s, %s, 'main', 'sales', '%s', 'TABLE', 'TABLE')")
+            .formatted(id(kind, 2), id(kind, 3), "İ".repeat(128)));
+    insertStagingTable(kind, 4, "NULL");
+    insertStagingTable(kind, 5, "NULL");
+    UpgradeTestUtils.execute(
+        db,
+        "UPDATE uc_staging_tables SET name = '%s' WHERE id = %s"
+            .formatted("İ".repeat(128), id(kind, 4)));
+
+    Throwable refused = catchThrowable(migrator::upgradeSchema);
+
+    assertThat(migrator.recordedVersion()).isEqualTo("36");
+    assertThat(refused)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("uc_dependencies.dependency_name (255 characters): 1 value(s)")
+        .hasMessageContaining("uc_staging_tables.name (255 characters): 1 value(s)")
+        // Each column says what to do: --fix-duplicates repairs neither, and the API cannot
+        // rename a staging table or edit a dependency row.
+        .hasMessageContaining("recreate the view that names it with a shorter name")
+        .hasMessageContaining("UPDATE uc_staging_tables SET name");
+
+    // The printed repair, with its placeholders filled in, shortens the long row and no other.
+    Matcher repair =
+        Pattern.compile("UPDATE uc_staging_tables SET name = <[^>]+> WHERE name = <[^>]+>")
+            .matcher(refused.getMessage());
+    assertThat(repair.find()).isTrue();
+    UpgradeTestUtils.execute(
+        db,
+        repair
+            .group()
+            .replaceFirst("<[^>]+>", "'shortened'")
+            .replaceFirst("<[^>]+>", "'" + "İ".repeat(128) + "'"));
+    assertThat(rows("SELECT name FROM uc_staging_tables"))
+        .containsExactlyInAnyOrder("shortened", "t5");
+
+    // --check-schema reports the same refusal and fails, so it cannot say OK for a database that
+    // --upgrade-schema then refuses.
+    ByteArrayOutputStream checked = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(checked, true, StandardCharsets.UTF_8)))
+        .isOne();
+    assertThat(checked.toString(StandardCharsets.UTF_8))
+        .contains(
+            "Existing values would be too long for their column once lower-cased",
+            "uc_dependencies.dependency_name (255 characters): 1 value(s), the first İİİ");
+  }
+
+  /** The OpenSharing track's shared-object full names are refused when they would not fit. */
+  @Test
+  void sharedObjectNameExpansionIsRefusedBeforeAnyStep() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    UpgradeTestUtils.migrateTo(db, migrator, "8");
+    String now = "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP";
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO os_shares (created_at, updated_at, id, name, owner_id) VALUES (%s, %s,"
+                .formatted(now, id(kind, 1))
+            + " 'share1', 'owner')");
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO os_shared_data_objects (created_at, updated_at, type, id, share_id,"
+                + " full_name, shared_as_schema, shared_as_name)"
+                + " VALUES (%s, 'TABLE', %s, %s, '%s', 's', 'a')")
+            .formatted(now, id(kind, 2), id(kind, 1), "İ".repeat(257)));
+
+    Throwable refused = catchThrowable(migrator::upgradeSchema);
+
+    assertThat(migrator.recordedVersion()).isEqualTo("8");
+    assertThat(refused)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("os_shared_data_objects.full_name");
+  }
+
+  /**
    * The views listed before a rename are those that name the renamed row, not the row that keeps
    * the name, even on a MySQL database whose default collation ignores case (the documented
    * deployment is binary, but an upgraded database may not be).
@@ -1397,7 +1568,7 @@ class UniqueStepsTest {
             UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
                 + "/"
                 + kind.folder()
-                + "/V37.sql"));
+                + "/V38.sql"));
     // The answers rename the catalog 'main'; 'Main' keeps its name. This view names only 'Main'.
     UpgradeTestUtils.execute(
         db,
@@ -1445,7 +1616,14 @@ class UniqueStepsTest {
             + ", "
             + object.formatted(now, id(kind, 3), id(kind, 1), "main.sales.users", "b")
             + ", "
-            + object.formatted(now, id(kind, 4), id(kind, 1), "main.sales.orders", "c"));
+            + object.formatted(now, id(kind, 4), id(kind, 1), "main.sales.orders", "c")
+            // A capital sigma that ends a part lower-cases to ς, as the catalog's own name does,
+            // and
+            // so collides with the object stored as ας.
+            + ", "
+            + object.formatted(now, id(kind, 5), id(kind, 1), "ΑΣ.Sales.Files", "d")
+            + ", "
+            + object.formatted(now, id(kind, 6), id(kind, 1), "ας.sales.files", "e"));
 
     // Two objects of the share that differ only in case would collide once lower-cased.
     assertThatThrownBy(migrator::upgradeSchema)
@@ -1454,7 +1632,8 @@ class UniqueStepsTest {
     assertThat(
             migrator.fixDuplicates(
                 new ByteArrayInputStream(
-                    "2\nrenamed\n2\nmain.sales.orders_old\n".getBytes(StandardCharsets.UTF_8)),
+                    "2\nrenamed\n2\nmain.sales.orders_old\n2\nmain.sales.files_old\n"
+                        .getBytes(StandardCharsets.UTF_8)),
                 new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
         .isZero();
 
@@ -1463,11 +1642,15 @@ class UniqueStepsTest {
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
     assertThat(values("os_shared_data_objects", "full_name"))
         .containsExactlyInAnyOrder(
-            "main.sales.orders", "main.sales.orders_old", "main.sales.users");
+            "main.sales.orders",
+            "main.sales.orders_old",
+            "main.sales.users",
+            "ας.sales.files",
+            "main.sales.files_old");
   }
 
   /**
-   * V41 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
+   * V42 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
    * MySQL) has committed, and nothing recorded: the rerun finds the step's after-schema and records
    * it without running. Every lower-casing of the step must therefore come before that key.
    */
@@ -1483,16 +1666,16 @@ class UniqueStepsTest {
             UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
                 + "/"
                 + kind.folder()
-                + "/V37.sql"));
+                + "/V38.sql"));
     String answers = "2\nrenamed\n".repeat(8);
     assertThat(
             migrator.fixDuplicates(
                 new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
                 new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
         .isZero();
-    UpgradeTestUtils.migrateTo(db, migrator, "40");
+    UpgradeTestUtils.migrateTo(db, migrator, "41");
 
-    // Run V41 as Flyway does, and stop right after the ALTER of its unique key.
+    // Run V42 as Flyway does, and stop right after the ALTER of its unique key.
     try (Connection real = db.dataSource().getConnection()) {
       Connection stopping =
           (Connection)
@@ -1518,7 +1701,7 @@ class UniqueStepsTest {
                   });
       Context context = mock(Context.class);
       when(context.getConnection()).thenReturn(stopping);
-      assertThatThrownBy(() -> new V41__lowercase_and_unique_table_names().migrate(context))
+      assertThatThrownBy(() -> new V42__lowercase_and_unique_table_names().migrate(context))
           .hasMessage("stopped after the unique key");
     }
 
@@ -1567,7 +1750,7 @@ class UniqueStepsTest {
     }
   }
 
-  /** The id that the V37 fixture gives its row {@code n}. */
+  /** The id that the V38 fixture gives its row {@code n}. */
   private static String fixtureId(DatabaseKind kind, int n) {
     return kind == DatabaseKind.MYSQL
         ? "UNHEX('%08x000000000000000000000000')".formatted(n)

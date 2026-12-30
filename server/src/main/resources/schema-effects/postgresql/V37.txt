@@ -1,1 +1,2 @@
-+ index uc_catalogs.uc_catalogs_name_key unique=true column=name#1
+- check uc_credentials (((credential_type)::text = ANY ((ARRAY['AWS_IAM_ROLE'::character varying, 'GCP_SERVICE_ACCOUNT_KEY'::character varying, 'S3_COMPATIBLE'::character varying])::text[])))
++ check uc_credentials (((credential_type)::text = ANY ((ARRAY['AWS_IAM_ROLE'::character varying, 'AZURE_SERVICE_PRINCIPAL'::character varying, 'GCP_SERVICE_ACCOUNT_KEY'::character varying, 'S3_COMPATIBLE'::character varying])::text[])))

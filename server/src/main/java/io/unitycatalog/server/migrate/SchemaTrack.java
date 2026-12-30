@@ -89,14 +89,14 @@ public enum SchemaTrack {
           new V25__drop_old_function_data_type_check(),
           new V27__drop_old_function_param_type_name_check(),
           new V33__unique_user_email(),
-          new V37__lowercase_and_unique_catalog_names(),
-          new V38__lowercase_and_unique_credential_names(),
-          new V39__lowercase_and_unique_external_location_names(),
-          new V40__lowercase_and_unique_schema_names(),
-          new V41__lowercase_and_unique_table_names(),
-          new V42__lowercase_and_unique_volume_names(),
-          new V43__lowercase_and_unique_function_names(),
-          new V44__lowercase_and_unique_registered_model_names()
+          new V38__lowercase_and_unique_catalog_names(),
+          new V39__lowercase_and_unique_credential_names(),
+          new V40__lowercase_and_unique_external_location_names(),
+          new V41__lowercase_and_unique_schema_names(),
+          new V42__lowercase_and_unique_table_names(),
+          new V43__lowercase_and_unique_volume_names(),
+          new V44__lowercase_and_unique_function_names(),
+          new V45__lowercase_and_unique_registered_model_names()
         }
         : new JavaMigration[] {new V9__opensharing_lowercase_shared_object_names()};
   }

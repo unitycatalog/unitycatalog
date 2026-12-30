@@ -6,8 +6,8 @@ package io.unitycatalog.server.migrate;
  * the name columns stay. One key per step: a step that stopped partway on a database without
  * transactional DDL (H2, MySQL) is then one the rerun can finish.
  */
-public final class V40__lowercase_and_unique_schema_names extends UniqueKeyMigration {
-  public V40__lowercase_and_unique_schema_names() {
+public final class V41__lowercase_and_unique_schema_names extends UniqueKeyMigration {
+  public V41__lowercase_and_unique_schema_names() {
     super(ObjectNameKeys.schemas());
   }
 }

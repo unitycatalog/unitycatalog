@@ -319,6 +319,9 @@ public class SqlNameValidationTest {
       {"{\"name\":\"Foo\"}{\"name\":\"Bar\"}", "{\"name\":\"foo\"}{\"name\":\"Bar\"}"},
       // A number is a name too, as the mapper reads it as text.
       {"{\"name\":1E5,\"n\":2E3}", "{\"name\":1e5,\"n\":2E3}"},
+      // Each dot-separated part is lowered alone, as the schema steps lowered each stored name:
+      // a capital sigma that ends a part becomes a final sigma (ς) even when a dot follows it.
+      {"{\"name\":\"ΑΣ.Β.C\"}", "{\"name\":\"ας.β.c\"}"},
     };
     for (String[] pair : cases) {
       byte[] rewritten =

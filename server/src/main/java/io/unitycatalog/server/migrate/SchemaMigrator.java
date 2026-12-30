@@ -657,6 +657,7 @@ public final class SchemaMigrator implements AutoCloseable {
               running.add(step);
             }
           });
+      refuseExpansions(running);
       refuseDuplicates(running, ConsoleTable.detect());
       int changed = 0;
       for (String step : pendingSteps()) {
@@ -759,6 +760,7 @@ public final class SchemaMigrator implements AutoCloseable {
                 + differences(schema, expected));
       }
       // After the schema comparison, so a schema that differs is reported as such.
+      refuseExpansions(running);
       refuseDuplicates(running, style);
       out.println();
       out.println(
@@ -940,6 +942,92 @@ public final class SchemaMigrator implements AutoCloseable {
         RunLock.close(connection);
       }
     }
+  }
+
+  /**
+   * Throws when a value that a running declared step lower-cases in place would be longer than its
+   * column once lower-cased ({@code İ} becomes two characters), naming each column. Without this
+   * the step would fail after the steps before it committed. The width is the column's just before
+   * the step, since an earlier step may widen it.
+   */
+  private void refuseExpansions(List<String> runningSteps) {
+    SchemaSnapshot current = SchemaSnapshot.of(dataSource, track);
+    List<UniqueKeys.Expansion> found = new ArrayList<>();
+    try (Connection connection = dataSource.getConnection()) {
+      DatabaseKind kind = DatabaseKind.of(connection);
+      for (String step : runningSteps) {
+        UniqueKeyMigration declared = declaredStep(step);
+        String previous = previousStep(step);
+        if (declared == null || previous.equals(EMPTY_BASELINE_VERSION)) {
+          continue;
+        }
+        SchemaSnapshot before = expected(previous);
+        for (UniqueKeyMigration.Key key : declared.keys()) {
+          for (String column : key.lowercase()) {
+            int width = before.columnSize(key.table(), column);
+            // A column that an earlier pending step creates has no rows yet.
+            if (width < 0 || !current.hasColumns(key.table(), List.of(column))) {
+              continue;
+            }
+            UniqueKeys.Expansion expansion =
+                UniqueKeys.expansion(connection, kind, key.table(), column, width);
+            if (expansion != null) {
+              found.add(expansion);
+            }
+          }
+        }
+      }
+    } catch (SQLException e) {
+      throw new IllegalStateException(
+          "Could not check the lengths of the names that the pending steps lower-case: "
+              + e.getMessage(),
+          e);
+    }
+    if (found.isEmpty()) {
+      return;
+    }
+    StringBuilder message =
+        new StringBuilder("Existing values would be too long for their column once lower-cased:\n");
+    for (UniqueKeys.Expansion e : found) {
+      message
+          .append("  ")
+          .append(e.table())
+          .append(".")
+          .append(e.column())
+          .append(" (")
+          .append(e.width())
+          .append(" characters): ")
+          .append(e.values())
+          .append(" value(s), the first ")
+          .append(ConsoleTable.oneLine(e.example()))
+          .append("\n    Fix: ")
+          .append(shortenAdvice(e.table()))
+          .append("\n");
+    }
+    throw new IllegalStateException(
+        message + "  Stop all servers, make these changes, then upgrade again.");
+  }
+
+  /**
+   * What to do about a value that is too long once lower-cased, in a table that {@code
+   * --fix-duplicates} does not repair: it renames only the rows of a unique key that two rows
+   * break.
+   */
+  private static String shortenAdvice(String table) {
+    return switch (table) {
+      case "uc_dependencies" ->
+          "recreate the view that names it with a shorter name (a dependency row changes only when"
+              + " its view is recreated).";
+      case "uc_staging_tables" ->
+          "the API cannot rename a staging table, so shorten the row with UPDATE uc_staging_tables"
+              + " SET name = <shorter name> WHERE name = <the value above>, which leaves every"
+              + " other staging table as it is; a client that still holds the old name can no"
+              + " longer commit that staging table.";
+      case "os_shared_data_objects" ->
+          "rename the Unity Catalog object it names, then remove it from the share and add it"
+              + " again.";
+      default -> "rename it with the previous release.";
+    };
   }
 
   /** Throws when rows break a unique key of one of the running steps, naming each. */

@@ -9,8 +9,8 @@ package io.unitycatalog.server.migrate;
  * unique key comes last: its committed ALTER is what makes the rerun treat the step as done, so
  * every lower-casing has to come before it.
  */
-public final class V41__lowercase_and_unique_table_names extends UniqueKeyMigration {
-  public V41__lowercase_and_unique_table_names() {
+public final class V42__lowercase_and_unique_table_names extends UniqueKeyMigration {
+  public V42__lowercase_and_unique_table_names() {
     super(
         Key.lowercaseOnly(
             "uc_dependencies", "dependency_catalog", "dependency_schema", "dependency_name"),

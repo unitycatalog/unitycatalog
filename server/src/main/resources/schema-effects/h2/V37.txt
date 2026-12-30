@@ -1,1 +1,2 @@
-+ index uc_catalogs.uc_catalogs_name_key_index_* unique=true column=name#1
+- column uc_credentials.credential_type type=enum('AWS_IAM_ROLE', 'GCP_SERVICE_ACCOUNT_KEY', 'S3_COMPATIBLE') size=23 nullable=NO default=null
++ column uc_credentials.credential_type type=enum('AWS_IAM_ROLE', 'AZURE_SERVICE_PRINCIPAL', 'GCP_SERVICE_ACCOUNT_KEY', 'S3_COMPATIBLE') size=23 nullable=NO default=null

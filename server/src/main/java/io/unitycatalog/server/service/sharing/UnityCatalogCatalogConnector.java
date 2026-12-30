@@ -164,7 +164,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
    */
   @Override
   public ResolvedAsset resolveAsset(Asset requested, ResolveOptions options, AuthContext auth) {
-    Asset asset = new Asset(requested.type(), Names.lower(requested.fullName()));
+    Asset asset = new Asset(requested.type(), Names.lowerFullName(requested.fullName()));
     requireShareableType(asset, "resolves");
     qualifiedName(asset);
     try {
@@ -200,7 +200,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       throw new CatalogException(
           "the Unity Catalog connector vends read-only credentials, not " + request.operation());
     }
-    Asset asset = new Asset(request.assetType(), Names.lower(request.assetFullName()));
+    Asset asset = new Asset(request.assetType(), Names.lowerFullName(request.assetFullName()));
     requireShareableType(asset, "vends credentials for");
     qualifiedName(asset);
     try {

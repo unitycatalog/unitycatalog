@@ -11,6 +11,7 @@ import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.BaseSchemaCRUDTest;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -18,6 +19,8 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.Test;
 
 public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
@@ -51,6 +54,24 @@ public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
         .isEqualTo("main.q1");
     schemaOperations.deleteSchema("MAIN.Q1", Optional.empty());
     assertThat(schemaOperations.listSchemas("main", Optional.empty())).isEmpty();
+  }
+
+  /**
+   * A name the schema steps lower-cased alone ends in a final sigma (ς), and a request's full name
+   * must reach it as it reaches the same name sent alone.
+   */
+  @Test
+  public void testFullNameFindsAMigratedNameEndingInSigma() throws Exception {
+    String id = catalogOperations.createCatalog(new CreateCatalog().name("tmp")).getId();
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = session.beginTransaction();
+      TestDatabase.setColumn(session, CatalogInfoDAO.class, UUID.fromString(id), "name", "ας");
+      transaction.commit();
+    }
+    // The catalog name alone reaches the stored name.
+    assertThat(catalogOperations.getCatalog("ΑΣ").getId()).isEqualTo(id);
+    schemaOperations.createSchema(new CreateSchema().name("sales").catalogName("ΑΣ"));
+    assertThat(schemaOperations.getSchema("ΑΣ.sales").getName()).isEqualTo("sales");
   }
 
   @Test

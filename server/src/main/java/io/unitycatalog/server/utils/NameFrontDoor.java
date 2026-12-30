@@ -412,12 +412,15 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
           .forEach(
               (name, value) ->
                   pathParams.put(
-                      name, entry.pathParams().contains(name) ? Names.lower(value) : value));
+                      name,
+                      entry.pathParams().contains(name) ? Names.lowerFullName(value) : value));
       QueryParamsBuilder query = QueryParams.builder();
       ctx.queryParams()
           .forEach(
               (name, value) ->
-                  query.add(name, entry.queryParams().contains(name) ? Names.lower(value) : value));
+                  query.add(
+                      name,
+                      entry.queryParams().contains(name) ? Names.lowerFullName(value) : value));
       this.queryParams = query.build();
     }
 
@@ -468,7 +471,7 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
             if (fields.contains(path)) {
               int start = (int) parser.currentTokenLocation().getByteOffset();
               String text = parser.getText();
-              String lowered = Names.lower(text);
+              String lowered = Names.lowerFullName(text);
               if (!lowered.equals(text)) {
                 boolean string = token == JsonToken.VALUE_STRING;
                 int end =

@@ -242,7 +242,10 @@ final class DuplicateFixer {
         continue;
       }
       // The stored value of a lower-cased column is the lower-case one.
-      String stored = key.isLowercased(key.fix()) ? UniqueKeyMigration.lowercase(value) : value;
+      String stored =
+          key.isLowercased(key.fix())
+              ? UniqueKeyMigration.lowercase(key.table(), key.fix(), value)
+              : value;
       // Lower-casing can lengthen the value past the column, so the stored value is validated too.
       problem = stored.equals(value) ? null : UniqueKeys.validate(key.validator(), stored);
       if (problem != null) {

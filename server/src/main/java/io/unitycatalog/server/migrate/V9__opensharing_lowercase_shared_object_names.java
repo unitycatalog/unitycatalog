@@ -5,7 +5,8 @@ import java.util.List;
 /**
  * Lower-cases the names of the Unity Catalog objects that shares include. The names that
  * OpenSharing stores are now written lower-case, and it finds an object by its exact stored name,
- * so one stored before is found only once it is lower-case too. It adds no key.
+ * so one stored before is found only once it is lower-case too. Each part of a full name is
+ * lower-cased on its own, as the Unity Catalog steps lower-cased each stored name. It adds no key.
  */
 public final class V9__opensharing_lowercase_shared_object_names extends UniqueKeyMigration {
   public V9__opensharing_lowercase_shared_object_names() {

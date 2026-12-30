@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -960,6 +961,19 @@ public class ExternalLocationUtilsTest {
     assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
   }
 
+  /** A storage root is checked without subdirectories, so only its identity's parents match. */
+  @ParameterizedTest
+  @ValueSource(strings = {"s3", "gs"})
+  public void escapedRawStorageRootIsDeniedAboveParentPendingCleanup(String scheme) {
+    session.beginTransaction();
+    createCleanupTask(scheme + "://bucket/root");
+    session.getTransaction().commit();
+    assertPendingCleanupDenied(
+        () ->
+            externalLocationUtils.getMapResourceIdsForPath(
+                NormalizedURL.from(scheme + "://bucket/ro%6Ft/new"), true));
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
   public void storedAzurePercentPathsResolveForPathAccess(String scheme) {
@@ -975,6 +989,123 @@ public class ExternalLocationUtilsTest {
     session.getTransaction().commit();
     assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
         .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void findCoveringCredentialRejectsAzurePathAlias(String storedScheme) {
+    String otherScheme = storedScheme.equals("abfs") ? "abfss" : "abfs";
+    String host = "://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_loc")
+            .url(storedScheme + host + "/root-data")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(storedScheme + host + "/root-data/file.parquet")))
+        .isInstanceOf(CoveringCredential.Covered.class);
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(otherScheme + host + "/root-other/file.parquet")))
+        .isInstanceOf(CoveringCredential.NotCovered.class);
+    for (String scheme : List.of(storedScheme, otherScheme)) {
+      assertThatThrownBy(
+              () ->
+                  externalLocationUtils.findCoveringCredential(
+                      session, NormalizedURL.from(scheme + host + "/root%2Ddata/file.parquet")))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              ex -> {
+                assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+                assertThat(ex)
+                    .hasMessage("Azure path spelling resolves to a different storage resource.");
+              });
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void validatePathAccessRejectsAzureExternalLocationAlias(String scheme) {
+    String host = scheme + "://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_loc")
+            .url(host + "/root%2Ddata")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+
+    assertThatThrownBy(
+            () ->
+                externalLocationUtils.validatePathAccess(
+                    NormalizedURL.from(host + "/root-data/file.parquet")))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            ex -> {
+              assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+              assertThat(ex)
+                  .hasMessage("Azure path spelling resolves to a different storage resource.");
+            });
+  }
+
+  @Test
+  public void azureSpellingsOfAPathFindOneLocationOrNone() {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    Map<String, UUID> credentials = new HashMap<>();
+    session.beginTransaction();
+    for (String url :
+        List.of(
+            root + "/data",
+            root + "/dat%61/nested",
+            "abfss://contain%65r@account.dfs.core.windows.net/escaped",
+            "abfss://container%40account.dfs.core.windows.net/encoded-at",
+            "abfss://other@account.dfs.core.windows.net/data/nested")) {
+      credentials.put(url, createCredential());
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(UUID.randomUUID())
+              .name("location_" + credentials.size())
+              .url(url)
+              .credentialId(credentials.get(url))
+              .build());
+    }
+    session.getTransaction().commit();
+
+    for (String path : List.of(root + "/data/t", root.replace("abfss:", "abfs:") + "/data/t")) {
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(NormalizedURL.from(path))
+                  .orElseThrow()
+                  .credential()
+                  .getId())
+          .isEqualTo(credentials.get(root + "/data"));
+    }
+    // Each of these is under a location written another way, so it is refused whatever it finds.
+    for (String path :
+        List.of(
+            root + "/data/nested/t",
+            root + "/dat%61/nested/t",
+            root.replace("account", "ACCOUNT") + "/data/t",
+            root + "/escaped/t",
+            root + "/encoded-at/t")) {
+      assertThatThrownBy(
+              () ->
+                  externalLocationUtils.getExternalLocationCredentialForPath(
+                      NormalizedURL.from(path)),
+              "%s",
+              path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    }
   }
 
   @ParameterizedTest
@@ -1492,6 +1623,124 @@ public class ExternalLocationUtilsTest {
                 .credential()
                 .getName())
         .isEqualTo("after");
+  }
+
+  /**
+   * The narrowed S3 and GCS alias scan must find what reading every location in the bucket found.
+   * Each path is checked against the scan it replaces: the SQL overlap, or the per-location alias
+   * check over every pending location with the same scheme and bucket.
+   */
+  @Test
+  public void bucketAliasScanMatchesFullScan() {
+    session.beginTransaction();
+    List<String> pending =
+        List.of(
+            "s3://bucket/root/orders-current",
+            "s3://bucket/root/orders%2Dcurrent",
+            "s3://bucket/root/orders%252Dcurrent",
+            "s3://bucket/root/a/b%2Fc",
+            "s3://bucket/root/plain/child",
+            "s3://bucket/other",
+            "s3://other-bucket/root/orders-current",
+            "gs://bucket/root/gcs%2Dtable",
+            // The bucket prefix LIKE pattern escapes the underscore.
+            "gs://my_bucket/root/t%2Dx");
+    pending.forEach(this::createCleanupTask);
+    createCleanupTask("s3://bucket/root/done%2Dtable").setCompletedAt(new Date());
+
+    List<String> paths =
+        List.of(
+            "s3://bucket/root/orders-current",
+            "s3://bucket/root/orders%2dcurrent",
+            "s3://bucket/root/orders%252Dcurrent",
+            "s3://bucket/root/orders%2Dcurrent/data",
+            "s3://bucket/root",
+            "s3://bucket/root/a/b/c",
+            "s3://bucket/root/a/b%2Fc/d",
+            "s3://bucket/root/a/b",
+            "s3://bucket/root/plain",
+            "s3://bucket/root/pl%61in",
+            "s3://bucket/ro%6Ft/plain",
+            "s3://bucket/root/pl%61in/child/z",
+            "s3://bucket/root/plain/child/x%2Dy",
+            "s3://bucket/root/unrelated%2Dpath",
+            "s3://bucket/root/done-table",
+            "s3://other-bucket/root/orders%2Dcurrent",
+            "gs://bucket/root/gcs-table",
+            "gs://bucket/root/gcs%2Dtable/data",
+            "gs://my_bucket/root/t-x");
+    for (String path : paths) {
+      NormalizedURL url = NormalizedURL.from(path);
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, url))
+          .as(path)
+          .isEqualTo(fullScanPendingCleanupOverlap(pending, url));
+    }
+    // Found only through the identity of an escaped path or an escaped stored location.
+    for (String path :
+        List.of(
+            "s3://bucket/root/pl%61in",
+            "s3://bucket/ro%6Ft/plain",
+            "s3://bucket/root/pl%61in/child/z",
+            "s3://bucket/root/a/b/c",
+            "gs://my_bucket/root/t-x")) {
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .as(path)
+          .isTrue();
+    }
+    for (String path :
+        List.of("s3://bucket/root/unrelated%2Dpath", "s3://bucket/root/done-table")) {
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .as(path)
+          .isFalse();
+    }
+  }
+
+  /**
+   * The alias scan skips stored S3 and GCS locations without a storage identity marker, so those
+   * must be their own identity. A new fold in storageIdentity fails here until its marker is added.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "s3://bucket/",
+        "s3://bucket/root/orders-current",
+        "s3://bucket/root/a_b/c.d/e~f/g+h/i=j/k,l/m:n/o@p/q$r/s&t",
+        "s3://my.bucket-1/Mixed/Case/Path",
+        "gs://bucket/root/gcs-table",
+        "gs://bucket/root/a_b/c+d"
+      })
+  public void markerFreeLocationIsItsOwnStorageIdentity(String location) {
+    NormalizedURL url = NormalizedURL.from(location);
+    assertThat(ExternalLocationUtils.STORAGE_IDENTITY_MARKERS).noneMatch(url.toString()::contains);
+    assertThat(ExternalLocationUtils.storageIdentity(url)).isEqualTo(url);
+  }
+
+  /** Each marker is needed: a location that contains it can have another identity. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket/root/orders%2Dcurrent",
+        "s3://bucket/root/orders?x=1",
+        "s3://bucket/root/orders#x",
+        "gs://bucket/root/gcs%2Dtable"
+      })
+  public void markedLocationCanDifferFromItsStorageIdentity(String location) {
+    NormalizedURL url = NormalizedURL.from(location);
+    assertThat(ExternalLocationUtils.storageIdentity(url)).isNotEqualTo(url);
+  }
+
+  private static boolean fullScanPendingCleanupOverlap(List<String> pending, NormalizedURL path) {
+    String bucket = path.toUri().getScheme() + "://" + path.toUri().getRawAuthority();
+    return pending.stream()
+        .anyMatch(
+            stored -> {
+              NormalizedURL storedUrl = NormalizedURL.from(stored);
+              return ExternalLocationUtils.stillCovers(storedUrl, path)
+                  || ExternalLocationUtils.stillCovers(path, storedUrl)
+                  || (stored.startsWith(bucket)
+                      && ExternalLocationUtils.hasStorageAlias(path, stored, true));
+            });
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {
