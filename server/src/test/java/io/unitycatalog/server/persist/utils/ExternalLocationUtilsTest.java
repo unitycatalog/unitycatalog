@@ -881,6 +881,27 @@ public class ExternalLocationUtilsTest {
     assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
   }
 
+  /**
+   * A cloud object name is literal, so a storage root whose name only spells another directory with
+   * an escape is a different directory. A pending cleanup of {@code root} denies {@code root/new},
+   * not {@code ro%6Ft/new}.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"s3", "gs"})
+  public void escapedRawStorageRootIsNotAnAliasOfParentPendingCleanup(String scheme) {
+    session.beginTransaction();
+    createCleanupTask(scheme + "://bucket/root");
+    session.getTransaction().commit();
+    assertPendingCleanupDenied(
+        () ->
+            externalLocationUtils.getMapResourceIdsForPath(
+                NormalizedURL.from(scheme + "://bucket/root/new"), true));
+    assertThat(
+            externalLocationUtils.getMapResourceIdsForPath(
+                NormalizedURL.from(scheme + "://bucket/ro%6Ft/new"), true))
+        .isEmpty();
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
   public void storedAzurePercentPathsResolveForPathAccess(String scheme) {
@@ -1451,6 +1472,120 @@ public class ExternalLocationUtilsTest {
                 .credential()
                 .getName())
         .isEqualTo("after");
+  }
+
+  /**
+   * The narrowed S3 and GCS alias scan must find what reading every location in the bucket found.
+   * Each path is checked against the scan it replaces: the SQL overlap, or the per-location alias
+   * check over every pending location with the same scheme and bucket.
+   */
+  @Test
+  public void bucketAliasScanMatchesFullScan() {
+    session.beginTransaction();
+    List<String> pending =
+        List.of(
+            "s3://bucket/root/orders-current",
+            "s3://bucket/root/orders%2Dcurrent",
+            "s3://bucket/root/orders%252Dcurrent",
+            "s3://bucket/root/a/b%2Fc",
+            "s3://bucket/root/plain/child",
+            "s3://bucket/other",
+            "s3://other-bucket/root/orders-current",
+            "gs://bucket/root/gcs%2Dtable",
+            // The bucket prefix LIKE pattern escapes the underscore.
+            "gs://my_bucket/root/t%2Dx");
+    pending.forEach(this::createCleanupTask);
+    createCleanupTask("s3://bucket/root/done%2Dtable").setCompletedAt(new Date());
+
+    List<String> paths =
+        List.of(
+            "s3://bucket/root/orders-current",
+            "s3://bucket/root/orders%2dcurrent",
+            "s3://bucket/root/orders%252Dcurrent",
+            "s3://bucket/root/orders%2Dcurrent/data",
+            "s3://bucket/root",
+            "s3://bucket/root/a/b/c",
+            "s3://bucket/root/a/b%2Fc/d",
+            "s3://bucket/root/a/b",
+            "s3://bucket/root/plain",
+            "s3://bucket/root/pl%61in",
+            "s3://bucket/ro%6Ft/plain",
+            "s3://bucket/root/pl%61in/child/z",
+            "s3://bucket/root/plain/child/x%2Dy",
+            "s3://bucket/root/unrelated%2Dpath",
+            "s3://bucket/root/done-table",
+            "s3://other-bucket/root/orders%2Dcurrent",
+            "gs://bucket/root/gcs-table",
+            "gs://bucket/root/gcs%2Dtable/data",
+            "gs://my_bucket/root/t-x");
+    for (String path : paths) {
+      NormalizedURL url = NormalizedURL.from(path);
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, url))
+          .as(path)
+          .isEqualTo(fullScanPendingCleanupOverlap(pending, url));
+    }
+    // A cloud object name is literal, so an escaped spelling is not an alias of another one.
+    for (String path :
+        List.of(
+            "s3://bucket/root/pl%61in",
+            "s3://bucket/ro%6Ft/plain",
+            "s3://bucket/root/pl%61in/child/z",
+            "s3://bucket/root/a/b/c",
+            "gs://my_bucket/root/t-x",
+            "s3://bucket/root/orders%2dcurrent")) {
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .as(path)
+          .isFalse();
+    }
+    // Found by the SQL overlap on the literal spelling.
+    for (String path :
+        List.of(
+            "s3://bucket/root/orders%2Dcurrent/data",
+            "s3://bucket/root/a/b%2Fc/d", "gs://bucket/root/gcs%2Dtable/data")) {
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .as(path)
+          .isTrue();
+    }
+    for (String path :
+        List.of("s3://bucket/root/unrelated%2Dpath", "s3://bucket/root/done-table")) {
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .as(path)
+          .isFalse();
+    }
+  }
+
+  /**
+   * The alias scan skips stored S3 and GCS locations without a storage identity marker, so those
+   * must be their own identity. A new fold in storageIdentity fails here until its marker is added.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "s3://bucket/",
+        "s3://bucket/root/orders-current",
+        "s3://bucket/root/a_b/c.d/e~f/g+h/i=j/k,l/m:n/o@p/q$r/s&t",
+        "s3://my.bucket-1/Mixed/Case/Path",
+        "gs://bucket/root/gcs-table",
+        "gs://bucket/root/a_b/c+d"
+      })
+  public void markerFreeLocationIsItsOwnStorageIdentity(String location) {
+    NormalizedURL url = NormalizedURL.from(location);
+    assertThat(ExternalLocationUtils.STORAGE_IDENTITY_MARKERS).noneMatch(url.toString()::contains);
+    assertThat(ExternalLocationUtils.storageIdentity(url)).isEqualTo(url);
+  }
+
+  private static boolean fullScanPendingCleanupOverlap(List<String> pending, NormalizedURL path) {
+    String bucket = path.toUri().getScheme() + "://" + path.toUri().getRawAuthority();
+    return pending.stream()
+        .anyMatch(
+            stored -> {
+              NormalizedURL storedUrl = NormalizedURL.from(stored);
+              return ExternalLocationUtils.stillCovers(storedUrl, path)
+                  || ExternalLocationUtils.stillCovers(path, storedUrl)
+                  || (stored.startsWith(bucket)
+                      && ExternalLocationUtils.hasStorageAlias(path, stored, true));
+            });
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {

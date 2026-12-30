@@ -61,6 +61,10 @@ jobs:
         with:
           version: v3.20.0
 
+      - name: Test the release runbook
+        if: matrix.db == 'file'
+        run: python3 -m unittest discover -s helm/tests
+
       # The action retries its download of chart-testing only on the errors curl counts as transient
       # (timeouts and a few HTTP codes, such as 503). GitHub's release download can also fail with
       # other codes, such as 618, so a failed setup runs once more, after removing chart-testing

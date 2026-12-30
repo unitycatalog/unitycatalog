@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -111,6 +112,19 @@ class UnityAccessDecoratorTest {
     assertDeniedAndAborted(response.aggregate(eventLoop), writer);
   }
 
+  @Test
+  void rejectsRoutedServiceWithoutAnnotatedMethod() {
+    // Only the fallback route may skip authorization. A route that serves something the decorator
+    // cannot authorize must fail before the request reaches it.
+    eventLoop = new DefaultEventLoop();
+    HttpService plainService = (ctx, req) -> HttpResponse.of(HttpStatus.OK);
+    HttpService delegate = mock();
+    assertThatThrownBy(() -> serve(plainService, delegate))
+        .isInstanceOf(RuntimeException.class)
+        .hasMessage("Couldn't unwrap service.");
+    verifyNoInteractions(delegate);
+  }
+
   private static void assertDeniedAndAborted(
       CompletableFuture<AggregatedHttpResponse> aggregated, HttpResponseWriter writer) {
     assertThatThrownBy(() -> aggregated.get(10, TimeUnit.SECONDS))
@@ -133,6 +147,10 @@ class UnityAccessDecoratorTest {
     AnnotatedService route = mock(AnnotatedService.class, CALLS_REAL_METHODS);
     doReturn(method).when(route).method();
     doReturn(Routes.class).when(route).serviceClass();
+    return serve(route, delegate);
+  }
+
+  private HttpResponse serve(HttpService route, HttpService delegate) throws Exception {
     Repositories repositories = mock();
     when(repositories.getKeyMapper()).thenReturn(mock());
     when(repositories.getUserRepository()).thenReturn(mock());
