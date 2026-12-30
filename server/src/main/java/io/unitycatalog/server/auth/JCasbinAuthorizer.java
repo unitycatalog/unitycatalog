@@ -1,6 +1,7 @@
 package io.unitycatalog.server.auth;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.zaxxer.hikari.HikariDataSource;
 import dev.failsafe.ExecutionContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -21,6 +22,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -101,8 +103,34 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   public JCasbinAuthorizer(
       HibernateConfigurator hibernateConfigurator, ServerProperties serverProperties)
       throws Exception {
+    HikariDataSource pool = hibernateConfigurator.getDataSource();
     this.adapter =
-        new JDBCAdapter(autocommitOnCheckout(hibernateConfigurator.getDataSource())) {
+        new JDBCAdapter(autocommitOnCheckout(pool)) {
+          @Override
+          public void loadPolicy(Model model) {
+            evictDeadConnection(pool, conn);
+            super.loadPolicy(model);
+          }
+
+          @Override
+          public void addPolicy(String section, String type, List<String> rule) {
+            evictDeadConnection(pool, conn);
+            super.addPolicy(section, type, rule);
+          }
+
+          @Override
+          public void removePolicy(String section, String type, List<String> rule) {
+            evictDeadConnection(pool, conn);
+            super.removePolicy(section, type, rule);
+          }
+
+          @Override
+          public void removeFilteredPolicy(
+              String section, String type, int fieldIndex, String... fieldValues) {
+            evictDeadConnection(pool, conn);
+            super.removeFilteredPolicy(section, type, fieldIndex, fieldValues);
+          }
+
           @Override
           protected void migrate() throws SQLException {
             try {
@@ -144,6 +172,28 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
           "Casbin policy refresh is disabled. Authorization changes made through another server"
               + " instance will not be seen by this one, so running more than one instance against"
               + " this database is unsafe.");
+    }
+  }
+
+  /**
+   * Checks the adapter's connection before each use, as the pool does at checkout, and closes it if
+   * the database does not answer within the pool's validation timeout. The adapter's next statement
+   * then fails at once and its retry takes a new connection. Unchecked, a connection that a
+   * failover or a firewall dropped without a word blocks that statement until the operating system
+   * gives up, and every permission check waits for it on the enforcer's lock.
+   */
+  private static void evictDeadConnection(HikariDataSource pool, Connection connection) {
+    boolean alive;
+    try {
+      alive =
+          connection.isValid(
+              (int) Math.max(1, TimeUnit.MILLISECONDS.toSeconds(pool.getValidationTimeout())));
+    } catch (SQLException e) {
+      alive = false;
+    }
+    if (!alive) {
+      LOGGER.warn("The Casbin policy connection is dead; replacing it");
+      pool.evictConnection(connection);
     }
   }
 
