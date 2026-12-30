@@ -1039,6 +1039,40 @@ def serving_function(client: UnitycatalogFunctionClient, function_info: Function
 
 
 @pytest.mark.asyncio
+async def test_execute_function_with_keyword_name(local_execution_client):
+    function_info = FunctionInfo(
+        name="return",
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        full_name=f"{CATALOG}.{SCHEMA}.return",
+        input_params=FunctionParameterInfos(parameters=[]),
+        data_type="STRING",
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='return "ok"',
+        external_language="PYTHON",
+    )
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(function_info.full_name, {})
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {}
+        )
+        source = local_execution_client.get_function_source(function_info.full_name)
+        namespace = {}
+        func = local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+
+    assert result.error is None
+    assert result.value == "ok"
+    assert async_result.value == "ok"
+    assert function_info.full_name in local_execution_client.func_cache
+    assert "def _uc_return(" in source
+    assert namespace["_uc_return"] is func
+    assert func() == "ok"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("type_name", "type_text", "param_value", "expected"),
     [

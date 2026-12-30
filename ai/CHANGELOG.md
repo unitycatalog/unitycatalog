@@ -62,6 +62,7 @@
 - Fixed LlamaIndex `extract_properties` listing the colliding keys in an order that could change from run to run, in the `KeyError` it raises when a key of `properties` is also a top-level key. The keys are now listed in sorted order, as in `Key collision detected for keys: metadata, name. Cannot merge 'properties'.`
 - Fixed the Gemini `generate_tool_call_messages` running the earlier function calls of a response before failing on a later call that names an unknown tool or a declaration without a Python callable. Every function call is now checked before any runs. An unknown tool still raises `KeyError`, and a declaration without a Python callable raises a `ValueError`, both naming the tool.
 - Fixed duplicate SQL warehouse parameter names in `DatabricksFunctionClient`. An `ARRAY`, `MAP` or `STRUCT` parameter `items` sends its type as `items_type`, and a scalar function's name is sent as `function_name`. For a function that declares a parameter with such a name, the client now adds the first available suffix (`_1`, `_2`, etc.) to the generated name, even if the caller omits that argument. Other statements are unchanged.
+- Fixed `UnitycatalogFunctionClient` failing to run a function whose name is a Python keyword, such as `return` or `class`, with a `SyntaxError`, since the generated definition was `def return():`. The generated Python symbol now gets an `_uc_` prefix, for example `_uc_return`. The catalog name is unchanged and is still the name passed to `execute_function`, but `get_function_source` emits `def _uc_return(...)` and `get_function_as_callable` registers the callable as `_uc_return` in the namespace, so look it up by the prefixed name there.
 
 ### Change Log
 
@@ -96,6 +97,7 @@
 - Share execution namespace when loading Python callables by @greglum in #2582
 - Keep parameter defaults in get_function_as_callable and get_function_source by @maharanay22 in #2546
 - List colliding keys in sorted order in the LlamaIndex extract_properties error by @maharanay22 in #2621
+- Prefix keyword function names in generated callables by @ksaiharshavinay in #2890
 
 ## Unity Catalog AI 0.4.0
 

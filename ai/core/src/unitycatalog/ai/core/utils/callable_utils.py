@@ -1826,8 +1826,12 @@ def generated_function_name(name: str) -> str:
     Returns the Python symbol name for a catalog function.
 
     A catalog name that is a Python keyword, such as ``return`` or ``class``, cannot be
-    used in a ``def`` statement, so it gets an ``_uc_`` prefix. The catalog name itself
-    is unchanged and remains the lookup key.
+    used in a ``def`` statement, so the generated Python symbol gets an ``_uc_`` prefix,
+    for example ``_uc_return``. The catalog name itself is unchanged: it stays the lookup
+    key in ``func_cache`` and the name callers pass to ``execute_function``. Only the
+    generated definition uses the prefixed name, so ``get_function_source`` emits
+    ``def _uc_return(...)`` and ``get_function_as_callable`` binds ``_uc_return`` in the
+    namespace it registers the function in.
     """
     return f"_uc_{name}" if keyword.iskeyword(name) else name
 
