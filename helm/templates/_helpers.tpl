@@ -184,8 +184,8 @@ callers must not trim.
 {{- range fromYamlArray (default "[]" $env) }}
 {{- $chartNames = append $chartNames .name }}
 {{- end }}
-{{- $names := $chartNames }}
-{{- $propertyNames := dict }}
+{{- /* The extraEnv names so far, by the variable each one sets: the UC_ one for a property name. */}}
+{{- $names := dict }}
 {{- range $field := list "extraEnv" "extraEnvFrom" }}
 {{- $entries := index $deployment $field }}
 {{- if not (or (kindIs "invalid" $entries) (kindIs "slice" $entries)) }}
@@ -203,20 +203,19 @@ callers must not trim.
 {{- if has $name $chartNames }}
 {{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" $name) }}
 {{- end }}
-{{- if has $name $names }}
-{{- fail (printf "server.deployment.extraEnv sets %s more than once" $name) }}
-{{- end }}
 {{- /* Property names have lower case letters, so an upper case name is never one. */}}
 {{- $ucName := printf "UC_%s" (regexReplaceAll "[^A-Z0-9]" (upper $name) "_") }}
 {{- if and (regexMatch "[a-z]" $name) (has $ucName $chartNames) }}
 {{- fail (printf "server.deployment.extraEnv sets %s, which maps to %s, which the chart sets from its other values" $name $ucName) }}
 {{- end }}
 {{- $variable := ternary $ucName $name (regexMatch "[a-z]" $name) }}
-{{- with get $propertyNames $variable }}
+{{- with get $names $variable }}
+{{- if eq . $name }}
+{{- fail (printf "server.deployment.extraEnv sets %s more than once" $name) }}
+{{- end }}
 {{- fail (printf "server.deployment.extraEnv sets both %s and %s, which are the same server property" . $name) }}
 {{- end }}
-{{- $_ := set $propertyNames $variable $name }}
-{{- $names = append $names $name }}
+{{- $_ := set $names $variable $name }}
 {{- end }}
 {{- if or $env $deployment.extraEnv }}
 env:
