@@ -16,11 +16,17 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
+import io.unitycatalog.server.model.CreateCredentialRequest;
+import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
@@ -354,6 +360,62 @@ public class AzureCredentialVendorTest {
       assertThat(stubAzure.entraAuthorityHosts).containsExactly("login.microsoftonline.com");
       assertThat(stubAzure.entraTokenPaths).containsExactly("/tenant-1/oauth2/v2.0/token");
       assertThat(stubAzure.storageHosts).containsExactly("realacct.blob.core.windows.net");
+    }
+  }
+
+  @Test
+  void testStoredAzureServicePrincipalReturnsUnimplementedWithoutFallingBackToAdlsConfig() {
+    EncryptedCredentialSecretStore secretStore =
+        new EncryptedCredentialSecretStore(Optional.of(TestUtils.CREDENTIAL_ENCRYPTION_KEY));
+    CredentialDAO sp =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("sp1")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("tenant-db-1")
+                        .applicationId("client-db-1")
+                        .clientSecret("secret-db-1")),
+            "caller",
+            secretStore);
+
+    ServerProperties props = mock(ServerProperties.class);
+    when(props.getAdlsConfigurations())
+        .thenReturn(
+            Map.of(
+                "realacct",
+                ADLSStorageConfig.builder()
+                    .storageAccountName("realacct")
+                    .tenantId("tenant-static")
+                    .clientId("client-static")
+                    .clientSecret("secret-static")
+                    .testMode(false)
+                    .build()));
+
+    StubAzureHttpClient stubAzure = new StubAzureHttpClient();
+    try (AzureCredentialVendor vendor =
+        new AzureCredentialVendor(
+            props,
+            () -> new AzureCredentialVendor.SharedHttpClient(stubAzure.httpClient(), null),
+            FIXED_CLOCK)) {
+      // Without a stored credential, static adls.* configuration succeeds.
+      AzureCredential staticCred =
+          vendor.vendAzureCredential(context("abfss://c1@realacct.dfs.core.windows.net/t1"));
+      assertThat(staticCred.getSasToken()).isNotBlank();
+
+      // With a stored Azure service principal, vending fails with UNIMPLEMENTED instead of
+      // falling back to static adls.* configuration.
+      assertThatThrownBy(
+              () ->
+                  vendor.vendAzureCredential(
+                      CredentialContext.create(
+                          NormalizedURL.from("abfss://c1@realacct.dfs.core.windows.net/t1"),
+                          CredentialContext.READ_ONLY,
+                          Optional.of(sp))))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNIMPLEMENTED));
     }
   }
 

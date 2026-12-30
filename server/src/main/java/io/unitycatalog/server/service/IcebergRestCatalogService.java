@@ -50,6 +50,7 @@ import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.StagingTableRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.TableRepository.IcebergTablePage;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
@@ -321,6 +322,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     String schemaName = request.namespace().level(0);
     Map<String, String> properties = new HashMap<>(request.properties());
     properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
+    validateNamespaceComment(properties.get(NAMESPACE_COMMENT));
     CreateSchema createSchema =
         new CreateSchema()
             .name(schemaName)
@@ -335,6 +337,28 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         .withNamespace(request.namespace())
         .setProperties(namespaceProperties(schemaInfo))
         .build();
+  }
+
+  /**
+   * Applies the Iceberg API's limits on a namespace comment: no NUL character, and at most {@link
+   * SchemaInfoDAO#MAX_COMMENT_LENGTH} UTF-16 code units. The comment is written to the schema's
+   * comment column rather than as a property, so the property checks do not cover it. These are
+   * limits of this API, not of what each database can store: a schema comment set through the UC
+   * REST API is not checked here, so there H2 keeps a NUL character, PostgreSQL fails on one with a
+   * server error, and MySQL keeps a longer comment (see docs/usage/api/iceberg.md).
+   */
+  private static void validateNamespaceComment(String comment) {
+    if (comment == null) {
+      return;
+    }
+    if (comment.indexOf('\0') >= 0) {
+      throw new BadRequestException("Namespace comment cannot contain the NUL character (\\u0000)");
+    }
+    if (comment.length() > SchemaInfoDAO.MAX_COMMENT_LENGTH) {
+      throw new BadRequestException(
+          "Namespace comment cannot be longer than %s UTF-16 code units",
+          SchemaInfoDAO.MAX_COMMENT_LENGTH);
+    }
   }
 
   /** A schema's properties as an Iceberg namespace's: with its comment and storage root. */
@@ -391,6 +415,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new BadRequestException(
           "Namespace property update values and removal keys must not be null");
     }
+    validateNamespaceComment(request.updates().get(NAMESPACE_COMMENT));
     // The location is the schema's storage root, which Unity Catalog cannot move; the repository
     // refuses to change it once it has read the schema, so a missing namespace is a 404 first.
     SchemaRepository.PropertyChanges changes =
@@ -561,6 +586,94 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
+   * Renews access to the location of an external staged create, whose table is not registered until
+   * the create commits. An external staged create has no staging row, so the call is not tied to
+   * the stage-create call: it is authorized as creating the table at the location ({@link
+   * AuthorizeExpressions#CREATE_EXTERNAL_TABLE}) and runs the location checks of {@link
+   * #createTable}, so any caller who could stage the same create can renew. The access is always
+   * READ_WRITE so the transaction can write.
+   *
+   * <p>It renews only until the create commits. After the commit the table name is taken, so this
+   * endpoint answers 409 {@code AlreadyExistsException}. With authorization on, the committed table
+   * also overlaps the location, so the call is denied with 403 before the handler runs. A client
+   * keeps the refresh endpoint it got from the stage-create response, since the Iceberg Java client
+   * does not take config from a commit response, so it must load the committed table again to renew
+   * through the table's own {@code loadCredentials} endpoint.
+   *
+   * <p>This route is a Unity Catalog extension outside the Iceberg REST spec and is not listed in
+   * the advertised {@code endpoints}. The server hands it to the client only as the refresh
+   * endpoint in the stage-create response config ({@code client.refresh-credentials-endpoint},
+   * {@code adls.refresh-credentials-endpoint} or {@code gcs.oauth2.refresh-credentials-endpoint});
+   * clients should not construct or call it on their own.
+   *
+   * @param catalog the catalog the table will be registered in
+   * @param namespace the schema the table will be registered in
+   * @param table the table name the staged create will commit
+   * @param location the external table location, as carried in the handed-out endpoint
+   * @return the access configuration for the staged location
+   */
+  @Get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/staged-credentials")
+  @ProducesJson
+  @AuthorizeExpression(AuthorizeExpressions.CREATE_EXTERNAL_TABLE)
+  @AuthorizeResourceKey(METASTORE)
+  public LoadCredentialsResponse loadExternalStagedTableCredentials(
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") String table,
+      @Param("location") @AuthorizeResourceKey(EXTERNAL_LOCATION) String location) {
+    serverProperties.checkIcebergTableEnabled();
+    // Without a "/" the authorization above reads the value as an external location name.
+    if (!location.contains("/")) {
+      throw new BadRequestException("Invalid storage location: %s", location);
+    }
+    NormalizedURL normalizedLocation = NormalizedURL.from(location);
+    checkExternalTableLocation(catalog, namespace, table, normalizedLocation);
+    String endpoint =
+        externalStagedCredentialsEndpoint(catalog, namespace, table, normalizedLocation);
+    Map<String, String> config =
+        tableConfigService.getTableConfig(normalizedLocation, READ_WRITE, endpoint);
+    if (config.isEmpty()) {
+      return ImmutableLoadCredentialsResponse.builder().build();
+    }
+    return ImmutableLoadCredentialsResponse.builder()
+        .addCredentials(
+            ImmutableCredential.builder()
+                .prefix(normalizedLocation.toString())
+                .config(config)
+                .build())
+        .build();
+  }
+
+  /**
+   * Checks an external table location before the server writes there or vends access to it. The
+   * response carries access to the location, so it gets the checks temporary path credentials get.
+   *
+   * @param catalog the catalog the table will be registered in
+   * @param namespace the schema the table will be registered in
+   * @param table the table name
+   * @param location the normalized external table location
+   */
+  private void checkExternalTableLocation(
+      String catalog, String namespace, String table, NormalizedURL location) {
+    LocalStorageLocationValidator.validateLocalLocation(
+        location, serverProperties, externalLocationUtils);
+    tableRepository.validateExternalTableLocation(
+        catalog, namespace, table, location, DataSourceFormat.ICEBERG);
+    externalLocationUtils.validatePathAccess(location);
+  }
+
+  private static String externalStagedCredentialsEndpoint(
+      String catalog, String namespace, String table, NormalizedURL location) {
+    return "v1/%s%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            PREFIX_BASE,
+            catalog,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(location.toString()));
+  }
+
+  /**
    * Path of a table's loadCredentials endpoint, relative to the catalog URI, which is how Iceberg's
    * clients resolve it. Handed to clients in a table's config so they can renew vended credentials
    * before the storage session behind them expires; without it a client holding a table loses
@@ -682,11 +795,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     } else {
       tableType = TableType.EXTERNAL;
       location = NormalizedURL.from(request.location());
-      // Validate before the server creates a directory or writes metadata there.
-      LocalStorageLocationValidator.validateLocalLocation(
-          location, serverProperties, externalLocationUtils);
-      tableRepository.validateExternalTableLocation(
-          catalog, namespace, request.name(), location, DataSourceFormat.ICEBERG);
+      checkExternalTableLocation(catalog, namespace, request.name(), location);
     }
     // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
@@ -697,11 +806,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // retain their staging row so duplicate validation, temporary credentials, and later
       // lifecycle management use the same path as other managed tables.
       metadataService.prepareTableLocation(tableMetadata, location);
-      // The table is not registered until the commit, so a managed create's credentials renew by
-      // its staging row instead of by name.
+      // The table is not registered until the commit, so a staged create's credentials renew
+      // through a staging-table endpoint (managed) or a staged-credentials endpoint (external)
+      // instead of by name.
       String endpoint =
           stagingTableId == null
-              ? credentialsEndpoint(catalog, namespace, request.name())
+              ? externalStagedCredentialsEndpoint(catalog, namespace, request.name(), location)
               : stagingTableCredentialsEndpoint(stagingTableId);
       return LoadTableResponse.builder()
           .withTableMetadata(tableMetadata)
