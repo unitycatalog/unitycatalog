@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.client.model.UpdateVolumeRequestContent;
@@ -23,17 +24,18 @@ import io.unitycatalog.client.model.VolumeInfo;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 
 public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
   @Test
@@ -68,7 +70,7 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
   }
 
   @Test
-  public void testVolumeCRUD() throws ApiException {
+  public void testVolumeCRUD() throws Exception {
     // Create a volume
     System.out.println("Testing create volume..");
     CreateVolumeRequestContent createVolumeRequest =
@@ -243,81 +245,178 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
         .isInstanceOf(Exception.class);
     assertThatThrownBy(() -> schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NEW_NAME))
         .isInstanceOf(Exception.class);
+
+    // Updates and drops that race a concurrent write, each in its own schema.
+    for (VolumeType type : List.of(VolumeType.EXTERNAL, VolumeType.MANAGED)) {
+      assertDropLosesToARenameThenWaitsBehindACommentEdit(type);
+    }
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertUpdateRacingARenameIsNotFound();
+    assertRenameChecksDuplicateInOwnSchemaAfterNameReuse();
+    assertRenameChecksDuplicateCommittedWhileWaiting();
   }
 
-  /** A drop that waits for a concurrent rename must not delete the renamed volume. */
-  @ParameterizedTest
-  @EnumSource(
-      value = VolumeType.class,
-      names = {"EXTERNAL", "MANAGED"})
-  public void dropRacingARenameDoesNotDeleteTheRenamedVolume(VolumeType type) throws Exception {
+  /**
+   * A drop that waits for a concurrent rename must not delete the renamed volume or queue its
+   * storage for cleanup. The same drop, behind an unrelated edit, succeeds and queues cleanup only
+   * for a managed volume.
+   */
+  private void assertDropLosesToARenameThenWaitsBehindACommentEdit(VolumeType type)
+      throws Exception {
+    String schema = "drop_" + type.getValue().toLowerCase();
+    UUID schemaId = createRaceSchema(schema);
     UUID id =
         type == VolumeType.EXTERNAL
-            ? UUID.fromString(createExternalVolume("drop_race").getVolumeId())
-            : insertManagedVolume("drop_race");
+            ? UUID.fromString(createExternalVolume(schema, "drop_race").getVolumeId())
+            : insertManagedVolume(schemaId, "drop_race");
+    String original = CATALOG_NAME + "." + schema + ".drop_race";
+    String renamed = CATALOG_NAME + "." + schema + ".drop_renamed";
+    AtomicBoolean waited = new AtomicBoolean();
 
     TestUtils.assertApiException(
         () ->
             runBlockedByHeldWrite(
-                held -> setColumn(held, VolumeInfoDAO.class, id, "name", "drop_race_renamed"),
+                held -> setColumn(held, VolumeInfoDAO.class, id, "name", "drop_renamed"),
+                () -> waited.set(true),
                 () -> {
-                  volumeOperations.deleteVolume(SCHEMA_FULL_NAME + ".drop_race");
+                  volumeOperations.deleteVolume(original);
                   return null;
                 }),
         ErrorCode.NOT_FOUND,
         "Volume not found");
+    assertThat(waited).isTrue();
 
-    assertThat(volumeOperations.getVolume(SCHEMA_FULL_NAME + ".drop_race_renamed").getVolumeId())
-        .isEqualTo(id.toString());
+    assertThat(volumeOperations.getVolume(renamed).getVolumeId()).isEqualTo(id.toString());
     // A refused drop queues no cleanup of the live volume's storage.
     assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
         .isNull();
-  }
-
-  /** A drop that waits for an unrelated concurrent edit still deletes the volume. */
-  @ParameterizedTest
-  @EnumSource(
-      value = VolumeType.class,
-      names = {"EXTERNAL", "MANAGED"})
-  public void dropWaitingBehindACommentEditSucceeds(VolumeType type) throws Exception {
-    UUID id =
-        type == VolumeType.EXTERNAL
-            ? UUID.fromString(createExternalVolume("drop_edit").getVolumeId())
-            : insertManagedVolume("drop_edit");
 
     runBlockedByHeldWrite(
         held -> setColumn(held, VolumeInfoDAO.class, id, "comment", "held comment"),
         () -> {
-          volumeOperations.deleteVolume(SCHEMA_FULL_NAME + ".drop_edit");
+          volumeOperations.deleteVolume(renamed);
           return null;
         });
 
-    assertThatThrownBy(() -> volumeOperations.getVolume(SCHEMA_FULL_NAME + ".drop_edit"))
-        .isInstanceOf(Exception.class);
+    assertThatThrownBy(() -> volumeOperations.getVolume(renamed)).isInstanceOf(Exception.class);
     // Only a managed volume owns storage that the drop must queue for cleanup.
     assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
         .satisfies(task -> assertThat(task != null).isEqualTo(type == VolumeType.MANAGED));
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
-  @Test
-  public void renameKeepsAConcurrentCommentEdit() throws Exception {
-    UUID id = UUID.fromString(createExternalVolume("edit_race").getVolumeId());
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
+    String schema = "edit_race";
+    createRaceSchema(schema);
+    UUID id = UUID.fromString(createExternalVolume(schema, "edit_race").getVolumeId());
 
     runBlockedByHeldWrite(
         held -> setColumn(held, VolumeInfoDAO.class, id, "comment", "held comment"),
         () ->
             volumeOperations.updateVolume(
-                SCHEMA_FULL_NAME + ".edit_race",
+                CATALOG_NAME + "." + schema + ".edit_race",
                 new UpdateVolumeRequestContent().newName("edited")));
 
-    VolumeInfo renamed = volumeOperations.getVolume(SCHEMA_FULL_NAME + ".edited");
+    VolumeInfo renamed = volumeOperations.getVolume(CATALOG_NAME + "." + schema + ".edited");
     assertThat(renamed.getVolumeId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo("held comment");
   }
 
+  /** An update that waits for a concurrent rename of the volume misses it and changes nothing. */
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
+    String schema = "update_race";
+    createRaceSchema(schema);
+    VolumeInfo volume = createExternalVolume(schema, "update_race");
+    UUID id = UUID.fromString(volume.getVolumeId());
+    AtomicBoolean waited = new AtomicBoolean();
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, VolumeInfoDAO.class, id, "name", "update_race_renamed"),
+                () -> waited.set(true),
+                () ->
+                    volumeOperations.updateVolume(
+                        CATALOG_NAME + "." + schema + ".update_race",
+                        new UpdateVolumeRequestContent().comment("lost"))),
+        ErrorCode.NOT_FOUND,
+        "Volume not found");
+    assertThat(waited).isTrue();
+
+    VolumeInfo renamed =
+        volumeOperations.getVolume(CATALOG_NAME + "." + schema + ".update_race_renamed");
+    assertThat(renamed.getVolumeId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo(volume.getComment());
+  }
+
+  /**
+   * A rename that waits while its schema is renamed and another schema takes the old name checks
+   * for a duplicate in its own schema, not in the schema that now has the old name.
+   */
+  private void assertRenameChecksDuplicateInOwnSchemaAfterNameReuse() throws Exception {
+    String schema = "swap_schema";
+    UUID ownSchemaId = createRaceSchema(schema);
+    UUID id = UUID.fromString(createExternalVolume(schema, "swap_src").getVolumeId());
+    createExternalVolume(schema, "swap_dst");
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(CATALOG_NAME).getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  setColumn(held, VolumeInfoDAO.class, id, "comment", "held comment");
+                  setColumn(held, SchemaInfoDAO.class, ownSchemaId, "name", "swap_schema_renamed");
+                  held.persist(
+                      SchemaInfoDAO.builder()
+                          .id(UUID.randomUUID())
+                          .name(schema)
+                          .catalogId(catalogId)
+                          .createdAt(new Date())
+                          .build());
+                },
+                () ->
+                    volumeOperations.updateVolume(
+                        CATALOG_NAME + "." + schema + ".swap_src",
+                        new UpdateVolumeRequestContent().newName("swap_dst"))),
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        "Volume already exists");
+
+    assertThat(
+            volumeOperations
+                .getVolume(CATALOG_NAME + ".swap_schema_renamed.swap_src")
+                .getVolumeId())
+        .isEqualTo(id.toString());
+  }
+
+  /** A rename that waits for the volume's lock still refuses a name committed during the wait. */
+  private void assertRenameChecksDuplicateCommittedWhileWaiting() throws Exception {
+    String schema = "dup_schema";
+    UUID schemaId = createRaceSchema(schema);
+    UUID id = UUID.fromString(createExternalVolume(schema, "dup_src").getVolumeId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, VolumeInfoDAO.class, id, "comment", "held comment"),
+                () -> insertManagedVolume(schemaId, "dup_dst"),
+                () ->
+                    volumeOperations.updateVolume(
+                        CATALOG_NAME + "." + schema + ".dup_src",
+                        new UpdateVolumeRequestContent().newName("dup_dst"))),
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        "Volume already exists");
+  }
+
+  /** Creates the schema {@code schema} in the test catalog and returns its id. */
+  private UUID createRaceSchema(String schema) throws ApiException {
+    return UUID.fromString(
+        schemaOperations
+            .createSchema(new CreateSchema().name(schema).catalogName(CATALOG_NAME))
+            .getSchemaId());
+  }
+
   /** Inserts a managed volume row; creating one through the API needs managed storage. */
-  private UUID insertManagedVolume(String name) {
+  private UUID insertManagedVolume(UUID schemaId, String name) {
     UUID id = UUID.randomUUID();
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       session.beginTransaction();
@@ -329,43 +428,21 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
               .createdAt(new Date())
               .updatedAt(new Date())
               .id(id)
-              .schemaId(UUID.fromString(schemaId))
+              .schemaId(schemaId)
               .build());
       session.getTransaction().commit();
     }
     return id;
   }
 
-  private VolumeInfo createExternalVolume(String name) throws ApiException {
+  private VolumeInfo createExternalVolume(String schema, String name) throws ApiException {
     return volumeOperations.createVolume(
         new CreateVolumeRequestContent()
             .name(name)
             .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
+            .schemaName(schema)
             .volumeType(VolumeType.EXTERNAL)
             .storageLocation("/tmp/" + name));
-  }
-
-  /** An update that waits for a concurrent rename of the volume misses it and changes nothing. */
-  @Test
-  public void updateRacingARenameIsNotFound() throws Exception {
-    VolumeInfo volume = createExternalVolume("update_race");
-    UUID id = UUID.fromString(volume.getVolumeId());
-
-    TestUtils.assertApiException(
-        () ->
-            runBlockedByHeldWrite(
-                held -> setColumn(held, VolumeInfoDAO.class, id, "name", "update_race_renamed"),
-                () ->
-                    volumeOperations.updateVolume(
-                        SCHEMA_FULL_NAME + ".update_race",
-                        new UpdateVolumeRequestContent().comment("lost"))),
-        ErrorCode.NOT_FOUND,
-        "Volume not found");
-
-    VolumeInfo renamed = volumeOperations.getVolume(SCHEMA_FULL_NAME + ".update_race_renamed");
-    assertThat(renamed.getVolumeId()).isEqualTo(id.toString());
-    assertThat(renamed.getComment()).isEqualTo(volume.getComment());
   }
 
   /** Renaming a volume to its current name changes nothing, as for tables. */
