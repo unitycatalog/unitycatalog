@@ -261,7 +261,7 @@ public final class Auditor implements AutoCloseable {
     if (ctx == null) {
       return SERVER_USER;
     }
-    return IdentityUtils.findPrincipalEmailAddress(ctx);
+    return IdentityUtils.principalEmailAddress(ctx);
   }
 
   private void emit(Supplier<AuditRecord> build) {

@@ -307,6 +307,28 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         .isEqualTo(anonymous);
   }
 
+  @Test
+  public void creatorWithMixedCaseStoredEmailCanFinalizeVersion() throws Exception {
+    // A version created before emails were lower-cased keeps its stored mixed-case creator.
+    ModelVersionInfo version = ownerVersions.createModelVersion(createVersionRequest());
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session
+              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
+              .setCreatedBy("Principal-1@Localhost");
+          return null;
+        },
+        "Failed to set test model version creator",
+        /* readOnly= */ false);
+    ModelVersionInfo finalized =
+        ownerVersions.finalizeModelVersion(
+            MODEL_FULL_NAME,
+            version.getVersion(),
+            new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(version.getVersion()));
+    assertThat(finalized.getStatus()).isEqualTo(ModelVersionStatus.READY);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void publishingRequiresBothUsageGrants(boolean modelOwner) throws Exception {
