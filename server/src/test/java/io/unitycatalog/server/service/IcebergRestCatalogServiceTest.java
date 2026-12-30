@@ -73,6 +73,7 @@ import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotRefType;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
@@ -1026,7 +1027,15 @@ public class IcebergRestCatalogServiceTest {
             "Invalid table metadata: "),
         Arguments.of(
             List.of(new MetadataUpdate.SetCurrentViewVersion(1)), "Invalid table update: "),
-        Arguments.of(List.of(new MetadataUpdate.AddViewVersion(null)), "Invalid table update: "));
+        Arguments.of(List.of(new MetadataUpdate.AddViewVersion(null)), "Invalid table update: "),
+        Arguments.of(
+            List.of(new MetadataUpdate.SetDefaultPartitionSpec(99)),
+            "Invalid table metadata: unknown default partition spec or sort order: set-default-spec"
+                + " 99"),
+        Arguments.of(
+            List.of(new MetadataUpdate.SetDefaultSortOrder(99)),
+            "Invalid table metadata: unknown default partition spec or sort order:"
+                + " set-default-sort-order 99"));
   }
 
   @ParameterizedTest
@@ -1086,6 +1095,62 @@ public class IcebergRestCatalogServiceTest {
     assertThat(error.message()).startsWith(messagePrefix);
     verify(metadataService, never()).writeTableMetadata(any(), any(), any());
     verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  static Stream<Arguments> requiredCreateUpdates() {
+    return Stream.of(
+        Arguments.of(MetadataUpdate.AddSchema.class, "add-schema"),
+        Arguments.of(MetadataUpdate.AddPartitionSpec.class, "add-spec"),
+        Arguments.of(MetadataUpdate.AddSortOrder.class, "add-sort-order"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("requiredCreateUpdates")
+  public void stagedCreateCommitWithoutARequiredUpdateIsABadRequest(
+      Class<? extends MetadataUpdate> missing, String action) {
+    UpdateTableRequest staged = stagedCreateCommit();
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            staged.requirements(),
+            staged.updates().stream().filter(update -> !missing.isInstance(update)).toList());
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message())
+        .isEqualTo("Create commit for cat.ns.tbl must include an " + action + " update");
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  /** The sorted order gets ID 1, so without a set-default-sort-order the default, 0, is unknown. */
+  @Test
+  public void stagedCreateCommitWithoutADefaultForItsSortOrderIsABadRequest() {
+    TableMetadata staged =
+        TableMetadata.newTableMetadata(
+            SCHEMA,
+            PartitionSpec.unpartitioned(),
+            SortOrder.builderFor(SCHEMA).asc("id").build(),
+            TABLE_LOCATION,
+            Map.of());
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()),
+            staged.changes().stream()
+                .filter(update -> !(update instanceof MetadataUpdate.SetDefaultSortOrder))
+                .toList());
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.message())
+        .isEqualTo("Invalid table metadata: no default partition spec or sort order is set");
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
   }
 
   /**

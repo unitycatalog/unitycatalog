@@ -2662,6 +2662,59 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
+  /**
+   * A commit that sets an unknown default partition spec or sort order is a 400 that changes
+   * nothing. An ID that the same commit adds is known.
+   */
+  @Test
+  public void testCommitWithAnUnknownDefaultSpecOrSortOrderIsABadRequest() throws Exception {
+    createCatalogAndNamespace();
+    createManagedIcebergTable("defaults");
+    String path = TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/tables/defaults";
+    String commit = "{\"requirements\": [], \"updates\": [%s]}";
+    String metadataLocation = loadDefaultsTable().metadataFileLocation();
+
+    Map<String, String> unknownDefaults =
+        Map.of(
+            "{\"action\": \"set-default-spec\", \"spec-id\": 99}", "set-default-spec 99",
+            "{\"action\": \"set-default-sort-order\", \"sort-order-id\": 99}",
+                "set-default-sort-order 99");
+    unknownDefaults.forEach(
+        (update, unknown) -> {
+          AggregatedHttpResponse resp = postJson(path, commit.formatted(update));
+          assertThat(resp.status().code()).isEqualTo(400);
+          ErrorResponse error = ErrorResponseParser.fromJson(resp.contentUtf8());
+          assertThat(error.type()).isEqualTo(BadRequestException.class.getSimpleName());
+          assertThat(error.message())
+              .isEqualTo(
+                  "Invalid table metadata: unknown default partition spec or sort order: "
+                      + unknown);
+        });
+    assertThat(loadDefaultsTable().metadataFileLocation()).isEqualTo(metadataLocation);
+
+    String addAndSetDefaults =
+        """
+        {"action": "add-spec", "spec": {"spec-id": 1, "fields": [
+          {"name": "b", "transform": "bucket[4]", "source-id": 1, "field-id": 1000}]}},
+        {"action": "set-default-spec", "spec-id": 1},
+        {"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": [
+          {"transform": "identity", "source-id": 1, "direction": "asc",
+           "null-order": "nulls-first"}]}},
+        {"action": "set-default-sort-order", "sort-order-id": 1}
+        """;
+    assertThat(postJson(path, commit.formatted(addAndSetDefaults)).status().code()).isEqualTo(200);
+    TableMetadata updated = loadDefaultsTable();
+    assertThat(updated.spec().isPartitioned()).isTrue();
+    assertThat(updated.defaultSpecId()).isEqualTo(1);
+    assertThat(updated.defaultSortOrderId()).isEqualTo(1);
+  }
+
+  private TableMetadata loadDefaultsTable() throws Exception {
+    return icebergClient
+        .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "defaults")
+        .tableMetadata();
+  }
+
   /** The properties the namespace reports, as a client reading it back would see them. */
   private Map<String, String> namespaceProperties(String namespace) throws IOException {
     AggregatedHttpResponse resp =
