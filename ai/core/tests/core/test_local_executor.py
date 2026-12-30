@@ -9,6 +9,7 @@ import os
 import signal
 import struct
 import sys
+import threading
 import time
 
 import pytest
@@ -493,6 +494,82 @@ def test_result_larger_than_pipe_buffer_is_returned(monkeypatch):
 
     assert succeeded, result
     assert result == "x" * MB
+
+
+def leave_thread_running(seconds: int) -> str:
+    """
+    Returns at once and leaves a thread running for `seconds`, as code that does work in the
+    background does.
+    """
+    threading.Thread(target=time.sleep, args=(seconds,)).start()
+    return "returned"
+
+
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+def test_result_is_returned_while_a_thread_of_the_function_still_runs(monkeypatch):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    start = time.monotonic()
+
+    succeeded, result = run_in_sandbox(leave_thread_running, {"seconds": 60})
+
+    assert (succeeded, result) == (True, "returned")
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+async def test_result_is_returned_while_a_thread_of_the_function_still_runs_async(monkeypatch):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    start = time.monotonic()
+
+    succeeded, result = await run_in_sandbox_async(leave_thread_running, {"seconds": 60})
+
+    assert (succeeded, result) == (True, "returned")
+    assert time.monotonic() - start < 10
+
+
+def leave_process_running(beat_path: str, daemon: bool) -> str:
+    """Returns once a process that it started, and that runs for 20 seconds, is running."""
+    code = (
+        "import time\n"
+        "for _ in range(400):\n"
+        "    with open(path, 'a') as f:\n"
+        "        f.write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
+    multiprocessing.Process(target=exec, args=(code, {"path": beat_path}), daemon=daemon).start()
+    while not os.path.exists(beat_path):
+        time.sleep(0.05)
+    return "returned"
+
+
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+@pytest.mark.parametrize("daemon", [True, False])
+def test_process_that_the_function_leaves_running_is_stopped(monkeypatch, tmp_path, daemon):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    # The sandbox restricts open() in the function's process, and a forked child inherits that.
+    monkeypatch.setattr(local_executor, "_disable_unwanted_imports", lambda func: None)
+    beat_path = tmp_path / "beat"
+
+    result = run_in_sandbox(leave_process_running, {"beat_path": str(beat_path), "daemon": daemon})
+
+    assert result == (True, "returned")
+    beats = beat_path.stat().st_size
+    time.sleep(1)
+    assert beat_path.stat().st_size == beats
+
+
+def print_and_return():
+    sys.stdout.write("printed by the function")
+    return "returned"
+
+
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+def test_output_printed_by_the_function_is_written(capfd):
+    succeeded, result = run_in_sandbox(print_and_return, {})
+
+    assert (succeeded, result) == (True, "returned")
+    assert "printed by the function" in capfd.readouterr().out
 
 
 def test_unpicklable_result_reports_the_pickling_error():
