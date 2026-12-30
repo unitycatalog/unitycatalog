@@ -31,7 +31,7 @@ Create a schema
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -59,7 +59,7 @@ Delete a schema
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -87,7 +87,7 @@ Get a schema
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -117,7 +117,7 @@ List schemas
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -145,7 +145,7 @@ Update a schema
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
