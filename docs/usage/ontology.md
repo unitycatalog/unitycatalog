@@ -61,7 +61,7 @@ Access depends on the object, and the rules are these:
 
 - **Domains.** Anyone can read a domain, except that a draft domain is visible only to metastore admins. Creating a domain needs `CREATE DOMAIN` on the metastore, or the admin role. Changing or deleting one needs `MANAGE` on it.
 - **Pages.** A published page can be read by any signed-in user who can see its domain. A draft is visible to its owner, to the domain's curators and to metastore admins, and admins can read every page. A page's read rule depends only on its domain and its state.
-- **Links on a page.** Each link is filtered for the reader. A link to a table is hidden from a reader who cannot read that table. A link to another page follows that page's read rule. A link to a URL always shows. Pages are not filtered by tables when you list or open them. Only their links and column mappings are. [Search](#agents-and-mcp) can omit a page.
+- **Links on a page.** Each link is filtered for the reader. A link to a table is hidden from a reader who cannot read that table. A link to another page follows that page's read rule. A link to a URL always shows. Pages are not filtered by tables when you list or open them. Only their links and data mappings are. [Search](#agents-and-mcp) can omit a page.
 - **Snippets.** Only metastore admins can list or read snippets directly. Through MCP search, a snippet shows only to a caller who can read every table it links. A snippet with no table links shows to any signed-in user.
 - **Sources, syncs and export.** These need a metastore admin.
 - **Agents.** Every MCP tool runs as the caller. No tool changes or publishes an existing page.
@@ -132,7 +132,7 @@ When `partial` is `true`, keep two things in mind:
 
 More specific keywords can bring the matches under the limit.
 
-Table permissions do not hide an otherwise visible page when the caller lists or opens it. In search, a page is omitted if any keyword matches only the name of a linked table or mapped column that the caller cannot see. This can happen even when `partial` is `false`.
+Table permissions do not hide an otherwise visible page when the caller lists or opens it. Search omits a page if any keyword matches only a name hidden by table permissions: a linked table, a mapped table, or a mapped column. This can happen even when `partial` is `false`.
 
 ## A worked agent session
 
@@ -208,7 +208,7 @@ To import a formal ontology, `uc-knowledge-import-rdf --file F [--domain D] [--d
 
 **Do I need Unity Catalog tables to use the ontology?** No. Pages and snippets stand on their own, and a travel policy needs no table. Table links add context and help an agent find the data behind a concept.
 
-**Can a table permission hide a page?** Not when you list or open it. A table a reader cannot see only hides the link to that table and its column mappings. The page stays visible. [Search](#agents-and-mcp) can omit the page if a keyword matches only through that table.
+**Can a table permission hide a page?** Not when you list or open it. A table a reader cannot see only hides links and data mappings to that table. The page stays visible. [Search](#agents-and-mcp) can omit the page if a keyword matches only through that table.
 
 **Can an agent publish a page?** No. An agent can save a draft, and a curator decides whether to publish it.
 
