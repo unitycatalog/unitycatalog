@@ -8,6 +8,13 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 
 ### Breaking changes
 
+**SCIM errors use the SCIM Error format.**
+
+- Errors on `/api/1.0/unity-control/scim2/Users` and `/api/1.0/unity-control/scim2/Me` now have the content type
+  `application/scim+json`. Read the string `status` and `detail` fields instead of `error_code` and `message`; fields
+  without a value are omitted.
+- A duplicate user answers 409 with `scimType` `uniqueness`, and a user id that is not a UUID answers 404.
+
 **Repeated JSON keys are rejected.**
 
 - The Unity Catalog, auth and SCIM APIs, and the `delta/preview/commits` route, now return HTTP 400

@@ -164,7 +164,8 @@ public class ErrorCodeTest {
           List.of(
               GlobalExceptionHandler.INSTANCE,
               IcebergRestExceptionHandler.INSTANCE,
-              DeltaApiExceptionHandler.INSTANCE)) {
+              DeltaApiExceptionHandler.INSTANCE,
+              ScimExceptionHandler.INSTANCE)) {
         AggregatedHttpResponse response = errorResponse(handler, failure);
         assertThat(response.status().code()).isEqualTo(500);
         assertThat(response.contentUtf8())
