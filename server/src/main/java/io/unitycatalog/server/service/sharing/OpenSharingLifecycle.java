@@ -1,7 +1,10 @@
 package io.unitycatalog.server.service.sharing;
 
 import com.linecorp.armeria.server.VirtualHostBuilder;
+import com.linecorp.armeria.server.annotation.ExceptionHandlerFunction;
+import io.opensharing.http.ApiExceptionHandler;
 import io.opensharing.protocol.OpenSharingRecipientApi;
+import io.opensharing.protocol.iceberg.IcebergErrorHandler;
 import io.opensharing.runtime.OpenSharing;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.persist.Repositories;
@@ -83,6 +86,22 @@ public final class OpenSharingLifecycle {
    */
   public String recipientApiPath() {
     return openSharing.protocolBasePath();
+  }
+
+  /** The path OpenSharing serves its Iceberg REST catalog under, inside the recipient API. */
+  public String recipientIcebergApiPath() {
+    // OpenSharing appends "iceberg" to the protocol path and has no accessor for the result.
+    return recipientApiPath() + "/iceberg";
+  }
+
+  /** Renders a request UC rejects under {@link #recipientApiPath()} as OpenSharing would. */
+  public ExceptionHandlerFunction recipientExceptionHandler() {
+    return new OpenSharingExceptionHandler(ApiExceptionHandler.forRecipients());
+  }
+
+  /** Renders a request UC rejects under {@link #recipientIcebergApiPath()} as OpenSharing would. */
+  public ExceptionHandlerFunction recipientIcebergExceptionHandler() {
+    return new OpenSharingExceptionHandler(new IcebergErrorHandler());
   }
 
   /**

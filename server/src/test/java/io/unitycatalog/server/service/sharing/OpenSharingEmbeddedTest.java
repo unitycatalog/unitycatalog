@@ -75,6 +75,8 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   private static final String ADD_EVENTS =
       "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.events\","
           + " \"type\": \"TABLE\", \"sharedAs\": \"sales.events\"}}]}";
+  private static final String RAW_SEMICOLON_MESSAGE =
+      "A semicolon in a request path must be encoded as %3B";
   private static final String COMMENT = "{\"comment\": \"x\"}";
   private static final String SCIM_USERS = "/api/1.0/unity-control/scim2/Users";
   private static final String DEACTIVATE =
@@ -1170,7 +1172,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
     // Without the check, the recipient would read the tables of share "sales".
     String recipientPath = PROTOCOL + "/shares/sales%s/schemas/sales/tables";
-    expectRawSemicolonRejected(token, recipientPath.formatted(";x"));
+    JsonNode recipientError = expectRawSemicolonRejected(token, recipientPath.formatted(";x"));
+    assertThat(recipientError.path("errorCode").asText()).isEqualTo("INVALID_PARAMETER_VALUE");
+    assertThat(recipientError.has("error_code")).isFalse();
     // Armeria's client would send the %3B as a raw semicolon.
     ServerConfig recipientConfig = new ServerConfig(serverConfig.getServerUrl(), token);
     assertThat(TestUtils.sendRawGet(recipientConfig, recipientPath.formatted("%3Bx")).statusCode())
@@ -1181,14 +1185,28 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     revoke("table", "main.sales.orders", "SELECT");
     expect(401, null, HttpMethod.GET, table, null);
     expect(403, alice, HttpMethod.GET, table, null);
-    expectRawSemicolonRejected(null, table + ";x");
+    assertThat(expectRawSemicolonRejected(null, table + ";x").path("error_code").asText())
+        .isEqualTo("INVALID_ARGUMENT");
     expectRawSemicolonRejected(alice, table + ";x");
+
+    // Both Iceberg REST catalogs answer with an Iceberg error document, even for an unknown route.
+    for (String path :
+        List.of(
+            PROTOCOL + "/iceberg/v1/shares/sales;x/namespaces/sales/tables",
+            PROTOCOL + "/iceberg/no-such-route;x",
+            UC + "/iceberg/v1/catalogs/main;x/namespaces",
+            UC + "/iceberg/no-such-route;x")) {
+      JsonNode error = expect(400, token, HttpMethod.GET, path, null).path("error");
+      assertThat(error.path("message").asText()).as(path).isEqualTo(RAW_SEMICOLON_MESSAGE);
+      assertThat(error.path("type").asText()).as(path).isEqualTo("BadRequestException");
+      assertThat(error.path("code").asInt()).as(path).isEqualTo(400);
+    }
   }
 
-  private void expectRawSemicolonRejected(String token, String path) {
-    assertThat(expect(400, token, HttpMethod.GET, path, null).path("message").asText())
-        .as(path)
-        .isEqualTo("A semicolon in a request path must be encoded as %3B");
+  private JsonNode expectRawSemicolonRejected(String token, String path) {
+    JsonNode error = expect(400, token, HttpMethod.GET, path, null);
+    assertThat(error.path("message").asText()).as(path).isEqualTo(RAW_SEMICOLON_MESSAGE);
+    return error;
   }
 
   /** Alice, given the privileges to, shares main.sales.orders as sales.orders with acme. */

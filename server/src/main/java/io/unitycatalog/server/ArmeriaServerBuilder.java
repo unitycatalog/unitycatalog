@@ -39,6 +39,7 @@ import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
+import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.exception.ServiceExceptionHandlingDecorator;
 import io.unitycatalog.server.exception.UnroutedIcebergRequestHandler;
 import io.unitycatalog.server.service.AuthService;
@@ -56,8 +57,11 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -140,6 +144,8 @@ public class ArmeriaServerBuilder {
   private final List<List<String>> credentialPaths = new ArrayList<>();
   // The segments of the base paths of the APIs those prefixes are part of.
   private final List<List<String>> credentialBasePaths = new ArrayList<>();
+  // Error formats by path prefix, each ending in "/". The first prefix that matches wins.
+  private final Map<String, ExceptionHandlerFunction> pathExceptionHandlers = new LinkedHashMap<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -179,6 +185,7 @@ public class ArmeriaServerBuilder {
     // on any virtual host.
     this.armeriaServerBuilder.errorHandler(
         new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/"));
+    pathExceptionHandler(basePath + ICEBERG_RELATIVE_PATH, IcebergRestExceptionHandler.INSTANCE);
     this.authorizationEnabled = serverProperties.isAuthorizationEnabled();
     this.ucMapper =
         JsonMapper.builder()
@@ -246,6 +253,17 @@ public class ArmeriaServerBuilder {
    */
   ArmeriaServerBuilder selfAuthenticated(Consumer<VirtualHostBuilder> registration) {
     registration.accept(apiVirtualHost);
+    return this;
+  }
+
+  /**
+   * Sets the error format of a request rejected before it reaches a service, for the paths under
+   * {@code pathPrefix}. Needed where the matched route can't name its format: {@link
+   * #selfAuthenticated} routes, and paths that match no route. Register a nested path before the
+   * path that contains it.
+   */
+  ArmeriaServerBuilder pathExceptionHandler(String pathPrefix, ExceptionHandlerFunction handler) {
+    pathExceptionHandlers.put(pathPrefix.endsWith("/") ? pathPrefix : pathPrefix + "/", handler);
     return this;
   }
 
@@ -324,14 +342,28 @@ public class ArmeriaServerBuilder {
             new GlobalExceptionHandlingDecorator(
                 delegate.decorate(
                     (next, ctx, req) -> {
-                      if (isTruncated(ctx.routingContext().requestTarget())) {
-                        throw new BaseException(
-                            ErrorCode.INVALID_ARGUMENT,
-                            "A semicolon in a request path must be encoded as %3B");
+                      if (!isTruncated(ctx.routingContext().requestTarget())) {
+                        return next.serve(ctx, req);
                       }
-                      return next.serve(ctx, req);
+                      BaseException rejection =
+                          new BaseException(
+                              ErrorCode.INVALID_ARGUMENT,
+                              "A semicolon in a request path must be encoded as %3B");
+                      Optional<ExceptionHandlerFunction> handler =
+                          findPathExceptionHandler(ctx.path());
+                      if (handler.isPresent()) {
+                        return handler.get().handleException(ctx, req, rejection);
+                      }
+                      throw rejection;
                     })));
     return this;
+  }
+
+  private Optional<ExceptionHandlerFunction> findPathExceptionHandler(String path) {
+    return pathExceptionHandlers.entrySet().stream()
+        .filter(entry -> (path + "/").startsWith(entry.getKey()))
+        .map(Map.Entry::getValue)
+        .findFirst();
   }
 
   /**

@@ -115,7 +115,8 @@ public class ArmeriaServerBuilderTest {
         .hasMessageContaining("between 1 and 65535");
   }
 
-  // Armeria reads its allowSemicolonInPathComponent flag once per JVM, so this passes it directly.
+  // Armeria reads its allowSemicolonInPathComponent flag once per JVM, and only this internal
+  // factory takes it as an argument.
   @ParameterizedTest
   @CsvSource({
     "/api/tables/a;b, false, true",
