@@ -23,6 +23,7 @@ If a comment is purely cosmetic and the code is fine, either label it `nit:` or 
 - Use soft directives: "can we consolidate these?", "please add class docs explaining the purpose".
 - Share the reasoning, not just the verdict: name the future scenario you are worried about.
 - Concede gracefully when the author gives a good reason, and invite pushback on your own comments.
+- Keep review comments on security-sensitive behavior neutral and factual, as "Coding conventions" in `AGENTS.md` asks of comments and test names.
 - Call out genuine simplifications and good catches, not only problems.
 - Reserve emphasis for foundational issues; do not treat every comment as urgent.
 - Tag the right owner when something is outside your knowledge, and defer rather than block when you lack context.
@@ -68,6 +69,11 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Black-box against prod constants**: define expected strings in the test so a prod string change breaks it.
 - **Boundary/off-by-one**: "test 1.7.1 and 1.7.2; often there's an off-by-1."
 - **CI cost is finite**: consolidate tests; don't re-test behavior owned by an upstream library rather than your own code.
+- **Server-starting test classes**: check every new test method against "Testing conventions" in `AGENTS.md` (server tests pay a server start per method), and do not ask to split a long scenario method.
+- **A regression test must fail against the base branch** (see "Testing conventions" in `AGENTS.md`).
+- **Scope coverage asks to the diff**: one test per changed field or branch is enough; do not ask to test unrelated fields or every `Option` branch of a small mapping fix unless a missing combination hides a real bug.
+- **Do not ask for tests that assert log output** (a warning, a message, log silence) unless the log line is a documented contract; test the behavior, not the logging.
+- **A new test class that duplicates existing coverage is itself a finding**: first look for existing classes that cover the same surface (same table types, same catalog path) and extend one of them.
 - **Clean up test state rigorously**: a failed assertion that leaves an entity behind cascades into later failures.
 
 ### Documentation and comments (two-sided rule)
@@ -79,6 +85,8 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - A comment that **can't go stale** is fine; one that **will drift** is not.
 - **Document non-obvious API and security behaviors** and their implications (for example, a wildcard JWT issuer lets an unauthenticated caller pick which host the server fetches JWKS from).
 - **Examples must be complete and runnable end-to-end**: don't omit a setup step the reader can't guess ("the page never shows how to create the events source table, and the obvious guess fails").
+- **Write user documentation assuming authorization is enabled** (see "Coding conventions" in `AGENTS.md`): flag a page whose rules only hold in the disabled mode.
+- **Review a documentation or CHANGELOG entry as a whole** in the round you comment on it: raise every inaccurate sentence at once rather than one sentence per round.
 
 ### Error handling and failure behavior
 *Principle: fail fast and loud; never hide a failure; don't leak internals.*
@@ -88,6 +96,8 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Preserve the **root cause** (pass the original exception as the cause).
 - Correct **response codes** (no 500 for client errors; no `table_does_not_exist` unless certain).
 - **Match API errors on the structured error code, not a substring of the message**, and render each in the right dialect (UC REST vs Delta/Iceberg). Prefer **centralized error codes** for stability "independent of code structure."
+- **Judge an error code by what callers do with the HTTP status**, not by the message alone: clients branch on the status (the Spark connector treats some 4xx answers as "not applicable" and takes another path, and the Java client's retry handler retries 5xx), so a changed status changes client behavior. Prefer common, widely understood status codes over technically precise but rare ones.
+- **When suggesting an error mapping, check every failure of that call** that can return the same status, and match on the structured code: a status-only mapping misreports one failure as another.
 - **Keep log levels honest** so real failures stay findable: an expected-absent case (a catalog/schema/table missing in a test) belongs at DEBUG, not "a large number of stack traces ... which makes it noisy."
 
 ### Naming (near-non-negotiable)
@@ -104,12 +114,14 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Demand a **forcing function** (a test/build check that fails) when two things can diverge silently.
 - Centralize policy in one class; don't scatter conf-key checks.
 - **The OpenAPI spec (`api/all.yaml`) is the source of truth**: regenerate with `build/sbt generate`, never hand-edit generated code, and change the generator templates rather than the output. Verify non-generated clients against the spec, since generated clients follow automatically.
+- **The spec holds only the API contract** (see "Spec-first: generated code" in `AGENTS.md`): flag implementation detail a PR adds to the spec, and do not ask an author to add more of it. Once written there, it reads as a promise.
 - **One source of truth for config**: don't override values in one file with values from another (`server.properties` vs `hibernate.properties`).
 
 ### Abstraction, coupling, and responsibility placement
 *Principle: boundary isolation is foundational; bad boundaries today are the legacy mess of tomorrow.*
 - Question every **new class/trait/abstraction**: "do you expect multiple implementations? if not, the trait is
   unnecessary bloat, add it later", "what's the justification for a new class? why not the existing one?"
+- **Prefer removing a thin wrapper over renaming it**: a class that only forwards to another or renames a concept is indirection; ask whether it can be deleted and its callers pointed at the real thing.
 - **Separation of concerns / mechanism vs policy**: "decouple adding the framework from changing behavior."
 - Don't let **core depend on non-essential** code.
 - **Minimize public/API surface**: "make these package private with a class doc explaining why."
@@ -129,6 +141,10 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - Split **refactors/renames into separate PRs** ("can this be pulled out in a PR of its own before this PR?").
 - Strip **unrelated/cosmetic churn** ("these indent changes clutter the PR and hide the real change").
 - Call out a PR mislabeled as a refactor that contains logic changes. Minimize diff/risk near releases.
+- **A refactor PR contains zero behavior changes** (see "Operating principles" in `AGENTS.md`): when the label is not obviously true, verify it by running the affected test packages on the base and the head and comparing.
+- **Settle scope and design before line-level review on a feature PR**: state the expected outcome in the first review (what the feature serves, what it must not do, the API surface) and confirm it with the author; design choices are feedback, not blockers, and an unresolved design goes to an issue (see `CONTRIBUTING.md`) rather than more review rounds.
+- **On a stacked PR, read the later stack PRs before raising a finding**: if a later PR in the stack addresses or formalizes it, drop the finding or reword it as an interim-behavior note.
+- **The PR description must match the final diff** (see "Contribution workflow" in `AGENTS.md`); re-check it after each revision.
 - **`[Component]` PR title prefix** (`[Server]`, `[Spark]`, `[Python]`, `[Docs]`, ...) naming the primary area. **DCO sign-off** (`Signed-off-by:`, real name) is expected but not a hard blocker: don't block a PR only for a missing sign-off, since a maintainer can add or override it.
 - **Coordinate the UC and Delta PRs** and land them in the right order when a change spans both projects.
 
@@ -142,7 +158,9 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 
 ### Back-compat and runtime robustness (high stakes)
 *Principle: minimize blast radius; a released surface is forever.*
-- **Never rename/change a released or public property**: internal refactor only.
+- **Never rename/change a released or public property**: internal refactor only. "Released" here covers the compatibility surfaces `AGENTS.md` lists (the REST API, the OpenAPI spec, released property and config names, and public client interfaces) plus CLI behavior (see "Compatibility and stability" in `AGENTS.md`); internal server classes are not public surface, and being in a release tag does not make one public.
+- **Establish what main does today** for any request the PR newly rejects or changes: the status, error code, message, and stored state, and whether a released client or documented flow depends on it (`git tag --contains` the touched commit, and grep the previous release tag's log for backports before calling something "new"). A fix that breaks more than it needs to is a blocker, not a follow-up; refusing input the current server would itself reject is not an over-break, even if an older release let it in.
+- **A "breaks released clients" claim must name the client path**: the released client or documented flow that sends the field or makes the call, checked against the last release tag's spec and clients; raw echo of a field no released client can send is ordinary feedback at most.
 - Migration/interop ("what happens with UC 0.4 + Delta-Spark 4.0 which has no code to throw this error?").
 - Classpath robustness ("we'll accidentally load aws classes in an azure env").
 - Use `Option` over sentinel/magic values ("how do you distinguish default 0 from not-measured?").
@@ -151,13 +169,18 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Persistence schema changes ship as new Flyway steps** for each database under `server/src/main/resources/db/migration/<db>/` (H2, MySQL, PostgreSQL), never as edits of merged steps, and portable across all three; `BaselineMatchesEntitiesTest` (run with `UC_TEST_MIGRATION_CHECKS=true`) and `RealUpgradeTest` (run with `UC_TEST_UPGRADES=true`) check them.
 - **Avoid N+1 DB lookups in list operations** (batch or precompute rather than a lookup per result), and don't buffer a whole HTTP response for a check that can run synchronously.
 - **Hold across the Spark/Delta version matrix**: fail fast on incompatible versions rather than failing silently; connector code in the shared tree must compile across the whole cross-build (verify each version and state what you validated); version-match every distribution channel; and keep shims to the differences only, not byte-identical copies.
+- **Version bumps report security status and age, per artifact**: the old and new version, the new version's release date and whether it is the latest of its line (name the latest if not), known advisories against the old and the new version and whether the bump fixes or introduces them (check the affected range against the old version), and the resolved version across modules and Spark profiles (mixed minors are a finding).
 
 ### Domain-specific guards (Delta, Iceberg, Unity Catalog)
 - **Authorization is the highest-stakes guard**: a new or changed endpoint carries the right `@AuthorizeExpression` (narrowest privilege, create-checks-parent / mutate-checks-self), a disabled or default path fails closed and never widens access, and auth-sensitive changes (token endpoints, auth exclusions) go to whoever owns server auth. Document what each privilege and enum value means, not just its name.
-- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope.
+- **A check needed for correctness with authorization on runs in both modes**: do not ask to gate it behind the authorization flag; one rule is simpler than branching, and the auth-off behavior change rides along.
+- **A cache in the authorization path holds only data derived from annotations or configuration** (see "Authorization idiom" in `AGENTS.md`): check what outlives a request, and that the PR's test fails when per-request state is shared.
+- **Lock down CI publish workflows**: `workflow_dispatch` plus repo-scoped secrets can allow arbitrary code execution with publishing credentials, so restrict triggers and secret scope. A step that pushes or publishes a release image is a finding, since "no workflow step pushes or publishes an image" (see "Build, test, format, generate" in `AGENTS.md`).
 - **Protocol/spec is critical-path**: minimize regression risk, cross-check the RFC, annotate required fields,
   check API verbs (POST vs GET) and singular/plural; a distributed-protocol spec must state precedence and actor roles (which party drives each step).
 - **Cover both managed and external table paths**, and don't assume optional dependencies are present (UC-Spark need not always have Delta on the classpath; test the absent-dependency path).
+- **Hold changes to "Table and storage semantics" in `AGENTS.md`**: code that contradicts one of those rules is a finding.
+- **A new endpoint handles its inputs the way existing endpoints do**: location normalization, credential scoping, overlap checks, and error mapping are shared; if they need fixing, fix them for all callers in a separate PR instead of changing them inside a feature PR.
 - Don't trust convenient verification shortcuts ("describe table can hide issues by filling details from the delta log").
 
 ---
@@ -172,11 +195,23 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 
 **Conceding when answered.** When the author explains why something is needed, accept it and move the conversation forward rather than defending the original comment.
 
+## Verifying findings (before you raise them)
+*Principle: a finding rests on facts you checked, not on a belief; a wrong review comment propagates into the PR.*
+- **Verify by running where practical**: a third-party library's behavior from its sources at the pinned version, an OS or container claim from a small local repro, a code-path claim from a debugger or a probe. Never rate a finding on an unverified premise; resolve it first, or raise it as a question with no severity.
+- **Check the PR introduced the code**: `git blame` / the merge-base diff; a pre-existing issue the PR does not touch is out of scope, at most an optional follow-up issue.
+- **Enumerate the states once on a stateful change** (lifecycle, retry, close, fork, concurrency): the first full review walks every state and transition, and every re-review re-walks them, not just the incremental diff. Raise all real findings in one round instead of dripping them.
+- **Before attributing a CI failure to the PR**, name the failing test from the job log and compare with main's latest run of the same area, and read the latest attempt of a check, not an earlier one.
+- **Deduplicate against every open review thread on the current head**, not only your own earlier comments; point to the other thread for the overlapping part.
+- **On a re-review**: disposition prior findings first (addressed as suggested / addressed differently / not addressed / author pushed back), read the whole diff since the reviewed sha, and re-scan the whole touched area for redundancy the revision introduced: a test or helper added to satisfy earlier feedback can subsume an older one, and a newer test that strictly covers an older one is a consolidation ask, not "keep both".
+- **Re-justify carried-over findings when the design changes** and drop the ones it moots.
+- **A suggestion is code**: give it as a GitHub suggestion block that replaces exactly the lines shown (check the anchor by printing the file at the commit), containing code you ran. Before suggesting a change to a public API's behavior, check released tags for documented usage that the change would break; when the code is already correct for released callers, fix the doc instead.
+- **A fork PR needs a maintainer or reviewer to approve and trigger the workflow runs** (see "Build, test, format, generate" in `AGENTS.md`): approve them once the review finds the change reasonable and safe to execute, and look closely first when the diff touches workflows, build code, or scripts.
+
 ## How to apply this rubric
 
 1. Filter first. Decide what is worth a comment, and skip cosmetic noise. Aim for few, high-value comments.
 2. Walk the diff in priority order: tests, then docs, error handling, naming, single-source-of-truth, abstraction and coupling, flags, scope, simplicity and readability, and finally back-compat and domain guards. In this repository, authorization deserves attention early despite its position in the list.
-3. For each finding: phrase it as a concise question or soft directive; label it only if it is a nit or a blocker; explain the "why" through a future-maintainer or future-version scenario when you push on structure; and offer to defer with a tracked follow-up when it is not blocking. Praise genuine simplifications, concede when the author has a good reason, and tag owners for things outside your competence.
+3. For each finding: check it first against "Verifying findings (before you raise them)"; phrase it as a concise question or soft directive; label it only if it is a nit or a blocker; explain the "why" through a future-maintainer or future-version scenario when you push on structure; and offer to defer with a tracked follow-up when it is not blocking. Praise genuine simplifications, concede when the author has a good reason, and tag owners for things outside your competence.
 
 ## Anti-patterns (do NOT do these)
 
@@ -187,3 +222,5 @@ Each theme lists the concrete checks and the **principle** behind it (so you can
 - **Don't demand perfection on internal/throwaway infra code**: weigh cost/benefit ("not too worried about making
   this bulletproof, it's internal infra").
 - **Don't block where you lack context**: defer, ask, or tag the owner.
+- **Don't ask for work outside the change**: a release-notes line (a behavior change is called out in the PR description instead), a specific error in place of the generic authorization 403, or CLI docs for a change that does not alter how a command is used or what it prints.
+- **Do not anchor a finding on the wrong line**: an inline comment goes on the exact line it concerns; a top-level comment is for PR-wide points.

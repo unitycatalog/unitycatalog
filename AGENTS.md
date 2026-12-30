@@ -48,6 +48,8 @@ Java follows the Google Java Format (a format check runs in CI; run `build/sbt j
 
 CI does not always start automatically. A pull request from a fork (the usual path for contributors who are not project members with push access) needs a maintainer or reviewer to approve and trigger the workflow runs, especially for a contributor's first PR; do not be surprised if checks stay unstarted until someone kicks them off during review. All required checks must still pass before a PR can be merged.
 
+A workflow that builds release images may build and test them (against an in-job registry, or as run artifacts), but no workflow step pushes or publishes an image.
+
 ## Architecture
 
 ### Request flow
@@ -122,13 +124,24 @@ public HttpResponse getCatalog(@Param("name") @AuthorizeResourceKey(CATALOG) Str
 
 - `@AuthorizeExpression` declares the privileges to check. Its SpEL expression can use `#principal`, `#metastore`, `#catalog`, `#schema` and `#table`. Use `#authorize(...)` for a specific privilege or `#authorizeAny(...)` for any listed privilege.
 - `@AuthorizeResourceKey` binds a parameter (or the method) to a `SecurableType` so the evaluator can resolve which resource is being checked. `@AuthorizeKey` extracts a raw scalar value (for example a `storage_root` path).
+- `@AuthorizeResourceKey` is `@Repeatable`: write multiple keys as bare repeated annotations rather than the `@AuthorizeResourceKeys` container (pre-existing call sites that use the container stay as they are).
 - `@ResponseAuthorizeFilter` requires the handler to complete authorization before returning success. Choose the mode that matches the handler.
   - `LIST` (default) filters a page of results with `applyResponseFilter(...)`.
   - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled. Existing handlers that declare `isList = false` retain this behavior.
   - `DEFERRED_SINGLE` lets the handler resolve the object. Call `authorizeResolved(...)` with the captured hierarchy when the object exists, or `completeAbsentResult()` when the lookup finds no object.
 - The authorizer is behind the `UnityCatalogAuthorizer` interface: `JCasbinAuthorizer` in normal operation, `AllowingAuthorizer` (permissive) in tests and simple setups.
+- A cache in the authorization path holds only data derived from annotations or configuration. Anything that comes from a request (the principal, resource ids, parameter values, decisions) stays with that request, as the per-call `UnityAccessEvaluator.Batch` does. A new cache there comes with a test that fails when per-request state is shared between requests.
 
 **The create-checks-parent, mutate-checks-self rule.** Creating a child checks a privilege on the parent (create a catalog needs `OWNER`/`CREATE_CATALOG` on the metastore). Updating or deleting an object checks a privilege on the object itself (or its parent for delete). Follow this pattern for any new endpoint, and make sure a disabled or default authorization path fails closed (never widen access).
+
+### Table and storage semantics
+
+Rules the design follows; keep new code consistent with them.
+
+- **Never infer anything about a committed table from its staging table row.** A committed staging row stays behind with the table's ID and location (`StagingTableRepository`), so its presence or absence means nothing once the table exists. Read the table's type and its own state.
+- **Temporary path credentials never reach managed table storage.** `ExternalLocationUtils.validatePathAccess` refuses a path at, under, or above a managed table for every caller.
+- **The catalog-managed Delta contract applies to managed tables only.** The server applies `UcManagedDeltaContract` by table type: `delta.feature.catalogManaged` tells a client the table is catalog-managed, and `io.unitycatalog.tableId` binds its metadata to the table ID. New code does not set or require them on external tables.
+- **The two commit surfaces store properties differently.** When a `POST /delta/preview/commits` request carries a property map, that map replaces all stored table properties (a request without one leaves them unchanged), while the UC Delta API applies `set-properties` / `remove-properties` actions to the named keys. Do not mix the two models in shared code.
 
 ## Persistence and transactions
 
@@ -183,6 +196,7 @@ Rules:
 - To change the API, edit the YAML, then run `build/sbt generate` (compiling the affected modules also triggers it).
 - **Never hand-edit generated output.** The generated code is overwritten on the next build (and lives under `target/`, so it should never appear in a diff); the checked-in `api/` docs are overwritten by generation too. Change the spec, not the output.
 - **Keep the spec and its checked-in docs in sync in the same PR.** A spec change must include the regenerated `api/Apis`, `api/Models`, and `api/delta-docs` markdown alongside the `all.yaml`/`delta.yaml`/`control.yaml` edit, and the description should call out the API change. Do not commit the generated code (anything under `target/`).
+- **The spec holds only the API contract**: what a client author must know and can rely on (inputs, outputs, error codes and statuses, limits, semantics). Do not put implementation detail in the spec descriptions (internal ordering, handling of legacy rows, defensive branches); a code comment or Javadoc is the place for it. Requirements on managed Delta tables (for example a required table feature) belong in `spec/protocols/ManagedDeltaTablesSpec.md`, not in the OpenAPI schema descriptions.
 
 ## Configuration and properties
 
@@ -217,15 +231,19 @@ Concrete review expectations for this repository:
 - **Prefer construction that makes illegal states unrepresentable.** A small sealed hierarchy or enum beats a set of booleans that can combine into invalid combinations.
 - **Idioms in use:** `Optional<T>` for absence (with `.orElse`, `.isEmpty`, `.ifPresent`); Lombok for boilerplate (`@Getter`/`@Setter`/builders, `@SneakyThrows` on constructors that declare checked exceptions); SLF4J per-class loggers (not `System.out` for observability); immutable/builder-style construction of model objects.
 - **Document the non-obvious, for a human, sparingly.** Public types and methods get doc comments describing intent, parameters, returns, and errors, and capture domain knowledge that cannot be inferred from the code (for example why a storage or identity flow works the way it does). But do not narrate trivial or self-evident lines, and do not write long prose-paragraph comments: prefer a tight sentence, or a short structured list a reader can scan, over a wall of text. Annotate non-obvious literal arguments inline (`/* force= */ true`). Do not delete existing docs while editing.
+- **Document method inputs and outputs with formal `@param` and `@return` tags**, not inline prose that names the parameters in the summary; keep the summary about intent.
+- **Keep wording on security-sensitive behavior neutral and factual** in code comments, Javadoc, test names and test data: describe the mechanism and the contract (which shapes are recognized, what is returned), not a threat scenario. Identifiers and the API's own object names are fine.
+- **Write user documentation assuming authorization is enabled.** It is the intended production posture, and rules written for the disabled mode describe a temporary configuration. State privilege requirements plainly, with at most a one-line note about the disabled mode.
 - **Copyright headers use the current year.**
 
 ## Testing conventions
 
 - **Tests live in the module they test.** Server code is tested by server-module tests; a connector test belongs in the connector module. Put a new test in the package that mirrors the code under test, and reuse the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) under `server/src/test/java/io/unitycatalog/server/base/` rather than duplicating setup.
-- **Test success and failure.** Verify the failure path throws with the correct error code and message. Do not disable a failing test to make CI green; verify it fails as expected, then fix the cause.
+- **Test success and failure.** Verify the failure path throws with the correct error code and message. Do not disable a failing test to make CI green; verify it fails as expected, then fix the cause. A regression test earns its place only if it fails against the base branch's production code for the stated reason; check that before you push.
 - **Assertions must check the real thing.** Confirm the actual persisted state or the actual converted type, not a proxy that could hide the bug (for example, do not trust a describe that may backfill values from another source).
 - **Cover the branches.** Every new branch, error path, and boundary (empty, zero, negative, invalid, concurrent) needs a case. For combinations of boolean conditions, cover the combinations, not just one. Test both the enabled and disabled paths of any flag or capability that guards behavior.
-- **Do not generate test bloat; reuse setup.** Do not add heavy tests for trivial data-holder classes with no logic. Do not repeat identical setup in every method: hoist shared setup into `@BeforeEach` and extend the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) rather than re-creating their scaffolding, and reserve `@BeforeAll` for a genuinely immutable, expensive fixture. Collapse several near-identical cases that do not mutate state into one parameterized test, or one method that walks a list of input/expected pairs, instead of copy-pasting a method per input. Object, client, and server setup is expensive, and slow or bloated suites get flagged in review.
+- **Do not generate test bloat; reuse setup.** Do not add heavy tests for trivial data-holder classes with no logic. Do not repeat identical setup in every method: hoist shared setup into `@BeforeEach` and extend the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) rather than re-creating their scaffolding, and reserve `@BeforeAll` for a genuinely immutable, expensive fixture. Collapse several near-identical cases that do not mutate state into one method that walks a list of input/expected pairs, instead of copy-pasting a method per input. Object, client, and server setup is expensive, and slow or bloated suites get flagged in review.
+- **Server tests pay a server start per method.** In a class whose setup starts a server (`BaseServerTest`, `BaseCRUDTest`, Spark integration bases), avoid parameterized sources (`@CsvSource`, `@ValueSource`, `@MethodSource`: each row restarts the server) and several small methods that each check one thing: walk the input/expected pairs in a single method against one server, or fold the cases into an existing scenario method that already creates what it needs (re-scope the existing test if needed). A long scenario method is deliberate consolidation, not bloat. Pure logic (parsing, formatting, validation) belongs in a plain unit test, not a server-backed one.
 - **Stack:** JUnit 5 (`@BeforeEach`/`@AfterEach`/`@TempDir`), servers bound to a random port per test, schema reset between tests. Integration tests spanning server plus a client or connector go in `integration-tests/`.
 - **Leave the checkout clean.** A test writes files under `@TempDir` or `target/`, never elsewhere in the repository; the unit test CI action fails when the tests leave a new or changed file that git does not ignore. Under any `etc/conf` it is stricter: it also fails on a new file that git ignores, such as the signing keys and `token.txt` a server writes, and on an edited or deleted tracked file; give a test server its own `configurationFolder` under `@TempDir`, as `BaseServerTest` and `TestServer.start` do. A test that starts a child JVM with the test classpath passes on `-Djacoco-agent.destfile` when it is set, or the child writes `jacoco.exec` to the working directory.
 - **S3-compatible storage:** `s3://` paths in tests use emulated storage by default. `build/sbt testMinIO` (also `testSeaweedFS`, `testRustFS`, `testCeph`, `testGarage`, `testCephStaticKey` and `testGarageStaticKey`, or `UC_TEST_STORAGE=<storage>`, one of `SupportedStorage`) runs every project's tests on that storage in Docker; tests that need real storage skip without it, and `S3CompatibleCredentialScopeTest` also skips on storage without STS, whose keys carry no session policy.
@@ -240,7 +258,7 @@ Concrete review expectations for this repository:
    ```
 4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Client]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Helm]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
 5. **Fill in the pull request template** (`.github/pull_request_template.md`): what changed, why (with the issue linked), any user-facing change, how it was tested, and its checklist.
-6. **Write a description that matches the diff.** State what changed and how it affects users. For anything beyond a trivial fix, include the motivation, a short list of the technical changes, the test commands you ran, and a note on backward compatibility or API changes. Reviewers check that the title and description match the actual change; a refactor PR that also changes behavior must say so.
+6. **Write a description that matches the diff.** State what changed and how it affects users. For anything beyond a trivial fix, include the motivation, a short list of the technical changes, the test commands you ran, and a note on backward compatibility or API changes. Reviewers check that the title and description match the actual change; a refactor PR that also changes behavior must say so. The description becomes the squash commit message, so an out-of-date description propagates into history.
 7. **Keep scope tight; run checks locally.** Do not fold in unrelated or cosmetic changes; pull a refactor into its own PR. Run format, tests, and generation locally before pushing (CI may not start until a maintainer approves the run, and must pass before merge; see the CI note under "Build, test, format"), and address any failures before expecting review.
 8. **Stacked PRs:** if you split dependent work into a stack, keep the stack listing in each PR description current, and say which PR depends on which.
 
