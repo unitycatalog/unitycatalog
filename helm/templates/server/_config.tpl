@@ -113,6 +113,9 @@ org.hibernate.type.descriptor.sql.BasicBinder=TRACE
 {{- end }}
 
 {{- define "unitycatalog.server.log4j2ConfigTemplate" -}}
+{{- if .Values.server.log4j2ConfigOverride -}}
+{{ .Values.server.log4j2ConfigOverride }}
+{{- else -}}
 status=warn
 appenders=console,auditFile
 
@@ -157,6 +160,7 @@ logger.audit.appenderRef.auditFile.ref=AuditFile
 rootLogger.level={{ .Values.server.logLevel }}
 rootLogger.appenderRefs=console
 rootLogger.appenderRef.console.ref=Console
+{{- end }}
 {{- end }}
 
 {{/*
