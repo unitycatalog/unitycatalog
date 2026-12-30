@@ -241,6 +241,12 @@ public class UserRepository {
           if (userDAO != null) {
             lockAndUpdate(
                 session, userDAO, id, Map.of("state", User.StateEnum.DISABLED.toString()));
+            // The user row is locked and written above, before the memberships: a group add reads
+            // it and then adds a membership, so the other order can deadlock with that add.
+            session
+                .createMutationQuery("DELETE FROM GroupMemberDAO WHERE userId = :userId")
+                .setParameter("userId", userDAO.getId())
+                .executeUpdate();
             LOGGER.info("Deleted user: {}", id);
             return null;
           } else {
