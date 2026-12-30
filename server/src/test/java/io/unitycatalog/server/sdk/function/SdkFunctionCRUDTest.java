@@ -157,6 +157,15 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
         .inputParams(new FunctionParameterInfos().parameters(List.of()));
   }
 
+  /** Only for the SDK: the CLI always sends a function_info. */
+  @Test
+  public void testCreateFunctionWithoutFunctionInfo() {
+    assertApiException(
+        () -> functionOperations.createFunction(new CreateFunctionRequest()),
+        ErrorCode.INVALID_ARGUMENT,
+        "function_info is required.");
+  }
+
   /** Nothing stores function dependencies, so a create that lists any is refused, not dropped. */
   @Test
   public void testRoutineDependenciesAreRejected() throws Exception {

@@ -64,8 +64,12 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse createFunction(
       @AuthorizeResourceKeys({
-            @AuthorizeResourceKey(value = CATALOG, key = "function_info.catalog_name"),
-            @AuthorizeResourceKey(value = SCHEMA, key = "function_info.schema_name")
+            @AuthorizeResourceKey(
+                value = CATALOG,
+                extractor = CreateFunctionSchemaKeys.CatalogName.class),
+            @AuthorizeResourceKey(
+                value = SCHEMA,
+                extractor = CreateFunctionSchemaKeys.SchemaName.class)
           })
           CreateFunctionRequest createFunctionRequest) {
     FunctionInfo functionInfo = functionRepository.createFunction(createFunctionRequest);

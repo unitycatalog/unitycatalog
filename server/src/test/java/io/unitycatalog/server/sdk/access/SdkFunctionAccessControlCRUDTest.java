@@ -1,5 +1,6 @@
 package io.unitycatalog.server.sdk.access;
 
+import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static io.unitycatalog.server.utils.TestUtils.assertPermissionDenied;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -16,6 +17,7 @@ import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdateFunction;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -82,6 +84,12 @@ public class SdkFunctionAccessControlCRUDTest extends SdkAccessControlBaseCRUDTe
     // create function -> no privileges -> deny
     CreateFunctionRequest createFunction2 = newCreateFunctionRequest("fun_pr2");
     assertPermissionDenied(() -> principal2FunctionsApi.createFunction(createFunction2));
+
+    // create function without function_info -> rejected before the catalog and schema are looked up
+    assertApiException(
+        () -> principal1FunctionsApi.createFunction(new CreateFunctionRequest()),
+        ErrorCode.INVALID_ARGUMENT,
+        "function_info is required.");
 
     // list functions -> no privileges -> allow - filtered list
     List<FunctionInfo> principal2Functions =
