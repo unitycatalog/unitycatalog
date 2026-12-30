@@ -121,6 +121,19 @@ _INSTALL_LOCK = threading.Lock()
 _OTHER_PROCESS = (
     "The ApiClient was set up in another process. Create a new ApiClient in the child process."
 )
+# REST client adapters whose close has not finished yet. The interpreter's exit closes them, or waits
+# for a close that another thread is still running. One that has closed is removed, so a long-running
+# process that creates and closes clients doesn't keep every one alive.
+_OPEN_REST_CLIENTS: set["_SingleLoopRESTClient"] = set()
+
+
+@atexit.register
+def _close_open_rest_clients():
+    for rest_client in _OPEN_REST_CLIENTS.copy():
+        try:
+            rest_client.shutdown()
+        except Exception as e:
+            _logger.error(f"Error while closing ApiClient: {e}")
 
 
 def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
@@ -209,6 +222,7 @@ class _SingleLoopRESTClient:
         self._teardown_done = threading.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        _OPEN_REST_CLIENTS.add(self)
 
     async def request(self, *args, **kwargs):
         if os.getpid() != self._pid:
@@ -248,17 +262,18 @@ class _SingleLoopRESTClient:
         if not first:
             self._teardown_done.wait()
             return
-        close_replaced = True
-        if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
-            self._close_replaced_on_running_loop()
-            close_replaced = False
         try:
+            close_replaced = True
+            if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
+                self._close_replaced_on_running_loop()
+                close_replaced = False
             asyncio.run_coroutine_threadsafe(self._close(close_replaced), loop).result()
         finally:
             loop.call_soon_threadsafe(loop.stop)
             self._thread.join()
             loop.close()
             self._teardown_done.set()
+            _OPEN_REST_CLIENTS.discard(self)
 
     def _close_replaced_on_running_loop(self):
         """
@@ -355,11 +370,6 @@ class UnitycatalogClient:
         self.functions_client = FunctionsApi(api_client=api_client)
         self.catalogs_client = CatalogsApi(api_client=api_client)
         self.schemas_client = SchemasApi(api_client=api_client)
-
-        # Clean up the ApiClient instance for aiohttp to ensure that we're not leaking resources
-        # and preventing Python's GC operation as well as to ensure that multiple instances of
-        # this client are not present within a thread (eliminate a potential memory leak).
-        atexit.register(self.close)
 
     async def close_async(self):
         """
@@ -613,11 +623,6 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             _logger.warning(SANDBOX_UNSUPPORTED_MESSAGE)
         self.func_cache = {}
         super().__init__()
-
-        # Clean up the ApiClient instance for aiohttp to ensure that we're not leaking resources
-        # and preventing Python's GC operation as well as to ensure that multiple instances of
-        # this client are not present within a thread (eliminate a potential memory leak).
-        atexit.register(self.close)
 
     async def close_async(self):
         """Asynchronously close the underlying ApiClient. See `UnitycatalogClient.close_async`."""

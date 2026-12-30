@@ -17,6 +17,7 @@ import textwrap
 import threading
 import time
 import warnings
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -4385,6 +4386,79 @@ def test_a_client_that_is_not_closed_closes_at_exit(not_found_server):
     assert (result.returncode, result.stdout.strip()) == (0, "not found")
     assert "Error while closing" not in result.stderr
     assert "Unclosed client session" not in result.stderr
+
+
+EXIT_DURING_CANCELLED_CLOSE = """
+import asyncio, sys
+from unitycatalog.ai.core.client import UnitycatalogFunctionClient
+from unitycatalog.client import ApiClient, Configuration
+from unitycatalog.client.rest import RESTClientObject
+
+
+class SlowCloseRESTClient(RESTClientObject):
+    async def close(self):
+        print("closing", flush=True)
+        await asyncio.sleep(2)
+        await super().close()
+        print("closed", flush=True)
+
+
+async def build():
+    api_client = ApiClient(configuration=Configuration(host=sys.argv[1]))
+    await api_client.rest_client.close()
+    api_client.rest_client = SlowCloseRESTClient(api_client.configuration)
+    return UnitycatalogFunctionClient(api_client=api_client, execution_mode="local")
+
+
+async def close_and_cancel(client):
+    try:
+        await asyncio.wait_for(client.close_async(), 0.5)
+    except asyncio.TimeoutError:
+        print("cancelled", flush=True)
+
+
+# Built on a loop that is closed, so the client's own loop closes the original session.
+loop = asyncio.new_event_loop()
+client = loop.run_until_complete(build())
+loop.close()
+asyncio.run(close_and_cancel(client))
+"""
+
+
+def test_exit_waits_for_a_close_whose_caller_was_cancelled(not_found_server):
+    result = subprocess.run(
+        [sys.executable, "-c", EXIT_DURING_CANCELLED_CLOSE, not_found_server],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["closing", "cancelled", "closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["close", "close_async", "with"])
+async def test_closed_clients_are_freed(not_found_server, close):
+    # An agent server that builds a client per request and closes it must not keep them all.
+    async def use_and_close() -> list[weakref.ref]:
+        api_client = ApiClient(configuration=Configuration(host=not_found_server))
+        client = UnitycatalogFunctionClient(api_client=api_client, execution_mode="local")
+        if close == "with":
+            with client:
+                with pytest.raises(NotFoundException):
+                    await client.delete_function_async("catalog.schema.missing")
+        else:
+            with pytest.raises(NotFoundException):
+                await client.delete_function_async("catalog.schema.missing")
+            await client.close_async() if close == "close_async" else client.close()
+        return [weakref.ref(client), weakref.ref(client.uc), weakref.ref(api_client.rest_client)]
+
+    refs = [ref for _ in range(20) for ref in await use_and_close()]
+    gc.collect()
+
+    assert [ref for ref in refs if ref() is not None] == []
 
 
 @pytest.mark.asyncio
