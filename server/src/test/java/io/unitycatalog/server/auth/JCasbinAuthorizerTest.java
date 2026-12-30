@@ -1,8 +1,11 @@
 package io.unitycatalog.server.auth;
 
+import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
+import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -15,6 +18,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
@@ -104,6 +113,61 @@ public class JCasbinAuthorizerTest {
       assertThat(casbin.getAutoCommit()).isTrue();
       assertThat(hibernate.getAutoCommit()).isFalse();
     }
+  }
+
+  @Test
+  void startupLinksObjectsCreatedWhileAuthorizationWasDisabled() throws Exception {
+    // Rows saved without authorization, as the sample database's are: no OWNER, no parent link.
+    UUID catalog = UUID.randomUUID();
+    UUID schema = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    UUID volume = UUID.randomUUID();
+    UUID function = UUID.randomUUID();
+    UUID model = UUID.randomUUID();
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              session.persist(CatalogInfoDAO.builder().id(catalog).name("old").build());
+              session.persist(
+                  SchemaInfoDAO.builder().id(schema).name("s").catalogId(catalog).build());
+              session.persist(TableInfoDAO.builder().id(table).name("t").schemaId(schema).build());
+              session.persist(
+                  VolumeInfoDAO.builder().id(volume).name("v").schemaId(schema).build());
+              session.persist(
+                  FunctionInfoDAO.builder().id(function).name("f").schemaId(schema).build());
+              session.persist(
+                  RegisteredModelInfoDAO.builder().id(model).name("m").schemaId(schema).build());
+            });
+    UUID principal = UUID.randomUUID();
+
+    // The server starts with authorization enabled.
+    try (JCasbinAuthorizer restarted = startAuthorizer()) {
+      restarted.grantAuthorization(principal, catalog, Privileges.USE_SCHEMA);
+      restarted.grantAuthorization(principal, catalog, Privileges.SELECT);
+      restarted.grantAuthorization(principal, schema, Privileges.READ_VOLUME);
+      restarted.grantAuthorization(principal, schema, Privileges.EXECUTE);
+
+      assertThat(restarted.authorize(principal, SCHEMA, schema, Privileges.USE_SCHEMA)).isTrue();
+      assertThat(restarted.authorize(principal, TABLE, table, Privileges.SELECT)).isTrue();
+      assertThat(restarted.authorize(principal, VOLUME, volume, Privileges.READ_VOLUME)).isTrue();
+      assertThat(restarted.authorize(principal, FUNCTION, function, Privileges.EXECUTE)).isTrue();
+      assertThat(restarted.authorize(principal, REGISTERED_MODEL, model, Privileges.SELECT))
+          .isTrue();
+      assertThat(restarted.getHierarchyParent(table)).isEqualTo(schema);
+      assertThat(restarted.getHierarchyParent(schema)).isEqualTo(catalog);
+    }
+
+    // A later start finds every link in place.
+    try (JCasbinAuthorizer again = new JCasbinAuthorizer(hibernateConfigurator, serverProperties)) {
+      assertThat(again.addMissingHierarchyLinks()).isZero();
+    }
+  }
+
+  private JCasbinAuthorizer startAuthorizer() throws Exception {
+    JCasbinAuthorizer started = new JCasbinAuthorizer(hibernateConfigurator, serverProperties);
+    started.addMissingHierarchyLinks();
+    return started;
   }
 
   @Test

@@ -18,8 +18,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -283,6 +285,62 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         .setParameter("parent", parent.toString())
         .setParameter("child", child.toString())
         .executeUpdate();
+  }
+
+  /**
+   * Child entities and the column holding their parent's ID. Each needs a hierarchy link to its
+   * parent for a grant on the parent to reach it.
+   */
+  private static final Map<String, String> HIERARCHY_CHILDREN =
+      Map.of(
+          "SchemaInfoDAO", "catalogId",
+          "TableInfoDAO", "schemaId",
+          "VolumeInfoDAO", "schemaId",
+          "FunctionInfoDAO", "schemaId",
+          "RegisteredModelInfoDAO", "schemaId");
+
+  /**
+   * Saves and loads the parent links that schemas, tables, volumes, functions and registered models
+   * lack. Objects created while authorization was disabled, including the sample database's, have
+   * none, so a grant on their catalog or schema would not reach them.
+   *
+   * @return the number of links added
+   */
+  public int addMissingHierarchyLinks() {
+    int added =
+        sessionFactory.fromTransaction(
+            session -> {
+              Set<String> linked =
+                  new HashSet<>(
+                      session
+                          .createNativeQuery(
+                              "SELECT v1 FROM casbin_rule WHERE ptype = :ptype", String.class)
+                          .setParameter("ptype", HIERARCHY_POLICY)
+                          .getResultList());
+              int count = 0;
+              for (Map.Entry<String, String> child : HIERARCHY_CHILDREN.entrySet()) {
+                List<Object[]> rows =
+                    session
+                        .createQuery(
+                            "SELECT e.id, e." + child.getValue() + " FROM " + child.getKey() + " e",
+                            Object[].class)
+                        .getResultList();
+                for (Object[] row : rows) {
+                  UUID id = (UUID) row[0];
+                  UUID parent = (UUID) row[1];
+                  if (parent != null && linked.add(id.toString())) {
+                    addHierarchyChild(session, parent, id);
+                    count++;
+                  }
+                }
+              }
+              return count;
+            });
+    if (added > 0) {
+      LOGGER.info("Added the missing parent links of {} existing objects", added);
+      reloadAuthorizations();
+    }
+    return added;
   }
 
   /**
