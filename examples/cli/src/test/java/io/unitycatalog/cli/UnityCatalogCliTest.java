@@ -18,6 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -31,6 +32,7 @@ public class UnityCatalogCliTest {
   private HttpServer server;
   private String responseBody;
   private final List<String> requestPaths = new CopyOnWriteArrayList<>();
+  private final List<String> requestBodies = new CopyOnWriteArrayList<>();
   private final List<String> authorizationHeaders = new CopyOnWriteArrayList<>();
   private final List<String> upgradeHeaders = new CopyOnWriteArrayList<>();
 
@@ -41,6 +43,8 @@ public class UnityCatalogCliTest {
         "/",
         exchange -> {
           requestPaths.add(exchange.getRequestURI().getRawPath());
+          requestBodies.add(
+              new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
           authorizationHeaders.add(
               String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
           upgradeHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Upgrade")));
@@ -191,6 +195,45 @@ public class UnityCatalogCliTest {
     assertThat(requestPaths.contains("/api/2.1/unity-catalog/temporary-path-credentials"))
         .isEqualTo(isPathCredentialRequested);
     assertThat(requestPaths).contains("/api/2.1/unity-catalog/tables");
+  }
+
+  @Test
+  public void testGcpServiceAccountCreateAndUpdateSendExpectedPayloads() {
+    String email = "data-sa@my-project.iam.gserviceaccount.com";
+    responseBody =
+        "{\"name\":\"gcs_sa\",\"purpose\":\"STORAGE\",\"gcp_service_account\":{"
+            + "\"service_account_email\":\""
+            + email
+            + "\"}}";
+    JsonNode created =
+        runCli(
+            "", "credential", "create", "--name", "gcs_sa", "--gcp_service_account_email", email);
+    assertThat(requestPaths).containsExactly("/api/2.1/unity-catalog/credentials");
+    assertThat(requestBodies)
+        .singleElement()
+        .asString()
+        .contains("\"gcp_service_account\":{\"service_account_email\":\"" + email + "\"}");
+    assertThat(created.get("name").asText()).isEqualTo("gcs_sa");
+
+    String updatedEmail = "other-sa@my-project.iam.gserviceaccount.com";
+    responseBody =
+        "{\"name\":\"gcs_sa\",\"purpose\":\"STORAGE\",\"gcp_service_account\":{"
+            + "\"service_account_email\":\""
+            + updatedEmail
+            + "\"}}";
+    runCli(
+        "",
+        "credential",
+        "update",
+        "--name",
+        "gcs_sa",
+        "--gcp_service_account_email",
+        updatedEmail);
+    assertThat(requestPaths)
+        .containsExactly(
+            "/api/2.1/unity-catalog/credentials", "/api/2.1/unity-catalog/credentials/gcs_sa");
+    assertThat(requestBodies.get(1))
+        .contains("\"gcp_service_account\":{\"service_account_email\":\"" + updatedEmail + "\"}");
   }
 
   private JsonNode runCli(String serverPath, String... args) {

@@ -19,6 +19,7 @@ import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CredentialInfo;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.client.model.GcpServiceAccountRequest;
 import io.unitycatalog.client.model.ListCredentialsResponse;
 import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.client.model.UpdateCredentialRequest;
@@ -143,6 +144,14 @@ public class CredentialCli {
             .clientSecret(json.optString(CliParams.AZURE_CLIENT_SECRET.getServerParam(), null)));
   }
 
+  private static Optional<GcpServiceAccountRequest> extractGcpServiceAccount(JSONObject json) {
+    if (json.has(CliParams.GCP_SERVICE_ACCOUNT_EMAIL.getServerParam())) {
+      String email = json.getString(CliParams.GCP_SERVICE_ACCOUNT_EMAIL.getServerParam());
+      return Optional.of(new GcpServiceAccountRequest().serviceAccountEmail(email));
+    }
+    return Optional.empty();
+  }
+
   private static String createCredential(CredentialsApi credentialsApi, JSONObject json)
       throws JsonProcessingException, ApiException {
     CreateCredentialRequest createCredentialRequest =
@@ -153,6 +162,7 @@ public class CredentialCli {
             .awsIamRole(extractAwsIamRole(json).orElse(null))
             .s3CompatibleAccessKey(extractS3CompatibleAccessKey(json).orElse(null))
             .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null))
+            .gcpServiceAccount(extractGcpServiceAccount(json).orElse(null))
             .azureServicePrincipal(extractAzureServicePrincipal(json).orElse(null));
     CredentialInfo credentialInfo = credentialsApi.createCredential(createCredentialRequest);
     return objectWriter.writeValueAsString(credentialInfo);
@@ -186,7 +196,8 @@ public class CredentialCli {
             .comment(json.optString(CliParams.COMMENT.getServerParam(), null))
             .awsIamRole(extractAwsIamRole(json).orElse(null))
             .s3CompatibleAccessKey(extractS3CompatibleAccessKey(json).orElse(null))
-            .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null));
+            .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null))
+            .gcpServiceAccount(extractGcpServiceAccount(json).orElse(null));
     CredentialInfo credentialInfo = credentialsApi.updateCredential(name, updateCredentialRequest);
     return objectWriter.writeValueAsString(credentialInfo);
   }

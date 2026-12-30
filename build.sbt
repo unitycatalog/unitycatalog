@@ -628,7 +628,8 @@ lazy val serverModels = (project in file("server") / "target" / "models")
       val commonProps = Map(
         "library" -> "resteasy",
         "useJakartaEe" -> "true",
-        "hideGenerationTimestamp" -> "true"
+        "hideGenerationTimestamp" -> "true",
+        "openApiNullable" -> "false"
       )
       OpenApiHelper.generate(
         outputDir = outputDir,

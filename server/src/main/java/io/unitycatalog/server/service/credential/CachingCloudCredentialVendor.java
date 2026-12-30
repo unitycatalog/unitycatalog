@@ -13,6 +13,7 @@ import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
+import io.unitycatalog.server.utils.GcpApplicationDefaultCredentials;
 import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -34,13 +35,14 @@ import lombok.SneakyThrows;
  * request.
  *
  * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for a GCP
- * service account key or Azure service principal, the storage credential's version, and, for
- * S3-compatible storage, the storage credential's version and its location's endpoint, region and
- * path style. The server and clients share an entry; {@link StorageCredentialVendorImpl} answers an
- * endpoint-only client before the cache, so such a client never reads one. It is served until
- * {@code min(vendTime + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read
- * before the cloud call; a static credential with no expiry is bounded by the max age alone.
- * Callers always receive a copy, so they cannot change a cached credential.
+ * service account, GCP service account key, or Azure service principal, the storage credential's
+ * version, and, for S3-compatible storage, the storage credential's version and its location's
+ * endpoint, region and path style. The server and clients share an entry; {@link
+ * StorageCredentialVendorImpl} answers an endpoint-only client before the cache, so such a client
+ * never reads one. It is served until {@code min(vendTime + maxAge, credentialExpiry -
+ * expiryMargin)}, where {@code vendTime} is read before the cloud call; a static credential with no
+ * expiry is bounded by the max age alone. Callers always receive a copy, so they cannot change a
+ * cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
@@ -57,7 +59,21 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   /** Records each request's cache hit or miss in {@code metrics}. */
   public CachingCloudCredentialVendor(
       ServerProperties serverProperties, UnityCatalogMetrics metrics) {
-    this(serverProperties, Clock.systemUTC(), DEFAULT_EXPIRY_MARGIN, metrics);
+    this(
+        serverProperties,
+        GcpApplicationDefaultCredentials.DEFAULT,
+        Clock.systemUTC(),
+        DEFAULT_EXPIRY_MARGIN,
+        metrics);
+  }
+
+  /** Records each request's cache hit or miss in {@code metrics}. */
+  public CachingCloudCredentialVendor(
+      ServerProperties serverProperties,
+      GcpApplicationDefaultCredentials gcpDefaultCredentials,
+      UnityCatalogMetrics metrics) {
+    this(
+        serverProperties, gcpDefaultCredentials, Clock.systemUTC(), DEFAULT_EXPIRY_MARGIN, metrics);
   }
 
   /**
@@ -69,10 +85,19 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
       Clock clock,
       Duration expiryMargin,
       UnityCatalogMetrics metrics) {
+    this(serverProperties, GcpApplicationDefaultCredentials.DEFAULT, clock, expiryMargin, metrics);
+  }
+
+  private CachingCloudCredentialVendor(
+      ServerProperties serverProperties,
+      GcpApplicationDefaultCredentials gcpDefaultCredentials,
+      Clock clock,
+      Duration expiryMargin,
+      UnityCatalogMetrics metrics) {
     this(
         new AwsCredentialVendor(serverProperties),
         new AzureCredentialVendor(serverProperties),
-        new GcpCredentialVendor(serverProperties),
+        new GcpCredentialVendor(serverProperties, gcpDefaultCredentials),
         serverProperties,
         clock,
         expiryMargin,
@@ -154,17 +179,18 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   /**
    * The resolved credential binding. Changing the role or external ID of a location's credential
    * changes the key, so credentials cached under the previous binding are never reused. An {@code
-   * s3_compatible_access_key}, {@code gcp_service_account_key}, or {@code azure_service_principal}
-   * credential is identified by its id and the fingerprint of its stored payload instead, which
-   * every change of its key pair, role, service account key, or service principal changes; for
-   * S3-compatible storage, the key also has the location's endpoint, region and path style, which a
-   * vend returns. Server and client vends share an entry; an endpoint-only client is answered
-   * before the cache, by the storage vendor.
+   * s3_compatible_access_key}, {@code gcp_service_account_key}, {@code gcp_service_account}, or
+   * {@code azure_service_principal} credential is identified by its id and the fingerprint of its
+   * stored payload instead, which every change of its key pair, role, service account key, target
+   * service account email, or service principal changes; for S3-compatible storage, the key also
+   * has the location's endpoint, region and path style, which a vend returns. Server and client
+   * vends share an entry; an endpoint-only client is answered before the cache, by the storage
+   * vendor.
    *
-   * <p>A {@code gcp_service_account_key} or {@code azure_service_principal} credential's id and
-   * fingerprint are part of the key, so a token cached for the server's {@code gcs.*} or {@code
-   * adls.*} settings cannot satisfy a request that uses it, and entries are replaced when the
-   * stored credential changes.
+   * <p>A {@code gcp_service_account_key}, {@code gcp_service_account}, or {@code
+   * azure_service_principal} credential's id and fingerprint are part of the key, so a token cached
+   * for the server's {@code gcs.*} or {@code adls.*} settings cannot satisfy a request that uses
+   * it, and entries are replaced when the stored credential changes.
    */
   private record Key(
       List<NormalizedURL> locations,
@@ -189,12 +215,11 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
               .getCredentialDAO()
               .filter(dao -> dao.getCredentialType() == CredentialType.AWS_IAM_ROLE)
               .map(CredentialDAO::getAwsIamRoleResponse);
-      // The stored key pair, service account key, or service principal is the credential, so its
-      // version is the key.
+      // The stored credential is the binding, so its id and payload fingerprint are the key.
       Optional<CredentialVersion> credentialVersion =
           context
               .getCredentialDAO()
-              .filter(dao -> dao.getCredentialType().hasStoredSecret())
+              .filter(dao -> dao.getCredentialType().bindsByFingerprint())
               .map(dao -> new CredentialVersion(dao.getId(), dao.getCredentialFingerprint()));
       return new Key(
           context.getLocations(),

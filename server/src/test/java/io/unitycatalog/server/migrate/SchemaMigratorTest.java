@@ -168,6 +168,11 @@ public class SchemaMigratorTest {
             + "\"client_secret\":\"enc-azure\"}'",
         "AZURE_SERVICE_PRINCIPAL",
         kind);
+    insertCredential(
+        "GCP_SERVICE_ACCOUNT",
+        "'{\"email\":\"sa@proj.iam.gserviceaccount.com\"}'",
+        "GCP_SERVICE_ACCOUNT",
+        kind);
 
     String longerRoleArn = "arn:aws:iam::123456789012:role/" + "r".repeat(1000) + "日𝄞";
     String longer = "{\"role_arn\":\"" + longerRoleArn + "\"}";
@@ -190,7 +195,8 @@ public class SchemaMigratorTest {
               "AWS_IAM_ROLE",
               "S3_COMPATIBLE",
               "GCP_SERVICE_ACCOUNT_KEY",
-              "AZURE_SERVICE_PRINCIPAL")) {
+              "AZURE_SERVICE_PRINCIPAL",
+              "GCP_SERVICE_ACCOUNT")) {
         assertThat(
                 session
                     .createQuery("FROM CredentialDAO WHERE name = :name", CredentialDAO.class)
