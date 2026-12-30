@@ -1872,6 +1872,7 @@ def dynamically_construct_python_function(
 def get_callable_definition(function_info: "FunctionInfo") -> str:
     """
     Construct a Python function from the given FunctionInfo without docstring, comments, or types.
+    The parameters keep their defaults, so that a function that calls itself can leave them out.
     This funciton is purely used for local or sandboxed function execution encapsulated within a call to
     `execute_function` and is not intended to be used for retrieving a callable definition.
     Use `get_python_callable` instead if you want the original callable definition.
@@ -1880,7 +1881,8 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
         function_info: The FunctionInfo object containing the function metadata.
 
     Returns:
-        The minimal re-constructed function definition.
+        The minimal re-constructed function definition, preceded by the imports that its defaults
+        need.
     """
 
     if isinstance(function_info.routine_body, str):
@@ -1892,9 +1894,14 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
         raise NotImplementedError(
             f"routine_body {function_type} is not supported. Only 'EXTERNAL' Python body extraction is supported."
         )
-    param_names = []
-    if function_info.input_params and function_info.input_params.parameters:
-        param_names = [param.name for param in function_info.input_params.parameters]
+    params = (function_info.input_params and function_info.input_params.parameters) or []
+    param_types = [_parse_sql_data_type(param.type_text) for param in params]
+    defaults = _signature_defaults(function_info, params, param_types)
+    param_names = [
+        param.name + (f"={default}" if default is not None else "")
+        for param, default in zip(params, defaults, strict=True)
+    ]
+    imports = _signature_imports([], [*filter(None, defaults)])
     function_head = f"{function_info.name}({', '.join(param_names)})"
     body = shift_stored_body(function_info.routine_definition)
-    return f"def {function_head}:\n{body}\n"
+    return f"{imports}def {function_head}:\n{body}\n"
