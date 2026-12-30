@@ -250,7 +250,7 @@ public class UnityCatalogCli {
       }
       // A SCIM error has its message in "detail", and no error code.
       return error.has("detail")
-          ? error.getString("detail")
+          ? error.getString("detail") + warning
           : error.getString("message") + " (" + error.getString("error_code") + ")" + warning;
     } catch (JSONException notFromTheServer) {
       String message = Objects.requireNonNullElse(failure.getMessage(), failure.toString());

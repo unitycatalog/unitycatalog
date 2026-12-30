@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.base.Throwables;
 import com.sun.net.httpserver.HttpServer;
 import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.exceptions.CommitStateUnknownException;
@@ -253,6 +254,10 @@ public class UnityCatalogCliTest {
             "",
             "Cannot connect to HTTP://uc.invalid:8080. Is the server running?"),
         Arguments.of(
+            "catalog list --server HTTPS://uc.invalid",
+            "",
+            "Cannot connect to HTTPS://uc.invalid:443. Is the server running?"),
+        Arguments.of(
             "catalog list --server http://my_host:80",
             "",
             "Invalid server URL: http://my_host:80. It must start with http:// or https:// and have"
@@ -262,8 +267,6 @@ public class UnityCatalogCliTest {
             "",
             "Invalid server URL: 127.0.0.1:8080. It must start with http:// or https:// and have a"
                 + " valid host name."),
-        Arguments.of(
-            "catalog list --auth_token x\n", "", "The auth token contains an invalid character"),
         Arguments.of(
             "table create --full_name c.s.t --columns id --storage_location /tmp/t",
             "",
@@ -278,6 +281,16 @@ public class UnityCatalogCliTest {
     assertThatThrownBy(() -> runCli("", command.split(" ")))
         .extracting(UnityCatalogCli::getReason)
         .isEqualTo(reason);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"catalog list", "user get --id u"})
+  public void testInvalidAuthTokenIsNotPrinted(String command) {
+    assertThatThrownBy(() -> runCli("", (command + " --auth_token secret\n").split(" ")))
+        .extracting(UnityCatalogCli::getReason, Throwables::getStackTraceAsString)
+        .satisfiesExactly(
+            reason -> assertThat(reason).isEqualTo("The auth token contains an invalid character"),
+            stackTrace -> assertThat(stackTrace).asString().doesNotContain("secret"));
   }
 
   @Test
@@ -338,6 +351,10 @@ public class UnityCatalogCliTest {
         Arguments.of(
             new MaxCommitRetryLimitReachedException(1, 200, new ApiException(429, null, busy)),
             "Too many requests (BUSY)\n"),
+        Arguments.of(
+            new MaxCommitRetryLimitReachedException(
+                1, 200, new ApiException(503, null, "{\"detail\":\"No server\"}")),
+            "No server\n"),
         Arguments.of(
             new MaxCommitRetryLimitReachedException(
                 1, 200, new ApiException(new EOFException("EOF"))),
