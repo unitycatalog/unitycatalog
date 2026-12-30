@@ -1,0 +1,52 @@
+{{! Copied from OpenAPI Generator v7.9.0 (python/model_enum.mustache), with _missing_ added so a value
+    that a newer server sends and this client does not list yet, such as a new privilege, still
+    deserializes, keeping its value, instead of failing the whole response. The Java client does the
+    same with enumUnknownDefaultCase.
+    Re-sync this copy from the new version whenever sbt-openapi-generator in project/plugins.sbt is
+    upgraded. }}
+from __future__ import annotations
+import json
+from enum import Enum
+{{#vendorExtensions.x-py-other-imports}}
+{{{.}}}
+{{/vendorExtensions.x-py-other-imports}}
+from typing_extensions import Self
+
+
+class {{classname}}({{vendorExtensions.x-py-enum-type}}, Enum):
+    """
+    {{{description}}}{{^description}}{{{classname}}}{{/description}}
+    """
+
+    """
+    allowed enum values
+    """
+{{#allowableValues}}
+    {{#enumVars}}
+    {{{name}}} = {{{value}}}
+    {{/enumVars}}
+
+    @classmethod
+    def from_json(cls, json_str: str) -> Self:
+        """Create an instance of {{classname}} from a JSON string"""
+        return cls(json.loads(json_str))
+
+    @classmethod
+    def _missing_(cls, value):
+        """Keep a value that is not listed above, such as one added by a newer server"""
+        if not isinstance(value, {{vendorExtensions.x-py-enum-type}}):
+            return None
+        member = {{vendorExtensions.x-py-enum-type}}.__new__(cls, value)
+        member._name_ = str(value)
+        member._value_ = value
+        return member
+
+    {{#defaultValue}}
+
+    #
+    @classmethod
+    def _missing_value_(cls, value):
+        if value is no_arg:
+            return cls.{{{.}}}
+    {{/defaultValue}}
+{{/allowableValues}}
