@@ -3,11 +3,13 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.control.model.User;
@@ -20,14 +22,26 @@ import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.model.UserLink;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.hibernate.LockMode;
+import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
+import org.hibernate.cfg.AvailableSettings;
+import org.hibernate.exception.ConstraintViolationException;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 
 class UserRepositoryTest {
 
@@ -62,6 +76,22 @@ class UserRepositoryTest {
         .satisfies(
             e ->
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void createUserRejectsAnEmailThatOutgrowsTheColumnWhenLowerCased() {
+    // 255 characters; the dotted capital I lower-cases to two, so the stored value would be 256.
+    String email = "İ" + "a".repeat(242) + "@example.com";
+    assertThatThrownBy(
+            () -> userRepository.createUser(CreateUser.builder().name("Long").email(email).build()))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            e ->
+                assertThat(((BaseException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    assertThatThrownBy(() -> userRepository.getUserByEmail(email))
+        .satisfies(
+            e -> assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
   }
 
   @Test
@@ -115,6 +145,175 @@ class UserRepositoryTest {
         .satisfies(
             e ->
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void updateUserWithNoChangesLeavesUserUnchanged() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("empty-update@example.com").build());
+
+    userRepository.updateUser(user.getId(), UpdateUser.builder().build());
+
+    var after = userRepository.getUser(user.getId());
+    assertThat(after.getName()).isEqualTo("Before");
+    assertThat(after.getState()).isEqualTo(user.getState());
+    assertThat(after.getExternalId()).isEqualTo(user.getExternalId());
+  }
+
+  /** A disable that waits for a concurrent rename of the user keeps that rename. */
+  @Test
+  void updateUserKeepsAConcurrentNameEdit() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("edit-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().active(false).build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("Held");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /** A rename that waits for a concurrent disable of the user keeps the user disabled. */
+  @Test
+  void updateUserKeepsAConcurrentDeactivation() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("disable-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                UserDAO.class,
+                UUID.fromString(user.getId()),
+                "state",
+                User.StateEnum.DISABLED.toString()),
+        () -> userRepository.updateUser(user.getId(), UpdateUser.builder().name("After").build()));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  /**
+   * An update that waits for a held write of the same values returns the user as the write left it
+   * and issues no UPDATE of its own.
+   */
+  @Test
+  void updateUserAfterWaitingForSameValuesReturnsTheCurrentRowAndWritesNothing() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("same-values@example.com").build());
+    UUID id = UUID.fromString(user.getId());
+    AtomicInteger updates = new AtomicInteger();
+    Properties counting = testDatabase.hibernateProperties();
+    counting.put(
+        AvailableSettings.STATEMENT_INSPECTOR,
+        (StatementInspector)
+            sql -> {
+              if (sql.toLowerCase().startsWith("update uc_users")) {
+                updates.incrementAndGet();
+              }
+              return sql;
+            });
+    SessionFactory countingFactory =
+        testDatabase.openHibernateConfigurator(counting).getSessionFactory();
+    User returned;
+    try {
+      UserRepository countingRepository = new UserRepository(null, countingFactory);
+
+      returned =
+          testDatabase.runBlockedByHeldWrite(
+              held -> {
+                TestDatabase.setColumn(held, UserDAO.class, id, "name", "Same");
+                TestDatabase.setColumn(
+                    held, UserDAO.class, id, "state", User.StateEnum.DISABLED.toString());
+                TestDatabase.setColumn(held, UserDAO.class, id, "externalId", "held-external");
+              },
+              () ->
+                  countingRepository.updateUser(
+                      user.getId(),
+                      UpdateUser.builder()
+                          .name("Same")
+                          .active(false)
+                          .externalId("held-external")
+                          .build()));
+    } finally {
+      countingFactory.close();
+    }
+
+    User stored = userRepository.getUser(user.getId());
+    assertThat(stored.getName()).isEqualTo("Same");
+    assertThat(stored.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(stored.getExternalId()).isEqualTo("held-external");
+    assertThat(returned.getName()).isEqualTo("Same");
+    assertThat(returned.getState()).isEqualTo(User.StateEnum.DISABLED);
+    assertThat(returned.getExternalId()).isEqualTo("held-external");
+    assertThat(updates.get()).isZero();
+  }
+
+  /** An update that cannot get the user row lock in time is UNAVAILABLE and writes nothing. */
+  @Test
+  void updateUserLockTimeoutIsUnavailable() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("lock-timeout@example.com").build());
+    Properties impatient = testDatabase.hibernatePropertiesWithLockTimeout(50);
+    UserRepository impatientRepository =
+        new UserRepository(
+            null, testDatabase.openHibernateConfigurator(impatient).getSessionFactory());
+
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(UserDAO.class, UUID.fromString(user.getId()), LockMode.PESSIMISTIC_WRITE);
+        assertThatThrownBy(
+                () ->
+                    impatientRepository.updateUser(
+                        user.getId(), UpdateUser.builder().name("After").build()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      } finally {
+        transaction.rollback();
+      }
+    }
+
+    assertThat(userRepository.getUser(user.getId()).getName()).isEqualTo("Before");
+  }
+
+  @Test
+  void localizedPostgresViolationStillMapsToTheConflict() {
+    // On a server with a non-English lc_messages Hibernate finds no constraint name in the message
+    // text, so the name comes from the driver's structured field.
+    ServerErrorMessage server =
+        new ServerErrorMessage(
+            "SERROR\0C23505\0Mdoppelter Schlüsselwert verletzt Unique-Constraint"
+                + " »uc_users_email_key«\0nuc_users_email_key\0\0");
+    Session session = mock(Session.class);
+    doThrow(new ConstraintViolationException("localized", new PSQLException(server), null))
+        .when(session)
+        .flush();
+
+    assertThatThrownBy(
+            () ->
+                UniqueViolations.flushOrAlreadyExists(
+                    session,
+                    Map.of(
+                        "uc_users_email_key",
+                        new UniqueViolations.Conflict(ErrorCode.ALREADY_EXISTS, "email taken"))))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS);
+              assertThat(e.getMessage()).contains("email taken");
+            });
   }
 
   @Test
@@ -203,6 +402,51 @@ class UserRepositoryTest {
         .isNull();
     assertThat(userRepository.linkUser("link@example.com", link, null)).isNull();
     assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(user.getId());
+  }
+
+  @Test
+  void linkUserFindsAMixedCaseEmailThatIsStoredLowerCase() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Mixed").email("Mixed.Case@Example.com").build());
+    UserLink link = new UserLink(ISSUER, "sub", "subject-mixed");
+
+    // The row holds the lower-cased email; the token's spelling still reaches it on every lookup.
+    assertThat(user.getEmail()).isEqualTo("mixed.case@example.com");
+    assertThat(userRepository.isNotPinnedTo("Mixed.Case@Example.com", ISSUER)).isTrue();
+    assertThat(userRepository.linkUser("Mixed.Case@Example.com", link, null).getId())
+        .isEqualTo(user.getId());
+    assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(user.getId());
+  }
+
+  @Test
+  void updateUserReactivatesAndChangesTheIssuerPinOfALinkedRowInOneRequest() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Repin").email("repin@example.com").build());
+    UserLink link = new UserLink(ISSUER, "sub", "subject-repin");
+    userRepository.linkUser("repin@example.com", link, null);
+    userRepository.updateUser(user.getId(), UpdateUser.builder().active(false).build());
+
+    // The reactivation clears the link, so the pin may change in the same request.
+    userRepository.updateUser(
+        user.getId(),
+        UpdateUser.builder().active(true).issuer("https://other.example.com").build());
+
+    assertThat(userRepository.findLinkedUser(link, null)).isNull();
+    assertThat(userRepository.getUser(user.getId()).getIssuer())
+        .isEqualTo("https://other.example.com");
+    // Without a reactivation a linked row's pin still can't change.
+    UserLink relink = new UserLink("https://other.example.com", "sub", "subject-relink");
+    Instant issuedNow = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+    assertThat(userRepository.linkUser("repin@example.com", relink, issuedNow, true)).isNotNull();
+    UpdateUser repin = UpdateUser.builder().issuer("https://third.example.com").build();
+    assertThatThrownBy(() -> userRepository.updateUser(user.getId(), repin))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            e ->
+                assertThat(((BaseException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT));
   }
 
   @Test
@@ -389,12 +633,12 @@ class UserRepositoryTest {
           userRepository.createUser(
               CreateUser.builder().name("Alice").email("collation-email@example.com").build());
       UserLink link = new UserLink(ISSUER, "sub", "collation-email-sub");
-      for (String email :
-          new String[] {"Collation-Email@example.com", "collatïon-email@example.com"}) {
-        assertThat(userRepository.linkUser(email, link, null)).as(email).isNull();
-        assertThat(userRepository.isIssuedBeforeReactivation(email, null)).as(email).isFalse();
-      }
-      assertThat(userRepository.linkUser("collation-email@example.com", link, null).getId())
+      // An accent variant is another email; a case variant is the same one, as emails are stored
+      // lower-case.
+      String accented = "collatïon-email@example.com";
+      assertThat(userRepository.linkUser(accented, link, null)).isNull();
+      assertThat(userRepository.isIssuedBeforeReactivation(accented, null)).isFalse();
+      assertThat(userRepository.linkUser("Collation-Email@example.com", link, null).getId())
           .isEqualTo(user.getId());
 
       var reactivated =
@@ -403,7 +647,7 @@ class UserRepositoryTest {
       userRepository.updateUser(reactivated.getId(), UpdateUser.builder().active(false).build());
       userRepository.updateUser(reactivated.getId(), UpdateUser.builder().active(true).build());
       Instant old = Instant.now().minus(1, ChronoUnit.HOURS);
-      assertThat(userRepository.isIssuedBeforeReactivation("Collation-React@example.com", old))
+      assertThat(userRepository.isIssuedBeforeReactivation("collatïon-react@example.com", old))
           .isFalse();
       assertThat(userRepository.isIssuedBeforeReactivation("collation-react@example.com", old))
           .isTrue();
@@ -717,6 +961,43 @@ class UserRepositoryTest {
         .isEqualTo(code);
   }
 
+  @Test
+  void bootstrapLeavesAnAdminThatAnotherServerCreatedAfterTheLookup() {
+    // The users table is shared by the tests: start and end without an admin.
+    deleteAdmin();
+    try {
+      // Another server creates the admin between this server's lookup and its create.
+      UserRepository racing = spy(userRepository);
+      doAnswer(
+              invocation -> {
+                userRepository.createUser(
+                    CreateUser.builder().email("admin").name("Admin").build());
+                throw new BaseException(ErrorCode.NOT_FOUND, "User not found: admin");
+              })
+          .doCallRealMethod()
+          .when(racing)
+          .getUserByEmail("admin");
+      UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+
+      bootstrap(racing, UUID.randomUUID()).initializeAdmin(authorizer);
+
+      assertThat(userRepository.getUserByEmail("admin").getName()).isEqualTo("Admin");
+      // The server that created the admin grants it OWNER.
+      verifyNoInteractions(authorizer);
+    } finally {
+      deleteAdmin();
+    }
+  }
+
+  /** Removes the admin row; deleting a user through the repository only disables it. */
+  private static void deleteAdmin() {
+    sessionFactory.inTransaction(
+        session ->
+            session
+                .createNativeMutationQuery("DELETE FROM uc_users WHERE email = 'admin'")
+                .executeUpdate());
+  }
+
   /** The metastore is a mock; only its ID is read. */
   private static UnityAccessUtil bootstrap(UserRepository users, UUID metastoreId) {
     MetastoreRepository metastoreRepository = mock(MetastoreRepository.class);
@@ -725,5 +1006,40 @@ class UserRepositoryTest {
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastoreRepository);
     return new UnityAccessUtil(repositories);
+  }
+
+  @Test
+  void updateUserWritesTheNewNameAndExternalId() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("write-back@example.com").build());
+
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().name("After").externalId("oauth-client-new").build());
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getName()).isEqualTo("After");
+    assertThat(updated.getExternalId()).isEqualTo("oauth-client-new");
+  }
+
+  /** A delete that waits for a concurrent rename of the user keeps that rename and disables it. */
+  @Test
+  void deleteUserKeepsAConcurrentNameEdit() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("delete-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held, UserDAO.class, UUID.fromString(user.getId()), "name", "Held"),
+        () -> {
+          userRepository.deleteUser(user.getId());
+          return null;
+        });
+
+    var deleted = userRepository.getUser(user.getId());
+    assertThat(deleted.getName()).isEqualTo("Held");
+    assertThat(deleted.getState()).isEqualTo(User.StateEnum.DISABLED);
   }
 }

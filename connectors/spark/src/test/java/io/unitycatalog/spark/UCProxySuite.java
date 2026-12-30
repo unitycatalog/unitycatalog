@@ -37,8 +37,12 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.spark.sql.AnalysisException;
@@ -61,6 +65,7 @@ import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.assertj.core.api.SoftAssertions;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -871,47 +876,162 @@ public class UCProxySuite {
   // -- relation cache tests --
 
   /**
-   * Spark caches the relation it resolves for a non-Delta table under the table's name, so DROP and
-   * CREATE in this session, and REFRESH TABLE after another client moved the table, must clear that
-   * entry, or the session keeps reading the files at the table's previous location. UC is faked by
-   * a map that the test edits directly to stand for another client. The mixed-case name checks the
-   * entry is found under the name as UC spells it, not a lowercased one.
+   * Spark caches the relation it resolves for a non-Delta table under the table's name, so DROP,
+   * CREATE, REFRESH TABLE, and RENAME must clear that entry, or the session keeps reading the files
+   * at the table's previous location. Each catalog reuses one Spark session across the exact-case,
+   * rename, and lowercasing-server scenarios. UC is faked by a map that the test edits directly to
+   * stand for another client.
    */
   @ParameterizedTest
-  @CsvSource({
-    "spark_catalog, t",
-    "spark_catalog, MixedCase_T",
-    CATALOG_NAME + ", t",
-    CATALOG_NAME + ", MixedCase_T"
-  })
-  public void testReadFollowsTableRecreatedAtAnotherLocation(
-      String catalogName, String table, @TempDir Path dir) throws Exception {
-    UCProxyTestFixture fixture = new UCProxyTestFixture().build(catalogName);
-    Map<String, TableInfo> tables = new HashMap<>();
-    fakeTableStore(fixture.mockTablesApi, tables);
-    String tableName = String.join(".", catalogName, SCHEMA_NAME, table);
+  @ValueSource(strings = {"spark_catalog", CATALOG_NAME, "Mixed_Catalog"})
+  public void testReadFollowsTableRecreatedAtAnotherLocation(String catalogName, @TempDir Path dir)
+      throws Exception {
     SparkSession spark = sessionWithCatalog(catalogName);
     try {
-      routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
-      String createSql = "CREATE TABLE " + tableName + " (id INT) USING PARQUET LOCATION '%s'";
+      String location0 = writeId(spark, dir, 0);
+      String location1 = writeId(spark, dir, 1);
+      String location2 = writeId(spark, dir, 2);
+      String location3 = writeId(spark, dir, 3);
 
-      spark.sql(String.format(createSql, writeId(spark, dir, 0)));
-      assertThat(readId(spark, tableName)).isEqualTo(0);
+      UCProxyTestFixture exactFixture = new UCProxyTestFixture().build(catalogName);
+      Map<String, TableInfo> exactTables = new HashMap<>();
+      fakeTableStore(exactFixture.mockTablesApi, exactTables);
+      routeToProxy(spark, catalogName, (UCProxy) exactFixture.proxy);
+      // MixedCase_T checks the cache entry is found under UC's spelling, not a lowercased one.
+      for (String table : List.of("t", "MixedCase_T")) {
+        assertReadFollowsRecreatedTable(
+            spark, exactTables, catalogName, table, location0, location1, location2, location3);
+      }
+      assertReadFollowsRenamedTable(
+          spark, exactFixture.proxy, exactTables, catalogName, location0, location1);
 
-      spark.sql("DROP TABLE " + tableName);
-      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 1)));
-      assertThat(readId(spark, tableName)).isEqualTo(1);
-
-      tables.remove(tableName);
-      spark.sql(String.format(createSql, writeId(spark, dir, 2)));
-      assertThat(readId(spark, tableName)).isEqualTo(2);
-
-      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 3)));
-      spark.sql("REFRESH TABLE " + tableName);
-      assertThat(readId(spark, tableName)).isEqualTo(3);
+      UCProxyTestFixture lowerFixture = new UCProxyTestFixture().build(catalogName);
+      Map<String, TableInfo> lowerTables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      fakeTableStore(
+          lowerFixture.mockTablesApi, lowerTables, name -> name.toLowerCase(Locale.ROOT));
+      routeToProxy(spark, catalogName, (UCProxy) lowerFixture.proxy);
+      assertReadFollowsRecreatedWhenServerLowercasesNames(
+          spark, lowerTables, catalogName, location0, location1);
     } finally {
       spark.stop();
     }
+  }
+
+  private static void assertReadFollowsRecreatedTable(
+      SparkSession spark,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String table,
+      String location0,
+      String location1,
+      String location2,
+      String location3) {
+    String tableName = String.join(".", catalogName, SCHEMA_NAME, table);
+    String createSql = "CREATE TABLE " + tableName + " (id INT) USING PARQUET LOCATION '%s'";
+
+    spark.sql(String.format(createSql, location0));
+    assertThat(readId(spark, tableName)).isEqualTo(0);
+
+    spark.sql("DROP TABLE " + tableName);
+    tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, location1));
+    assertThat(readId(spark, tableName)).isEqualTo(1);
+
+    tables.remove(tableName);
+    spark.sql(String.format(createSql, location2));
+    assertThat(readId(spark, tableName)).isEqualTo(2);
+
+    tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, location3));
+    spark.sql("REFRESH TABLE " + tableName);
+    assertThat(readId(spark, tableName)).isEqualTo(3);
+  }
+
+  /**
+   * A server that stores names in lower case, whatever the case they were written in, makes Spark
+   * cache the relation under the lowercased name, so DROP, CREATE and REFRESH TABLE must clear that
+   * entry when the statement spells the name differently.
+   */
+  private static void assertReadFollowsRecreatedWhenServerLowercasesNames(
+      SparkSession spark,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String location0,
+      String location1) {
+    String prefix = catalogName + ".Mixed_Schema.";
+    String createSql = "CREATE TABLE " + prefix + "%s (id INT) USING PARQUET LOCATION '%s'";
+    List<String> names =
+        List.of("Dropped", "Created", "Refreshed", "Refreshed_Other_Case", "Renamed_Target");
+    for (String name : names) {
+      spark.sql(String.format(createSql, name, location0));
+      assertThat(readId(spark, prefix + name)).isEqualTo(0);
+    }
+
+    spark.sql("DROP TABLE " + prefix + "Dropped");
+    tables.remove(prefix + "Created");
+    tables.remove(prefix + "Renamed_Target");
+    // Another client recreates `dropped`, moves both `refreshed` tables, and stages a rename
+    // source. `created` stays absent, so this session creates it.
+    for (String name : List.of("dropped", "refreshed", "refreshed_other_case", "staging")) {
+      tables.put(
+          prefix + name,
+          parquetTable(catalogName.toLowerCase(Locale.ROOT), "mixed_schema", name, location1));
+    }
+    spark.sql(String.format(createSql, "Created", location1));
+    spark.sql("REFRESH TABLE " + prefix + "Refreshed");
+    spark.sql("REFRESH TABLE " + prefix + "REFRESHED_OTHER_CASE");
+    spark.sql("ALTER TABLE " + prefix + "Staging RENAME TO Mixed_Schema.Renamed_Target");
+
+    SoftAssertions softly = new SoftAssertions();
+    for (String name : names) {
+      softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
+    }
+    softly.assertAll();
+  }
+
+  /**
+   * A rename puts another table behind the target name, which this session may have read before
+   * another client dropped it. Calling the catalog directly covers the source name too, since ALTER
+   * TABLE RENAME itself invalidates only the source.
+   */
+  private static void assertReadFollowsRenamedTable(
+      SparkSession spark,
+      TableCatalog proxy,
+      Map<String, TableInfo> tables,
+      String catalogName,
+      String location0,
+      String location1)
+      throws Exception {
+    String prefix = catalogName + "." + SCHEMA_NAME + ".";
+    String rename = "ALTER TABLE " + prefix + "staging RENAME TO ";
+    Map<String, Runnable> renames = new LinkedHashMap<>();
+    // Spark fills in the schema of a bare SQL target, so call the proxy directly.
+    renames.put(
+        "live_1",
+        () ->
+            ((UCProxy) proxy)
+                .renameTable(
+                    Identifier.of(NAMESPACE, "staging"), Identifier.of(new String[0], "live_1")));
+    renames.put("live_2", () -> spark.sql(rename + SCHEMA_NAME + ".live_2"));
+    renames.put("live_3", () -> spark.sql(rename + prefix + "live_3"));
+    List<String> readNames =
+        Stream.concat(renames.keySet().stream(), Stream.of("source")).collect(Collectors.toList());
+    for (String name : readNames) {
+      tables.put(prefix + name, parquetTable(catalogName, SCHEMA_NAME, name, location0));
+      assertThat(readId(spark, prefix + name)).isEqualTo(0);
+    }
+
+    for (Map.Entry<String, Runnable> target : renames.entrySet()) {
+      tables.put(prefix + "staging", parquetTable(catalogName, SCHEMA_NAME, "staging", location1));
+      tables.remove(prefix + target.getKey());
+      target.getValue().run();
+    }
+    proxy.renameTable(Identifier.of(NAMESPACE, "source"), Identifier.of(NAMESPACE, "target"));
+    tables.put(prefix + "source", parquetTable(catalogName, SCHEMA_NAME, "source", location1));
+
+    SoftAssertions softly = new SoftAssertions();
+    for (String name : readNames) {
+      softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
+    }
+    softly.assertAll();
   }
 
   /**
@@ -920,9 +1040,11 @@ public class UCProxySuite {
    * table comment key. All three tables read the same file. Only the second one has a table
    * comment, set by {@code COMMENT}. The third sets {@code COMMENT} to the same value as the
    * option, which Spark passes exactly like the option alone, so it gets no table comment either.
+   * The same session then checks CHAR and VARCHAR columns in each file format, partitioned and not,
+   * with {@link #assertCharAndVarcharColumnsWork}.
    */
   @Test
-  public void testCsvCommentOptionSkipsCommentLines(@TempDir Path dir) throws Exception {
+  public void testFileSourceTableOptionsAndCharColumns(@TempDir Path dir) throws Exception {
     Files.writeString(dir.resolve("data.csv"), "# exported by tool\nx,1\ny,2\n");
     fakeTableStore(mockTablesApi, new HashMap<>());
     String optionOnly = String.join(".", CATALOG_NAME, SCHEMA_NAME, "option_only");
@@ -953,6 +1075,75 @@ public class UCProxySuite {
       assertThat(spark.catalog().getTable(optionOnly).description()).isNull();
       assertThat(spark.catalog().getTable(withComment).description()).isEqualTo("Exported rows");
       assertThat(spark.catalog().getTable(withEqualComment).description()).isNull();
+
+      for (String format : List.of("csv", "json", "orc", "parquet")) {
+        assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ false, dir);
+        assertCharAndVarcharColumnsWork(spark, format, /* isPartitioned= */ true, dir);
+      }
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * CHAR and VARCHAR columns of a file-source table, partitioned by the CHAR column or not, can be
+   * written, read and filtered, with CHAR padded to its length, and DESCRIBE shows the declared
+   * types.
+   */
+  private static void assertCharAndVarcharColumnsWork(
+      SparkSession spark, String format, boolean isPartitioned, Path dir) {
+    String name = "chars_" + format + (isPartitioned ? "_partitioned" : "");
+    String table = String.join(".", CATALOG_NAME, SCHEMA_NAME, name);
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, v VARCHAR(3), c CHAR(5)) USING %s %s LOCATION '%s'",
+            table, format, isPartitioned ? "PARTITIONED BY (c)" : "", dir.resolve(name).toUri()));
+    spark.sql("INSERT INTO " + table + " VALUES (1, 'xyz', 'ab')");
+
+    assertThat(spark.sql("SELECT * FROM " + table).collectAsList())
+        .containsExactly(RowFactory.create(1, "xyz", "ab   "));
+    assertThat(spark.sql("SELECT id FROM " + table + " WHERE c = 'ab'").collectAsList())
+        .containsExactly(RowFactory.create(1));
+    assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (2, 'long', 'ab')"))
+        .hasStackTraceContaining("char/varchar type length limitation");
+    assertThat(
+            spark
+                .sql("DESCRIBE TABLE " + table)
+                .select("data_type")
+                .as(Encoders.STRING())
+                .limit(3)
+                .collectAsList())
+        .containsExactly("int", "varchar(3)", "char(5)");
+  }
+
+  /**
+   * Only Delta computes generated and identity columns, so creating a table of another format with
+   * one fails, instead of making a table that never computes it.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "a INT, b INT GENERATED ALWAYS AS (a + 1)",
+        "a INT, b BIGINT GENERATED ALWAYS AS IDENTITY"
+      })
+  public void testCreateNonDeltaTableRejectsGeneratedColumns(String columns, @TempDir Path dir)
+      throws Exception {
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(mockTablesApi, tables);
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      assertThatThrownBy(
+              () ->
+                  spark.sql(
+                      String.format(
+                          "CREATE TABLE test_catalog.test_schema.t (%s) USING PARQUET"
+                              + " LOCATION '%s'",
+                          columns, dir.toUri())))
+          .isInstanceOf(ApiException.class)
+          .hasMessageContaining("only supported for Delta tables")
+          .hasMessageEndingWith(": b");
+      assertThat(tables).isEmpty();
     } finally {
       spark.stop();
     }
@@ -1105,6 +1296,13 @@ public class UCProxySuite {
 
   private static void fakeTableStore(TablesApi tablesApi, Map<String, TableInfo> tables)
       throws ApiException {
+    fakeTableStore(tablesApi, tables, UnaryOperator.identity());
+  }
+
+  /** Fakes UC's table API over {@code tables}, storing each name as {@code storedName} maps it. */
+  private static void fakeTableStore(
+      TablesApi tablesApi, Map<String, TableInfo> tables, UnaryOperator<String> storedName)
+      throws ApiException {
     when(tablesApi.getTable(anyString(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenAnswer(
             invocation -> {
@@ -1120,9 +1318,9 @@ public class UCProxySuite {
               CreateTable create = invocation.getArgument(0);
               TableInfo table =
                   new TableInfo()
-                      .catalogName(create.getCatalogName())
-                      .schemaName(create.getSchemaName())
-                      .name(create.getName())
+                      .catalogName(storedName.apply(create.getCatalogName()))
+                      .schemaName(storedName.apply(create.getSchemaName()))
+                      .name(storedName.apply(create.getName()))
                       .tableId("table-id-" + create.getName())
                       .tableType(create.getTableType())
                       .dataSourceFormat(create.getDataSourceFormat())
@@ -1138,6 +1336,20 @@ public class UCProxySuite {
             });
     when(tablesApi.deleteTable(anyString()))
         .thenAnswer(invocation -> tables.remove(invocation.<String>getArgument(0)));
+    when(tablesApi.updateTable(anyString(), any()))
+        .thenAnswer(
+            invocation -> {
+              TableInfo table = tables.remove(invocation.<String>getArgument(0));
+              if (table == null) {
+                throw new ApiException(404, "Table not found");
+              }
+              UpdateTable update = invocation.getArgument(1);
+              table.setName(storedName.apply(update.getNewName()));
+              tables.put(
+                  String.join(".", table.getCatalogName(), table.getSchemaName(), table.getName()),
+                  table);
+              return table;
+            });
   }
 
   private static TableInfo parquetTable(
