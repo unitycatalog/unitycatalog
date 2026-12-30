@@ -253,6 +253,20 @@ def test_undecodable_function_stdout_is_logged_at_debug_level(caplog):
     assert len(_stdout_debug_messages(caplog, undecodable_stdout_function)) == 1
 
 
+def non_ansi_printing_function(x: int, y: int) -> int:
+    print("Total \u2713 \u65e5\u672c")  # noqa: T201
+    return x + y
+
+
+def test_function_printing_text_that_stdout_cannot_encode_returns_its_result(monkeypatch, caplog):
+    # Without UTF-8 mode, Windows writes to a pipe in the ANSI code page, such as cp1252.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    src = inspect.getsource(non_ansi_printing_function)
+    with caplog.at_level(logging.DEBUG, logger="unitycatalog.ai.core.executor.local_subprocess"):
+        assert run_in_sandbox_subprocess(src, {"x": 1, "y": 2}) == (True, 3)
+    assert "Subprocess stdout: Total \\u2713 \\u65e5\\u672c\n" in caplog.messages
+
+
 def test_non_ascii_result_round_trips():
     src = inspect.getsource(non_ascii_function)
     assert run_in_sandbox_subprocess(src, {"x": 1, "y": 2}) == (
