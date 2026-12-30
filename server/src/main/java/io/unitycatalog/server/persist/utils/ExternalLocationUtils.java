@@ -888,10 +888,7 @@ public class ExternalLocationUtils {
     String likePattern = "";
     boolean hasLikeCondition = false;
     if (includeSubdir) {
-      // Construct a LIKE pattern to match all child URLs. Escape special LIKE characters.
-      String escapedUrl = escapeLikePattern(url.toString());
-      // A filesystem root already ends in '/', but a child must add at least one character.
-      likePattern = escapedUrl + (escapedUrl.endsWith("/") ? "_%" : "/%");
+      likePattern = childrenLikePattern(url.toString());
       hasLikeCondition = true;
     }
 
@@ -986,6 +983,15 @@ public class ExternalLocationUtils {
   static String escapeLikePattern(String value) {
     // Escape backslash first, then % and _
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+  }
+
+  /**
+   * A LIKE pattern, for {@code ESCAPE '\'}, that matches the locations strictly under a URL. A
+   * filesystem root already ends in '/', but a child must add at least one character.
+   */
+  private static String childrenLikePattern(String url) {
+    String escaped = escapeLikePattern(url);
+    return escaped + (escaped.endsWith("/") ? "_%" : "/%");
   }
 
   /**
@@ -1136,7 +1142,10 @@ public class ExternalLocationUtils {
    * location is in use.
    */
   public static LocationUse findLocationUse(Session session, NormalizedURL url) {
-    return new LocationUse(hasPendingCleanupOverlap(session, url), findStorageUser(session, url));
+    // Look for users first. A drop removes the user and queues its cleanup in one commit, so the
+    // cleanup query sees the task of any drop that hid its user from the first query.
+    Optional<String> storageUser = findStorageUser(session, url);
+    return new LocationUse(hasPendingCleanupOverlap(session, url), storageUser);
   }
 
   private static Optional<String> findStorageUser(Session session, NormalizedURL url) {
@@ -1548,7 +1557,8 @@ public class ExternalLocationUtils {
         .collect(Collectors.joining(" OR ", "(", ")"));
   }
 
-  private static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
+  @VisibleForTesting
+  static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
     NormalizedURL storedUrl = NormalizedURL.from(stored);
     UriScheme scheme = UriScheme.fromURI(path.toUri());
     UriScheme storedScheme = UriScheme.fromURI(storedUrl.toUri());
@@ -1609,8 +1619,12 @@ public class ExternalLocationUtils {
     return prefix.isEmpty() || key.equals(prefix) || key.startsWith(subtree);
   }
 
+  /** The characters through which {@link #storageIdentity} can change a normalized location. */
+  @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
+
   /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */
-  private static NormalizedURL storageIdentity(NormalizedURL location) {
+  @VisibleForTesting
+  static NormalizedURL storageIdentity(NormalizedURL location) {
     URI uri = location.toUri();
     String scheme = uri.getScheme().startsWith("abfs") ? "abfs" : uri.getScheme();
     try {
