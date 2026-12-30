@@ -309,6 +309,46 @@ public class SampleDatabaseTest {
   }
 
   @Test
+  void startsTheServerFromAFolderWhosePathHasASpace(@TempDir Path tempDir) throws Exception {
+    Path dir = tempDir.resolve("my checkout");
+    Path javaArgs = tempDir.resolve("java-args");
+    createSourceCheckout(dir, "", "printf '%s\\n' \"$@\" > '" + javaArgs + "'\n");
+    Files.createFile(Files.createDirectories(dir.resolve("etc/db")).resolve("h2db.mv.db"));
+    String classpath = dir.resolve("server/target/classes") + ":" + dir.resolve("lib/a b.jar");
+    Files.writeString(dir.resolve("server/target/classpath"), classpath);
+
+    ProcessBuilder launcher =
+        new ProcessBuilder(dir.resolve("bin/start-uc-server").toString(), "--port", "8081");
+    launcher.environment().put("PATH", dir.resolve("fake") + ":" + System.getenv("PATH"));
+    launcher.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+    assertThat(launcher.start().waitFor()).isZero();
+
+    List<String> args = Files.readAllLines(javaArgs);
+    int classpathIndex = args.indexOf("-cp") + 1;
+    assertThat(classpathIndex).isPositive();
+    assertThat(args.subList(classpathIndex, args.size()))
+        .containsExactly(classpath, "io.unitycatalog.server.UnityCatalogServer", "--port", "8081");
+  }
+
+  @Test
+  void buildsFromAFolderWhosePathHasASpace(@TempDir Path tempDir) throws Exception {
+    Path dir = tempDir.resolve("my checkout");
+    Path calls = tempDir.resolve("sbt-calls");
+    createSourceCheckout(dir, "echo \"$@\" >> '" + calls + "'\n", "exit 0\n");
+    // Without the server jar and the sample database, the launcher builds both.
+    Files.delete(dir.resolve("server/target/unitycatalog-server.jar"));
+
+    ProcessBuilder launcher = new ProcessBuilder(dir.resolve("bin/start-uc-server").toString());
+    launcher.environment().put("PATH", dir.resolve("fake") + ":" + System.getenv("PATH"));
+    launcher.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+    assertThat(launcher.start().waitFor()).isZero();
+
+    assertThat(calls).exists();
+    assertThat(Files.readAllLines(calls))
+        .containsExactly("-info clean package", "-info buildSampleDatabase");
+  }
+
+  @Test
   void theLauncherKnowsEveryServerOption() {
     // A new option must also be added to starts_server in bin/start-uc-server.
     List<String> names = new ArrayList<>();

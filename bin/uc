@@ -8,20 +8,17 @@ CLI_CLASS_FILE="$ROOT_DIR/examples/cli/src/main/java/io/unitycatalog/cli/UnityCa
 
 # This function generates the unity catalog jars using sbt
 generate_jar() {
-  GENERATE_JAR_COMMAND="$ROOT_DIR/build/sbt -info clean package"
-  echo "Running SBT to generate CLI JAR: $GENERATE_JAR_COMMAND"
-  $GENERATE_JAR_COMMAND || exit
+  echo "Running SBT to generate CLI JAR: $ROOT_DIR/build/sbt -info clean package"
+  "$ROOT_DIR/build/sbt" -info clean package || exit
 }
 
-# This function runs the java command to run the CLI
+# This function runs the java command to run the CLI. The classpath is one quoted argument, so a
+# checkout in a folder whose path has a space still runs.
 run_cli_java_command() {
-  CLI_JAVA_COMMAND="java -cp $(cat "$1") io.unitycatalog.cli.UnityCatalogCli"
+  local classpath
+  classpath="$(cat "$1")"
   shift
-
-  # Print the quoted arguments for debugging
-  # echo "Quoted arguments: $quoted_args_str"
-  # echo "Running command: $CLI_JAVA_COMMAND"
-  $CLI_JAVA_COMMAND "$@"  || exit
+  java -cp "$classpath" io.unitycatalog.cli.UnityCatalogCli "$@" || exit
 }
 
 # This function runs the CLI using the source code

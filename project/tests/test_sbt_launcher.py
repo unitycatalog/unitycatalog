@@ -384,6 +384,42 @@ def check_java_args_quoting() -> None:
             )
 
 
+def check_checkout_path_with_space() -> None:
+    """Verify the options build/sbt adds itself stay whole when the checkout's path has a space."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve() / "my checkout"
+        work.mkdir()
+        make_checkout(work, Case("path with a space", 0, JAR_PATH, cached=GOOD))
+        log = work / "stub.log"
+        log.touch()
+        result = subprocess.run(
+            [shutil.which("bash"), str(work / "build" / "sbt"), "compile"],
+            cwd=work,
+            env={
+                "PATH": str(work / "bin"),
+                "HOME": str(work),
+                "JAVA_HOME": str(work),
+                "SBT_OPTS": "-Da=1 -Db=2",
+                "STUB_LOG": str(log),
+            },
+            capture_output=True, text=True, check=False,
+        )
+        argvs = [
+            json.loads(line.removeprefix("argv "))
+            for line in log.read_text().splitlines()
+            if line.startswith("argv ")
+        ]
+        # SBT_OPTS itself still holds several options, split at its spaces.
+        expected = [
+            "-Da=1", "-Db=2", "-Dsbt.override.build.repos=true",
+            f"-Dsbt.repository.config={work}/build/sbt-config/repositories",
+        ]
+        assert result.returncode == 0 and argvs and argvs[-1][:4] == expected, (
+            f"expected argv to start with: {expected}\nactual: {argvs}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+
+
 def main() -> None:
     for case in CASES:
         check(case)
@@ -392,6 +428,8 @@ def main() -> None:
     print("ok - concurrent downloads do not overwrite each other before move")
     check_java_args_quoting()
     print("ok - each java arg stays one argument")
+    check_checkout_path_with_space()
+    print("ok - a checkout whose path has a space keeps its options whole")
 
 
 if __name__ == "__main__":
