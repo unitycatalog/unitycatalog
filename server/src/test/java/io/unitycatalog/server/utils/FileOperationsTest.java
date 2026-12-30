@@ -22,6 +22,10 @@ import com.azure.core.http.rest.PagedIterable;
 import com.azure.storage.file.datalake.DataLakeDirectoryClient;
 import com.azure.storage.file.datalake.DataLakeFileSystemClient;
 import com.azure.storage.file.datalake.models.PathItem;
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
@@ -600,6 +604,7 @@ public class FileOperationsTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked")
   public void testGetCleanupFileIOForGcsUsesFreshCredentials() {
     StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
     long expiration = 1900000000000L;
@@ -615,12 +620,25 @@ public class FileOperationsTest {
     NormalizedURL path = NormalizedURL.from("gs://bucket/tables/" + UUID.randomUUID());
     String prefix = path + "/";
 
+    Storage storage = mock(Storage.class);
+    StorageBatch batch = mock(StorageBatch.class);
+    BlobId expectedDelete = BlobId.of("bucket", prefix.substring("gs://bucket/".length()) + "data");
+    when(storage.batch()).thenReturn(batch);
+    when(batch.delete(expectedDelete)).thenReturn(mock(StorageBatchResult.class));
     try (MockedConstruction<GCSFileIO> gcsFiles =
         mockConstruction(
             GCSFileIO.class,
-            (gcs, context) ->
-                when(gcs.listPrefix(prefix))
-                    .thenReturn(List.of(new FileInfo(prefix + "data", 1, 1))))) {
+            (gcs, context) -> {
+              doAnswer(
+                      invocation -> {
+                        when(gcs.properties()).thenReturn(invocation.getArgument(0));
+                        return null;
+                      })
+                  .when(gcs)
+                  .initialize(any());
+              when(gcs.client(prefix)).thenReturn(storage);
+              when(gcs.listPrefix(prefix)).thenReturn(List.of(new FileInfo(prefix + "data", 1, 1)));
+            })) {
       List<String> tokens = List.of("first-token", "second-token");
       for (int attempt = 0; attempt < tokens.size(); attempt++) {
         Map<String, String> expectedConfig =
@@ -639,7 +657,9 @@ public class FileOperationsTest {
             .initialize(
                 argThat(config -> config.entrySet().containsAll(expectedConfig.entrySet())));
         verify(gcs).listPrefix(prefix);
-        verify(gcs).deleteFiles(List.of(prefix + "data"));
+        verify(batch, times(attempt + 1)).delete(expectedDelete);
+        verify(batch, times(attempt + 1)).submit();
+        verify(gcs, never()).deleteFiles(any());
         verify(gcs, never()).deleteFile(any(String.class));
         verify(gcs).close();
       }

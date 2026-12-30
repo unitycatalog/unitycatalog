@@ -3,7 +3,6 @@ package io.unitycatalog.server.persist.utils;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyIterable;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -13,10 +12,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.gax.paging.Page;
+import com.google.api.services.storage.model.StorageObject;
+import com.google.cloud.NoCredentials;
 import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageOptions;
+import com.google.cloud.storage.spi.v1.RpcBatch;
+import com.google.cloud.storage.spi.v1.StorageRpc;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import java.time.Clock;
 import java.time.Instant;
@@ -25,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
@@ -109,23 +115,24 @@ class InterruptiblePrefixOperationsTest {
                 index -> {
                   Blob blob = mock(Blob.class);
                   when(blob.getBucket()).thenReturn("bucket");
-                  when(blob.getName()).thenReturn("tables/id/" + index);
+                  // GCSFileIO.deleteFiles would read the number as an object generation.
+                  when(blob.getName()).thenReturn("tables/id/invoice #" + index);
                   when(blob.getSize()).thenReturn(1L);
                   return blob;
                 })
             .toList();
     when(storage.list("bucket", Storage.BlobListOption.prefix("tables/id/"))).thenReturn(page);
     when(page.streamAll()).thenAnswer(ignored -> blobs.stream());
-    List<BlobId> deleted = new ArrayList<>();
-    when(storage.delete(anyIterable()))
+    // An object that is already gone is not a failure.
+    FakeGcsBatch batch = new FakeGcsBatch(name -> gcsError(404, "Not Found"));
+    Storage batchStorage = batch.storage();
+    when(storage.batch())
         .thenAnswer(
-            invocation -> {
-              Iterable<BlobId> batch = invocation.getArgument(0);
-              batch.forEach(deleted::add);
+            ignored -> {
               if (expireDeadline) {
                 when(clock.instant()).thenReturn(expiresAt);
               }
-              return List.of();
+              return batchStorage.batch();
             });
     try (InterruptiblePrefixOperations gcs =
         new InterruptiblePrefixOperations(new GCSFileIO(() -> storage), prefix, deadline)) {
@@ -137,11 +144,72 @@ class InterruptiblePrefixOperationsTest {
       }
     }
     verify(storage, never()).delete(any(BlobId.class));
-    assertThat(deleted)
+    assertThat(batch.submitted)
         .containsExactlyElementsOf(
             IntStream.range(0, expireDeadline ? 1000 : 1001)
-                .mapToObj(index -> BlobId.of("bucket", "tables/id/" + index))
+                .mapToObj(index -> BlobId.of("bucket", "tables/id/invoice #" + index))
                 .toList());
+  }
+
+  @Test
+  void gcsDeletionLogsTheFirstTenErrorsBeforeFailing() {
+    String prefix = "gs://bucket/tables/id/";
+    FakeGcsBatch batch =
+        new FakeGcsBatch(
+            name ->
+                switch (name) {
+                  case "tables/id/0" -> null;
+                  case "tables/id/1" -> gcsError(404, "Not Found");
+                  case "tables/id/2" -> gcsError(503, "Backend Error");
+                  default -> gcsError(403, "Access denied");
+                });
+    Storage storage = batch.storage();
+    GCSFileIO gcsFileIO = mock(GCSFileIO.class);
+    when(gcsFileIO.client(prefix)).thenReturn(storage);
+    when(gcsFileIO.listPrefix(prefix))
+        .thenReturn(
+            IntStream.range(0, 13).mapToObj(index -> new FileInfo(prefix + index, 1, 1)).toList());
+
+    String logged;
+    try (InterruptiblePrefixOperations gcs =
+        new InterruptiblePrefixOperations(gcsFileIO, prefix, deadline)) {
+      logged =
+          captureWarning(
+              () ->
+                  assertThatThrownBy(() -> gcs.deletePrefix(prefix))
+                      .isInstanceOf(BulkDeletionFailureException.class));
+    }
+
+    assertThat(batch.submitted).hasSize(13);
+    assertThat(logged)
+        .contains("GCS did not delete 11 of 13")
+        .contains("tables/id/2 (503: Backend Error)")
+        .contains("tables/id/11 (403: Access denied)")
+        .doesNotContain("tables/id/0 ")
+        .doesNotContain("tables/id/1 ")
+        .doesNotContain("tables/id/12");
+  }
+
+  @Test
+  void gcsDeletionRejectsListedLocationsOutsideTheBoundPrefix() {
+    String prefix = "gs://bucket/tables/id/";
+    Storage storage = mock(Storage.class);
+    GCSFileIO gcsFileIO = mock(GCSFileIO.class);
+    when(gcsFileIO.client(prefix)).thenReturn(storage);
+    when(gcsFileIO.listPrefix(prefix))
+        .thenReturn(
+            List.of(
+                new FileInfo(prefix + "part-0", 1, 1),
+                new FileInfo("gs://bucket/tables/id2/part-0", 1, 1)));
+
+    try (InterruptiblePrefixOperations gcs =
+        new InterruptiblePrefixOperations(gcsFileIO, prefix, deadline)) {
+      assertThatThrownBy(() -> gcs.deletePrefix(prefix))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Listed location is outside the bound prefix");
+    }
+    verifyNoInteractions(storage);
+    verify(gcsFileIO, never()).deleteFiles(any());
   }
 
   @Test
@@ -216,33 +284,17 @@ class InterruptiblePrefixOperationsTest {
     doReturn(DeleteObjectsResponse.builder().errors(errors).build())
         .when(s3)
         .deleteObjects(any(DeleteObjectsRequest.class));
-    List<LogEvent> events = new CopyOnWriteArrayList<>();
-    AbstractAppender appender =
-        new AbstractAppender("capture", null, null, true, Property.EMPTY_ARRAY) {
-          @Override
-          public void append(LogEvent event) {
-            events.add(event.toImmutable());
-          }
-        };
-    appender.start();
-    Logger logger = (Logger) LogManager.getLogger(InterruptiblePrefixOperations.class);
-    Level previousLevel = logger.getLevel();
-    Configurator.setLevel(logger.getName(), Level.WARN);
-    logger.addAppender(appender);
 
+    String logged;
     try (InterruptiblePrefixOperations s3Operations =
         new InterruptiblePrefixOperations(s3FileIO, PREFIX, deadline)) {
-      assertThatThrownBy(() -> s3Operations.deletePrefix(PREFIX))
-          .isInstanceOf(BulkDeletionFailureException.class);
-    } finally {
-      logger.removeAppender(appender);
-      Configurator.setLevel(logger.getName(), previousLevel);
-      appender.stop();
+      logged =
+          captureWarning(
+              () ->
+                  assertThatThrownBy(() -> s3Operations.deletePrefix(PREFIX))
+                      .isInstanceOf(BulkDeletionFailureException.class));
     }
 
-    assertThat(events).hasSize(1);
-    assertThat(events.get(0).getLevel()).isEqualTo(Level.WARN);
-    String logged = events.get(0).getMessage().getFormattedMessage();
     assertThat(logged)
         .contains("11 of 11")
         .contains("tables/id/0 (SlowDown: message 0)")
@@ -359,5 +411,94 @@ class InterruptiblePrefixOperationsTest {
     operations.close();
 
     verify(fileIO).close();
+  }
+
+  /** Runs the action and returns the single warning it logs. */
+  private static String captureWarning(Runnable action) {
+    List<LogEvent> events = new CopyOnWriteArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("capture", null, null, true, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            events.add(event.toImmutable());
+          }
+        };
+    appender.start();
+    Logger logger = (Logger) LogManager.getLogger(InterruptiblePrefixOperations.class);
+    Level previousLevel = logger.getLevel();
+    Configurator.setLevel(logger.getName(), Level.WARN);
+    logger.addAppender(appender);
+    try {
+      action.run();
+    } finally {
+      logger.removeAppender(appender);
+      Configurator.setLevel(logger.getName(), previousLevel);
+      appender.stop();
+    }
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).getLevel()).isEqualTo(Level.WARN);
+    return events.get(0).getMessage().getFormattedMessage();
+  }
+
+  private static GoogleJsonError gcsError(int code, String message) {
+    GoogleJsonError error = new GoogleJsonError();
+    error.setCode(code);
+    error.setMessage(message);
+    return error;
+  }
+
+  /** Answers the deletes of a real GCS client on submit; a null error means success. */
+  private static class FakeGcsBatch implements RpcBatch {
+    private final Function<String, GoogleJsonError> errorForName;
+    private final List<Runnable> queued = new ArrayList<>();
+    private final List<BlobId> submitted = new ArrayList<>();
+
+    FakeGcsBatch(Function<String, GoogleJsonError> errorForName) {
+      this.errorForName = errorForName;
+    }
+
+    Storage storage() {
+      StorageRpc rpc = mock(StorageRpc.class);
+      when(rpc.createBatch()).thenReturn(this);
+      return StorageOptions.newBuilder()
+          .setProjectId("project")
+          .setCredentials(NoCredentials.getInstance())
+          .setServiceRpcFactory(options -> rpc)
+          .build()
+          .getService();
+    }
+
+    @Override
+    public void addDelete(
+        StorageObject object, Callback<Void> callback, Map<StorageRpc.Option, ?> options) {
+      queued.add(
+          () -> {
+            submitted.add(BlobId.of(object.getBucket(), object.getName(), object.getGeneration()));
+            GoogleJsonError error = errorForName.apply(object.getName());
+            if (error == null) {
+              callback.onSuccess(null);
+            } else {
+              callback.onFailure(error);
+            }
+          });
+    }
+
+    @Override
+    public void addPatch(
+        StorageObject object, Callback<StorageObject> callback, Map<StorageRpc.Option, ?> options) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void addGet(
+        StorageObject object, Callback<StorageObject> callback, Map<StorageRpc.Option, ?> options) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void submit() {
+      queued.forEach(Runnable::run);
+      queued.clear();
+    }
   }
 }

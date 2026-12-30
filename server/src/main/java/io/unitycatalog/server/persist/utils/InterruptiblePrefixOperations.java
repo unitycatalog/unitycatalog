@@ -1,14 +1,20 @@
 package io.unitycatalog.server.persist.utils;
 
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.StorageBatch;
+import com.google.cloud.storage.StorageBatchResult;
+import com.google.cloud.storage.StorageException;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import org.apache.iceberg.aws.s3.S3FileIO;
+import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
@@ -97,6 +103,8 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
       }
       if (delegate instanceof S3FileIO s3FileIO) {
         deleteS3Objects(s3FileIO, batch);
+      } else if (delegate instanceof GCSFileIO gcsFileIO) {
+        deleteGcsObjects(gcsFileIO, batch);
       } else {
         delegate.deleteFiles(batch);
       }
@@ -109,19 +117,9 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
    * the name of a file that a user put in a volume.
    */
   private void deleteS3Objects(S3FileIO s3FileIO, List<String> locations) {
-    int bucketStart = boundPrefix.indexOf("://") + "://".length();
-    int bucketEnd = boundPrefix.indexOf('/', bucketStart);
-    String bucket = boundPrefix.substring(bucketStart, bucketEnd);
-    // The listing only returns keys under the bound prefix; check it here as well, since the key
-    // is cut from the location below and must not reach outside the prefix being cleaned up.
-    for (String location : locations) {
-      if (!location.startsWith(boundPrefix)) {
-        throw new IllegalArgumentException("Listed location is outside the bound prefix");
-      }
-    }
+    String bucket = boundBucket();
     List<ObjectIdentifier> objects =
-        locations.stream()
-            .map(location -> location.substring(bucketEnd + 1))
+        objectKeys(locations).stream()
             .map(key -> ObjectIdentifier.builder().key(key).build())
             .toList();
     DeleteObjectsResponse response =
@@ -129,19 +127,78 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
             .client(boundPrefix)
             .deleteObjects(request -> request.bucket(bucket).delete(d -> d.objects(objects)));
     if (response.hasErrors()) {
-      // The exception carries only the count, so log why S3 refused (for example AccessDenied or
-      // SlowDown) to make a stuck cleanup possible to diagnose.
-      LOGGER.warn(
-          "S3 did not delete {} of {} objects under {}; first errors: {}",
-          response.errors().size(),
+      throw deletionFailure(
+          "S3",
           objects.size(),
-          boundPrefix,
           response.errors().stream()
-              .limit(MAX_LOGGED_DELETE_ERRORS)
               .map(error -> error.key() + " (" + error.code() + ": " + error.message() + ")")
-              .collect(Collectors.joining(", ")));
-      throw new BulkDeletionFailureException(response.errors().size());
+              .toList());
     }
+  }
+
+  /**
+   * Deletes listed GCS objects by their exact names. {@link GCSFileIO#deleteFiles} parses a
+   * trailing {@code #<digits>} as an object generation, but it is valid in the name of a file that
+   * a user put in a volume.
+   */
+  private void deleteGcsObjects(GCSFileIO gcsFileIO, List<String> locations) {
+    String bucket = boundBucket();
+    List<String> keys = objectKeys(locations);
+    // Storage.delete(Iterable) returns false both for an object that is already gone and for a
+    // failed delete. A batch result returns false only for a missing object and throws otherwise.
+    StorageBatch batch = gcsFileIO.client(boundPrefix).batch();
+    Map<String, StorageBatchResult<Boolean>> results = new LinkedHashMap<>();
+    for (String key : keys) {
+      results.put(key, batch.delete(BlobId.of(bucket, key)));
+    }
+    batch.submit();
+    List<String> errors = new ArrayList<>();
+    results.forEach(
+        (key, result) -> {
+          try {
+            result.get();
+          } catch (StorageException e) {
+            errors.add(key + " (" + e.getCode() + ": " + e.getMessage() + ")");
+          }
+        });
+    if (!errors.isEmpty()) {
+      throw deletionFailure("GCS", keys.size(), errors);
+    }
+  }
+
+  /**
+   * Logs the first errors and returns the exception to throw. The exception carries only the count,
+   * so the log is what makes a stuck cleanup possible to diagnose (for example a missing delete
+   * permission or throttling).
+   */
+  private BulkDeletionFailureException deletionFailure(
+      String storageName, int requested, List<String> errors) {
+    LOGGER.warn(
+        "{} did not delete {} of {} objects under {}; first errors: {}",
+        storageName,
+        errors.size(),
+        requested,
+        boundPrefix,
+        errors.stream().limit(MAX_LOGGED_DELETE_ERRORS).collect(Collectors.joining(", ")));
+    return new BulkDeletionFailureException(errors.size());
+  }
+
+  private String boundBucket() {
+    int bucketStart = boundPrefix.indexOf("://") + "://".length();
+    return boundPrefix.substring(bucketStart, boundPrefix.indexOf('/', bucketStart));
+  }
+
+  /** Cuts the object keys from listed locations, without parsing the locations as URIs. */
+  private List<String> objectKeys(List<String> locations) {
+    // The listing only returns keys under the bound prefix; check it here as well, since the key
+    // is cut from the location below and must not reach outside the prefix being cleaned up.
+    for (String location : locations) {
+      if (!location.startsWith(boundPrefix)) {
+        throw new IllegalArgumentException("Listed location is outside the bound prefix");
+      }
+    }
+    int keyStart = boundPrefix.indexOf('/', boundPrefix.indexOf("://") + "://".length()) + 1;
+    return locations.stream().map(location -> location.substring(keyStart)).toList();
   }
 
   @Override

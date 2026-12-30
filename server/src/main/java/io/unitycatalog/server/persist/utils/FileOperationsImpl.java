@@ -31,6 +31,7 @@ import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.azure.adlsv2.ADLSFileIO;
 import org.apache.iceberg.gcp.GCPProperties;
+import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.SupportsPrefixOperations;
@@ -136,7 +137,9 @@ public class FileOperationsImpl implements FileOperations {
         yield new InterruptiblePrefixOperations(fileIO, rootPath + "/", deadline);
       }
       case GS -> {
-        ResolvingFileIO fileIO = new ResolvingFileIO();
+        // Not a ResolvingFileIO: deleting objects by their exact names needs the GCSFileIO's
+        // client.
+        GCSFileIO fileIO = new GCSFileIO();
         fileIO.initialize(
             serverFileIOConfig(
                 rootPath, CredentialContext.READ_WRITE, CredentialUse.cleanup(resourceId)));
