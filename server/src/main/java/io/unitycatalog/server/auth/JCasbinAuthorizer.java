@@ -5,6 +5,7 @@ import dev.failsafe.ExecutionContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -20,6 +21,7 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -83,6 +85,8 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
       "CREATE INDEX " + OWNER_LOOKUP_INDEX + " ON casbin_rule (ptype, v1, v2)";
   private static final int HIERARCHY_PARENT_INDEX = 0;
   private static final int HIERARCHY_CHILD_INDEX = 1;
+  // Resources per DELETE statement when clearing the rules of deleted resources.
+  private static final int DELETE_BATCH_SIZE = 500;
   private static final List<String> GROUPING_POLICIES = List.of("g", HIERARCHY_POLICY);
 
   /**
@@ -527,6 +531,106 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
     rebuilt.setAdapter(adapter);
     rebuilt.enableAutoSave(true);
     return rebuilt;
+  }
+
+  /**
+   * Removes the rules of all deleted resources at once. jCasbin re-indexes every remaining rule
+   * after it removes one, so removing the rules of each deleted resource in turn would cost time in
+   * proportion to the number of deleted resources times all the rules in the metastore. Instead
+   * this deletes the rows in a few statements and swaps in an enforcer that holds the remaining
+   * policy, under the exclusive side of {@code reloadLock} so no local change is lost.
+   */
+  @Override
+  public void clearDeletedResources(List<DeletedResource> deleted) {
+    if (deleted.isEmpty()) {
+      return;
+    }
+    Set<String> resources =
+        deleted.stream().map(DeletedResource::id).collect(Collectors.toUnmodifiableSet());
+    Set<String> parents =
+        deleted.stream()
+            .filter(
+                resource ->
+                    resource.type() == SecurableType.SCHEMA
+                        || resource.type() == SecurableType.CATALOG)
+            .map(DeletedResource::id)
+            .collect(Collectors.toUnmodifiableSet());
+    if (reloadRequired) {
+      refreshAuthorizations(System.nanoTime());
+    }
+    reloadLock.writeLock().lock();
+    try {
+      if (reloadRequired) {
+        throw new BaseException(ErrorCode.UNAVAILABLE, "Authorization policy must be reloaded.");
+      }
+      deleteRules(List.copyOf(resources), List.copyOf(parents));
+      replaceEnforcer(copyWithout(currentEnforcer.get(), resources, parents));
+    } finally {
+      reloadLock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * Deletes the grants on {@code resources}, their links to their parents, and the links from
+   * {@code parents} to their children.
+   */
+  private void deleteRules(List<String> resources, List<String> parents) {
+    sessionFactory.inTransaction(
+        session -> {
+          for (int i = 0; i < resources.size(); i += DELETE_BATCH_SIZE) {
+            List<String> batch =
+                resources.subList(i, Math.min(resources.size(), i + DELETE_BATCH_SIZE));
+            session
+                .createNativeMutationQuery(
+                    "DELETE FROM casbin_rule WHERE ptype IN ('p', :ptype) AND v1 IN (:resources)")
+                .setParameter("ptype", HIERARCHY_POLICY)
+                .setParameterList("resources", batch)
+                .executeUpdate();
+          }
+          for (int i = 0; i < parents.size(); i += DELETE_BATCH_SIZE) {
+            List<String> batch =
+                parents.subList(i, Math.min(parents.size(), i + DELETE_BATCH_SIZE));
+            session
+                .createNativeMutationQuery(
+                    "DELETE FROM casbin_rule WHERE ptype = :ptype AND v0 IN (:parents)")
+                .setParameter("ptype", HIERARCHY_POLICY)
+                .setParameterList("parents", batch)
+                .executeUpdate();
+          }
+        });
+  }
+
+  /**
+   * Returns a new enforcer with the live enforcer's policies and links, except those {@link
+   * #deleteRules} deleted. It is built in memory, so it reads nothing from the database.
+   */
+  private SyncedEnforcer copyWithout(
+      SyncedEnforcer live, Set<String> resources, Set<String> parents) {
+    SyncedEnforcer copy = createEnforcer(null);
+    List<List<String>> policies =
+        live.getPolicy().stream()
+            .filter(rule -> !resources.contains(rule.get(RESOURCE_INDEX)))
+            .toList();
+    if (!policies.isEmpty()) {
+      copy.addPolicies(policies);
+    }
+    List<List<String>> grouping = live.getGroupingPolicy();
+    if (!grouping.isEmpty()) {
+      copy.addGroupingPolicies(grouping);
+    }
+    List<List<String>> links =
+        live.getNamedGroupingPolicy(HIERARCHY_POLICY).stream()
+            .filter(
+                link ->
+                    !resources.contains(link.get(HIERARCHY_CHILD_INDEX))
+                        && !parents.contains(link.get(HIERARCHY_PARENT_INDEX)))
+            .toList();
+    if (!links.isEmpty()) {
+      copy.addNamedGroupingPolicies(HIERARCHY_POLICY, links);
+    }
+    copy.setAdapter(adapter);
+    copy.enableAutoSave(true);
+    return copy;
   }
 
   @Override

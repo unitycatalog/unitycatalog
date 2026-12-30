@@ -15,6 +15,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
@@ -637,6 +638,41 @@ public class JCasbinAuthorizerTest {
     assertThat(authorizer.getEnforcer()).isSameAs(reloaded);
     addAndRemoveChild(authorizer, schema);
     assertThat(authorizer.getEnforcer()).isNotSameAs(reloaded);
+  }
+
+  /** A cascade delete swaps in a copy of the policy, which must behave like any other rebuild. */
+  @Test
+  void clearedResourcesReleaseTheirRoles() throws Exception {
+    JCasbinAuthorizer authorizer = (JCasbinAuthorizer) authenticator;
+    authorizer.setMinRemovedLinksBeforeRebuild(10);
+    UUID catalog = UUID.randomUUID();
+    UUID keptSchema = UUID.randomUUID();
+    UUID droppedSchema = UUID.randomUUID();
+    authorizer.addHierarchyChild(catalog, keptSchema);
+    authorizer.addHierarchyChild(catalog, droppedSchema);
+    List<DeletedResource> deleted = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      UUID table = UUID.randomUUID();
+      authorizer.addHierarchyChild(droppedSchema, table);
+      deleted.add(new DeletedResource(TABLE, table.toString(), droppedSchema.toString()));
+    }
+    deleted.add(new DeletedResource(SCHEMA, droppedSchema.toString(), catalog.toString()));
+    for (int i = 0; i < 9; i++) {
+      addAndRemoveChild(authorizer, keptSchema);
+    }
+
+    authorizer.clearDeletedResources(deleted);
+
+    SyncedEnforcer cleared = authorizer.getEnforcer();
+    assertThat(cleared).isInstanceOf(IndexedEnforcer.class);
+    assertThat(hierarchyRoles(authorizer)).isEqualTo(2);
+    // The copy released the roles of the earlier removals too, so their count starts over.
+    for (int i = 0; i < 9; i++) {
+      addAndRemoveChild(authorizer, keptSchema);
+    }
+    assertThat(authorizer.getEnforcer()).isSameAs(cleared);
+    addAndRemoveChild(authorizer, keptSchema);
+    assertThat(authorizer.getEnforcer()).isNotSameAs(cleared);
   }
 
   private static boolean addAndRemoveChild(JCasbinAuthorizer authorizer, UUID parent) {

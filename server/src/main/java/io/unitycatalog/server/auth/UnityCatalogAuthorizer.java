@@ -1,6 +1,7 @@
 package io.unitycatalog.server.auth;
 
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,40 @@ public interface UnityCatalogAuthorizer {
   boolean removeHierarchyChild(UUID parent, UUID child);
 
   boolean removeHierarchyChildren(UUID resource);
+
+  /**
+   * Removes the grants and hierarchy links of resources removed by a cascade delete of a schema or
+   * catalog: the grants on each one, its link to its parent, and a schema's links to its children.
+   *
+   * @param deleted resources returned from {@code CatalogRepository#deleteCatalog} or {@code
+   *     SchemaRepository#deleteSchema}
+   */
+  default void clearDeletedResources(List<DeletedResource> deleted) {
+    for (DeletedResource resource : deleted) {
+      switch (resource.type()) {
+        case TABLE, VOLUME, FUNCTION, REGISTERED_MODEL -> {
+          clearAuthorizationsForResource(UUID.fromString(resource.id()));
+          removeHierarchyChild(
+              UUID.fromString(resource.parentId()), UUID.fromString(resource.id()));
+        }
+        default -> {}
+      }
+    }
+
+    for (DeletedResource resource : deleted) {
+      if (resource.type() == SecurableType.SCHEMA) {
+        removeHierarchyChildren(UUID.fromString(resource.id()));
+        clearAuthorizationsForResource(UUID.fromString(resource.id()));
+        removeHierarchyChild(UUID.fromString(resource.parentId()), UUID.fromString(resource.id()));
+      }
+    }
+
+    for (DeletedResource resource : deleted) {
+      if (resource.type() == SecurableType.CATALOG) {
+        clearAuthorizationsForResource(UUID.fromString(resource.id()));
+      }
+    }
+  }
 
   UUID getHierarchyParent(UUID resource);
 
