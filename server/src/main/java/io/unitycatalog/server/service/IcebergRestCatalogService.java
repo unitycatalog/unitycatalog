@@ -50,6 +50,7 @@ import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.StagingTableRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.TableRepository.IcebergTablePage;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
@@ -321,6 +322,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     String schemaName = request.namespace().level(0);
     Map<String, String> properties = new HashMap<>(request.properties());
     properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
+    validateNamespaceComment(properties.get(NAMESPACE_COMMENT));
     CreateSchema createSchema =
         new CreateSchema()
             .name(schemaName)
@@ -335,6 +337,28 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         .withNamespace(request.namespace())
         .setProperties(namespaceProperties(schemaInfo))
         .build();
+  }
+
+  /**
+   * Applies the Iceberg API's limits on a namespace comment: no NUL character, and at most {@link
+   * SchemaInfoDAO#MAX_COMMENT_LENGTH} UTF-16 code units. The comment is written to the schema's
+   * comment column rather than as a property, so the property checks do not cover it. These are
+   * limits of this API, not of what each database can store: a schema comment set through the UC
+   * REST API is not checked here, so there H2 keeps a NUL character, PostgreSQL fails on one with a
+   * server error, and MySQL keeps a longer comment (see docs/usage/api/iceberg.md).
+   */
+  private static void validateNamespaceComment(String comment) {
+    if (comment == null) {
+      return;
+    }
+    if (comment.indexOf('\0') >= 0) {
+      throw new BadRequestException("Namespace comment cannot contain the NUL character (\\u0000)");
+    }
+    if (comment.length() > SchemaInfoDAO.MAX_COMMENT_LENGTH) {
+      throw new BadRequestException(
+          "Namespace comment cannot be longer than %s UTF-16 code units",
+          SchemaInfoDAO.MAX_COMMENT_LENGTH);
+    }
   }
 
   /** A schema's properties as an Iceberg namespace's: with its comment and storage root. */
@@ -391,6 +415,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new BadRequestException(
           "Namespace property update values and removal keys must not be null");
     }
+    validateNamespaceComment(request.updates().get(NAMESPACE_COMMENT));
     // The location is the schema's storage root, which Unity Catalog cannot move; the repository
     // refuses to change it once it has read the schema, so a missing namespace is a 404 first.
     SchemaRepository.PropertyChanges changes =
