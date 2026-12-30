@@ -81,6 +81,12 @@ setting `location`, or removing it from a namespace that has one, fails with `50
 (which Iceberg's Java client raises as `UnsupportedOperationException`). A `null` update value or removal key fails
 with `400 Bad Request`.
 
+A namespace `comment` that contains the NUL character (`\u0000`), or that is longer than 65,536 UTF-16 code units,
+fails with `400 Bad Request` on `createNamespace` and `updateProperties`, and nothing in the request is applied. The
+Iceberg REST API applies these limits whichever database the server uses. A schema comment set through the UC REST API
+is not checked this way: there the database decides, so H2 stores a NUL character, PostgreSQL cannot store one and the
+request fails with a server error (`500`), and MySQL accepts a longer comment.
+
 ### Tables
 
 | Method | Path                                                                       | Operation         | Description                                                                                                                     | Write |
@@ -269,9 +275,9 @@ is still needed.
 
 After the table registration is removed, temporary path access can use an external location that covers the
 folder. Reads require `READ_FILES`; read/write access requires both `READ_FILES` and `WRITE_FILES`. The external
-location's `OWNER` can perform either operation. While the table is registered, access to its folder and files
-is authorized against the table and its parent catalog and schema. Access to a path above the table's folder,
-such as the external location root, is refused. The unregister response does not contain storage credentials.
+location's `OWNER` can perform either operation. While the table is registered, temporary path credentials are
+refused for its folder, its files and any path above the folder, whoever asks; use the table's credentials
+instead. The unregister response does not contain storage credentials.
 
 A retry after a successful unregister returns HTTP 404 and does not recover the metadata from the first response.
 This also applies if the successful response was lost. The `dropTable` operation and its storage cleanup behavior
