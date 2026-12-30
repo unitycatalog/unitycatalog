@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -59,4 +60,14 @@ public interface CleanupTaskRepository {
    * or changed.
    */
   boolean finish(UUID resourceId, UUID leaseToken);
+
+  /**
+   * Drops the pending tasks that kept this credential, in the caller's transaction, since they
+   * can't succeed once it is deleted. Their files stay. A registered table's task is completed
+   * instead, which keeps its directory reserved. A task that a worker holds is left alone, as the
+   * worker may still be deleting files.
+   *
+   * @return the storage locations whose files are left behind
+   */
+  List<String> abandonForCredential(Session session, UUID credentialId);
 }

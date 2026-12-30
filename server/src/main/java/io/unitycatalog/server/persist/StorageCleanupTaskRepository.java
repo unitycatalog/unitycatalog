@@ -6,7 +6,9 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -165,6 +167,41 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
         },
         "Failed to complete storage cleanup task",
         /* readOnly= */ false);
+  }
+
+  @Override
+  public List<String> abandonForCredential(Session session, UUID credentialId) {
+    List<StorageCleanupTaskDAO> tasks =
+        session
+            .createQuery(
+                "FROM StorageCleanupTaskDAO WHERE credentialId = :credentialId"
+                    + " AND completedAt IS NULL AND leaseToken IS NULL",
+                StorageCleanupTaskDAO.class)
+            .setParameter("credentialId", credentialId)
+            .getResultList();
+    Timestamp now = currentDatabaseTime(session);
+    List<String> abandoned = new ArrayList<>();
+    for (StorageCleanupTaskDAO task : tasks) {
+      // The lease is checked again, since a worker can claim the task after the query above.
+      int changed =
+          task.getResourceType() == ManagedResourceType.REGISTERED_TABLE
+              ? session
+                  .createMutationQuery(
+                      "UPDATE StorageCleanupTaskDAO SET completedAt = :now, leaseExpiresAt = NULL"
+                          + " WHERE id = :id AND leaseToken IS NULL")
+                  .setParameter("now", now)
+                  .setParameter("id", task.getId())
+                  .executeUpdate()
+              : session
+                  .createMutationQuery(
+                      "DELETE FROM StorageCleanupTaskDAO WHERE id = :id AND leaseToken IS NULL")
+                  .setParameter("id", task.getId())
+                  .executeUpdate();
+      if (changed == 1) {
+        abandoned.add(task.getStorageLocation());
+      }
+    }
+    return abandoned;
   }
 
   // Package-private and non-static so a test can stub the database clock (via a Mockito spy) to

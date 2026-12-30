@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service.credential;
 
+import io.unitycatalog.server.audit.AuditRecord.Purpose;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -74,7 +75,10 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
         path,
         privileges,
         use,
-        () -> externalLocationUtils.getExternalLocationCredentialForPath(path));
+        () ->
+            use.getPurpose() == Purpose.CLEANUP
+                ? externalLocationUtils.getCleanupCredential(path, use.getResourceId())
+                : externalLocationUtils.getExternalLocationCredentialForPath(path));
   }
 
   @Override

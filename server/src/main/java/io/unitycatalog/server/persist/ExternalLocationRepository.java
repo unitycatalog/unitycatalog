@@ -243,6 +243,7 @@ public class ExternalLocationRepository {
                   .createdBy(callerId)
                   .build();
           session.persist(externalLocationDAO);
+          ExternalLocationUtils.unpinCredentialFromPendingCleanups(session, url);
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, externalLocationDAO.getId(), callerId);
@@ -408,9 +409,9 @@ public class ExternalLocationRepository {
             validateUrlNotUsedByAnyExternalLocation(
                 session, url, Optional.of(existingLocation.getId()));
             if (Boolean.TRUE.equals(updateExternalLocation.getForce())) {
-              warnIfInUse(
+              warnAndPinIfInUse(
                   session,
-                  existingLocation.getUrl(),
+                  existingLocation,
                   Optional.of(url),
                   "Changing the URL of external location '" + name + "' to " + url);
             } else {
@@ -420,6 +421,7 @@ public class ExternalLocationRepository {
               }
             }
             existingLocation.setUrl(url.toString());
+            ExternalLocationUtils.unpinCredentialFromPendingCleanups(session, url);
           }
           if (updateExternalLocation.getComment() != null) {
             existingLocation.setComment(updateExternalLocation.getComment());
@@ -565,9 +567,9 @@ public class ExternalLocationRepository {
             throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
           }
           if (force) {
-            warnIfInUse(
+            warnAndPinIfInUse(
                 session,
-                existingLocation.getUrl(),
+                existingLocation,
                 Optional.empty(),
                 "Deleting external location '" + name + "'");
           } else {
@@ -651,6 +653,22 @@ public class ExternalLocationRepository {
                   "Cannot accept an external location that duplicates or overlaps with existing "
                       + "external location");
             });
+  }
+
+  /**
+   * Before a forced delete, or a forced change to {@code newUrl}, warns if that leaves the external
+   * location in use, and keeps its credential on the pending cleanups that lose it.
+   */
+  private static void warnAndPinIfInUse(
+      Session session,
+      ExternalLocationDAO location,
+      Optional<NormalizedURL> newUrl,
+      String action) {
+    warnIfInUse(session, location.getUrl(), newUrl, action);
+    storedUrlToCheck(location.getUrl())
+        .filter(url -> newUrl.isEmpty() || !ExternalLocationUtils.stillCovers(newUrl.get(), url))
+        .ifPresent(
+            url -> ExternalLocationUtils.pinCredentialToPendingCleanups(session, url, location));
   }
 
   /**

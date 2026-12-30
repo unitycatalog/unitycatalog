@@ -1,0 +1,1 @@
++ column uc_storage_cleanup_tasks.credential_id type=uuid size=2147483647 nullable=YES default=null

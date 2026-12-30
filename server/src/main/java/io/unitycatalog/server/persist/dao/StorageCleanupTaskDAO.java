@@ -65,4 +65,20 @@ public class StorageCleanupTaskDAO extends IdentifiableDAO {
 
   @Column(name = "last_error", length = 2048)
   private String lastError;
+
+  /**
+   * The storage credential to clean up with when no external location covers the storage location.
+   * Set, with the two fields below, when the covering external location is deleted or moved away
+   * with force. An ID rather than a copy, so a rotated credential still applies.
+   */
+  @Column(name = "credential_id")
+  private UUID credentialId;
+
+  /** The endpoint of the external location that was removed; null unless S3-compatible. */
+  @Column(name = "endpoint", length = ExternalLocationDAO.MAX_ENDPOINT_LENGTH)
+  private String endpoint;
+
+  /** The path style of the external location that was removed; null unless S3-compatible. */
+  @Column(name = "path_style_access")
+  private Boolean pathStyleAccess;
 }
