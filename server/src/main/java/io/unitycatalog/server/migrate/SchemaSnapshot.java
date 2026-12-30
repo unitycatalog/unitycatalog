@@ -70,6 +70,20 @@ record SchemaSnapshot(List<String> entries) {
       where con.contype = 'c' and n.nspname = current_schema()
       """;
 
+  private static final String POSTGRES_VARCHAR_LITERAL = "'(?:[^']|'')*'::character varying";
+  private static final String POSTGRES_TEXT_ELEMENT =
+      "\\(" + POSTGRES_VARCHAR_LITERAL + "\\)::text";
+  private static final Pattern POSTGRES_RESTORED_CHECK =
+      Pattern.compile(
+          "^(\\(\\(\\((?:[a-z_][a-z_0-9$]*|\"(?:[^\"]|\"\")+\")\\)::text = ANY )"
+              + "\\(ARRAY\\[("
+              + POSTGRES_TEXT_ELEMENT
+              + "(?:, "
+              + POSTGRES_TEXT_ELEMENT
+              + ")+)]\\)(\\)\\))$");
+  private static final Pattern POSTGRES_TEXT_LITERAL =
+      Pattern.compile("\\((" + POSTGRES_VARCHAR_LITERAL + ")\\)::text");
+
   /** MySQL's enum and set values, and each column's collation where it is not the database's. */
   private static final String MYSQL_COLUMN_DETAILS =
       """
@@ -227,12 +241,25 @@ record SchemaSnapshot(List<String> entries) {
               kind == DatabaseKind.MYSQL && "NO".equalsIgnoreCase(rs.getString(3))
                   ? " not enforced"
                   : "";
-          checks.add(
-              "check %s %s%s".formatted(table, clause.replaceFirst("^(?i)check ", ""), enforced));
+          clause = clause.replaceFirst("^(?i)check ", "");
+          if (kind == DatabaseKind.POSTGRESQL) {
+            clause = normalizePostgresCheck(clause);
+          }
+          checks.add("check %s %s%s".formatted(table, clause, enforced));
         }
       }
     }
     return checks;
+  }
+
+  /** A restore can move a varchar array's cast to each element without changing the CHECK. */
+  static String normalizePostgresCheck(String clause) {
+    Matcher match = POSTGRES_RESTORED_CHECK.matcher(clause);
+    if (!match.matches()) {
+      return clause;
+    }
+    String elements = POSTGRES_TEXT_LITERAL.matcher(match.group(2)).replaceAll("$1");
+    return match.group(1) + "((ARRAY[" + elements + "])::text[])" + match.group(3);
   }
 
   /**

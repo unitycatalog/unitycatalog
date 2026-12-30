@@ -2431,4 +2431,115 @@ public class SchemaMigratorTest {
       throw new SQLFeatureNotSupportedException();
     }
   }
+
+  @Test
+  void acceptsDumpRestoresAndRejectsDifferentChecks(@TempDir Path workDir) throws Exception {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    assumeTrue(kind == DatabaseKind.POSTGRESQL || kind == DatabaseKind.MYSQL);
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+
+    for (String format :
+        kind == DatabaseKind.POSTGRESQL ? List.of("custom", "plain") : List.of("mysql")) {
+      try (TestDatabase restored = TestDatabases.newEmptyDatabase()) {
+        dumpAndRestore(db, restored, format);
+        for (SchemaTrack track : SchemaTrack.values()) {
+          assertThat(SchemaSnapshot.of(restored.dataSource(), track))
+              .as("%s %s", format, track)
+              .isEqualTo(SchemaSnapshot.of(db.dataSource(), track));
+          new SchemaMigrator(restored.dataSource(), track).requireCurrentSchema();
+        }
+        Path config = workDir.resolve(format);
+        java.nio.file.Files.createDirectories(config);
+        java.nio.file.Files.writeString(
+            config.resolve("server.properties"), "server.opensharing.enabled=true\n");
+        try (java.io.OutputStream out =
+            java.nio.file.Files.newOutputStream(config.resolve("hibernate.properties"))) {
+          restored.hibernateProperties().store(out, null);
+        }
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        assertThat(
+                SchemaMigrator.runCommand(
+                    SchemaMigrator.Command.CHECK,
+                    config,
+                    java.io.InputStream.nullInputStream(),
+                    new PrintStream(output, true, StandardCharsets.UTF_8)))
+            .as(output.toString(StandardCharsets.UTF_8))
+            .isZero();
+
+        if (kind == DatabaseKind.POSTGRESQL) {
+          for (String values : List.of("'TABLE'", "'TABLE', 'FUNCTION', 'OTHER'")) {
+            UpgradeTestUtils.execute(
+                restored,
+                "ALTER TABLE uc_dependencies DROP CONSTRAINT uc_dependencies_dependency_type_check,"
+                    + " ADD CONSTRAINT uc_dependencies_dependency_type_check CHECK (dependency_type"
+                    + " IN ("
+                    + values
+                    + "))");
+            assertThatThrownBy(new SchemaMigrator(restored.dataSource())::requireCurrentSchema)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The database schema differs from the schema of version")
+                .hasMessageContaining("missing check uc_dependencies")
+                .hasMessageContaining("unexpected check uc_dependencies");
+          }
+        }
+      }
+    }
+
+    if (kind == DatabaseKind.POSTGRESQL) {
+      for (String version : List.of("3", "27", "28")) {
+        try (TestDatabase source = TestDatabases.newEmptyDatabase();
+            TestDatabase restored = TestDatabases.newEmptyDatabase()) {
+          UpgradeTestUtils.migrateTo(source, version);
+          dumpAndRestore(source, restored, "custom");
+          SchemaMigrator migrator = new SchemaMigrator(restored.dataSource());
+          assertThat(migrator.upgradeSchema()).as("V%s", version).isPositive();
+          migrator.requireCurrentSchema();
+        }
+      }
+    }
+  }
+
+  private static void dumpAndRestore(TestDatabase source, TestDatabase restored, String format) {
+    String dump = "/tmp/uc-restore-" + UUID.randomUUID();
+    String from = source.jdbcUrl().substring(source.jdbcUrl().lastIndexOf('/') + 1);
+    String to = restored.jdbcUrl().substring(restored.jdbcUrl().lastIndexOf('/') + 1);
+    try {
+      if (format.equals("mysql")) {
+        source.execInContainer(
+            "sh",
+            "-c",
+            "export MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\"; mysqldump -u root --no-tablespaces \"$1\" >"
+                + " \"$3\" && mysql -u root \"$2\" < \"$3\"",
+            "sh",
+            from,
+            to,
+            dump);
+      } else {
+        source.execInContainer(
+            "pg_dump",
+            "--username=" + source.username(),
+            "--format=" + format,
+            "--file=" + dump,
+            from);
+        if (format.equals("custom")) {
+          source.execInContainer(
+              "pg_restore",
+              "--exit-on-error",
+              "--username=" + source.username(),
+              "--dbname=" + to,
+              dump);
+        } else {
+          source.execInContainer(
+              "psql",
+              "--set=ON_ERROR_STOP=1",
+              "--username=" + source.username(),
+              "--dbname=" + to,
+              "--file=" + dump);
+        }
+      }
+    } finally {
+      source.execInContainer("rm", "-f", dump);
+    }
+  }
 }
