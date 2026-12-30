@@ -280,7 +280,7 @@ public class VolumeRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, locked, updateVolumeRequest.getOwner(), beforeCommit));
           }
-          if (isRename && getVolumeDAO(session, catalog, schema, newName) != null) {
+          if (isRename && getVolumeDAO(session, locked.getSchemaId(), newName) != null) {
             throw new BaseException(
                 ErrorCode.RESOURCE_ALREADY_EXISTS, "Volume already exists: " + newName);
           }
@@ -298,9 +298,7 @@ public class VolumeRepository {
         },
         "Failed to update volume",
         /* readOnly= */ false,
-        updateVolumeRequest.getOwner() == null
-            ? Optional.empty()
-            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public void deleteVolume(String name) {

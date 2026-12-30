@@ -957,7 +957,7 @@ public class OwnershipRepositoryTest {
             CATALOG + ".owned", new UpdateSchema().owner(SECOND_OWNER).newName("renamed"));
 
     assertTransferred(OwnedSecurable.SCHEMA, id, secondId, SECOND_OWNER, "original");
-    assertThat(storedSchemaName(id)).isEqualTo("renamed");
+    assertThat(storedName(OwnedSecurable.SCHEMA, id)).isEqualTo("renamed");
   }
 
   @Test
@@ -986,14 +986,30 @@ public class OwnershipRepositoryTest {
         .isEqualTo(ErrorCode.SCHEMA_ALREADY_EXISTS);
 
     assertTransferred(OwnedSecurable.SCHEMA, id, firstId, FIRST_OWNER, "original");
-    assertThat(storedSchemaName(id)).isEqualTo("owned");
+    assertThat(storedName(OwnedSecurable.SCHEMA, id)).isEqualTo("owned");
   }
 
-  private String storedSchemaName(UUID id) {
+  @Test
+  void volumeOwnerAndRenameCommitTogether() {
+    UUID id = OwnedSecurable.VOLUME.create(sessionFactory, resourceId);
+    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
+
+    new VolumeRepository(repositories, sessionFactory)
+        .updateVolume(
+            CATALOG + ".volume_parent.owned",
+            new UpdateVolumeRequestContent().owner(SECOND_OWNER).newName("renamed"));
+
+    assertTransferred(OwnedSecurable.VOLUME, id, secondId, SECOND_OWNER, "original");
+    assertThat(storedName(OwnedSecurable.VOLUME, id)).isEqualTo("renamed");
+  }
+
+  private String storedName(OwnedSecurable securable, UUID id) {
     return sessionFactory.fromSession(
         session ->
             session
-                .createSelectionQuery("select name from SchemaInfoDAO where id = :id", String.class)
+                .createSelectionQuery(
+                    "select name from " + securable.type.getSimpleName() + " where id = :id",
+                    String.class)
                 .setParameter("id", id)
                 .getSingleResult());
   }
