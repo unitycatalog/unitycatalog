@@ -370,6 +370,9 @@ not set
 </td>
 			<td>Extra config properties that will be added to server.properties
 
+Whole numbers with magnitude below 2^53 are written without scientific notation.
+Quote a number if its exact text matters, for example "9007199254740993".
+
 Example:
 ```yaml
 extraProperties:
@@ -627,6 +630,9 @@ not set
 </td>
 			<td>MySQL JDBC URL params
 
+Whole numbers with magnitude below 2^53 are written without scientific notation.
+Quote a number if its exact text matters, for example "9007199254740993".
+
 Example:
 ```yaml
 extraParams:
@@ -720,9 +726,10 @@ With `ssl.enabled`, the chart sets `sslmode` and `sslrootcert`, and the render f
 repeats one of them. A name with `&`, `=`, `$`, a backslash or a control character also fails the render, since
 it could add a parameter of its own. So does `dbname`, `host` or `port` in any case, or `PGDBNAME`, `PGHOST`
 or `PGPORT`, since the driver would connect to it instead of `host`, `port` and `dbName`.
-Each value must be a string, number or boolean, not a map or list. Quote numbers, for
-example `socketTimeout: "1000000"`, or pass them with `--set-string`, since Helm reads an unquoted number
-from a values file as a float and renders 1000000 as `1e+06`.
+Each value must be a string, number or boolean, not a map or list.
+
+Whole numbers with magnitude below 2^53 are written without scientific notation.
+Quote a number if its exact text matters, for example "9007199254740993".
 
 Example:
 ```yaml

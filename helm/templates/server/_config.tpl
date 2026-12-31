@@ -36,7 +36,7 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- range $k, $v := .Values.server.config.extraProperties }}
-{{ $k }}={{ $v }}
+{{ $k }}={{ include "unitycatalog.server.propertyValue" $v }}
 {{- end }}
 
 {{- end }}
@@ -74,7 +74,7 @@ hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CL
 {{- $urlParamsList := list }}
 {{- /* PgJDBC form-decodes the parameter values but not their names, so only the values are escaped. */}}
 {{- range $key, $value := $params }}
-{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key (urlquery $value)) }}
+{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key (include "unitycatalog.server.propertyValue" $value | urlquery)) }}
 {{- end }}
 
 {{- $urlParams := "" }}
@@ -89,7 +89,7 @@ hibernate.connection.user={{ .Values.server.db.postgresqlConfig.username }}
 
 {{- $urlParamsList := list }}
 {{- range $key, $value := .Values.server.db.mysqlConfig.extraParams }}
-{{- $urlParamsList = append $urlParamsList (printf "%s=%s" (urlquery $key) (urlquery $value)) }}
+{{- $urlParamsList = append $urlParamsList (printf "%s=%s" (urlquery $key) (include "unitycatalog.server.propertyValue" $value | urlquery)) }}
 {{- end }}
 
 {{- $urlParams := "" }}
@@ -157,6 +157,17 @@ logger.audit.appenderRef.auditFile.ref=AuditFile
 rootLogger.level={{ .Values.server.logLevel }}
 rootLogger.appenderRefs=console
 rootLogger.appenderRef.console.ref=Console
+{{- end }}
+
+{{/*
+A property value. A YAML number is a float64, which prints a large whole number as 1.8e+06: a whole
+number with magnitude below 2^53 prints as an integer, and every other value as it is. At or above that
+magnitude a float64 may already have lost digits, so its integer could look right but differ from the
+value written. The outer kindIs check keeps non-numbers out of the comparisons. It is an if of its own
+because the and function evaluates every argument in Helm 3.8 and 3.9.
+*/}}
+{{- define "unitycatalog.server.propertyValue" -}}
+{{- if kindIs "float64" . }}{{ if and (lt . 9007199254740992.0) (gt . -9007199254740992.0) (eq . (float64 (int64 .))) }}{{ int64 . }}{{ else }}{{ . }}{{ end }}{{ else }}{{ . }}{{ end }}
 {{- end }}
 
 {{/*
