@@ -17,8 +17,12 @@ import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +38,7 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
       "abfss://uc-container@uctestacct.dfs.core.windows.net/data";
 
   private TemporaryCredentialsApi temporaryCredentialsApi;
+  private UUID credentialId;
 
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
@@ -58,16 +63,18 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
     var apiClient = TestUtils.createApiClient(serverConfig);
     temporaryCredentialsApi = new TemporaryCredentialsApi(apiClient);
     try {
-      new CredentialsApi(apiClient)
-          .createCredential(
-              new CreateCredentialRequest()
-                  .name(CREDENTIAL_NAME)
-                  .purpose(CredentialPurpose.STORAGE)
-                  .azureServicePrincipal(
-                      new AzureServicePrincipalRequest()
-                          .directoryId("00000000-0000-0000-0000-000000000001")
-                          .applicationId("00000000-0000-0000-0000-000000000002")
-                          .clientSecret("test-azure-client-secret")));
+      var credential =
+          new CredentialsApi(apiClient)
+              .createCredential(
+                  new CreateCredentialRequest()
+                      .name(CREDENTIAL_NAME)
+                      .purpose(CredentialPurpose.STORAGE)
+                      .azureServicePrincipal(
+                          new AzureServicePrincipalRequest()
+                              .directoryId("00000000-0000-0000-0000-000000000001")
+                              .applicationId("00000000-0000-0000-0000-000000000002")
+                              .clientSecret("test-azure-client-secret")));
+      credentialId = UUID.fromString(credential.getId());
       new ExternalLocationsApi(apiClient)
           .createExternalLocation(
               new CreateExternalLocation()
@@ -121,15 +128,41 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getResponseBody()).contains("PERMISSION_DENIED");
             });
 
+    // Creating a new azure_service_principal external location rejects percent-encoded URLs.
+    String encodedLocation = "abfss://uc-container@uctestacct.dfs.core.windows.net/root%2Dencoded";
+    assertThatThrownBy(
+            () ->
+                new ExternalLocationsApi(TestUtils.createApiClient(serverConfig))
+                    .createExternalLocation(
+                        new CreateExternalLocation()
+                            .name("azure_encoded_location")
+                            .url(encodedLocation)
+                            .credentialName(CREDENTIAL_NAME)))
+        .isInstanceOfSatisfying(
+            ApiException.class,
+            e -> {
+              assertThat(e.getCode()).isEqualTo(400);
+              assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT");
+              assertThat(e.getResponseBody()).contains("percent escapes");
+            });
+
     // A percent-encoded stored external location also fails closed on a decoded request spelling
     // rather than falling back to static adls.* configuration.
-    String encodedLocation = "abfss://uc-container@uctestacct.dfs.core.windows.net/root%2Dencoded";
-    new ExternalLocationsApi(TestUtils.createApiClient(serverConfig))
-        .createExternalLocation(
-            new CreateExternalLocation()
-                .name("azure_encoded_location")
-                .url(encodedLocation)
-                .credentialName(CREDENTIAL_NAME));
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session.persist(
+              ExternalLocationDAO.builder()
+                  .id(UUID.randomUUID())
+                  .name("azure_encoded_location")
+                  .url(encodedLocation)
+                  .credentialId(credentialId)
+                  .createdAt(new Date())
+                  .build());
+          return null;
+        },
+        "Failed to seed legacy percent-encoded Azure external location",
+        /* readOnly= */ false);
     assertThatThrownBy(
             () ->
                 temporaryCredentialsApi.generateTemporaryPathCredentials(
