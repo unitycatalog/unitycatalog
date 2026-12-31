@@ -887,11 +887,9 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
   }
 
-  /**
-   * A table takes a matching expected_updated_at for a rename and an owner change, not a stale one.
-   */
+  /** A table takes a matching expected_etag for a rename and an owner change, not a stale one. */
   @Test
-  public void testUpdateTableWithExpectedUpdatedAt() throws Exception {
+  public void testUpdateTableWithExpectedEtag() throws Exception {
     String owner = "new_owner@example.com";
     new Repositories(
             hibernateConfigurator.getSessionFactory(), new ServerProperties(serverProperties))
@@ -904,21 +902,18 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     TableInfo renamed =
         localTablesApi.updateTable(
             prefix + "conditional",
-            new UpdateTable()
-                .newName("conditional_renamed")
-                .expectedUpdatedAt(created.getUpdatedAt()));
+            new UpdateTable().newName("conditional_renamed").expectedEtag(created.getEtag()));
     assertThat(renamed.getName()).isEqualTo("conditional_renamed");
     String fullName = prefix + "conditional_renamed";
     TableInfo owned =
         localTablesApi.updateTable(
-            fullName, new UpdateTable().owner(owner).expectedUpdatedAt(renamed.getUpdatedAt()));
+            fullName, new UpdateTable().owner(owner).expectedEtag(renamed.getEtag()));
     assertThat(owned.getOwner()).isEqualTo(owner);
 
     TestUtils.assertApiException(
         () ->
             localTablesApi.updateTable(
-                fullName,
-                new UpdateTable().newName("again").expectedUpdatedAt(renamed.getUpdatedAt())),
+                fullName, new UpdateTable().newName("again").expectedEtag(renamed.getEtag())),
         ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
         fullName + " changed concurrently");
     assertThat(tableOperations.getTable(fullName)).isEqualTo(owned);

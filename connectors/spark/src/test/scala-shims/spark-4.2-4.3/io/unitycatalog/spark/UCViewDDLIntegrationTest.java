@@ -30,6 +30,7 @@ import lombok.SneakyThrows;
 import org.assertj.core.api.ThrowingConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.invocation.InvocationOnMock;
 
@@ -475,38 +476,39 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(firstSend.get());
   }
 
-  /** Without the time of the load, the update could overwrite a concurrent change unnoticed. */
+  /** The connector owns the property, so an ALTER VIEW that changes it fails. */
   @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "ALTER VIEW %s UNSET TBLPROPERTIES ('io.unitycatalog.view.loadedUpdatedAt')",
-        "ALTER VIEW %s SET TBLPROPERTIES ('io.unitycatalog.view.loadedUpdatedAt' = 'x')"
+  @CsvSource(
+      quoteCharacter = '"',
+      value = {
+        "UNSET TBLPROPERTIES ('%s'), is set by the connector",
+        "\"SET TBLPROPERTIES ('k' = 'v', '%s' = 'x')\", was changed concurrently"
       })
-  public void testAlterViewCannotChangeTheLoadTime(String statement) {
+  public void testAlterViewCannotChangeTheLoadedEtag(String change, String error) {
     createSessionAndView();
     TableInfo before = getServerTable(VIEW_FULL_NAME);
+    String statement = String.format(change, UCTableProperties.VIEW_LOADED_ETAG);
 
-    assertThatThrownBy(() -> sql(statement, VIEW_FULL_NAME))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining(UCTableProperties.VIEW_LOADED_UPDATED_AT + " is set by");
+    assertThatThrownBy(() -> sql("ALTER VIEW %s %s", VIEW_FULL_NAME, statement))
+        .hasMessageContaining(error);
     assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(before);
   }
 
   /**
-   * {@code SHOW CREATE TABLE} prints the time of the load as a property. Running that DDL again
+   * {@code SHOW CREATE TABLE} prints the loaded etag as a property. Running that DDL again
    * later works, and the property is not stored.
    */
   @Test
-  public void testReplaceViewIgnoresTheLoadTimeInCopiedDdl() {
+  public void testReplaceViewIgnoresTheLoadedEtagInCopiedDdl() {
     createSessionAndView();
     String ddl = sql("SHOW CREATE TABLE %s", VIEW_FULL_NAME).get(0).getString(0);
-    assertThat(ddl).startsWith("CREATE VIEW").contains(UCTableProperties.VIEW_LOADED_UPDATED_AT);
+    assertThat(ddl).startsWith("CREATE VIEW").contains(UCTableProperties.VIEW_LOADED_ETAG);
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
 
     session.sql(ddl.replaceFirst("CREATE VIEW", "CREATE OR REPLACE VIEW"));
 
     assertThat(getServerTable(VIEW_FULL_NAME).getProperties())
-        .doesNotContainKeys("k", UCTableProperties.VIEW_LOADED_UPDATED_AT);
+        .doesNotContainKeys("k", UCTableProperties.VIEW_LOADED_ETAG);
   }
 
   /** Runs {@code action} once, after Spark loaded the view and before the connector reads it. */

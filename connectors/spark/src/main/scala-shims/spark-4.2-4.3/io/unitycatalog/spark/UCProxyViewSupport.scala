@@ -177,18 +177,18 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    */
   override def createOrReplaceView(ident: Identifier, view: View): View =
     try {
-      replaceExistingView(ident, view, lastChangedAt)
+      replaceExistingView(ident, view, _.getEtag)
     } catch {
       case _: NoSuchViewException => createView(ident, view)
     }
 
   /**
    * `ALTER VIEW`: conditional on the view that Spark loaded and built `view` from. [[toView]] hides
-   * a stored property named like the load time, so keep the stored value.
+   * a stored property named like the loaded etag, so keep the stored value.
    */
   override def replaceView(ident: Identifier, view: View): View =
     replaceExistingView(
-      ident, view, _ => loadedUpdatedAt(view), Set(UCTableProperties.VIEW_LOADED_UPDATED_AT))
+      ident, view, loadedEtag(view, _), Set(UCTableProperties.VIEW_LOADED_ETAG))
 
   /**
    * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
@@ -198,14 +198,14 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
    *
-   * The update is conditional on `expectedUpdatedAt`, which gets the row read here. A conflict is
+   * The update is conditional on `expectedEtag`, which gets the row read here. A conflict is
    * not retried, since `view` would still be the old one. The properties named in `keptProperties`
    * keep their stored value.
    */
   private def replaceExistingView(
       ident: Identifier,
       view: View,
-      expectedUpdatedAt: UCTableInfo => java.lang.Long,
+      expectedEtag: UCTableInfo => String,
       keptProperties: Set[String] = Set.empty): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
@@ -222,7 +222,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     })
     val update = new UpdateTable()
       .properties(ct.getProperties)
-      .expectedUpdatedAt(expectedUpdatedAt(existing))
+      .expectedEtag(expectedEtag(existing))
     // An empty comment clears the old one; a view that has none keeps none.
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
@@ -284,21 +284,16 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       !dependenciesDiffer(requested, stored) &&
       !columnsDiffer(requested.getColumns, stored.getColumns)
 
-  /** When the row last changed: `updated_at`, else `created_at`, else 0, as the server does. */
-  private def lastChangedAt(t: UCTableInfo): java.lang.Long =
-    Option(t.getUpdatedAt).orElse(Option(t.getCreatedAt)).getOrElse(java.lang.Long.valueOf(0L))
-
   /**
-   * The time [[toView]] put in the properties of the view Spark loaded. It is missing or not a
-   * number only if the statement unset or set the property, and then the check cannot be made. A
-   * number that the statement set is used as is.
+   * The etag that [[toView]] put in the properties of the view Spark loaded. An older server sends
+   * none, and then the update is unconditional. Otherwise it is missing only if the statement unset
+   * the property.
    */
-  private def loadedUpdatedAt(view: View): java.lang.Long =
-    Option(view.properties().get(UCTableProperties.VIEW_LOADED_UPDATED_AT))
-      .flatMap(_.toLongOption)
-      .map(java.lang.Long.valueOf(_))
-      .getOrElse(throw new IllegalArgumentException(
-        s"The view property ${UCTableProperties.VIEW_LOADED_UPDATED_AT} is set by the connector " +
+  private def loadedEtag(view: View, existing: UCTableInfo): String =
+    if (existing.getEtag == null) null
+    else Option(view.properties().get(UCTableProperties.VIEW_LOADED_ETAG)).getOrElse(
+      throw new IllegalArgumentException(
+        s"The view property ${UCTableProperties.VIEW_LOADED_ETAG} is set by the connector " +
           "and cannot be changed"))
 
   private def isViewNow(ident: Identifier): Boolean =
@@ -342,7 +337,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     val propertiesToServer = new util.HashMap[String, String]()
     properties.asScala.foreach { case (k, v) =>
       if (UCTableProperties.shouldPersistProperty(k) &&
-          k != UCTableProperties.VIEW_LOADED_UPDATED_AT) {
+          k != UCTableProperties.VIEW_LOADED_ETAG) {
         propertiesToServer.put(k, v)
       }
     }
@@ -433,7 +428,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // `withSchemaMode`; drop them from `props` so they don't also leak into the user-visible
     // `properties()` map and get re-persisted (double-counted) on a createView/replace round-trip.
     UCViewProperties.stripInternalViewProperties(props)
-    props.put(UCTableProperties.VIEW_LOADED_UPDATED_AT, lastChangedAt(t).toString)
+    Option(t.getEtag).foreach(props.put(UCTableProperties.VIEW_LOADED_ETAG, _))
 
     val builder = new View.Builder()
       .withColumns(columns)

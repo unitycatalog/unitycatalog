@@ -253,6 +253,46 @@ class TableRepositoryTest {
                 Map.of()));
   }
 
+  /** A recreated view has another etag than the dropped one, also with the same updated_at. */
+  @Test
+  void staleConditionalUpdateDoesNotModifyRecreatedView() {
+    TableRepository tables = repositories.getTableRepository();
+    TableInfo read = tables.getTable(VIEW);
+    tables.deleteTable(VIEW);
+    tables.createTable(
+        new CreateTable()
+            .catalogName("c")
+            .schemaName("s")
+            .name("v")
+            .tableType(TableType.VIEW)
+            .viewDefinition(read.getViewDefinition())
+            .viewDependencies(read.getViewDependencies())
+            .columns(COLUMNS));
+    setTableColumn(VIEW, "updatedAt", new Date(read.getUpdatedAt()));
+    TableInfo recreated = tables.getTable(VIEW);
+    assertThat(recreated.getUpdatedAt()).isEqualTo(read.getUpdatedAt());
+
+    UpdateTable stale = new UpdateTable().comment("stale").expectedEtag(read.getEtag());
+    assertThatThrownBy(() -> tables.updateTable(VIEW, stale, true, () -> {}))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UPDATE_REQUIREMENT_CONFLICT));
+    assertThat(tables.getTable(VIEW)).isEqualTo(recreated);
+  }
+
+  /** A row written without updated_at also has an etag, and an update changes it. */
+  @Test
+  void conditionalUpdateOfViewWithoutUpdatedAt() {
+    TableRepository tables = repositories.getTableRepository();
+    setTableColumn(VIEW, "updatedAt", null);
+    String etag = tables.getTable(VIEW).getEtag();
+
+    UpdateTable update = new UpdateTable().comment("changed").expectedEtag(etag);
+    assertThat(tables.updateTable(VIEW, update, true, () -> {}).getEtag())
+        .isNotNull()
+        .isNotEqualTo(etag);
+  }
+
   private void assertAdvancesUpdatedAt(String name, String nameAfter, Runnable change) {
     long stored = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1);
     setTableColumn(name, "updatedAt", new Date(stored));

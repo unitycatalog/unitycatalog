@@ -160,7 +160,7 @@ class TableNameRaceTest {
   }
 
   /**
-   * A conditional owner change that waits for another one compares its expected time with the
+   * A conditional owner change that waits for another one compares its expected etag with the
    * committed row, so it is refused rather than overwriting that change.
    */
   @Test
@@ -171,7 +171,7 @@ class TableNameRaceTest {
           .createUser(CreateUser.builder().name(email).email(email).active(true).build());
     }
     String fullName = CATALOG + "." + SCHEMA + ".src";
-    long expected = repositories.getTableRepository().getTable(fullName).getUpdatedAt();
+    String expected = repositories.getTableRepository().getTable(fullName).getEtag();
     CountDownLatch paused = new CountDownLatch(1);
     CountDownLatch resume = new CountDownLatch(1);
     TableRepository tables = tablesWithLockTimeout(30_000);
@@ -209,14 +209,14 @@ class TableNameRaceTest {
   }
 
   private static TableInfo changeOwner(
-      TableRepository tables, String owner, long expectedUpdatedAt, Runnable beforeCommit)
+      TableRepository tables, String owner, String expectedEtag, Runnable beforeCommit)
       throws Exception {
     return inRequest(
         HttpMethod.PATCH,
         () ->
             tables.updateTable(
                 CATALOG + "." + SCHEMA + ".src",
-                new UpdateTable().owner(owner).expectedUpdatedAt(expectedUpdatedAt),
+                new UpdateTable().owner(owner).expectedEtag(expectedEtag),
                 /* canTransferViewToRecipient= */ true,
                 beforeCommit));
   }

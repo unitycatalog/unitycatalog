@@ -342,23 +342,6 @@ public final class DeltaUpdateTableMapper {
     }
   }
 
-  /**
-   * Shared by the {@code loadTable} response builder and the {@code assert-etag} check.
-   *
-   * <p>Known weakness: ms-precision {@code updated_at}. If a state-changing update lands in the
-   * same wall-clock millisecond as the client's prior read, the etag doesn't advance and a
-   * follow-up {@code assert-etag} passes against state the client never observed. The Delta update
-   * path holds {@code PESSIMISTIC_WRITE} on the row, so two concurrent {@code updateTableForDelta}
-   * calls cannot both pass {@code assert-etag} against the same stale snapshot. {@code assert-etag}
-   * is an optional client-side optimization anyway; the authoritative serialization for CCv2
-   * commits is the version conflict check in the commit endpoint.
-   */
-  public static String computeEtag(TableInfoDAO dao) {
-    return dao.getUpdatedAt() != null
-        ? "etag-" + dao.getUpdatedAt().getTime()
-        : "etag-" + dao.getId();
-  }
-
   // ---------------------------------------------------------------------- apply updates
 
   /**

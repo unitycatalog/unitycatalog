@@ -38,7 +38,7 @@ class BrowseOnlyConverterTest {
                   "name": "asset", "catalog_name": "catalog", "schema_name": "schema",
                   "data_source_format": "DELTA", "table_id": "table-id", "owner": "owner",
                   "comment": "Discovery asset", "created_at": 1, "created_by": "creator",
-                  "updated_at": 2, "updated_by": "editor",
+                  "updated_at": 2, "updated_by": "editor", "etag": "etag-1",
                   "columns": [
                     {"name": "amount", "type_text": "decimal(12,2)", "type_json": "{}",
                      "type_name": "DECIMAL", "type_precision": 12, "type_scale": 2,
@@ -62,7 +62,7 @@ class BrowseOnlyConverterTest {
     ObjectNode expected = full.deepCopy();
     expected.remove(
         java.util.List.of(
-            "storage_location", "properties", "view_definition", "view_dependencies"));
+            "storage_location", "properties", "view_definition", "view_dependencies", "etag"));
     expected.put("browse_only", true);
 
     TableInfo browse = BrowseOnlyConverter.toBrowseOnly(info);
@@ -71,7 +71,7 @@ class BrowseOnlyConverterTest {
     JsonNode wire = new ObjectMapper().valueToTree(browse);
     for (String field :
         java.util.List.of(
-            "storage_location", "properties", "view_definition", "view_dependencies")) {
+            "storage_location", "properties", "view_definition", "view_dependencies", "etag")) {
       assertThat(wire.has(field)).isFalse();
     }
     assertThat(MAPPER.readTree(MAPPER.writeValueAsString(info))).isEqualTo(full);

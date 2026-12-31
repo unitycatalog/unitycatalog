@@ -38,9 +38,9 @@ public class UCTableProperties {
           TableCatalog.PROP_PROVIDER,
           PROP_TABLE_TYPE);
 
-  // Carries the `updated_at` of a loaded view to `replaceView`, since `ALTER VIEW` copies the
+  // Carries the `etag` of a loaded view to `replaceView`, since `ALTER VIEW` copies the
   // properties of the view Spark loaded into the replacement. Views never persist it.
-  public static final String VIEW_LOADED_UPDATED_AT = "io.unitycatalog.view.loadedUpdatedAt";
+  public static final String VIEW_LOADED_ETAG = "io.unitycatalog.view.loadedEtag";
 
   // Spark HiveExternalCatalog packages StructType JSON into TBLPROPERTIES so Hive metastore
   // (which has no first-class nested schema) can reconstruct the table. Keys are
