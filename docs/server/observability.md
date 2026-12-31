@@ -199,7 +199,7 @@ GET /api/2.1/unity-catalog/catalogs/{name}
 Most route patterns match the paths in the API specification, but some differ. For example, the
 specification's `/permissions/{securable_type}/{full_name}` has one route per securable type, such as
 `/permissions/catalog/{name}`. The span of a request that finds no route is named after its method
-only.
+only, and has no `http.route`.
 
 `url.path` carries the concrete request path, not the route pattern, with the same
 [OpenSharing path redaction](opensharing.md) as the request log. `url.query` carries the concrete

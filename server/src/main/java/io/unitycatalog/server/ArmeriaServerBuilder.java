@@ -36,6 +36,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.opensharing.http.ApiJson;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.instrumentation.api.instrumenter.AttributesExtractor;
@@ -493,21 +494,27 @@ public class ArmeriaServerBuilder {
   }
 
   /** The matched route with path parameters as {@code {name}}, e.g. {@code /catalogs/{name}}. */
-  static String openApiRoute(ServiceRequestContext ctx) {
+  private static String openApiRoute(ServiceRequestContext ctx) {
     return PATH_PARAMETER.matcher(ctx.config().route().patternString()).replaceAll("/{$1}");
   }
 
   /**
-   * Overwrites the {@code http.route} the instrumentation set with {@link #openApiRoute}, and its
-   * {@code url.path} with {@link #redactedPath}. Runs after the built-in HTTP extractor, so its
-   * values win.
+   * Overwrites the {@code http.route} the instrumentation set with {@link #openApiRoute}, or
+   * removes it for a request that finds no route, and overwrites its {@code url.path} with {@link
+   * #redactedPath}. Runs after the built-in HTTP extractor, so its values win.
    */
   private final class RequestSpanAttributes
       implements AttributesExtractor<ServiceRequestContext, RequestLog> {
     @Override
     public void onStart(
         AttributesBuilder attributes, Context parentContext, ServiceRequestContext ctx) {
-      attributes.put(HTTP_ROUTE, openApiRoute(ctx));
+      if (!ctx.config().route().isFallback()) {
+        attributes.put(HTTP_ROUTE, openApiRoute(ctx));
+      } else if (attributes instanceof Attributes recorded) {
+        // The instrumentation has already recorded Armeria's catch-all pattern, and its builder
+        // ignores AttributesBuilder#remove.
+        recorded.asMap().remove(HTTP_ROUTE);
+      }
       attributes.put(URL_PATH, redactedPath(ctx));
     }
 

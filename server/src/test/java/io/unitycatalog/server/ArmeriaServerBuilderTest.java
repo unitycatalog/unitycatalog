@@ -173,10 +173,11 @@ public class ArmeriaServerBuilderTest {
   }
 
   @Test
-  public void requestThatFindsNoRouteIsNamedAfterItsMethod() throws IOException {
+  public void requestThatFindsNoRouteIsNamedAfterItsMethodAndHasNoRoute() throws IOException {
     List<SpanData> spans = spansOf(newBuilder(findAvailablePort()), "/elsewhere/name");
 
     assertThat(spans).extracting(SpanData::getName).containsExactly("GET");
+    assertThat(spans.get(0).getAttributes().get(AttributeKey.stringKey("http.route"))).isNull();
   }
 
   @Test

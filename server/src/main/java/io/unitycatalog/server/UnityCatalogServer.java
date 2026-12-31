@@ -861,7 +861,8 @@ public class UnityCatalogServer implements AutoCloseable {
 
     /**
      * Records API request spans with this {@link OpenTelemetry} instead of the one registered with
-     * {@link GlobalOpenTelemetry} when the server is built.
+     * {@link GlobalOpenTelemetry} when the server is built. The caller closes it; stopping the
+     * server does not.
      */
     public UnityCatalogServer.Builder openTelemetry(OpenTelemetry openTelemetry) {
       this.openTelemetry = Objects.requireNonNull(openTelemetry, "openTelemetry");
