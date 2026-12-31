@@ -458,10 +458,11 @@ public class ArmeriaServerBuilder {
    * /catalogs/{name}}, not Armeria's {@code /catalogs/:name}). It can differ from the path in the
    * API specification, for example where one specified path has a handler per securable type.
    *
-   * <p>With a no-op {@link OpenTelemetry} the decorator records nothing. The server passes {@link
-   * io.opentelemetry.api.GlobalOpenTelemetry}, so spans are recorded only when an OpenTelemetry
-   * agent or SDK registers itself there (for example the OpenTelemetry Java agent, or dd-java-agent
-   * with {@code DD_TRACE_OTEL_ENABLED=true}).
+   * <p>With a no-op {@link OpenTelemetry} the decorator records nothing. The server passes the
+   * instance given to {@link UnityCatalogServer.Builder#openTelemetry}, or else {@link
+   * io.opentelemetry.api.GlobalOpenTelemetry}, which records spans only when an OpenTelemetry agent
+   * or SDK registers itself there (for example the OpenTelemetry Java agent, or dd-java-agent with
+   * {@code DD_TRACE_OTEL_ENABLED=true}).
    */
   ArmeriaServerBuilder withRequestTracing(OpenTelemetry openTelemetry) {
     ArmeriaServerTelemetry telemetry =

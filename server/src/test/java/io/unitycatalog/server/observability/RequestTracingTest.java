@@ -92,6 +92,14 @@ public class RequestTracingTest extends BaseServerTest {
     assertThat(sendRawGet(serverConfig, API + "/tables/traced.none.none").statusCode())
         .isEqualTo(404);
     awaitSpan(span -> (API + "/tables/{full_name}").equals(span.getAttributes().get(HTTP_ROUTE)));
+
+    // Every path parameter is converted, not only the first or a trailing one.
+    assertThat(sendRawGet(serverConfig, API + "/models/a.b.c/versions/1").statusCode())
+        .isEqualTo(404);
+    awaitSpan(
+        span ->
+            (API + "/models/{full_name}/versions/{version}")
+                .equals(span.getAttributes().get(HTTP_ROUTE)));
   }
 
   @Test

@@ -182,8 +182,8 @@ The server opens one [OpenTelemetry](https://opentelemetry.io/) server span for 
 the API port, including requests that authentication or authorization rejects. Requests to the
 observability port are not traced. Tracing does not depend on `--obs-port`.
 
-The server records spans through `GlobalOpenTelemetry`, so it records **nothing** unless an
-OpenTelemetry agent or SDK registers itself there. For example, start the server with the
+By default, the server records spans through `GlobalOpenTelemetry`, so it records **nothing** unless
+an OpenTelemetry agent or SDK registers itself there. For example, start the server with the
 [OpenTelemetry Java agent](https://opentelemetry.io/docs/zero-code/java/agent/), or with
 dd-java-agent and `DD_TRACE_OTEL_ENABLED=true`. An application that embeds the server must register
 its SDK before it builds the server, or pass it to `UnityCatalogServer.Builder#openTelemetry`.

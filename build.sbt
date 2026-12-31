@@ -427,7 +427,7 @@ lazy val server = (project in file("server"))
       "com.linecorp.armeria" % "armeria-prometheus1" % armeriaVersion,
       "io.micrometer" % "micrometer-registry-prometheus" % micrometerVersion,
       // One OpenTelemetry server span per API request. Records nothing unless an agent or SDK
-      // registers GlobalOpenTelemetry.
+      // registers GlobalOpenTelemetry or an embedder passes its own instance.
       "io.opentelemetry.instrumentation" % "opentelemetry-armeria-1.3" %
         s"$openTelemetryInstrumentationVersion-alpha",
       // Use an exporter compatible with the new semconv. Keep the versions of its Google Cloud
