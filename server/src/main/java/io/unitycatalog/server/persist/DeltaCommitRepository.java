@@ -565,7 +565,7 @@ public class DeltaCommitRepository {
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
    * @throws BaseException if the commit info is null, the commit's {@code metadata.schema} has no
-   *     columns, or the commit is not version 1
+   *     columns or has duplicate column names, or the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -713,7 +713,7 @@ public class DeltaCommitRepository {
    *
    * <ul>
    *   <li>The new version is greater than the current version
-   *   <li>If metadata includes a schema, it has at least one column
+   *   <li>If metadata includes a schema, it has at least one column, and all names are different
    *   <li>The new version is exactly the next version (no gaps)
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
@@ -1370,9 +1370,6 @@ public class DeltaCommitRepository {
     }
 
     if (metadata.getSchema() != null) {
-      // Checked here, not in validateCommit, so that an already accepted commit can be replayed.
-      Optional.ofNullable(metadata.getSchema().getColumns())
-          .ifPresent(columns -> ColumnUtils.validateUniqueNames(columns, DataSourceFormat.DELTA));
       // Update columns - clear existing and add new to trigger orphan removal
       List<ColumnInfoDAO> newColumns = ColumnInfoDAO.fromList(metadata.getSchema().getColumns());
       tableInfoDAO.getColumns().clear();
@@ -1483,9 +1480,9 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Rejects a new commit whose {@code metadata.schema} has no columns. Any schema replaces the
-   * stored columns, so one without columns would delete them all. Runs after taken versions are
-   * settled, preserving existing replay and conflict handling.
+   * Rejects a new commit whose {@code metadata.schema} has no columns or has duplicate column
+   * names. Any schema replaces the stored columns, so one without columns would delete them all.
+   * Runs after taken versions are settled, preserving existing replay and conflict handling.
    */
   private static void validateMetadataSchemaForNewCommit(DeltaMetadata metadata) {
     if (metadata != null && metadata.getSchema() != null) {
@@ -1493,6 +1490,7 @@ public class DeltaCommitRepository {
       ValidationUtils.checkArgument(
           columns != null && !columns.isEmpty(),
           "metadata.schema must contain at least one column");
+      ColumnUtils.validateUniqueNames(columns, DataSourceFormat.DELTA);
     }
   }
 

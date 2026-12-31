@@ -379,11 +379,20 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     assertCreateTableRejectsColumns(
         "delta_different_case", differentCase, "Duplicate column name (case-insensitive): ID");
     // Spark can use a CSV table like this with spark.sql.caseSensitive=true.
-    TableInfo csvTable =
-        localTablesApi.createTable(
-            createTableRequest("csv_different_case", differentCase)
-                .dataSourceFormat(DataSourceFormat.CSV));
-    assertThat(csvTable.getColumns()).extracting(ColumnInfo::getName).containsExactly("id", "ID");
+    CreateTable csvTable =
+        createTableRequest("csv_different_case", differentCase)
+            .dataSourceFormat(DataSourceFormat.CSV);
+    CreateTable deltaFormatView =
+        createTableRequest("view_different_case", differentCase)
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT 1 AS id, 2 AS ID");
+    for (CreateTable request : List.of(csvTable, deltaFormatView)) {
+      TableInfo created = localTablesApi.createTable(request);
+      TableInfo stored =
+          tableOperations.getTable(
+              created.getCatalogName() + "." + created.getSchemaName() + "." + created.getName());
+      assertThat(stored.getColumns()).extracting(ColumnInfo::getName).containsExactly("id", "ID");
+    }
   }
 
   @Test

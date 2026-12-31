@@ -11,9 +11,12 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 **Duplicate column names are rejected.**
 
 - Creating a table or view, changing the columns of a view, and changing a schema through the `delta/preview/commits`
-  route now return HTTP 400 `INVALID_ARGUMENT` when two columns have the same name. Before, the server stored both.
-  For Delta tables, names that differ only in case also count as the same name.
-- Tables and views that are already stored are unchanged.
+  route now return HTTP 400 `INVALID_ARGUMENT` when two columns have the same name. Before, the server stored both if
+  their positions were different, and returned HTTP 500 if they were the same. For Delta tables, names that differ
+  only in case also count as the same name.
+- Tables and views that already have duplicate names keep them. Reading, renaming and deleting them, changing only the
+  comment, and replaying an accepted commit still work. But a new Delta commit or a view update that sends the same
+  duplicate names again now returns HTTP 400.
 
 **Repeated JSON keys are rejected.**
 

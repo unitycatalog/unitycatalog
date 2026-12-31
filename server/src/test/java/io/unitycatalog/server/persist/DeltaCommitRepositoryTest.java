@@ -210,7 +210,8 @@ public class DeltaCommitRepositoryTest {
     // An invalid schema gets the same error with and without another metadata field.
     for (DeltaMetadata metadata :
         List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
-      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema));
+      // Version 1 has no published file, so this also shows that the schema is checked first.
+      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema)).latestBackfilledVersion(1L);
       assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)

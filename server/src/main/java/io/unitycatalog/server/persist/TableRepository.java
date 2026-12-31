@@ -1155,7 +1155,9 @@ public class TableRepository {
           ColumnUtils.validateTypeJson(c, format);
           ColumnUtils.validateRequiredFields(c);
         });
-    ColumnUtils.validateUniqueNames(columnInfos, format);
+    // A view isn't a Delta table, even if the request gives it the DELTA format.
+    ColumnUtils.validateUniqueNames(
+        columnInfos, RepositoryUtils.isViewLike(tableType.getValue()) ? null : format);
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);
