@@ -130,6 +130,22 @@ public class DeltaCommitRepositoryTest {
   }
 
   @Test
+  public void firstMetadataCommitWithDuplicateColumnNameIsRejected() {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    List<ColumnInfo> before = columns();
+    DeltaCommit first =
+        commit(1L, new DeltaMetadata().schema(schema(column(), column().name("C").position(1))));
+    assertThatThrownBy(() -> commits.postCommit(first))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("Duplicate column name (case-insensitive): C");
+    assertThat(columns()).isEqualTo(before);
+    DeltaGetCommits getCommits =
+        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
+    assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(0L);
+  }
+
+  @Test
   public void replayedCommitWithDuplicateColumnNameIsAccepted() {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     DeltaCommit commit = commit(1L, new DeltaMetadata().schema(schema(column())));
