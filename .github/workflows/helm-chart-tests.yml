@@ -815,10 +815,11 @@ jobs:
         run: |
           kubectl create namespace secret-check
           kubectl create secret generic ci-valid --namespace secret-check --from-literal=private_key.pem=x
+          kubectl create secret generic ci-der --namespace secret-check --from-literal=private_key.der=x
           kubectl create secret generic ci-empty --namespace secret-check
           kubectl create secret generic ci-wrong --namespace secret-check --from-literal=other.pem=x
           # A Secret with a key passes. So does a missing one, which the chart does not generate.
-          for name in ci-valid ci-missing; do
+          for name in ci-valid ci-der ci-missing; do
             out="$(helm install uc helm --namespace secret-check --dry-run=server \
               --set server.jwtKeypairSecret.name="$name")"
             ! grep -qE '^kind: Secret$' <<<"$out" || exit 1
