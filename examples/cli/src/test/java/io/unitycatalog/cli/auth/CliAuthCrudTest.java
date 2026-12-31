@@ -255,4 +255,19 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
 
     serverConfig.setAuthToken("");
   }
+
+  // The server caps a SCIM page at 100 users, so a larger --count must still list them all.
+  @Test
+  public void testUserListReturnsTheRequestedCountAboveTheServerPageLimit() throws IOException {
+    serverConfig.setAuthToken(securityContext.createServiceToken());
+    // With the bootstrap admin, 100 more users make 101.
+    for (int i = 0; i < 100; i++) {
+      executeCliCommand(
+          serverConfig,
+          List.of("user", "create", "--email", "u" + i + "@localhost", "--name", "User " + i));
+    }
+
+    JsonNode users = executeCliCommand(serverConfig, List.of("user", "list", "--count", "101"));
+    assertThat(users).hasSize(101);
+  }
 }

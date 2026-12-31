@@ -24,6 +24,22 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   by file name (200 replay or 409 conflict), and pruned versions compare file contents (200, 409,
   or 500 `COMMIT_STATE_UNKNOWN` if a file cannot be read).
 
+**SCIM user requests behave as RFC 7644 describes.**
+
+- `GET /scim2/Users` returns at most 100 users per page. A larger `count` is reduced to 100, a negative
+  `count` to 0, and a `startIndex` below 1 is read as 1. `totalResults` is the number of matching users,
+  so page on `startIndex` until it passes `totalResults`.
+- `PATCH /scim2/Users/{id}` is applied whole or refused whole. A request with an operation the server does
+  not support (an operation other than `replace`, or an attribute other than `active`, `displayName`,
+  `externalId`, `name.givenName` and `name.familyName`) returns HTTP 501 and changes nothing. Before, the
+  server applied the first `replace` without a path, ignored the other operations and returned 200.
+- `POST /scim2/Users` takes the primary email, else the `work` email, else the first one. A request with no
+  email returns HTTP 400; before, a request without a primary email returned HTTP 412.
+- Schema step V38 adds the nullable column `uc_users.email_type`, so upgrade the database schema before
+  starting the new server (see [schema upgrades](upgrades.md)). The server stores the type of the email it
+  takes on `POST`, and on `PUT` when that email is the stored address, and returns it. Users stored before
+  this release have no type and are still returned with type `work`.
+
 ## 0.8.0
 
 ### Breaking changes

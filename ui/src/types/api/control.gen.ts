@@ -141,6 +141,8 @@ export interface components {
       name: string;
       /** @description The email address of the user. */
       email: string;
+      /** @description The SCIM type of the user's email, such as work or home. */
+      email_type?: string;
       /** @description The external identifier of the user. */
       external_id?: string;
       /**
@@ -195,8 +197,17 @@ export interface components {
     UserResource: {
       /** @description The id of the user. */
       id?: string;
-      /** @description The name of the user. */
+      /** @description The name of the user. If blank, the name is taken from name.formatted, else from name.givenName and name.familyName. A create without any of them takes the email. */
       displayName?: string;
+      /** @description The components of the user's name. */
+      name?: {
+        /** @description The full name of the user, the same as displayName. */
+        formatted?: string;
+        /** @description The user's given name. */
+        givenName?: string;
+        /** @description The user's family name. */
+        familyName?: string;
+      };
       /** @description The SCIM external id. */
       externalId?: string;
       /** @description E-mail addresses for the user. */
@@ -220,6 +231,8 @@ export interface components {
       value?: string;
       /** @description If the email is primary. */
       primary?: boolean;
+      /** @description The type of the email, such as work. */
+      type?: string;
     };
     /**
      * @description Grant type identifier, from RFC 8693 Section 2.
@@ -347,7 +360,7 @@ export interface operations {
         filter?: string;
         /** @description Specifies the index of the first result. First item is number 1. */
         startIndex?: number;
-        /** @description Desired number of results per page. If no count is provided, it defaults to 50. */
+        /** @description Desired number of results per page. If no count is provided, it defaults to 50. At most 100. */
         count?: number;
       };
       header?: never;

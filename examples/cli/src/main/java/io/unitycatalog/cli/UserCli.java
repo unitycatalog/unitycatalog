@@ -22,6 +22,7 @@ import io.unitycatalog.control.api.UsersApi;
 import io.unitycatalog.control.model.Email;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.control.model.UserResource;
+import io.unitycatalog.control.model.UserResourceList;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -120,10 +121,25 @@ public class UserCli {
       count = json.getInt(CliParams.COUNT.getServerParam());
     }
 
+    // The server may return fewer users than asked for in one page, so ask again from where the
+    // last page ended until count users are listed or the matches run out.
+    List<UserResource> resources = new ArrayList<>();
+    int nextIndex = Math.max(startIndex, 1);
+    while (resources.size() < count) {
+      UserResourceList page = usersApi.listUsers(filter, nextIndex, count - resources.size());
+      List<UserResource> pageResources = page.getResources();
+      if (pageResources == null || pageResources.isEmpty()) {
+        break;
+      }
+      resources.addAll(pageResources);
+      nextIndex += pageResources.size();
+      if (page.getTotalResults() != null && nextIndex > page.getTotalResults()) {
+        break;
+      }
+    }
+
     List<User> users =
-        usersApi.listUsers(filter, startIndex, count).getResources().stream()
-            .map(UserCli::fromUserResource)
-            .collect(Collectors.toList());
+        resources.stream().map(UserCli::fromUserResource).collect(Collectors.toList());
     return objectWriter.writeValueAsString(users);
   }
 

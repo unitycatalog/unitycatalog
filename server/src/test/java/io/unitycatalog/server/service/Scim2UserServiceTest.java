@@ -5,6 +5,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.unboundid.scim2.common.types.Email;
+import com.unboundid.scim2.common.types.UserResource;
 import com.unboundid.scim2.common.utils.JsonUtils;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.persist.Repositories;
@@ -27,6 +29,7 @@ class Scim2UserServiceTest {
 
   @TempDatabase private static TestDatabase testDatabase;
   private static Scim2UserService service;
+  private static UserResource homeUser;
 
   @BeforeAll
   static void setUp() {
@@ -34,7 +37,14 @@ class Scim2UserServiceTest {
     Repositories repositories = mock();
     when(repositories.getUserRepository()).thenReturn(userRepository);
     service = new Scim2UserService(mock(UnityCatalogAuthorizer.class), repositories, mock());
-    IntStream.range(0, USERS)
+    // The first user is created the way a SCIM client creates one, with a home email.
+    homeUser =
+        service.createScimUser(
+            new UserResource()
+                .setUserName(email(0))
+                .setEmails(
+                    List.of(new Email().setValue(email(0)).setType("home").setPrimary(true))));
+    IntStream.range(1, USERS)
         .forEach(
             i ->
                 userRepository.createUser(
@@ -94,5 +104,38 @@ class Scim2UserServiceTest {
     assertThat(all)
         .containsExactlyInAnyOrderElementsOf(
             IntStream.range(0, USERS).mapToObj(Scim2UserServiceTest::email).toList());
+  }
+
+  @Test
+  void theSelectedEmailKeepsItsTypeOnCreateAndPut() {
+    assertThat(homeUser.getEmails().get(0).getType()).isEqualTo("home");
+    assertThat(service.getUser(homeUser.getId()).getEmails().get(0).getType()).isEqualTo("home");
+    String home = "emails[type eq \"home\"].value eq \"" + email(0) + "\"";
+    String work = "emails[type eq \"work\"].value eq \"" + email(0) + "\"";
+    assertThat(listEmails(Optional.of(home))).containsExactly(email(0));
+    assertThat(listEmails(Optional.of(work))).isEmpty();
+
+    UserResource put = service.getUser(homeUser.getId());
+    put.getEmails().get(0).setType("other");
+    service.updateUser(homeUser.getId(), put);
+    assertThat(service.getUser(homeUser.getId()).getEmails().get(0).getType()).isEqualTo("other");
+
+    // A PUT that selects another address, or none, keeps the stored type.
+    put = service.getUser(homeUser.getId());
+    put.setEmails(
+        List.of(new Email().setValue("else@example.com").setType("home").setPrimary(true)));
+    service.updateUser(homeUser.getId(), put);
+    assertThat(service.getUser(homeUser.getId()).getEmails().get(0).getType()).isEqualTo("other");
+    put = service.getUser(homeUser.getId());
+    put.setEmails(List.of());
+    service.updateUser(homeUser.getId(), put);
+    assertThat(service.getUser(homeUser.getId()).getEmails().get(0).getType()).isEqualTo("other");
+
+    // The stored address in another case is still the stored address.
+    put = service.getUser(homeUser.getId());
+    put.setEmails(
+        List.of(new Email().setValue(email(0).toUpperCase()).setType("home").setPrimary(true)));
+    service.updateUser(homeUser.getId(), put);
+    assertThat(service.getUser(homeUser.getId()).getEmails().get(0).getType()).isEqualTo("home");
   }
 }
