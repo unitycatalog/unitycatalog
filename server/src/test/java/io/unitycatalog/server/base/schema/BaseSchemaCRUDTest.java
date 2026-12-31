@@ -203,6 +203,8 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                     TestUtils.CATALOG_NEW_NAME + "." + TestUtils.SCHEMA_NAME))
         .isInstanceOf(Exception.class);
 
+    assertUpdateStampsAuditFields();
+
     // Updates that race a concurrent write, each on its own catalog.
     assertRenameKeepsAConcurrentCommentEdit();
     assertRenameRacingAParentCatalogRenameSucceeds();
@@ -345,6 +347,27 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
 
     assertThat(schemaOperations.getSchema(catalog + ".other")).isNotNull();
     assertThat(schemaOperations.getSchema(catalog + "." + TestUtils.SCHEMA_NAME)).isNotNull();
+  }
+
+  /** An update replaces the stored updated_at and updated_by, which a test seeds stale. */
+  private void assertUpdateStampsAuditFields() throws Exception {
+    UUID id = createRaceSchema("audit");
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> {
+              setColumn(session, SchemaInfoDAO.class, id, "updatedAt", new Date(1000L));
+              setColumn(session, SchemaInfoDAO.class, id, "updatedBy", "stale-user");
+            });
+    String fullName = "audit." + TestUtils.SCHEMA_NAME;
+
+    SchemaInfo response = schemaOperations.updateSchema(fullName, new UpdateSchema().comment("c"));
+
+    assertThat(response.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(response.getUpdatedBy()).isNotEqualTo("stale-user");
+    SchemaInfo loaded = schemaOperations.getSchema(fullName);
+    assertThat(loaded.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(loaded.getUpdatedBy()).isNotEqualTo("stale-user");
   }
 
   /** An update that waits for a concurrent rename of the schema misses it and changes nothing. */
