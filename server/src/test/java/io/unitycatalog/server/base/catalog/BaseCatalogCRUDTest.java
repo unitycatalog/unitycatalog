@@ -18,9 +18,11 @@ import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -150,6 +152,30 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertRenameKeepsAConcurrentCommentEdit();
     assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
     assertUpdateRacingARenameIsNotFound();
+    assertUpdateStampsAuditFields();
+  }
+
+  /** An update replaces the stored updated_at and updated_by, which a test seeds stale. */
+  private void assertUpdateStampsAuditFields() throws Exception {
+    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("audit")).getId());
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          setColumn(session, CatalogInfoDAO.class, id, "updatedAt", new Date(1000L));
+          setColumn(session, CatalogInfoDAO.class, id, "updatedBy", "stale-user");
+          return null;
+        },
+        "Failed to seed audit fields",
+        /* readOnly= */ false);
+
+    CatalogInfo response =
+        catalogOperations.updateCatalog("audit", new UpdateCatalog().comment("c"));
+
+    assertThat(response.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(response.getUpdatedBy()).isNotEqualTo("stale-user");
+    CatalogInfo loaded = catalogOperations.getCatalog("audit");
+    assertThat(loaded.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(loaded.getUpdatedBy()).isNotEqualTo("stale-user");
   }
 
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
