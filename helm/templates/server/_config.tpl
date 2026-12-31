@@ -74,7 +74,7 @@ hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CL
 {{- $urlParamsList := list }}
 {{- /* PgJDBC form-decodes the parameter values but not their names, so only the values are escaped. */}}
 {{- range $key, $value := $params }}
-{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key (urlquery $value)) }}
+{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key (include "unitycatalog.server.propertyValue" $value | urlquery)) }}
 {{- end }}
 
 {{- $urlParams := "" }}
@@ -89,7 +89,7 @@ hibernate.connection.user={{ .Values.server.db.postgresqlConfig.username }}
 
 {{- $urlParamsList := list }}
 {{- range $key, $value := .Values.server.db.mysqlConfig.extraParams }}
-{{- $urlParamsList = append $urlParamsList (printf "%s=%s" (urlquery $key) (urlquery $value)) }}
+{{- $urlParamsList = append $urlParamsList (printf "%s=%s" (urlquery $key) (include "unitycatalog.server.propertyValue" $value | urlquery)) }}
 {{- end }}
 
 {{- $urlParams := "" }}

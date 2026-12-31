@@ -79,6 +79,20 @@ jobs:
           grep -qE '^ *y\.set=1800000$' <<<"$out"
           grep -qE '^ *y\.big=9007199254740993$' <<<"$out"
 
+      - name: Check how numbers render in the JDBC URL
+        run: |
+          # A whole number from a values file is an integer in the URL too, not 1.8e%2B06. Other values are only encoded.
+          values="$(mktemp)"
+          for db in mysql postgresql; do
+            printf 'server:\n  db:\n    %sConfig:\n      extraParams:\n        a: 1800000\n        b: -1800000\n        c: 1000000.5\n        d: true\n        e: "a+b"\n' "$db" >"$values"
+            url="$(helm template uc helm -f "helm/ci/$db-values.yaml" -f "$values" | sed -n 's/^ *hibernate\.connection\.url=//p')"
+            case "$db" in
+              mysql) base='jdbc:mysql://mysql:3306/ucdb' ;;
+              postgresql) base='jdbc:postgresql://postgresql:5432/ucdb' ;;
+            esac
+            [ "$url" = "$base?a=1800000&b=-1800000&c=1.0000005e%2B06&d=true&e=a%2Bb" ]
+          done
+
   helm-chart:
     name: Lint and install the Helm chart (${{ matrix.db }})
     runs-on: ubuntu-latest
