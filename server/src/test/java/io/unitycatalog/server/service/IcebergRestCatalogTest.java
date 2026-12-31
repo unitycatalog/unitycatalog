@@ -28,10 +28,12 @@ import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -40,6 +42,7 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -68,6 +71,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
@@ -2349,6 +2353,49 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     return loaded.tableMetadata().snapshots().stream().map(Snapshot::snapshotId).toList();
   }
 
+  /**
+   * A native properties update that deadlocks with a namespace property update, which deletes the
+   * property rows before it writes the schema row, is a retryable 503, never a 500. It runs on its
+   * own catalog.
+   */
+  private void assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal()
+      throws Exception {
+    String catalog = "lock_cycle";
+    String fullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(catalog)
+                        .name(TestUtils.SCHEMA_NAME)
+                        .properties(Map.of("a", "1")))
+                .getSchemaId());
+    AtomicReference<Session> namespaceUpdate = new AtomicReference<>();
+
+    try {
+      testDatabase.runBlockedByHeldWrite(
+          // The namespace update's first step: the property rows are deleted and flushed.
+          held -> {
+            namespaceUpdate.set(held);
+            held.createMutationQuery("delete from PropertyDAO p where p.entityId = :id")
+                .setParameter("id", id)
+                .executeUpdate();
+          },
+          // Its second step: the schema row. The native update holds that row and waits for the
+          // property rows, so this closes a lock cycle.
+          () ->
+              TestDatabase.setColumn(
+                  namespaceUpdate.get(), SchemaInfoDAO.class, id, "updatedBy", "namespace"),
+          () ->
+              schemaOperations.updateSchema(
+                  fullName, new UpdateSchema().properties(Map.of("c", "3"))));
+    } catch (ApiException e) {
+      assertThat(e.getCode()).isEqualTo(503);
+    }
+  }
+
   @Test
   public void testUpdateNamespaceProperties() throws Exception {
     catalogOperations.createCatalog(
@@ -2400,6 +2447,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             TEST_BASE_PREFIX + "/namespaces/noSuchSchema/properties",
             "{\"removals\": [], \"updates\": {\"a\": \"b\"}}");
     assertThat(resp.status().code()).isEqualTo(404);
+
+    assertNativePropertiesUpdateRacingANamespacePropertyUpdateIsNotInternal();
   }
 
   /**
