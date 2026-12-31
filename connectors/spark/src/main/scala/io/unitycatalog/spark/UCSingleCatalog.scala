@@ -837,6 +837,9 @@ class UCSingleCatalog
 }
 
 object UCSingleCatalog extends Logging {
+  // Spark's reserved session catalog name, which it resolves without regard to case.
+  private val SESSION_CATALOG_NAME = "spark_catalog"
+
   // DeltaCatalog loading status for testing purpose.
   val LOAD_DELTA_CATALOG = ThreadLocal.withInitial[Boolean](() => true)
   val DELTA_CATALOG_LOADED = ThreadLocal.withInitial[Boolean](() => false)
@@ -1112,10 +1115,21 @@ object UCSingleCatalog extends Logging {
       newIdent: Identifier): Unit = {
     checkSingleLevelNamespace(oldIdent)
     val schema = oldIdent.namespace().head
+    // Schema names are case-insensitive, so a target that writes the schema in another case still
+    // names the source's schema. Spark keeps catalog aliases that differ only in case apart, except
+    // the session catalog's reserved name, which it matches without regard to case.
+    def sameSchema(ns: String): Boolean =
+      ns.toLowerCase(Locale.ROOT) == schema.toLowerCase(Locale.ROOT)
+    def sameCatalog(catalog: String): Boolean =
+      if (catalogName.equalsIgnoreCase(SESSION_CATALOG_NAME)) {
+        catalog.equalsIgnoreCase(SESSION_CATALOG_NAME)
+      } else {
+        catalog == catalogName
+      }
     val isSameSchema = newIdent.namespace() match {
       case Array() => true
-      case Array(ns) => ns == schema
-      case Array(catalog, ns) => catalog == catalogName && ns == schema
+      case Array(ns) => sameSchema(ns)
+      case Array(catalog, ns) => sameCatalog(catalog) && sameSchema(ns)
       case _ => false
     }
     if (!isSameSchema) {

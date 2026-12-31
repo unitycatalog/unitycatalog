@@ -439,7 +439,16 @@ class UniqueStepsTest {
 
     assertThatThrownBy(migrator::upgradeSchema)
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("uc_users.email (255 characters): 1 value(s)");
+        .hasMessageContaining("uc_users.email (255 characters): 1 value(s)")
+        .hasMessageContaining("the previous release cannot change a user's email")
+        // The repair also gives the new address to what names the old one, as --fix-duplicates
+        // does.
+        .hasMessageContaining(
+            "UPDATE <table> SET <column> = <shorter value> WHERE <column> = <the value above>"
+                + " for owner, created_by, updated_by of uc_catalogs, uc_schemas, uc_tables,"
+                + " uc_volumes, uc_functions, uc_registered_models, uc_model_versions,"
+                + " uc_credentials, uc_external_locations; created_by of uc_staging_tables")
+        .hasMessageContaining("rotate the token signing key");
     assertThat(migrator.recordedVersion()).isEqualTo("31");
   }
 
@@ -1419,7 +1428,8 @@ class UniqueStepsTest {
     assertThat(refused)
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("uc_schemas.name (255 characters): 1 value(s)")
-        .hasMessageContaining("rename it with the previous release");
+        .hasMessageContaining("rename it with the previous release")
+        .hasMessageNotContaining("Stop all servers");
   }
 
   /** A name that is exactly as long as its column once lower-cased (127 İ become 254) fits. */
@@ -1479,10 +1489,17 @@ class UniqueStepsTest {
             .formatted(id(kind, 2), id(kind, 3), "İ".repeat(128)));
     insertStagingTable(kind, 4, "NULL");
     insertStagingTable(kind, 5, "NULL");
+    // Staging names are not unique: two rows may share the over-long name.
+    UpgradeTestUtils.execute(
+        db, "UPDATE uc_staging_tables SET name = '%s'".formatted("İ".repeat(128)));
     UpgradeTestUtils.execute(
         db,
-        "UPDATE uc_staging_tables SET name = '%s' WHERE id = %s"
-            .formatted("İ".repeat(128), id(kind, 4)));
+        "INSERT INTO uc_functions (id, name) VALUES (%s, '%s')"
+            .formatted(id(kind, 6), "İ".repeat(128)));
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_tables (id, name, type) VALUES (%s, '%s', 'VIEW')"
+            .formatted(id(kind, 7), "İ".repeat(128)));
 
     Throwable refused = catchThrowable(migrator::upgradeSchema);
 
@@ -1490,25 +1507,31 @@ class UniqueStepsTest {
     assertThat(refused)
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("uc_dependencies.dependency_name (255 characters): 1 value(s)")
-        .hasMessageContaining("uc_staging_tables.name (255 characters): 1 value(s)")
-        // Each column says what to do: --fix-duplicates repairs neither, and the API cannot
-        // rename a staging table or edit a dependency row.
+        .hasMessageContaining("uc_staging_tables.name (255 characters): 2 value(s)")
+        .hasMessageContaining("uc_functions.name (255 characters): 1 value(s)")
+        .hasMessageContaining("uc_tables.name (255 characters): 1 value(s)")
+        // Each column says what to do: --fix-duplicates repairs none of them, and the previous
+        // release cannot rename a function, a table or view, or a staging table.
         .hasMessageContaining("recreate the view that names it with a shorter name")
-        .hasMessageContaining("UPDATE uc_staging_tables SET name");
+        .hasMessageContaining("the previous release cannot rename a function")
+        .hasMessageContaining("the previous release cannot rename a table or view")
+        .hasMessageContaining("then recreate the views that depend on it")
+        .hasMessageContaining("UPDATE uc_staging_tables SET name")
+        // The servers stop only for the SQL changes and the upgrade, not before an API rename.
+        .hasMessageNotContaining("Stop all servers")
+        .hasMessageContaining("stop every server only for the SQL changes and for the upgrade");
 
-    // The printed repair, with its placeholders filled in, shortens the long row and no other.
+    // The printed staging repair, with its placeholders filled in for one of the two rows,
+    // shortens that row and leaves the other as it is.
     Matcher repair =
-        Pattern.compile("UPDATE uc_staging_tables SET name = <[^>]+> WHERE name = <[^>]+>")
+        Pattern.compile("UPDATE uc_staging_tables SET name = <[^>]+> WHERE id = <[^>]+>")
             .matcher(refused.getMessage());
     assertThat(repair.find()).isTrue();
     UpgradeTestUtils.execute(
         db,
-        repair
-            .group()
-            .replaceFirst("<[^>]+>", "'shortened'")
-            .replaceFirst("<[^>]+>", "'" + "İ".repeat(128) + "'"));
+        repair.group().replaceFirst("<[^>]+>", "'shortened'").replaceFirst("<[^>]+>", id(kind, 4)));
     assertThat(rows("SELECT name FROM uc_staging_tables"))
-        .containsExactlyInAnyOrder("shortened", "t5");
+        .containsExactlyInAnyOrder("shortened", "İ".repeat(128));
 
     // --check-schema reports the same refusal and fails, so it cannot say OK for a database that
     // --upgrade-schema then refuses.
@@ -1545,7 +1568,10 @@ class UniqueStepsTest {
     assertThat(migrator.recordedVersion()).isEqualTo("8");
     assertThat(refused)
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("os_shared_data_objects.full_name");
+        .hasMessageContaining("os_shared_data_objects.full_name (512 characters): 1 value(s)")
+        .hasMessageContaining(
+            "rename the Unity Catalog object it names, then remove it from the share and add it"
+                + " again");
   }
 
   /**

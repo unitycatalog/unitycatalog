@@ -54,14 +54,9 @@ public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
         .isEqualTo("main.q1");
     schemaOperations.deleteSchema("MAIN.Q1", Optional.empty());
     assertThat(schemaOperations.listSchemas("main", Optional.empty())).isEmpty();
-  }
 
-  /**
-   * A name the schema steps lower-cased alone ends in a final sigma (ς), and a request's full name
-   * must reach it as it reaches the same name sent alone.
-   */
-  @Test
-  public void testFullNameFindsAMigratedNameEndingInSigma() throws Exception {
+    // A name the schema steps lower-cased alone ends in a final sigma (ς), and a request's full
+    // name must reach it as it reaches the same name sent alone.
     String id = catalogOperations.createCatalog(new CreateCatalog().name("tmp")).getId();
     try (Session session = testDatabase.sessionFactory().openSession()) {
       Transaction transaction = session.beginTransaction();

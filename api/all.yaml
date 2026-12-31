@@ -3738,7 +3738,9 @@ components:
           items:
             $ref: '#/components/schemas/ColumnInfo'
           maxItems: 32768
-          description: The array of column descriptions.
+          description: |
+            The columns that replace all existing columns of the table. A schema in a new commit must
+            have at least one column. Omit `metadata.schema` to leave the columns unchanged.
     DeltaCommitInfo:
       type: object
       description: Represents a Delta commit version.

@@ -50,8 +50,8 @@ lazy val awsSdkV2Version = "2.54.18"
 lazy val armeriaVersion = "1.41.1"
 // Keep in lockstep with Armeria's Micrometer line.
 lazy val micrometerVersion = "1.17.0"
-lazy val nettyVersion = "4.2.18.Final"
-lazy val nettyTcnativeVersion = "2.0.84.Final"
+lazy val nettyVersion = "4.2.22.Final"
+lazy val nettyTcnativeVersion = "2.0.86.Final"
 // parquet-hadoop (via delta-kernel-defaults) brings an older snappy-java with decompression
 // advisories fixed in 1.1.10.9 and 1.1.10.10. Drop this once parquet-hadoop brings 1.1.10.12 or later.
 lazy val snappyJavaVersion = "1.1.10.12"
@@ -160,7 +160,7 @@ lazy val commonSettings = Seq(
   },
   
   assembly / test := {}
-) ++ TestParallelization.settings
+) ++ TestParallelization.settings ++ TestParallelization.shardSettings
 
 lazy val log4jProcessSettings = Seq(
   libraryDependencies ++= Seq(

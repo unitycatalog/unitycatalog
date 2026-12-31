@@ -15,10 +15,16 @@ import scala.util.Try
  *
  * Suites are assigned longest first to the least loaded group. Durations come from
  * TEST_DURATIONS_FILE (CSV of `suite,seconds`, as written by dev/run-tests.py; a per-database
- * configuration's suites are `[<config>] <suite>`); a suite missing from it counts as the average
- * known duration. A project gets no more groups than needed to finish in the time of its longest
- * suite, which leaves JVM slots to other projects. Each group gets its own java.io.tmpdir under
- * the project's target directory.
+ * configuration's suites are `[<config>] <suite>`); a suite missing from it counts as
+ * `unlistedSuiteSeconds`, a short suite's time, so a file only needs the slow suites (CI's
+ * project/test-durations.csv lists only those). A project gets no more groups than needed to
+ * finish in the time of its longest suite, which leaves JVM slots to other projects. Each group
+ * gets its own java.io.tmpdir under the project's target directory.
+ *
+ * TEST_SHARD=i/n (1 <= i <= n) keeps only the i-th of n shards of each project's suites, split the
+ * same way, so that n CI jobs together run every suite once (`shardSettings`, on every project
+ * with commonSettings). Every job must see the same suites and TEST_DURATIONS_FILE: durations
+ * decide which shard runs a suite, not whether it runs.
  */
 object TestParallelization {
 
@@ -87,6 +93,9 @@ object TestParallelization {
       Tags.limit(sbtassembly.Assembly.assemblyTag, 1))
   }
 
+  // About the mean of the suites that take under a minute on MySQL.
+  private val unlistedSuiteSeconds = 7.0
+
   /** The name under which dev/run-tests.py records `config`'s duration of a suite. */
   private def durationKey(config: Configuration)(test: TestDefinition): String =
     if (config == Test) test.name else s"[${config.name}] ${test.name}"
@@ -101,9 +110,7 @@ object TestParallelization {
       maxGroups: Int,
       key: TestDefinition => String): Seq[(Seq[TestDefinition], Double)] = {
     if (tests.isEmpty) return Seq.empty
-    val known = tests.flatMap(t => suiteDurations.get(key(t)))
-    val defaultDuration = if (known.isEmpty) 1.0 else known.sum / known.size
-    def duration(t: TestDefinition) = suiteDurations.getOrElse(key(t), defaultDuration)
+    def duration(t: TestDefinition) = suiteDurations.getOrElse(key(t), unlistedSuiteSeconds)
 
     val sorted = tests.sortBy(t => (-duration(t), t.name))
     val total = sorted.map(duration).sum
@@ -117,5 +124,30 @@ object TestParallelization {
       groups(i) :+= t
     }
     groups.toSeq.zip(loads)
+  }
+
+  /** The 0-based index and count of TEST_SHARD. */
+  private lazy val shard: Option[(Int, Int)] = sys.env.get("TEST_SHARD").map { value =>
+    value.trim.split('/').map(part => Try(part.toInt).toOption) match {
+      case Array(Some(i), Some(n)) if 1 <= i && i <= n => (i - 1, n)
+      case _ => sys.error(s"TEST_SHARD must be i/n with 1 <= i <= n, got '$value'")
+    }
+  }
+
+  /**
+   * With TEST_SHARD, a project defines only its shard's suites, so `test`, the grouping above and
+   * the configurations that take Test's suites run only those. Lists them for
+   * project/scripts/check_test_shards.py in target/test-shard/: `<project>.all` holds every suite,
+   * `<project>.mine` this shard's.
+   */
+  lazy val shardSettings: Seq[Setting[_]] = shard.toSeq.map { case (index, count) =>
+    Test / definedTests := {
+      val all = (Test / definedTests).value
+      val mine = balance(all, count, durationKey(Test)).lift(index).map(_._1).getOrElse(Seq.empty)
+      val dir = (ThisBuild / baseDirectory).value / "target" / "test-shard"
+      IO.writeLines(dir / s"${name.value}.all", all.map(_.name).distinct.sorted)
+      IO.writeLines(dir / s"${name.value}.mine", mine.map(_.name).distinct.sorted)
+      mine
+    }
   }
 }

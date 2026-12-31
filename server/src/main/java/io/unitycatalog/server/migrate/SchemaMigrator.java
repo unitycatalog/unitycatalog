@@ -253,6 +253,18 @@ public final class SchemaMigrator implements AutoCloseable {
       BufferedReader answers = reader(in);
       // The style is chosen once, for every track.
       ConsoleTable style = ConsoleTable.detect();
+      if (command == Command.UPGRADE) {
+        // Every track refuses before any track upgrades. An upgrade that stopped at a later track's
+        // refusal would leave the earlier track past the version that the previous release starts
+        // on, so that no server could run the repair the refusal asks for.
+        for (SchemaTrack track : tracks.subList(1, tracks.size())) {
+          try (SchemaMigrator migrator = migrators.apply(hibernateProperties, track)) {
+            if (!migrator.isInMemory()) {
+              migrator.refuseUpgradeBeforeAnyStep();
+            }
+          }
+        }
+      }
       int exitCode = 0;
       for (SchemaTrack track : tracks) {
         if (tracks.size() > 1) {
@@ -645,20 +657,7 @@ public final class SchemaMigrator implements AutoCloseable {
       // step that changes nothing on this database: its schemas before and after are the same, so
       // runs() would run it, and an adoption records it.
       boolean adopted = hasLastStepsSchemaWithoutHistory();
-      // Before any step runs, so that a step that would fail or clash with another application's
-      // names leaves the database as it is, and a check reports what the upgrade does.
-      List<String> running = new ArrayList<>();
-      simulate(
-          pendingSteps(),
-          adopted,
-          (step, runs) -> {
-            if (runs) {
-              refuseTakenNames(step);
-              running.add(step);
-            }
-          });
-      refuseExpansions(running);
-      refuseDuplicates(running, ConsoleTable.detect());
+      refuseBeforeAnyStep(adopted);
       int changed = 0;
       for (String step : pendingSteps()) {
         SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
@@ -690,6 +689,39 @@ public final class SchemaMigrator implements AutoCloseable {
       }
       requireCurrent();
       return changed;
+    }
+  }
+
+  /**
+   * Before any step runs, so that a step that would fail or clash with another application's names
+   * leaves the database as it is, and a check reports what the upgrade does.
+   */
+  private void refuseBeforeAnyStep(boolean adopted) {
+    List<String> running = new ArrayList<>();
+    simulate(
+        pendingSteps(),
+        adopted,
+        (step, runs) -> {
+          if (runs) {
+            refuseTakenNames(step);
+            running.add(step);
+          }
+        });
+    refuseExpansions(running);
+    refuseDuplicates(running, ConsoleTable.detect());
+  }
+
+  /**
+   * Makes the refusals that {@link #upgradeSchema()} makes before its first step, and changes
+   * nothing. {@link #runCommand} calls it for every track before the first track upgrades, so that
+   * a refusal of a later track comes while the previous release can still start and repair what the
+   * refusal names. {@link #upgradeSchema()} makes them again under its own lock.
+   */
+  public void refuseUpgradeBeforeAnyStep() {
+    try (RunLock lock = RunLock.acquire(dataSource, kind)) {
+      refuseIfUnsupported(state());
+      requireValidHistory(true);
+      refuseBeforeAnyStep(hasLastStepsSchemaWithoutHistory());
     }
   }
 
@@ -1001,33 +1033,90 @@ public final class SchemaMigrator implements AutoCloseable {
           .append(" value(s), the first ")
           .append(ConsoleTable.oneLine(e.example()))
           .append("\n    Fix: ")
-          .append(shortenAdvice(e.table()))
+          .append(shortenAdvice(e.table(), e.column()))
           .append("\n");
     }
     throw new IllegalStateException(
-        message + "  Stop all servers, make these changes, then upgrade again.");
+        message
+            + "  Make these changes, then upgrade again. Renaming through the API needs a running"
+            + " server; stop every server only for the SQL changes and for the upgrade. On MySQL,"
+            + " ids are binary(16): read one with HEX(id) and write it as UNHEX(<that id>).");
   }
 
   /**
    * What to do about a value that is too long once lower-cased, in a table that {@code
    * --fix-duplicates} does not repair: it renames only the rows of a unique key that two rows
-   * break.
+   * break. The advice is one the previous release can carry out: its update requests rename a
+   * catalog, schema, volume, registered model, credential or external location, but a function, a
+   * table or view carries only an owner, and a user's email cannot be changed.
    */
-  private static String shortenAdvice(String table) {
+  private static String shortenAdvice(String table, String column) {
+    String update =
+        "shorten the row with UPDATE "
+            + table
+            + " SET "
+            + column
+            + " = <shorter value> WHERE id = <its id>, found with SELECT id FROM "
+            + table
+            + " WHERE "
+            + column
+            + " = <the value above>";
     return switch (table) {
       case "uc_dependencies" ->
           "recreate the view that names it with a shorter name (a dependency row changes only when"
               + " its view is recreated).";
       case "uc_staging_tables" ->
-          "the API cannot rename a staging table, so shorten the row with UPDATE uc_staging_tables"
-              + " SET name = <shorter name> WHERE name = <the value above>, which leaves every"
-              + " other staging table as it is; a client that still holds the old name can no"
-              + " longer commit that staging table.";
+          "the API cannot rename a staging table, so "
+              + update
+              + ", which leaves every other staging table as it is; a client that still holds the"
+              + " old name can no longer commit that staging table.";
       case "os_shared_data_objects" ->
           "rename the Unity Catalog object it names, then remove it from the share and add it"
               + " again.";
+      case "uc_functions" ->
+          "the previous release cannot rename a function: drop it and create it again with a"
+              + " shorter name, or "
+              + update
+              + ".";
+      case "uc_tables" ->
+          "the previous release cannot rename a table or view: create it again with a shorter name"
+              + " and restore its grants and the views that depend on it, or "
+              + update
+              + ", then recreate the views that depend on it and, in each share that includes it,"
+              + " remove it and add it again.";
+      case "uc_users" ->
+          "the previous release cannot change a user's email: "
+              + update
+              + ", then give the new address to what names the old one, with UPDATE <table> SET"
+              + " <column> = <shorter value> WHERE <column> = <the value above> for "
+              + emailReferences()
+              + " (on MySQL compare BINARY <column>, so that a user who has the address in another"
+              + " case keeps their rows), and rotate the token signing key before you start the"
+              + " servers, as after --fix-duplicates renames an email.";
       default -> "rename it with the previous release.";
     };
+  }
+
+  /**
+   * The columns that a rename of an email carries over to ({@link UniqueKeys#EMAIL_REFERENCES}),
+   * grouped by the tables that share the same columns, such as "owner, created_by of a, b; ...".
+   */
+  private static String emailReferences() {
+    Map<String, List<String>> columnsByTable = new LinkedHashMap<>();
+    for (UniqueKeys.Reference reference : UniqueKeys.EMAIL_REFERENCES) {
+      columnsByTable
+          .computeIfAbsent(reference.table(), t -> new ArrayList<>())
+          .add(reference.column());
+    }
+    Map<String, List<String>> tablesByColumns = new LinkedHashMap<>();
+    columnsByTable.forEach(
+        (table, columns) ->
+            tablesByColumns
+                .computeIfAbsent(String.join(", ", columns), c -> new ArrayList<>())
+                .add(table));
+    return tablesByColumns.entrySet().stream()
+        .map(e -> e.getKey() + " of " + String.join(", ", e.getValue()))
+        .collect(Collectors.joining("; "));
   }
 
   /** Throws when rows break a unique key of one of the running steps, naming each. */
