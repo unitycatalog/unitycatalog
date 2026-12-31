@@ -462,8 +462,8 @@ lazy val server = (project in file("server"))
       "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
       // For ALDS access
-      "com.azure" % "azure-identity" % "1.18.6",
-      "com.azure" % "azure-storage-file-datalake" % "12.28.1",
+      "com.azure" % "azure-identity" % "1.19.1",
+      "com.azure" % "azure-storage-file-datalake" % "12.30.3",
 
       // For GCS Access
       "com.google.cloud" % "google-cloud-storage" % "2.79.0",
