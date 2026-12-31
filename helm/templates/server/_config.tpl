@@ -161,10 +161,10 @@ rootLogger.appenderRef.console.ref=Console
 
 {{/*
 A property value. A YAML number is a float64, which prints a large whole number as 1.8e+06: a whole
-number below 2^53 prints as an integer, and every other value as it is. At or above 2^53 a float64
-may already have lost digits, so its integer could look right but differ from the value written. The
-inner if keeps the comparisons away from non-numbers, which Helm 3.8 and 3.9 would compare anyway,
-since their and evaluates every argument.
+number with magnitude below 2^53 prints as an integer, and every other value as it is. At or above that
+magnitude a float64 may already have lost digits, so its integer could look right but differ from the
+value written. The outer kindIs check keeps non-numbers out of the comparisons. It is an if of its own
+because the and function evaluates every argument in Helm 3.8 and 3.9.
 */}}
 {{- define "unitycatalog.server.propertyValue" -}}
 {{- if kindIs "float64" . }}{{ if and (lt . 9007199254740992.0) (gt . -9007199254740992.0) (eq . (float64 (int64 .))) }}{{ int64 . }}{{ else }}{{ . }}{{ end }}{{ else }}{{ . }}{{ end }}
