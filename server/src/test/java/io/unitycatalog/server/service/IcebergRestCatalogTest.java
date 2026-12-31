@@ -2672,25 +2672,22 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     createManagedIcebergTable("defaults");
     String path = TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/tables/defaults";
     String commit = "{\"requirements\": [], \"updates\": [%s]}";
-    String metadataLocation = loadDefaultsTable().metadataFileLocation();
+    String unknownDefault =
+        "Invalid table metadata: the default partition spec or sort order does not exist";
 
-    Map<String, String> unknownDefaults =
-        Map.of(
-            "{\"action\": \"set-default-spec\", \"spec-id\": 99}", "set-default-spec 99",
-            "{\"action\": \"set-default-sort-order\", \"sort-order-id\": 99}",
-                "set-default-sort-order 99");
-    unknownDefaults.forEach(
-        (update, unknown) -> {
-          AggregatedHttpResponse resp = postJson(path, commit.formatted(update));
-          assertThat(resp.status().code()).isEqualTo(400);
-          ErrorResponse error = ErrorResponseParser.fromJson(resp.contentUtf8());
-          assertThat(error.type()).isEqualTo(BadRequestException.class.getSimpleName());
-          assertThat(error.message())
-              .isEqualTo(
-                  "Invalid table metadata: unknown default partition spec or sort order: "
-                      + unknown);
-        });
-    assertThat(loadDefaultsTable().metadataFileLocation()).isEqualTo(metadataLocation);
+    assertDefaultsCommitRejected(
+        path,
+        commit.formatted("{\"action\": \"set-default-spec\", \"spec-id\": 99}"),
+        unknownDefault);
+    assertDefaultsCommitRejected(
+        path,
+        commit.formatted("{\"action\": \"set-default-sort-order\", \"sort-order-id\": 99}"),
+        unknownDefault);
+    // -1 means the last one added, and this commit adds none.
+    assertDefaultsCommitRejected(
+        path,
+        commit.formatted("{\"action\": \"set-default-spec\", \"spec-id\": -1}"),
+        "Invalid table metadata: Cannot set last added spec: no spec has been added");
 
     String addAndSetDefaults =
         """
@@ -2707,6 +2704,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(updated.spec().isPartitioned()).isTrue();
     assertThat(updated.defaultSpecId()).isEqualTo(1);
     assertThat(updated.defaultSortOrderId()).isEqualTo(1);
+
+    // Spec 0 is no longer the default, so a commit can remove it, but not also make it the default.
+    String removeAndSetDefault =
+        """
+        {"action": "remove-partition-specs", "spec-ids": [0]},
+        {"action": "set-default-spec", "spec-id": 0}
+        """;
+    assertDefaultsCommitRejected(
+        path,
+        commit.formatted(removeAndSetDefault),
+        "Invalid table metadata: unknown default partition spec 0");
+  }
+
+  /** Checks that a commit to the "defaults" table is a 400 and leaves its metadata unchanged. */
+  private void assertDefaultsCommitRejected(String path, String commit, String message)
+      throws Exception {
+    String metadataLocation = loadDefaultsTable().metadataFileLocation();
+    AggregatedHttpResponse resp = postJson(path, commit);
+    assertThat(resp.status().code()).isEqualTo(400);
+    ErrorResponse error = ErrorResponseParser.fromJson(resp.contentUtf8());
+    assertThat(error.type()).isEqualTo(BadRequestException.class.getSimpleName());
+    assertThat(error.message()).isEqualTo(message);
+    assertThat(loadDefaultsTable().metadataFileLocation()).isEqualTo(metadataLocation);
   }
 
   private TableMetadata loadDefaultsTable() throws Exception {

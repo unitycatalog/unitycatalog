@@ -1133,8 +1133,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       }
       update.applyTo(builder);
     }
+    TableMetadata metadata;
     try {
-      return builder.build();
+      metadata = builder.build();
     } catch (NullPointerException e) {
       // The builder takes any default spec or sort order ID and fails here if it does not exist.
       // Build again with defaults that do exist: if that works, they were the cause. If not, the
@@ -1144,24 +1145,15 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           .setDefaultSortOrder(SortOrder.unsorted())
           .build();
       throw new BadRequestException(
-          e, "Invalid table metadata: %s", describeUnknownDefault(request.updates()));
+          e, "Invalid table metadata: the default partition spec or sort order does not exist");
     }
-  }
-
-  /** Names the default IDs a commit sets, leaving out -1, which means the last one added. */
-  private static String describeUnknownDefault(List<MetadataUpdate> updates) {
-    List<String> defaults = new ArrayList<>();
-    for (MetadataUpdate update : updates) {
-      if (update instanceof MetadataUpdate.SetDefaultPartitionSpec spec && spec.specId() != -1) {
-        defaults.add("set-default-spec " + spec.specId());
-      } else if (update instanceof MetadataUpdate.SetDefaultSortOrder order
-          && order.sortOrderId() != -1) {
-        defaults.add("set-default-sort-order " + order.sortOrderId());
-      }
+    // The builder still finds a spec that the same commit removed, so build() accepts it as the
+    // default and only a later build of this metadata would fail.
+    if (metadata.spec() == null) {
+      throw new BadRequestException(
+          "Invalid table metadata: unknown default partition spec %s", metadata.defaultSpecId());
     }
-    return defaults.isEmpty()
-        ? "no default partition spec or sort order is set"
-        : "unknown default partition spec or sort order: " + String.join(", ", defaults);
+    return metadata;
   }
 
   /** Rejects a create commit without an update that every new table needs. */
