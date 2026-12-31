@@ -25,7 +25,7 @@ A `SnippetItem` holds the content of one snippet. Its fields, in order, are thes
 | `body` | Optional Markdown, at most 32 KiB. Put any SQL in fenced code blocks, such as ` ```sql `. |
 | `synonyms` | Optional, at most 50, each 1 to 200 UTF-16 code units. |
 | `asset_links` | Optional, 0 to 50 links. See [Asset links](#asset-links). |
-| `source_update_time` | Optional RFC 3339 UTC time. The framework's `rfc3339_utc` helper produces one; pass milliseconds when the upstream source provides them. |
+| `source_update_time` | Optional RFC 3339 UTC time. `rfc3339_utc` emits whole seconds. To preserve milliseconds, use `moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")` with a timezone-aware `moment`. |
 
 The framework sends each item as a merge item. `external_id` and `source_update_time` sit at the top of the item, and the other fields sit under `snippet`. A field left as `None` is not sent.
 
