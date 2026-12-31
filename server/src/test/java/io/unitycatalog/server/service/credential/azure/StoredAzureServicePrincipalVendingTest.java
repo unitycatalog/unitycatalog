@@ -27,7 +27,9 @@ import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
@@ -39,8 +41,10 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.config.Configurator;
@@ -58,6 +62,9 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
   private static final String DIRECTORY_ID = "00000000-0000-0000-0000-000000000001";
   private static final String APPLICATION_ID = "00000000-0000-0000-0000-000000000002";
   private static final String CLIENT_SECRET = "test-azure-client-secret";
+  private static final String LEGACY_DIRECTORY_ID = "00000000-0000-0000-0000-000000000003";
+  private static final String LEGACY_APPLICATION_ID = "00000000-0000-0000-0000-000000000004";
+  private static final String LEGACY_CLIENT_SECRET = "legacy-azure-client-secret";
   private static final String STATIC_ACCOUNT = "precedenceacct";
   private static final String STATIC_TENANT_ID = "00000000-0000-0000-0000-000000000091";
   private static final String STATIC_CLIENT_ID = "00000000-0000-0000-0000-000000000092";
@@ -261,12 +268,53 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
                 .credentialName(CREDENTIAL_NAME));
     String encodedLocation =
         "abfss://uc-container@" + STATIC_ACCOUNT + ".dfs.core.windows.net/root%2Dencoded";
-    new ExternalLocationsApi(apiClient)
-        .createExternalLocation(
-            new CreateExternalLocation()
-                .name("azure_encoded_location")
-                .url(encodedLocation)
-                .credentialName(CREDENTIAL_NAME));
+    assertThatThrownBy(
+            () ->
+                new ExternalLocationsApi(apiClient)
+                    .createExternalLocation(
+                        new CreateExternalLocation()
+                            .name("azure_encoded_location")
+                            .url(encodedLocation)
+                            .credentialName(CREDENTIAL_NAME)))
+        .isInstanceOfSatisfying(
+            ApiException.class,
+            e -> {
+              assertThat(e.getCode()).isEqualTo(400);
+              assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT", "percent escapes");
+            });
+
+    // The legacy row gets its own service principal, whose generator is still cold, so the
+    // Entra request for it can come neither from a cached key nor from the static adls.* setup.
+    UUID legacyCredentialId =
+        UUID.fromString(
+            new CredentialsApi(apiClient)
+                .createCredential(
+                    new CreateCredentialRequest()
+                        .name("azure_sp_legacy_credential")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .azureServicePrincipal(
+                            new AzureServicePrincipalRequest()
+                                .directoryId(LEGACY_DIRECTORY_ID)
+                                .applicationId(LEGACY_APPLICATION_ID)
+                                .clientSecret(LEGACY_CLIENT_SECRET)))
+                .getId());
+
+    // Simulate a legacy location created before the API rejected escaped Azure paths.
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          session.persist(
+              ExternalLocationDAO.builder()
+                  .id(UUID.randomUUID())
+                  .name("azure_encoded_location")
+                  .url(encodedLocation)
+                  .credentialId(legacyCredentialId)
+                  .createdAt(new Date())
+                  .build());
+          return null;
+        },
+        "Failed to seed legacy percent-encoded Azure external location",
+        /* readOnly= */ false);
 
     for (String abfsUrl :
         new String[] {
@@ -335,6 +383,17 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getCode()).isEqualTo(400);
               assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT").contains("abfss://");
             });
+
+    // A stored encoded location still vends through its own service principal.
+    TemporaryCredentials legacy = vend(encodedLocation + "/table1", PathOperation.PATH_READ);
+    assertThat(
+            StubAzureHttpClient.parseQueryParams(legacy.getAzureUserDelegationSas().getSasToken()))
+        .containsEntry("skoid", "oid-" + STATIC_ACCOUNT);
+    assertThat(stubAzure.entraTokenPaths)
+        .containsExactly("/" + LEGACY_DIRECTORY_ID + "/oauth2/v2.0/token");
+    assertThat(stubAzure.entraTokenParams).hasSize(1);
+    assertThat(stubAzure.entraTokenParams.get(0)).containsEntry("client_id", LEGACY_APPLICATION_ID);
+    stubAzure.reset();
   }
 
   @Test

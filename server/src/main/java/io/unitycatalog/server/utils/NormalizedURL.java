@@ -124,28 +124,25 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a registration root. Azure percent escapes are rejected because credential and
-   * cleanup operations decode them; other noncanonical spellings are rejected too.
+   * Validates a registration root. Azure paths must contain neither percent escapes nor characters
+   * that require them, so credential and cleanup operations use the same path spelling.
    *
    * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
    */
   public void validateNewCloudStoragePath() {
     URI uri = toUri();
     UriScheme scheme = UriScheme.fromURI(uri);
+    String escapeError =
+        "Azure storage path ('%s') must not contain percent escapes or characters that require"
+            + " them.";
     if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
-      ValidationUtils.checkArgument(
-          !toString().contains("%"),
-          "Azure storage path ('%s') must not contain percent escapes.",
-          this);
+      ValidationUtils.checkArgument(!url.contains("%"), escapeError, this);
     }
     validateCloudStoragePath();
     if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
       try {
         String canonical = new URI(null, null, uri.getPath(), null).toASCIIString();
-        ValidationUtils.checkArgument(
-            canonical.equals(uri.getRawPath()),
-            "Azure storage path ('%s') must use canonical path escapes.",
-            this);
+        ValidationUtils.checkArgument(canonical.equals(uri.getRawPath()), escapeError, this);
       } catch (URISyntaxException e) {
         throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
       }

@@ -236,6 +236,21 @@ public class ADLSLocationUtilsTest {
     assertThat(ADLSLocationUtils.isAbfssDatalakePath(null)).isFalse();
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "abfss://container@account.dfs.core.windows.net/my%20data",
+        "abfss://container@account.dfs.core.windows.net/dat%61"
+      })
+  public void testStoredPercentEscapedPathsStillParse(String rawUrl) {
+    NormalizedURL location = NormalizedURL.from(rawUrl);
+
+    ADLSLocationUtils.ADLSLocationParts parts = ADLSLocationUtils.parseDatalakeLocation(location);
+
+    assertThat(parts.path()).isEqualTo(location.toUri().getPath());
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath(rawUrl)).isTrue();
+  }
+
   private static void assertInvalidDatalakeArgument(NormalizedURL location) {
     assertThatThrownBy(() -> ADLSLocationUtils.parseDatalakeLocation(location))
         .as("URL: %s", location)
