@@ -25,7 +25,7 @@ A `SnippetItem` holds the content of one snippet. Its fields, in order, are thes
 | `body` | Optional Markdown, at most 32 KiB. Put any SQL in fenced code blocks, such as ` ```sql `. |
 | `synonyms` | Optional, at most 50, each 1 to 200 UTF-16 code units. |
 | `asset_links` | Optional, 0 to 50 links. See [Asset links](#asset-links). |
-| `source_update_time` | Optional RFC 3339 UTC time. The framework's `rfc3339_utc` helper produces one. |
+| `source_update_time` | Optional RFC 3339 UTC time. `rfc3339_utc` emits whole seconds. To preserve milliseconds, use `moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")` with a timezone-aware `moment`. |
 
 The framework sends each item as a merge item. `external_id` and `source_update_time` sit at the top of the item, and the other fields sit under `snippet`. A field left as `None` is not sent.
 
@@ -35,7 +35,7 @@ The framework sends each item as a merge item. `external_id` and `source_update_
 
 Build the ID from the content's own identity: the file path, the glossary term or the table's full name. An ID made from a timestamp or a row position changes between runs. Every run then rewrites the snippets and drops the old ones.
 
-`source_update_time` is the time the content changed upstream. The server answers `STALE` for an item older than the stored snippet, so an old export cannot overwrite a newer one. When the source has no per-item time, the file's modification time, converted with `rfc3339_utc`, is a reasonable fallback. Leave the field `None` when even that would mislead.
+`source_update_time` is the time the content changed upstream. The server answers `STALE` for an item strictly older than the stored snippet, so an old export cannot overwrite a newer one; see [Test a decision that changes across sessions](#test-a-decision-that-changes-across-sessions). When the source has no per-item time, the file's modification time, converted with `rfc3339_utc`, is a reasonable fallback. Leave the field `None` when even that would mislead.
 
 ## Asset links
 
@@ -73,7 +73,7 @@ The outcomes are these:
 - `CREATED`: a new snippet.
 - `UNCHANGED`: the same content as the stored snippet.
 - `REPLACED`: new content for an existing external ID.
-- `STALE`: an item older than the stored snippet, which the server kept as it was.
+- `STALE`: an item strictly older than the stored snippet, which the server kept as it was; see [Test a decision that changes across sessions](#test-a-decision-that-changes-across-sessions).
 - `NOT_ATTEMPTED`: the server did not reach the item. This is not a final outcome. The framework sends the item again.
 - `FAILED`: the server rejected the item. The summary lists it with its message, and the CLI exits with status 1.
 
@@ -121,6 +121,74 @@ The fake follows the server's API. It rejects malformed items the way the server
 - `not_attempt_calls` makes the next merges answer `NOT_ATTEMPTED` for every item, as if the server had stopped at its time budget.
 - `outcome_overrides` forces the outcome of an item.
 - `sources`, `runs`, `merges`, `requests` and `source_snippets()` let a test check what was stored and sent.
+
+### Test a decision that changes across sessions
+
+Suppose one session records a churn rule and a later session revises it. Use the
+rule's stable key for `external_id` and put the revision reference in the body.
+Use the time of the decision as `source_update_time`. The server only marks an
+update `STALE` when both the stored snippet and the incoming item have a
+`source_update_time` and the incoming timestamp is strictly older; if either
+timestamp is missing or both are equal, identical content returns `UNCHANGED`
+and changed content returns `REPLACED` (note that `rfc3339_utc` drops
+fractional seconds, so same-second decisions can tie). Using the export time
+instead would let a late replay of the first session overwrite the revision.
+
+This example syncs a source that holds two rules, `churn` and `renewal`.
+A stale check only protects keys present in the input. If you replay only
+`churn`, finishing the sync removes `renewal` (unless the
+[safety check](#replace-semantics-and-the-safety-check) stops the run) even
+when the server keeps the stored `churn` snippet. Send the current full
+snapshot on every run, including unchanged rules. An older export can still
+drop rules added since then or restore rules deleted since then (both keys
+survive below only because the key set didn't change, and the final partial
+replay shows what not to send).
+
+```python
+from unitycatalog.knowledge.connectors.framework import Connector, SnippetItem, sync
+from unitycatalog.knowledge.testing import FakeKnowledgeServer
+
+
+class DecisionSnapshot(Connector):
+    name = "decision_snapshot"
+    description = "Reviewed decisions from a complete project snapshot"
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def items(self):
+        for key, rule, reference, decided_at in self.rows:
+            yield SnippetItem(
+                external_id=key,
+                display_name=key,
+                body=f"{rule}\n\nEvidence: {reference}",
+                source_update_time=decided_at,
+            )
+
+
+def test_decision_replay():
+    fake = FakeKnowledgeServer()
+    client = fake.client()
+    source = client.create_source("Retention decisions")["name"]
+    first = ("churn", "Include trials.", "review-7", "2026-03-01T12:00:00Z")
+    revised = ("churn", "Exclude trials.", "review-9", "2026-03-02T12:00:00Z")
+    other = ("renewal", "Count extensions.", "review-8", "2026-03-01T12:00:00Z")
+
+    def publish(*rows):
+        return sync(client, source, DecisionSnapshot(rows)).counts
+
+    assert publish(first, other)["CREATED"] == 2
+    assert publish(revised, other)["REPLACED"] == 1
+    assert publish(revised, other)["UNCHANGED"] == 2
+    assert publish(first, other)["STALE"] == 1
+    stored = fake.source_snippets(source)
+    assert set(stored) == {"churn", "renewal"}
+    assert stored["churn"]["snippet"]["body"] == "Exclude trials.\n\nEvidence: review-9"
+
+    # What not to send: this partial replay drops one key, below the safety check's limit.
+    assert publish(first)["STALE"] == 1
+    assert set(fake.source_snippets(source)) == {"churn"}
+```
 
 ## Registering
 
