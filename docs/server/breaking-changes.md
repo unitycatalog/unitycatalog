@@ -24,6 +24,11 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   by file name (200 replay or 409 conflict), and pruned versions compare file contents (200, 409,
   or 500 `COMMIT_STATE_UNKNOWN` if a file cannot be read).
 
+**An unencoded semicolon in a request path is rejected.**
+
+- Every API now returns HTTP 400 when a request path contains an unencoded `;`. Before, the server ignored the `;`
+  and the rest of that path segment, so a request to delete `a;b` deleted `a`. Encode it as `%3B`.
+
 ## 0.8.0
 
 ### Breaking changes

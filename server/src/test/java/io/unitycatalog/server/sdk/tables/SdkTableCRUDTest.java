@@ -42,6 +42,7 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +95,27 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       return session.get(StagingTableDAO.class, UUID.fromString(tableId));
     }
+  }
+
+  @Test
+  public void testRawSemicolonInPathIsRejected() throws Exception {
+    TableInfo table = createAndVerifyExternalTable();
+    String path = "/api/2.1/unity-catalog/tables/" + TestUtils.TABLE_FULL_NAME;
+
+    // Armeria would drop ";b" and delete the table
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRaw(serverConfig, "DELETE", path + ";b", Optional.empty()),
+        ErrorCode.INVALID_ARGUMENT,
+        "must be encoded as %3B");
+    // An encoded semicolon is part of the name
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRaw(serverConfig, "DELETE", path + "%3Bb", Optional.empty()),
+        ErrorCode.TABLE_NOT_FOUND,
+        TestUtils.TABLE_NAME + ";b");
+    // The table is still there, and a semicolon in the query is allowed
+    HttpResponse<String> get = TestUtils.sendRawGet(serverConfig, path + "?unused=a;b");
+    assertThat(get.statusCode()).isEqualTo(200);
+    assertThat(get.body()).contains(table.getTableId());
   }
 
   @Test

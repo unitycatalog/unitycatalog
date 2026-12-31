@@ -2,6 +2,8 @@ package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linecorp.armeria.server.annotation.Delete;
 import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.Head;
@@ -13,10 +15,12 @@ import io.unitycatalog.client.delta.model.DeltaErrorType;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.utils.TestUtils;
 import java.lang.reflect.Method;
+import java.net.http.HttpResponse;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -88,6 +92,25 @@ public class SdkDeltaConfigTest extends BaseServerTest {
         () -> configApi.getConfig("nonexistent", "1.0"),
         DeltaErrorType.NO_SUCH_CATALOG_EXCEPTION,
         "nonexistent");
+  }
+
+  @Test
+  public void testRawSemicolonOnUnmatchedPathGetsErrorFormatOfItsApi() throws Exception {
+    String deltaPath = "/api/2.1/unity-catalog/delta/";
+    HttpResponse<String> response =
+        TestUtils.sendRawGet(serverConfig, deltaPath + "v1/no-such-route;x");
+    assertThat(response.statusCode()).isEqualTo(400);
+    JsonNode error = new ObjectMapper().readTree(response.body()).path("error");
+    assertThat(error.path("code").asInt()).isEqualTo(400);
+    assertThat(error.path("type").asText())
+        .isEqualTo(DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION.getValue());
+    assertThat(error.path("message").asText()).contains("must be encoded as %3B");
+
+    // The preview commits API next to it uses UC's format.
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRawGet(serverConfig, deltaPath + "preview/no-such-route;x"),
+        ErrorCode.INVALID_ARGUMENT,
+        "must be encoded as %3B");
   }
 
   /** The {@code "METHOD /v1/..."} signatures a handler method is routed on. */

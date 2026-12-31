@@ -14,6 +14,7 @@ import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.Http1HeaderNaming;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
+import com.linecorp.armeria.common.RequestTarget;
 import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
@@ -36,8 +37,10 @@ import io.opensharing.http.ApiJson;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.DeltaApiExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
+import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.exception.ServiceExceptionHandlingDecorator;
 import io.unitycatalog.server.exception.UnroutedIcebergRequestHandler;
 import io.unitycatalog.server.service.AuthService;
@@ -55,8 +58,11 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,15 +72,17 @@ import org.slf4j.LoggerFactory;
  * each annotated service with {@code annotate}, overloaded per service type so the argument picks
  * the {@link ServiceProtocol} and with it the base path, body mapper, and response converter. The
  * error dialect is not chosen here: the service supplies its own via {@link
- * RegisteredService#exceptionHandler()}. Those overloads funnel through the single private {@link
- * #register}, the only place this class registers an annotated service, so every route of these
- * services is wired the same way, including the PAYLOAD-source gate in front of body binding.
- * {@link #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
- * prefixes, and {@link #build()} builds the server.
+ * RegisteredService#exceptionHandler()}. The one exception is the semicolon check, which uses the
+ * format set with {@link #pathExceptionHandler} for the path, if there is one. Those overloads
+ * funnel through the single private {@link #register}, the only place this class registers an
+ * annotated service, so every route of these services is wired the same way, including the
+ * PAYLOAD-source gate in front of body binding. {@link #withSecurityDecorators} attaches
+ * caller-supplied access/auth decorators to the API path prefixes, and {@link #build()} builds the
+ * server.
  *
  * <p>{@link #selfAuthenticated} is the one other way routes get here. Those routes authenticate
- * their own callers and lie outside the API path prefixes, so they get neither the decorators nor
- * the gate.
+ * their own callers and lie outside the API path prefixes, so they get neither the security
+ * decorators nor the gate, but do get the semicolon check.
  *
  * <p>{@link UnityCatalogServer} bootstraps the collaborators (Hibernate, authorizer, repositories),
  * constructs the service handlers, and decides whether authorization is enabled; this class turns
@@ -139,6 +147,8 @@ public class ArmeriaServerBuilder {
   private final List<List<String>> credentialPaths = new ArrayList<>();
   // The segments of the base paths of the APIs those prefixes are part of.
   private final List<List<String>> credentialBasePaths = new ArrayList<>();
+  // Error formats by path prefix, each ending in "/". The first prefix that matches wins.
+  private final Map<String, ExceptionHandlerFunction> pathExceptionHandlers = new LinkedHashMap<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -178,6 +188,9 @@ public class ArmeriaServerBuilder {
     // on any virtual host.
     this.armeriaServerBuilder.errorHandler(
         new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/"));
+    pathExceptionHandler(basePath + ICEBERG_RELATIVE_PATH, IcebergRestExceptionHandler.INSTANCE);
+    // Not all of "delta": delta/preview/commits answers in UC's format.
+    pathExceptionHandler(basePath + "delta/v1", DeltaApiExceptionHandler.INSTANCE);
     this.authorizationEnabled = serverProperties.isAuthorizationEnabled();
     this.ucMapper =
         JsonMapper.builder()
@@ -249,6 +262,16 @@ public class ArmeriaServerBuilder {
   }
 
   /**
+   * Sets the error format of a request that the semicolon check rejects, for the paths under {@code
+   * pathPrefix}. Needed where the matched route can't name its format: {@link #selfAuthenticated}
+   * routes, and paths that match no route. Register a nested path before the path that contains it.
+   */
+  ArmeriaServerBuilder pathExceptionHandler(String pathPrefix, ExceptionHandlerFunction handler) {
+    pathExceptionHandlers.put(pathPrefix.endsWith("/") ? pathPrefix : pathPrefix + "/", handler);
+    return this;
+  }
+
+  /**
    * Keeps a credential that is part of a path, such as the code of an OpenSharing activation link,
    * out of the request log. The log leaves out what follows {@code pathPrefix}. For a request that
    * finds no route, it leaves out what follows {@code basePath}: such a request may be {@code
@@ -308,6 +331,51 @@ public class ArmeriaServerBuilder {
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
     return this;
+  }
+
+  /**
+   * Rejects a request path with an unencoded {@code ;} on the whole API virtual host, including the
+   * {@link #selfAuthenticated} routes. Armeria drops the {@code ;} and the rest of its segment as
+   * matrix variables, so a request for {@code a;b} would otherwise act on {@code a}. Register after
+   * the security decorators, so that they never authorize the shortened path.
+   */
+  ArmeriaServerBuilder withSemicolonCheck() {
+    // Without authorization there are no security decorators to render the exception.
+    apiVirtualHost.decorator(
+        delegate ->
+            new GlobalExceptionHandlingDecorator(
+                delegate.decorate(
+                    (next, ctx, req) -> {
+                      if (!isTruncated(ctx.routingContext().requestTarget())) {
+                        return next.serve(ctx, req);
+                      }
+                      BaseException rejection =
+                          new BaseException(
+                              ErrorCode.INVALID_ARGUMENT,
+                              "A semicolon in a request path must be encoded as %3B");
+                      Optional<ExceptionHandlerFunction> handler =
+                          findPathExceptionHandler(ctx.path());
+                      if (handler.isPresent()) {
+                        return handler.get().handleException(ctx, req, rejection);
+                      }
+                      throw rejection;
+                    })));
+    return this;
+  }
+
+  private Optional<ExceptionHandlerFunction> findPathExceptionHandler(String path) {
+    return pathExceptionHandlers.entrySet().stream()
+        .filter(entry -> (path + "/").startsWith(entry.getKey()))
+        .map(Map.Entry::getValue)
+        .findFirst();
+  }
+
+  /**
+   * Whether Armeria dropped part of the path. Looking for a {@code ;} instead would also reject
+   * {@code %3B} when Armeria's {@code allowSemicolonInPathComponent} flag is on, which decodes it.
+   */
+  static boolean isTruncated(RequestTarget target) {
+    return !target.path().equals(target.maybePathWithMatrixVariables());
   }
 
   /**

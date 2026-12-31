@@ -383,9 +383,10 @@ public class UnityCatalogServer implements AutoCloseable {
     // Init security decorators
     addSecurityDecorators(
         armeriaServerBuilder, unityCatalogServerBuilder.serverProperties, authorizer, repositories);
-    // Armeria runs decorators in reverse registration order. Register request logging after
-    // security so it wraps authentication (logging 401/403 as well), and metrics last so it wraps
-    // both and records rejected requests.
+    // Armeria runs decorators in reverse registration order. Register the semicolon check after
+    // security so it runs first, request logging after both so it also logs the requests they
+    // reject, and metrics last so it records those requests too.
+    armeriaServerBuilder.withSemicolonCheck();
     armeriaServerBuilder.withRequestLogging();
     if (metrics != null) {
       armeriaServerBuilder.meterRegistry(metrics.registry());
@@ -613,7 +614,13 @@ public class UnityCatalogServer implements AutoCloseable {
         OpenSharingLifecycle.start(serverProperties, repositories, authorizer);
     armeriaServerBuilder.annotate("opensharing/provider", openSharing.providerService());
     armeriaServerBuilder
+        .pathExceptionHandler(
+            BASE_PATH + "opensharing/provider", openSharing.providerService().exceptionHandler())
         .selfAuthenticated(openSharing::mountRecipientApi)
+        .pathExceptionHandler(
+            openSharing.recipientIcebergApiPath(), openSharing.recipientIcebergExceptionHandler())
+        .pathExceptionHandler(
+            openSharing.recipientApiPath(), openSharing.recipientExceptionHandler())
         .credentialPath(openSharing.recipientApiPath(), openSharing.activationPath());
   }
 

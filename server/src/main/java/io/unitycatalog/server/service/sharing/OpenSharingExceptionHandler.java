@@ -12,13 +12,23 @@ import io.unitycatalog.server.exception.ErrorCode;
 import java.util.concurrent.CompletionException;
 
 /**
- * Renders every failure on OpenSharing's provider routes as OpenSharing's {@code {errorCode,
- * message}} body. A failure UC raises itself, such as an authentication or authorization rejection,
- * keeps its status.
+ * Renders failures with one of OpenSharing's own handlers: on the provider routes, as OpenSharing's
+ * {@code {errorCode, message}} body. A failure UC raises itself, such as an authentication or
+ * authorization rejection, keeps its status.
  */
 final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
 
-  private final ApiExceptionHandler openSharing = new ApiExceptionHandler();
+  private final ExceptionHandlerFunction openSharing;
+
+  /** Renders failures in the format of OpenSharing's provider API. */
+  OpenSharingExceptionHandler() {
+    this(new ApiExceptionHandler());
+  }
+
+  /** Renders failures with {@code openSharing}, the handler of another OpenSharing API. */
+  OpenSharingExceptionHandler(ExceptionHandlerFunction openSharing) {
+    this.openSharing = openSharing;
+  }
 
   @Override
   public HttpResponse handleException(ServiceRequestContext ctx, HttpRequest req, Throwable cause) {
