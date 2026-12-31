@@ -13,7 +13,9 @@ import io.unitycatalog.control.ApiException;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
@@ -306,6 +308,18 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
             serverConfig, List.of("group", "remove-member", "--id", id, "--member", ada));
     assertThat(memberIds(group)).containsExactly(bob);
 
+    // A member id with surrounding spaces still removes the member, and it is added back with
+    // spaces too.
+    group =
+        executeCliCommand(
+            serverConfig,
+            List.of("group", "remove-member", "--id", id, "--member", " " + bob + " "));
+    assertThat(memberIds(group)).isEmpty();
+    group =
+        executeCliCommand(
+            serverConfig, List.of("group", "add-member", "--id", id, "--member", " " + bob + " "));
+    assertThat(memberIds(group)).containsExactly(bob);
+
     // A second group, created with several members: ids are split on commas and trimmed, and an
     // empty entry is skipped. Then a duplicate name.
     for (String members : List.of(ada + "," + bob, " " + ada + " , " + bob + ",,")) {
@@ -347,12 +361,46 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
         .extracting(g -> g.get("name").asText())
         .containsExactly("empty");
 
+    // A page that is followed by more groups says where the next one starts, on stderr; the last
+    // page says nothing.
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    PrintStream oldErr = System.err;
+    try {
+      System.setErr(new PrintStream(err));
+      assertThat(executeCliCommand(serverConfig, List.of("group", "list", "--count", "1")))
+          .extracting(g -> g.get("name").asText())
+          .containsExactly("data-platform");
+      assertThat(err.toString()).contains("--start_index 2");
+      err.reset();
+      // The server starts a page below 1 at 1, so the hint follows the start it used.
+      executeCliCommand(
+          serverConfig, List.of("group", "list", "--start_index", "0", "--count", "1"));
+      assertThat(err.toString()).contains("--start_index 2");
+      err.reset();
+      executeCliCommand(serverConfig, List.of("group", "list"));
+      assertThat(err.toString()).doesNotContain("--start_index");
+    } finally {
+      System.setErr(oldErr);
+    }
+
     // Delete; the group is gone.
     executeCliCommand(serverConfig, List.of("group", "delete", "--id", id));
     ApiException gone = refusedCommand(List.of("group", "get", "--id", id));
     assertThat(gone.getCode()).isEqualTo(404);
     assertThat(gone.getResponseBody()).contains("Group not found: " + id);
 
+    serverConfig.setAuthToken("");
+  }
+
+  @Test
+  public void testGroupListRejectsInvalidPagination() {
+    serverConfig.setAuthToken(securityContext.createServiceToken());
+    for (String flag : List.of("--count", "--start_index")) {
+      assertThatThrownBy(
+              () -> executeCliCommand(serverConfig, List.of("group", "list", flag, "abc")))
+          .as(flag)
+          .isInstanceOf(RuntimeException.class);
+    }
     serverConfig.setAuthToken("");
   }
 }

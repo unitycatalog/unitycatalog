@@ -21,6 +21,7 @@ import io.unitycatalog.control.ApiException;
 import io.unitycatalog.control.api.GroupsApi;
 import io.unitycatalog.control.model.GroupMember;
 import io.unitycatalog.control.model.GroupResource;
+import io.unitycatalog.control.model.GroupResourceList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,7 +62,7 @@ public class GroupCli {
         output = patchGroup(groupsApi, json, "add", "members", memberValue(json));
         break;
       case REMOVE_MEMBER:
-        output = patchGroup(groupsApi, json, "remove", memberFilter(json), null);
+        output = patchGroup(groupsApi, json, "remove", "members", memberValue(json));
         break;
       default:
         printEntityHelp(GROUP);
@@ -94,12 +95,28 @@ public class GroupCli {
   private static String listGroups(GroupsApi groupsApi, JSONObject json)
       throws JsonProcessingException, ApiException {
     String filter = json.optString(CliParams.FILTER.getServerParam(), null);
-    int startIndex = json.optInt(CliParams.START_INDEX.getServerParam(), 1);
-    int count = json.optInt(CliParams.COUNT.getServerParam(), 100);
+    int startIndex = 1;
+    int count = 100;
+    if (json.has(CliParams.START_INDEX.getServerParam())) {
+      startIndex = json.getInt(CliParams.START_INDEX.getServerParam());
+    }
+    if (json.has(CliParams.COUNT.getServerParam())) {
+      count = json.getInt(CliParams.COUNT.getServerParam());
+    }
+    GroupResourceList response = groupsApi.listGroups(filter, startIndex, count);
     List<Map<String, Object>> groups =
-        groupsApi.listGroups(filter, startIndex, count).getResources().stream()
+        response.getResources().stream()
             .map(GroupCli::fromGroupResource)
             .collect(Collectors.toList());
+    // The server caps a page, so say where the next page starts rather than hide the rest. The
+    // server starts a page below 1 at 1 and returns the start it used, so the hint follows that.
+    int pageStart = response.getStartIndex() != null ? response.getStartIndex() : startIndex;
+    int nextIndex = pageStart + groups.size();
+    if (!groups.isEmpty()
+        && response.getTotalResults() != null
+        && nextIndex <= response.getTotalResults()) {
+      System.err.println("More groups follow; use --start_index " + nextIndex);
+    }
     return objectWriter.writeValueAsString(groups);
   }
 
@@ -115,11 +132,7 @@ public class GroupCli {
   }
 
   private static List<Map<String, String>> memberValue(JSONObject json) {
-    return List.of(Map.of("value", json.getString(CliParams.MEMBER.getServerParam())));
-  }
-
-  private static String memberFilter(JSONObject json) {
-    return "members[value eq \"" + json.getString(CliParams.MEMBER.getServerParam()) + "\"]";
+    return List.of(Map.of("value", json.getString(CliParams.MEMBER.getServerParam()).trim()));
   }
 
   /** Sends one SCIM PATCH operation (RFC 7644, section 3.5.2) and returns the changed group. */
