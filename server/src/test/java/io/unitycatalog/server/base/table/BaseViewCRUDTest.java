@@ -324,6 +324,11 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
             ErrorCode.INVALID_ARGUMENT,
             "Invalid type_json for column c"),
         Arguments.of(
+            "duplicate column name",
+            new UpdateTable().columns(List.of(COLUMNS.get(0), COLUMNS.get(0))),
+            ErrorCode.INVALID_ARGUMENT,
+            "Duplicate column name: as_int"),
+        Arguments.of(
             "non-existent dependency",
             new UpdateTable()
                 .viewDefinition("SELECT 1")

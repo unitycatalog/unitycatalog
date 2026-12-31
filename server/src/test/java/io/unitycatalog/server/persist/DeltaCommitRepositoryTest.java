@@ -123,6 +123,42 @@ public class DeltaCommitRepositoryTest {
   }
 
   @Test
+  public void metadataCommitWithDuplicateColumnNameIsRejected() {
+    assertInvalidSchemaCommitRejected(
+        schema(column(), column().name("C").position(1)),
+        "Duplicate column name (case-insensitive): C");
+  }
+
+  @Test
+  public void firstMetadataCommitWithDuplicateColumnNameIsRejected() {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    List<ColumnInfo> before = columns();
+    DeltaCommit first =
+        commit(1L, new DeltaMetadata().schema(schema(column(), column().name("C").position(1))));
+    assertThatThrownBy(() -> commits.postCommit(first))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage("Duplicate column name (case-insensitive): C");
+    assertThat(columns()).isEqualTo(before);
+    DeltaGetCommits getCommits =
+        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
+    assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(0L);
+  }
+
+  @Test
+  public void replayedCommitWithDuplicateColumnNameIsAccepted() {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    DeltaCommit commit = commit(1L, new DeltaMetadata().schema(schema(column())));
+    commits.postCommit(commit);
+    List<ColumnInfo> before = columns();
+
+    // Older servers accepted duplicate names, so a client may still send such a commit again.
+    commit.getMetadata().setSchema(schema(column(), column().position(1)));
+    commits.postCommit(commit);
+    assertThat(columns()).isEqualTo(before);
+  }
+
+  @Test
   public void metadataCommitWithInvalidSecondSchemaColumnIncludesIndex() {
     assertInvalidSchemaCommitRejected(
         schema(column(), column().name(null).position(1)),
@@ -190,7 +226,8 @@ public class DeltaCommitRepositoryTest {
     // An invalid schema gets the same error with and without another metadata field.
     for (DeltaMetadata metadata :
         List.of(new DeltaMetadata().description("new"), new DeltaMetadata())) {
-      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema));
+      // Version 1 has no published file, so this also shows that the schema is checked first.
+      DeltaCommit invalid = commit(2L, metadata.schema(invalidSchema)).latestBackfilledVersion(1L);
       assertThatThrownBy(() -> commits.postCommit(invalid), "%s", metadata)
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
