@@ -406,6 +406,42 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # log4j2ConfigOverride replaces the whole Log4j 2 file as it is, and a change to it restarts the server.
+          log4j2() {
+            helm template uc helm --show-only templates/server/configmap.yaml "$@" \
+              | yq '.data["server.log4j2.properties.template"]'
+          }
+          log4j2_sum() {
+            helm template uc helm --show-only templates/server/deployment.yaml "$@" \
+              | yq '.spec.template.metadata.annotations["checksum/log4j2Config"]'
+          }
+          override=helm/ci/log4j2-override.properties
+          [ "$(log4j2 --set-file server.log4j2ConfigOverride=$override)" = "$(cat $override)" ]
+          a="$(log4j2_sum --set-file server.log4j2ConfigOverride=$override)"
+          b="$(log4j2_sum --set-string 'server.log4j2ConfigOverride=rootLogger.level=error')"
+          grep -qxE '[0-9a-f]{64}' <<<"$a"
+          grep -qxE '[0-9a-f]{64}' <<<"$b"
+          [ "$a" != "$b" ]
+          # Without it, server.logLevel sets the root level and the audit appender stays.
+          out="$(log4j2 --set server.logLevel=debug)"
+          grep -qx 'rootLogger.level=debug' <<<"$out"
+          grep -qx 'appender.auditFile.type=RollingFile' <<<"$out"
+          # The other multiline values also render when their first line is indented. The chart adds lines after
+          # some of them, so only the leading lines are compared.
+          starts_with_override() {
+            [ "$(head -n "$(wc -l <"$override")" <<<"$1")" = "$(cat "$override")" ]
+          }
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml \
+            --set-file server.config.override=$override --set-file server.db.overrideConfig=$override)"
+          starts_with_override "$(yq '.data["server.properties.template"]' <<<"$out")"
+          starts_with_override "$(yq '.data["hibernate.properties.template"]' <<<"$out")"
+          ssl=(--set server.db.type=postgresql --set server.db.postgresqlConfig.ssl.enabled=true
+            --set-file server.db.postgresqlConfig.ssl.rootCert=$override)
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml "${ssl[@]}")"
+          starts_with_override "$(yq '.data["dbcaroot.crt"]' <<<"$out")"
+          out="$(helm template uc helm --show-only templates/server/deployment.yaml "${ssl[@]}")"
+          starts_with_override "$(yq '.spec.template.spec.initContainers[].env[]
+            | select(.name == "DB_ROOT_CERT") | .value' <<<"$out")"
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
