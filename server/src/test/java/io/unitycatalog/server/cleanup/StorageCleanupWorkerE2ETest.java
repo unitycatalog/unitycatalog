@@ -6,7 +6,15 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.adobe.testing.s3mock.junit5.S3MockExtension;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.model.CreateCredentialRequest;
+import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.VolumeType;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
@@ -25,6 +33,8 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -51,14 +61,16 @@ import software.amazon.awssdk.services.s3.S3Client;
  * managed table or volume queues a cleanup task, and the worker reclaims the object prefix while
  * leaving siblings untouched. The local case runs against a real temp directory through the
  * server's own {@link FileOperations}; the S3 cases run against an in-process S3-compatible server
- * (s3mock), stubbing only the {@code getCleanupFileIO} seam to hand {@link S3FileIO} the s3mock
- * client (credential vending has no storage-endpoint override yet). The repositories, the DB task,
+ * (s3mock), most of them stubbing only the {@code getCleanupFileIO} seam to hand {@link S3FileIO}
+ * the s3mock client. Those with an external location stub nothing. The repositories, the DB task,
  * and the worker itself are real throughout.
  */
 @ExtendWith(S3MockExtension.class)
 class StorageCleanupWorkerE2ETest {
   private static final String CATALOG = "catalog";
   private static final String SCHEMA = "schema";
+  private static final String CREDENTIAL = "credential";
+  private static final String LOCATION = "location";
 
   @RegisterExtension
   public static final S3MockExtension S3_MOCK = S3MockExtension.builder().silent().build();
@@ -92,7 +104,7 @@ class StorageCleanupWorkerE2ETest {
 
     repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".vol");
 
-    assertThat(localWorker().runOnce()).isTrue();
+    assertThat(serverWorker().runOnce()).isTrue();
     assertThat(Files.exists(volumeDir)).isFalse();
     assertThat(findTask(volumeId)).isNull();
   }
@@ -159,7 +171,7 @@ class StorageCleanupWorkerE2ETest {
 
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "tbl");
 
-    assertThat(localWorker().runOnce()).isTrue();
+    assertThat(serverWorker().runOnce()).isTrue();
     assertThat(Files.exists(tableDir)).isFalse();
     assertThat(findTask(tableId)).isNull();
   }
@@ -221,7 +233,7 @@ class StorageCleanupWorkerE2ETest {
     assertThat(findTask(tableId).getResourceType()).isEqualTo(ManagedResourceType.REGISTERED_TABLE);
     assertThat(findTask(tableId).getStorageRoot())
         .isEqualTo(hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null);
-    assertThat(localWorker().runOnce()).isTrue();
+    assertThat(serverWorker().runOnce()).isTrue();
     assertThat(Files.readString(marker)).isEqualTo("keep");
     StorageCleanupTaskDAO task = findTask(tableId);
     if (replaceAncestor || !hasBoundary || missingBoundary) {
@@ -236,7 +248,7 @@ class StorageCleanupWorkerE2ETest {
         Files.move(unavailable, root);
         sessionFactory.inTransaction(
             session -> session.get(StorageCleanupTaskDAO.class, tableId).setLeaseExpiresAt(null));
-        assertThat(localWorker().runOnce()).isTrue();
+        assertThat(serverWorker().runOnce()).isTrue();
         assertThat(findTask(tableId).getCompletedAt()).isNotNull();
         assertThat(directory).doesNotExist();
       }
@@ -268,6 +280,64 @@ class StorageCleanupWorkerE2ETest {
         .containsExactlyInAnyOrder(
             "root/tables/other/keep", "root/tables/" + tableId + "-sibling/keep");
     assertThat(findTask(tableId)).isNull();
+  }
+
+  /**
+   * The files of a dropped table are deleted although its external location was deleted with force
+   * before the cleanup ran. Unlike the other S3 cases this one stubs nothing: the server looks up
+   * the credential and builds the S3 client itself, from the location's endpoint and key pair.
+   */
+  @Test
+  void workerDeletesDroppedTableAfterItsExternalLocationIsForceDeleted() {
+    UUID tableId = dropTableUnderS3Location();
+
+    repositories.getExternalLocationRepository().deleteExternalLocation(LOCATION, true);
+
+    assertThat(serverWorker().runOnce()).isTrue();
+    assertThat(remainingKeys()).containsExactly("root/tables/other/keep");
+    assertThat(findTask(tableId)).isNull();
+  }
+
+  /** Deleting the credential with force as well abandons the cleanup and leaves the files. */
+  @Test
+  void forceDeletingTheCredentialTooLeavesTheFiles() {
+    UUID tableId = dropTableUnderS3Location();
+
+    repositories.getExternalLocationRepository().deleteExternalLocation(LOCATION, true);
+    repositories.getCredentialRepository().deleteCredential(CREDENTIAL, true);
+
+    assertThat(findTask(tableId)).isNull();
+    assertThat(serverWorker().runOnce()).isFalse();
+    assertThat(remainingKeys())
+        .containsExactlyInAnyOrder(
+            "root/tables/other/keep", "root/tables/" + tableId + "/part-0.parquet");
+  }
+
+  /**
+   * A cleanup whose worker crashed is not abandoned when its credential is deleted with force. The
+   * attempt after its lease expires abandons it, and leaves the files.
+   */
+  @Test
+  void nextAttemptAbandonsTheCleanupOfADeletedCredential() {
+    UUID tableId = dropTableUnderS3Location();
+    repositories.getExternalLocationRepository().deleteExternalLocation(LOCATION, true);
+    assertThat(
+            repositories
+                .getStorageCleanupTaskRepository()
+                .claim(Duration.ofMinutes(5), Duration.ZERO))
+        .isPresent();
+    repositories.getCredentialRepository().deleteCredential(CREDENTIAL, true);
+    assertThat(findTask(tableId)).isNotNull();
+    sessionFactory.inTransaction(
+        session ->
+            session.find(StorageCleanupTaskDAO.class, tableId).setLeaseExpiresAt(new Date(0)));
+
+    assertThat(serverWorker().runOnce()).isTrue();
+
+    assertThat(findTask(tableId)).isNull();
+    assertThat(remainingKeys())
+        .containsExactlyInAnyOrder(
+            "root/tables/other/keep", "root/tables/" + tableId + "/part-0.parquet");
   }
 
   @ParameterizedTest(name = "nested model cleanup: modelFirst={0}")
@@ -307,7 +377,7 @@ class StorageCleanupWorkerE2ETest {
             .deletedAt(new Date(modelFirst ? 2 : 1))
             .build());
 
-    try (StorageCleanupWorker worker = localWorker()) {
+    try (StorageCleanupWorker worker = serverWorker()) {
       assertThat(worker.runOnce()).isTrue();
       assertThat(findTask(modelFirst ? modelId : versionId)).isNull();
       StorageCleanupTaskDAO pending = findTask(modelFirst ? versionId : modelId);
@@ -332,8 +402,48 @@ class StorageCleanupWorkerE2ETest {
     }
   }
 
-  /** Real FileOperations: local (file://) cleanup resolves to SimpleLocalFileIO, no credentials. */
-  private StorageCleanupWorker localWorker() {
+  /**
+   * Creates an external location on s3mock with its credential, then stores and drops a managed
+   * table under it.
+   */
+  private UUID dropTableUnderS3Location() {
+    s3.createBucket(b -> b.bucket(bucket));
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      repositories
+          .getCredentialRepository()
+          .addCredential(
+              new CreateCredentialRequest()
+                  .name(CREDENTIAL)
+                  .purpose(CredentialPurpose.STORAGE)
+                  .s3CompatibleAccessKey(
+                      new S3CompatibleAccessKeyRequest()
+                          .accessKeyId("test-key")
+                          .secretAccessKey("test-secret")));
+      repositories
+          .getExternalLocationRepository()
+          .addExternalLocation(
+              new CreateExternalLocation()
+                  .name(LOCATION)
+                  .url("s3://" + bucket + "/root")
+                  .credentialName(CREDENTIAL)
+                  .endpoint("http://localhost:" + S3_MOCK.getHttpPort())
+                  .pathStyleAccess(true));
+    }
+    UUID tableId = UUID.randomUUID();
+    seedManagedTable("tbl", tableId, "s3://" + bucket + "/root/tables/" + tableId);
+    putObjects("root/tables/" + tableId, "part-0.parquet");
+    putObjects("root/tables/other", "keep");
+    repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "tbl");
+    return tableId;
+  }
+
+  /**
+   * Real FileOperations: local (file://) cleanup resolves to SimpleLocalFileIO, no credentials, and
+   * S3 cleanup uses the credential that the server finds for the path.
+   */
+  private StorageCleanupWorker serverWorker() {
     return new StorageCleanupWorker(
         repositories.getStorageCleanupTaskRepository(),
         repositories.getFileOperations(),
@@ -436,6 +546,8 @@ class StorageCleanupWorkerE2ETest {
   private static ServerProperties testServerProperties() {
     Properties properties = new Properties();
     properties.setProperty("server.env", "test");
+    properties.setProperty(
+        Property.CREDENTIAL_ENCRYPTION_KEY.getKey(), TestUtils.CREDENTIAL_ENCRYPTION_KEY);
     return new ServerProperties(properties);
   }
 

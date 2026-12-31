@@ -1,6 +1,7 @@
 package io.unitycatalog.server.cleanup;
 
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.CleanupCredentialDeletedException;
 import io.unitycatalog.server.observability.StorageCleanupMetrics;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.CleanupTaskRepository;
@@ -156,6 +157,19 @@ public final class StorageCleanupWorker implements AutoCloseable {
       // Counted by this attempt's outcome, even when finish() returns false because the lease
       // expired: the files were deleted, and a later attempt records its own result.
       metrics.recordSuccess(claim.resourceType());
+    } catch (CleanupCredentialDeletedException exception) {
+      // Thrown before this attempt deletes any file. No retry can succeed, so end the task.
+      LOGGER.warn(
+          "Abandoning storage cleanup for {} {} at {}: its storage credential was deleted. Any"
+              + " remaining files are left behind.",
+          claim.resourceType(),
+          claim.resourceId(),
+          claim.storageLocation());
+      try {
+        taskRepository.finish(claim.resourceId(), claim.leaseToken());
+      } finally {
+        metrics.recordFailure(claim.resourceType());
+      }
     } catch (Exception exception) {
       // Surface the failure to operators: the DB only keeps a sanitized class-name string, so
       // without this a stuck cleanup is invisible. Location/id are the resource's own managed

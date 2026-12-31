@@ -4,7 +4,9 @@ import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_CATALOG_PRE
 import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_SCHEMA_PREFIX;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Lists;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.CleanupCredentialDeletedException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableType;
@@ -148,6 +150,9 @@ public class ExternalLocationUtils {
 
   private static final DaoClassInfo PENDING_CLEANUP_TASK_DAO_INFO =
       new DaoClassInfo(StorageCleanupTaskDAO.class, "storageLocation", "completedAt IS NULL");
+
+  /** Keeps each statement's parameters well under the 65,535 that PostgreSQL and MySQL allow. */
+  private static final int PIN_BATCH_SIZE = 1000;
 
   private static final DaoClassInfo REGISTERED_TABLE_RESERVATION_DAO_INFO =
       new DaoClassInfo(
@@ -614,6 +619,120 @@ public class ExternalLocationUtils {
                   : new CoveringCredential.Covered(credentialDAO);
             })
         .orElseGet(CoveringCredential.NotCovered::new);
+  }
+
+  /**
+   * Finds the credential to clean up a dropped object's storage with: that of the external location
+   * covering the path, otherwise the one {@link #pinCredentialToPendingCleanups} kept on the task.
+   *
+   * @param url the storage path to clean up
+   * @param resourceId the dropped object's ID, which is its cleanup task's ID
+   * @return the location and credential, or empty if no location covers the path and none was kept
+   * @throws CleanupCredentialDeletedException if the kept credential was deleted
+   * @throws BaseException as for {@link #getExternalLocationCredentialForPath(NormalizedURL)}
+   */
+  public Optional<LocationCredential> getCleanupCredential(NormalizedURL url, UUID resourceId) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            getExternalLocationCredentialForPath(session, url, () -> {})
+                .or(() -> getPinnedCredential(session, url, resourceId)),
+        "Failed to get storage credential for cleanup",
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
+  }
+
+  private static Optional<LocationCredential> getPinnedCredential(
+      Session session, NormalizedURL url, UUID resourceId) {
+    StorageCleanupTaskDAO task = session.get(StorageCleanupTaskDAO.class, resourceId);
+    if (task == null || task.getCredentialId() == null) {
+      return Optional.empty();
+    }
+    CredentialDAO credential = session.get(CredentialDAO.class, task.getCredentialId());
+    if (credential == null) {
+      // Falling back to the server's own configuration could delete as an unrelated identity.
+      throw new CleanupCredentialDeletedException(
+          String.format("The storage credential to clean up '%s' no longer exists.", url));
+    }
+    // Stands in for the removed location; never persisted.
+    ExternalLocationDAO location =
+        ExternalLocationDAO.builder()
+            .url(url.toString())
+            .credentialId(credential.getId())
+            .endpoint(task.getEndpoint())
+            .pathStyleAccess(task.getPathStyleAccess())
+            .build();
+    return Optional.of(new LocationCredential(location, credential));
+  }
+
+  /**
+   * Keeps an external location's credential and S3-compatible settings on the pending cleanups at
+   * or under its URL, so they can still finish once the location no longer covers them. Call it
+   * before changing the location, in the same transaction.
+   *
+   * @param url the location's current URL
+   */
+  public static void pinCredentialToPendingCleanups(
+      Session session, NormalizedURL url, ExternalLocationDAO location) {
+    setPinnedCredential(
+        session,
+        url,
+        location.getCredentialId(),
+        location.getEndpoint(),
+        location.getS3PathStyleAccess());
+  }
+
+  /**
+   * Removes what {@link #pinCredentialToPendingCleanups} kept from the pending cleanups at or under
+   * the URL of a location that now covers them. They use that location's credential, so deleting
+   * the kept one must neither be refused for them nor abandon them.
+   *
+   * @param url the location's new URL
+   */
+  public static void unpinCredentialFromPendingCleanups(Session session, NormalizedURL url) {
+    setPinnedCredential(session, url, null, null, null);
+  }
+
+  private static void setPinnedCredential(
+      Session session,
+      NormalizedURL url,
+      UUID credentialId,
+      String endpoint,
+      Boolean pathStyleAccess) {
+    List<UUID> taskIds =
+        ExternalLocationUtils.<StorageCleanupTaskDAO>generateEntitiesDAOsWithURLOverlapQuery(
+                session,
+                url,
+                PENDING_CLEANUP_TASK_DAO_INFO,
+                /* limit= */ Integer.MAX_VALUE,
+                /* includeParent= */ false,
+                /* includeSelf= */ true,
+                /* includeSubdir= */ true)
+            .stream()
+            .map(StorageCleanupTaskDAO::getId)
+            // The order in which the database sorts UUIDs, unlike UUID#compareTo.
+            .sorted(Comparator.comparing(UUID::toString))
+            .toList();
+    // Updates only these columns: writing the whole entity could undo a worker's concurrent lease.
+    for (List<UUID> batch : Lists.partition(taskIds, PIN_BATCH_SIZE)) {
+      // Locked in id order, as CleanupTaskRepository#abandonForCredential locks them, so the two
+      // can't deadlock.
+      session
+          .createSelectionQuery(
+              "SELECT id FROM StorageCleanupTaskDAO WHERE id IN (:ids) ORDER BY id", UUID.class)
+          .setParameter("ids", batch)
+          .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+          .getResultList();
+      session
+          .createMutationQuery(
+              "UPDATE StorageCleanupTaskDAO SET credentialId = :credentialId, endpoint = :endpoint,"
+                  + " pathStyleAccess = :pathStyleAccess WHERE id IN (:ids)")
+          .setParameter("credentialId", credentialId, UUID.class)
+          .setParameter("endpoint", endpoint, String.class)
+          .setParameter("pathStyleAccess", pathStyleAccess, Boolean.class)
+          .setParameter("ids", batch)
+          .executeUpdate();
+    }
   }
 
   private static Optional<ExternalLocationDAO> getExternalLocationForPath(

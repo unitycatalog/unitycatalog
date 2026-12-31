@@ -6,6 +6,7 @@ import io.unitycatalog.server.persist.CleanupTaskRepository.CleanupFailureReport
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -47,5 +48,10 @@ final class AuditingCleanupTaskRepository implements CleanupTaskRepository {
   @Override
   public boolean finish(UUID resourceId, UUID leaseToken) {
     return delegate.finish(resourceId, leaseToken);
+  }
+
+  @Override
+  public List<String> abandonForCredential(Session session, UUID credentialId) {
+    return delegate.abandonForCredential(session, credentialId);
   }
 }

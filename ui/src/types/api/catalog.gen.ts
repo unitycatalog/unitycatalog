@@ -3608,7 +3608,7 @@ export interface operations {
   deleteCredential: {
     parameters: {
       query?: {
-        /** @description Force deletion even if there are dependent external locations. The dependent external locations are kept, and they have no credential until they are updated with a new credential_name. */
+        /** @description Force deletion even if there are dependent external locations. The dependent external locations are kept, and they have no credential until they are updated with a new credential_name. Also required while pending storage cleanups use the credential; those not already running are abandoned. */
         force?: boolean;
       };
       header?: never;

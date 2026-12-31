@@ -243,6 +243,7 @@ public class ExternalLocationRepository {
                   .createdBy(callerId)
                   .build();
           session.persist(externalLocationDAO);
+          ExternalLocationUtils.unpinCredentialFromPendingCleanups(session, url);
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, externalLocationDAO.getId(), callerId);
@@ -365,10 +366,13 @@ public class ExternalLocationRepository {
           if (updateExternalLocation.getUrl() != null) {
             lockExternalLocationUrls(session);
           }
-          // The location, then its credential, are locked on their first read in this session.
+          // The location, then its credentials, are locked on their first read in this session.
           ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
+          }
+          if (updateExternalLocation.getUrl() != null) {
+            lockCredentials(session, existingLocation, updateExternalLocation.getCredentialName());
           }
           String storedUrl = existingLocation.getUrl();
           String storedEndpoint = existingLocation.getEndpoint();
@@ -408,9 +412,9 @@ public class ExternalLocationRepository {
             validateUrlNotUsedByAnyExternalLocation(
                 session, url, Optional.of(existingLocation.getId()));
             if (Boolean.TRUE.equals(updateExternalLocation.getForce())) {
-              warnIfInUse(
+              warnAndPinIfInUse(
                   session,
-                  existingLocation.getUrl(),
+                  existingLocation,
                   Optional.of(url),
                   "Changing the URL of external location '" + name + "' to " + url);
             } else {
@@ -420,6 +424,7 @@ public class ExternalLocationRepository {
               }
             }
             existingLocation.setUrl(url.toString());
+            ExternalLocationUtils.unpinCredentialFromPendingCleanups(session, url);
           }
           if (updateExternalLocation.getComment() != null) {
             existingLocation.setComment(updateExternalLocation.getComment());
@@ -565,9 +570,10 @@ public class ExternalLocationRepository {
             throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
           }
           if (force) {
-            warnIfInUse(
+            lockCredentials(session, existingLocation, /* newCredentialName= */ null);
+            warnAndPinIfInUse(
                 session,
-                existingLocation.getUrl(),
+                existingLocation,
                 Optional.empty(),
                 "Deleting external location '" + name + "'");
           } else {
@@ -597,6 +603,27 @@ public class ExternalLocationRepository {
           ErrorCode.INTERNAL,
           "No metastore found. Please check if the server is initialized properly.");
     }
+  }
+
+  /**
+   * Locks the location's credential and the one an update sets, if any. Call it before changing
+   * pending cleanups: a forced credential delete also locks the credential first and its cleanups
+   * second, so the two can't deadlock, and it either finds the cleanups that kept the credential or
+   * is seen here as committed.
+   *
+   * @param newCredentialName the credential the update sets, or null if it sets none
+   */
+  private static void lockCredentials(
+      Session session, ExternalLocationDAO location, String newCredentialName) {
+    session
+        // In id order, as the startup re-encryption locks them. Only the ids are read here, so the
+        // lock comes with the first read of each credential.
+        .createSelectionQuery(
+            "SELECT id FROM CredentialDAO WHERE id = :id OR name = :name ORDER BY id", UUID.class)
+        .setParameter("id", location.getCredentialId())
+        .setParameter("name", newCredentialName, String.class)
+        .getResultList()
+        .forEach(id -> RepositoryUtils.getForUpdate(session, CredentialDAO.class, id));
   }
 
   /**
@@ -651,6 +678,24 @@ public class ExternalLocationRepository {
                   "Cannot accept an external location that duplicates or overlaps with existing "
                       + "external location");
             });
+  }
+
+  /**
+   * Before a forced delete, or a forced change to {@code newUrl}, warns if that leaves the external
+   * location in use, and keeps its credential on the pending cleanups that lose it. The credential
+   * ID is kept even if the credential was already deleted: the cleanup is then abandoned on its
+   * next attempt, rather than run with the server's own configuration.
+   */
+  private static void warnAndPinIfInUse(
+      Session session,
+      ExternalLocationDAO location,
+      Optional<NormalizedURL> newUrl,
+      String action) {
+    warnIfInUse(session, location.getUrl(), newUrl, action);
+    storedUrlToCheck(location.getUrl())
+        .filter(url -> newUrl.isEmpty() || !ExternalLocationUtils.stillCovers(newUrl.get(), url))
+        .ifPresent(
+            url -> ExternalLocationUtils.pinCredentialToPendingCleanups(session, url, location));
   }
 
   /**

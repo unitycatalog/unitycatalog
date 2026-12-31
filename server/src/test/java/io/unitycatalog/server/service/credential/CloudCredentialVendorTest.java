@@ -151,6 +151,28 @@ public class CloudCredentialVendorTest {
     verifyNoInteractions(externalLocationUtils);
   }
 
+  /** A cleanup looks its credential up by task, so it finds one kept from a removed location. */
+  @Test
+  public void testCleanupUsesTheCredentialKeptOnItsTask() {
+    reset(externalLocationUtils);
+    CredentialDAO credential = Mockito.mock(CredentialDAO.class);
+    NormalizedURL path = NormalizedURL.from("gs://bucket/table");
+    UUID resourceId = UUID.randomUUID();
+    when(externalLocationUtils.getCleanupCredential(path, resourceId))
+        .thenReturn(
+            Optional.of(
+                new LocationCredential(Mockito.mock(ExternalLocationDAO.class), credential)));
+    CloudCredentialVendor cloud = Mockito.mock(CloudCredentialVendor.class);
+    when(cloud.vendCredential(any())).thenReturn(new TemporaryCredentials());
+
+    new StorageCredentialVendorImpl(cloud, externalLocationUtils, serverProperties, s3BucketRegions)
+        .vendCredential(path, CredentialContext.READ_WRITE, CredentialUse.cleanup(resourceId));
+
+    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(cloud).vendCredential(context.capture());
+    assertThat(context.getValue().getCredentialDAO()).containsSame(credential);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void testRegistrationUsesS3LocationSnapshotWithoutAnotherLookup(boolean isPathStyle) {
@@ -535,20 +557,24 @@ public class CloudCredentialVendorTest {
    * {@link #S3_ENDPOINT} when the credential is S3-compatible, or no external location when empty.
    */
   private void locate(Optional<CredentialDAO> credential) {
-    doReturn(
-            credential.map(
-                dao ->
-                    new LocationCredential(
-                        ExternalLocationDAO.builder()
-                            .name("location")
-                            .endpoint(
-                                dao.getCredentialType() == CredentialType.S3_COMPATIBLE
-                                    ? S3_ENDPOINT
-                                    : null)
-                            .build(),
-                        dao)))
+    Optional<LocationCredential> found =
+        credential.map(
+            dao ->
+                new LocationCredential(
+                    ExternalLocationDAO.builder()
+                        .name("location")
+                        .endpoint(
+                            dao.getCredentialType() == CredentialType.S3_COMPATIBLE
+                                ? S3_ENDPOINT
+                                : null)
+                        .build(),
+                    dao));
+    // A test vends for a client or for a cleanup, which look the credential up differently.
+    lenient()
+        .doReturn(found)
         .when(externalLocationUtils)
         .getExternalLocationCredentialForPath(any());
+    lenient().doReturn(found).when(externalLocationUtils).getCleanupCredential(any(), any());
   }
 
   /**

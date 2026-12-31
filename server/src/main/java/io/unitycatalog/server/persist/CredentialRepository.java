@@ -283,6 +283,25 @@ public class CredentialRepository {
                       + externalLocationDAO.getName()
                       + "'");
             }
+            // Checked after the locations: a forced location delete pins the credential in the
+            // commit that removes the location, so one of the two checks sees it.
+            if (isUsedByPendingCleanup(session, existingCredential.getId())) {
+              throw new BaseException(
+                  ErrorCode.FAILED_PRECONDITION,
+                  "Credential still used by pending storage cleanup. Set force to true to delete it"
+                      + " anyway, which leaves the files behind.");
+            }
+          } else {
+            for (String location :
+                repositories
+                    .getStorageCleanupTaskRepository()
+                    .abandonForCredential(session, existingCredential.getId())) {
+              LOGGER.warn(
+                  "Deleting credential '{}' with force abandons the storage cleanup of {}. Its"
+                      + " files are left behind.",
+                  name,
+                  location);
+            }
           }
           session.remove(existingCredential);
           LOGGER.info("Deleted credential: {}", name);
@@ -429,9 +448,22 @@ public class CredentialRepository {
     return query.uniqueResult();
   }
 
+  /** Whether a pending cleanup kept this credential when its external location was removed. */
+  private static boolean isUsedByPendingCleanup(Session session, UUID credentialId) {
+    return !session
+        .createQuery(
+            "SELECT id FROM StorageCleanupTaskDAO WHERE credentialId = :value AND completedAt IS"
+                + " NULL",
+            UUID.class)
+        .setParameter("value", credentialId)
+        .setMaxResults(1)
+        .getResultList()
+        .isEmpty();
+  }
+
   /**
-   * Rejects changing the type of a credential that an external location uses, since a location with
-   * a credential has an endpoint exactly when that credential is {@code s3_compatible_access_key}.
+   * Rejects changing the type of a credential that an external location or a pending cleanup uses,
+   * since either has an endpoint exactly when its credential is {@code s3_compatible_access_key}.
    */
   private void validateTypeKeptWhileUsed(
       Session session, CredentialDAO credentialDAO, CredentialType newType) {
@@ -441,6 +473,11 @@ public class CredentialRepository {
         credentialDAO.getCredentialType() == newType
             || getExternalLocationDAOUsingCredential(session, credentialDAO.getId()) == null,
         "Cannot change the type of credential '%s' while an external location uses it.",
+        credentialDAO.getName());
+    ValidationUtils.checkArgument(
+        credentialDAO.getCredentialType() == newType
+            || !isUsedByPendingCleanup(session, credentialDAO.getId()),
+        "Cannot change the type of credential '%s' while a pending storage cleanup uses it.",
         credentialDAO.getName());
   }
 

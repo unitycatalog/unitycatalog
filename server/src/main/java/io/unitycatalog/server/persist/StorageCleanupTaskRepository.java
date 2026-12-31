@@ -7,9 +7,11 @@ import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 
@@ -165,6 +167,43 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
         },
         "Failed to complete storage cleanup task",
         /* readOnly= */ false);
+  }
+
+  @Override
+  public List<String> abandonForCredential(Session session, UUID credentialId) {
+    String abandonable =
+        " WHERE credentialId = :credentialId AND completedAt IS NULL AND leaseToken IS NULL";
+    // Locked, so no worker can claim a task between this query and the changes below.
+    List<String> locations =
+        session
+            .createSelectionQuery(
+                "FROM StorageCleanupTaskDAO" + abandonable + " ORDER BY id",
+                StorageCleanupTaskDAO.class)
+            .setParameter("credentialId", credentialId)
+            .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+            .getResultList()
+            .stream()
+            .map(StorageCleanupTaskDAO::getStorageLocation)
+            .toList();
+    if (locations.isEmpty()) {
+      return locations;
+    }
+    session
+        .createMutationQuery(
+            "UPDATE StorageCleanupTaskDAO SET completedAt = :now, leaseExpiresAt = NULL"
+                + abandonable
+                + " AND resourceType = :registered")
+        .setParameter("now", currentDatabaseTime(session))
+        .setParameter("credentialId", credentialId)
+        .setParameter("registered", ManagedResourceType.REGISTERED_TABLE)
+        .executeUpdate();
+    session
+        .createMutationQuery(
+            "DELETE FROM StorageCleanupTaskDAO" + abandonable + " AND resourceType <> :registered")
+        .setParameter("credentialId", credentialId)
+        .setParameter("registered", ManagedResourceType.REGISTERED_TABLE)
+        .executeUpdate();
+    return locations;
   }
 
   // Package-private and non-static so a test can stub the database clock (via a Mockito spy) to

@@ -23,7 +23,8 @@ import lombok.experimental.SuperBuilder;
     name = "uc_storage_cleanup_tasks",
     indexes = {
       @Index(name = "uc_storage_cleanup_tasks_deleted_idx", columnList = "deleted_at"),
-      @Index(name = "uc_storage_cleanup_tasks_lease_idx", columnList = "lease_expires_at")
+      @Index(name = "uc_storage_cleanup_tasks_lease_idx", columnList = "lease_expires_at"),
+      @Index(name = "uc_storage_cleanup_tasks_credential_idx", columnList = "credential_id")
     })
 @AttributeOverride(
     name = "id",
@@ -65,4 +66,24 @@ public class StorageCleanupTaskDAO extends IdentifiableDAO {
 
   @Column(name = "last_error", length = 2048)
   private String lastError;
+
+  /**
+   * The storage credential to clean up with when no external location covers the storage location.
+   * Set, with the two fields below, when the covering external location is deleted or moved away
+   * with force. An ID rather than a copy, so a rotated credential still applies.
+   *
+   * <p>Not a foreign key: the ID stays when the credential is deleted with force, so that a cleanup
+   * still running then is abandoned on its next attempt, rather than fall back to the server's own
+   * configuration.
+   */
+  @Column(name = "credential_id")
+  private UUID credentialId;
+
+  /** The endpoint of the location that was deleted or moved away; null unless S3-compatible. */
+  @Column(name = "endpoint", length = ExternalLocationDAO.MAX_ENDPOINT_LENGTH)
+  private String endpoint;
+
+  /** The path style of the location that was deleted or moved away; null unless S3-compatible. */
+  @Column(name = "path_style_access")
+  private Boolean pathStyleAccess;
 }
