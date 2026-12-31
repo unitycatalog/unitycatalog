@@ -571,21 +571,23 @@ public class MetadataServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"a#b", "a?b"})
-  public void newMetadataLocationAcceptsLocalPathWithQueryOrFragmentCharacters(
-      String directory, @TempDir Path root) {
-    assumeFalse(directory.contains("?") && File.separatorChar == '\\', "Windows rejects '?'");
-    Path tableRoot = root.resolve(directory);
-    NormalizedURL tableLocation = NormalizedURL.from(tableRoot.toUri());
+  @ValueSource(strings = {"/metadata?x", "/metadata#x", "/metadata?", "/metadata#"})
+  public void prepareTableLocationRejectsCloudWriteMetadataPathWithQueryOrFragment(String suffix) {
+    NormalizedURL tableLocation = NormalizedURL.from("s3://bucket/table");
     TableMetadata metadata =
         TableMetadata.newTableMetadata(
             new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
             PartitionSpec.unpartitioned(),
             tableLocation.toString(),
-            Map.of(TableProperties.WRITE_METADATA_LOCATION, tableLocation + "/metadata"));
+            Map.of(TableProperties.WRITE_METADATA_LOCATION, tableLocation + suffix));
 
-    assertThatCode(() -> MetadataService.newMetadataLocation(metadata, 0, tableLocation))
-        .doesNotThrowAnyException();
+    assertThatThrownBy(() -> metadataService.prepareTableLocation(metadata, tableLocation))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure).hasMessageContaining("must not contain a query or a fragment");
+            });
   }
 
   @Test
