@@ -32,6 +32,9 @@ public class UserDAO extends IdentifiableDAO {
   @Column(name = "email")
   private String email;
 
+  @Column(name = "email_type")
+  private String emailType;
+
   @Column(name = "external_id")
   private String externalId;
 
@@ -52,6 +55,7 @@ public class UserDAO extends IdentifiableDAO {
         .id(UUID.fromString(user.getId()))
         .name(user.getName())
         .email(user.getEmail())
+        .emailType(user.getEmailType())
         .externalId(user.getExternalId())
         .state(user.getState().name())
         .pictureUrl(user.getPictureUrl())
@@ -65,6 +69,7 @@ public class UserDAO extends IdentifiableDAO {
         .id(getId().toString())
         .name(getName())
         .email(getEmail())
+        .emailType(getEmailType())
         .externalId(getExternalId())
         .state(User.StateEnum.fromValue(getState()))
         .pictureUrl(getPictureUrl())

@@ -30,12 +30,16 @@ public class Scim2Utils {
       pictureUrl = "";
     }
 
+    // An email with no stored type, such as one stored before types were kept, is reported as work.
+    String emailType = user.getEmailType() == null ? "work" : user.getEmailType();
+
     UserResource userResource = new UserResource();
     userResource
         .setUserName(user.getEmail())
         .setDisplayName(user.getName())
         .setName(new Name().setFormatted(user.getName()))
-        .setEmails(List.of(new Email().setValue(user.getEmail()).setType("work").setPrimary(true)))
+        .setEmails(
+            List.of(new Email().setValue(user.getEmail()).setType(emailType).setPrimary(true)))
         .setPhotos(List.of(new Photo().setValue(URI.create(pictureUrl))));
     userResource.setId(user.getId());
     userResource.setMeta(meta);

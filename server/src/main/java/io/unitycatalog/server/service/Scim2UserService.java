@@ -76,6 +76,7 @@ import java.util.stream.Stream;
  *   <li>name - maps to SCIM displayName, else name.formatted, else name.givenName and
  *       name.familyName, else the email
  *   <li>email - maps to SCIM primary email, else the work email, else the first one
+ *   <li>emailType - maps to the SCIM type of that email, returned as work when none is stored
  *   <li>externalId - maps to SCIM external id
  *   <li>userName - maps to SCIM primary email
  * </ul>
@@ -102,7 +103,7 @@ public class Scim2UserService implements ScimService {
       Stream.of(ACTIVE, DISPLAY_NAME, EXTERNAL_ID, GIVEN_NAME, FAMILY_NAME)
           .collect(Collectors.toMap(a -> a.toLowerCase(Locale.ROOT), a -> a));
   private static final String CORE_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
-  // The uc_users.name and uc_users.external_id columns are varchar(255).
+  // The uc_users.name, uc_users.external_id and uc_users.email_type columns are varchar(255).
   private static final int MAX_LENGTH = 255;
   private final UserRepository userRepository;
   private final UnityCatalogAuthorizer authorizer;
@@ -177,6 +178,7 @@ public class Scim2UserService implements ScimService {
               CreateUser.builder()
                   .name(name)
                   .email(primaryEmail.getValue())
+                  .emailType(emailType(primaryEmail))
                   .active(userResource.getActive())
                   .externalId(userResource.getExternalId())
                   .pictureUrl(pictureUrl)
@@ -222,6 +224,7 @@ public class Scim2UserService implements ScimService {
             .name(userName(userResource).orElse(null))
             .active(userResource.getActive())
             .externalId(userResource.getExternalId())
+            .emailType(storedEmailType(userResource, existing))
             .build();
 
     return asUserResource(userRepository.updateUser(id, updateUser));
@@ -305,6 +308,27 @@ public class Scim2UserService implements ScimService {
                 new Scim2RuntimeException(
                     BadRequestException.invalidValue(
                         "A user needs at least one entry in emails.")));
+  }
+
+  /** The type of an email, or null when it has none; longer than the column holds is a 400. */
+  private static String emailType(Email email) {
+    return isNotBlank(email.getType()) ? checkLength("An email type", email.getType()) : null;
+  }
+
+  /**
+   * The type a PUT gives the stored email: the type of the email it selects, when that email is the
+   * stored address. A PUT cannot change the address, so when it selects another email or none, this
+   * is null and the stored type is kept.
+   */
+  private static String storedEmailType(UserResource userResource, User existing) {
+    List<Email> emails = userResource.getEmails();
+    if (emails == null || emails.stream().noneMatch(e -> isNotBlank(e.getValue()))) {
+      return null;
+    }
+    Email selected = chooseEmail(emails);
+    return Names.lower(selected.getValue()).equals(existing.getEmail())
+        ? emailType(selected)
+        : null;
   }
 
   /** The single name UC stores for a SCIM user; empty if the request carries none. */

@@ -265,6 +265,9 @@ components:
         email:
           description: The email address of the user.
           type: string
+        email_type:
+          description: The SCIM type of the user's email, such as work or home.
+          type: string
         external_id:
           description: The external identifier of the user.
           type: string

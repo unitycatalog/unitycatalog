@@ -44,6 +44,7 @@ public class UserRepository {
             .id(UUID.randomUUID().toString())
             .name(createUser.getName())
             .email(email)
+            .emailType(createUser.getEmailType())
             .externalId(createUser.getExternalId())
             .state(
                 Boolean.FALSE.equals(createUser.getActive())
@@ -214,6 +215,9 @@ public class UserRepository {
             }
             changes.put("externalId", updateUser.getExternalId());
           }
+          if (updateUser.getEmailType() != null) {
+            changes.put("emailType", updateUser.getEmailType());
+          }
           if (!changes.isEmpty()) {
             lockAndUpdate(session, userDAO, id, changes);
           }
@@ -258,6 +262,7 @@ public class UserRepository {
     remaining.remove("name", locked.getName());
     remaining.remove("state", locked.getState());
     remaining.remove("externalId", locked.getExternalId());
+    remaining.remove("emailType", locked.getEmailType());
     if (!remaining.isEmpty()) {
       RepositoryUtils.updateByKey(session, locked, Map.of(), remaining, notFound);
     }

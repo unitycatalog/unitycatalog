@@ -141,6 +141,8 @@ export interface components {
       name: string;
       /** @description The email address of the user. */
       email: string;
+      /** @description The SCIM type of the user's email, such as work or home. */
+      email_type?: string;
       /** @description The external identifier of the user. */
       external_id?: string;
       /**

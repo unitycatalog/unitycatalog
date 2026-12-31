@@ -9,6 +9,7 @@ public class CreateUser {
 
   private String name;
   private String email;
+  private String emailType;
   private String externalId;
   private Boolean active;
   private String pictureUrl;
