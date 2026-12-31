@@ -2533,6 +2533,26 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(namespaceProperties(TestUtils.SCHEMA_NAME))
         .containsOnly(Map.entry("keep", "me"), Map.entry("added", "value"));
 
+    // The patch stamps updated_at and updated_by over stale stored values.
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .getSchema(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME)
+                .getSchemaId());
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> {
+              setColumn(session, SchemaInfoDAO.class, id, "updatedAt", new java.util.Date(1000L));
+              setColumn(session, SchemaInfoDAO.class, id, "updatedBy", "stale-user");
+            });
+    updateNamespace(propertiesPath, "{\"updates\": {\"stamp\": \"x\"}}");
+    SchemaInfo stamped =
+        schemaOperations.getSchema(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME);
+    assertThat(stamped.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(stamped.getUpdatedBy()).isNotEqualTo("stale-user");
+    updateNamespace(propertiesPath, "{\"removals\": [\"stamp\"]}");
+
     // Removing every key leaves the namespace with none. Worth pinning separately: a patch that
     // ends in an empty property set is what a later "nothing to write" shortcut would get wrong.
     resp = postJson(propertiesPath, "{\"removals\": [\"keep\", \"added\"], \"updates\": {}}");
