@@ -84,7 +84,9 @@ def check_sbt_errors_plain_under_ci() -> None:
                             capture_output=True, text=True, check=False)
     output = result.stdout + result.stderr
     assert result.returncode == 1, f"{command!r} exited with {result.returncode}\n{output}"
-    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
+    match = re.search(r"^Full log: (.+)$", output, re.MULTILINE)
+    assert match, f"no Full log line in the output of {command!r}:\n{output}"
+    log = Path(match.group(1))
     plain = [line for line in log.read_text(errors="replace").splitlines()
              if line.startswith("[error]")]
     assert plain, f"no plain [error] line in {log}; the script printed:\n{output}"
@@ -482,7 +484,9 @@ def check_parallel_run() -> None:
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"{command!r} exited with {result.returncode}\n{output}"
 
-    log = Path(re.search(r"^Full log: (.+)$", output, re.MULTILINE).group(1))
+    match = re.search(r"^Full log: (.+)$", output, re.MULTILINE)
+    assert match, f"no Full log line in the output of {command!r}:\n{output}"
+    log = Path(match.group(1))
     assert log.is_file(), f"the log is missing after the run: {log}"
     log_text = log.read_text()
     assert re.search(r"unitycatalog-client: \d+ suites in 2 test JVMs", log_text), (
@@ -495,6 +499,25 @@ def check_parallel_run() -> None:
     assert SEED_ROW in rows, f"{DURATIONS} lost its earlier rows across `clean`"
     assert any(row.startswith("io.unitycatalog.client.") and not row.startswith(SLOW_SUITE + ",")
                for row in rows), f"no client suites in {DURATIONS}"
+
+
+def check_missing_log_line_shows_output() -> None:
+    # When a run prints no `Full log:` line, the checks must show its output, not an AttributeError.
+    real_run = subprocess.run
+    for check, returncode in ((check_sbt_errors_plain_under_ci, 1), (check_parallel_run, 0)):
+        subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(
+            command, returncode, stdout="stdout-marker\n", stderr="stderr-marker\n")
+        try:
+            check()
+        except AssertionError as e:
+            for expected in ("no Full log line", "stdout-marker", "stderr-marker"):
+                assert expected in str(e), f"{expected!r} missing from: {e}"
+        except Exception as e:
+            raise AssertionError(f"expected an assertion with the run's output, got {e!r}") from e
+        else:
+            raise AssertionError(f"{check.__name__} passed although the run printed no log line")
+        finally:
+            subprocess.run = real_run
 
 
 def main() -> None:
@@ -519,6 +542,7 @@ def main() -> None:
     check_database_legs_run_tests()
     check_sbt_errors_plain_under_ci()
     check_parallel_run()
+    check_missing_log_line_shows_output()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
 
 
