@@ -15,6 +15,7 @@ import com.linecorp.armeria.common.Http1HeaderNaming;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.SessionProtocol;
+import com.linecorp.armeria.common.logging.RequestLog;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.common.util.Exceptions;
@@ -33,6 +34,13 @@ import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.opensharing.http.ApiJson;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.instrumentation.api.instrumenter.AttributesExtractor;
+import io.opentelemetry.instrumentation.armeria.v1_3.ArmeriaServerTelemetry;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
@@ -58,6 +66,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -135,7 +144,7 @@ public class ArmeriaServerBuilder {
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
   private final JacksonResponseConverterFunction openSharingResponseConverter;
-  // The segments of the path prefixes followed by a credential, which the request log leaves out.
+  // The segments of the path prefixes followed by a credential, which logs and spans leave out.
   private final List<List<String>> credentialPaths = new ArrayList<>();
   // The segments of the base paths of the APIs those prefixes are part of.
   private final List<List<String>> credentialBasePaths = new ArrayList<>();
@@ -250,9 +259,9 @@ public class ArmeriaServerBuilder {
 
   /**
    * Keeps a credential that is part of a path, such as the code of an OpenSharing activation link,
-   * out of the request log. The log leaves out what follows {@code pathPrefix}. For a request that
-   * finds no route, it leaves out what follows {@code basePath}: such a request may be {@code
-   * pathPrefix} misspelled, and its credential is then still valid.
+   * out of the request log and the request spans. They leave out what follows {@code pathPrefix}.
+   * For a request that finds no route, they leave out what follows {@code basePath}: such a request
+   * may be {@code pathPrefix} misspelled, and its credential is then still valid.
    *
    * @param basePath the path of the API that {@code pathPrefix} is part of
    * @param pathPrefix the path that a credential follows
@@ -319,7 +328,7 @@ public class ArmeriaServerBuilder {
   ArmeriaServerBuilder withRequestLogging() {
     apiVirtualHost.decorator(
         (delegate, ctx, req) -> {
-          REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx));
+          REQUEST_LOGGER.info("{} {}", ctx.method(), redactedPath(ctx));
           return delegate.serve(ctx, req);
         });
     return this;
@@ -329,9 +338,9 @@ public class ArmeriaServerBuilder {
    * The request's path, without the credential that follows a {@link #credentialPath} prefix. The
    * prefix also counts when it is written another way: in another case, percent-encoded, or with
    * empty or {@code .} segments. A request that finds no route may carry a credential however its
-   * path is written, so under the base path of such a prefix only the base path is logged for it.
+   * path is written, so under the base path of such a prefix only the base path is kept for it.
    */
-  private String loggedPath(ServiceRequestContext ctx) {
+  private String redactedPath(ServiceRequestContext ctx) {
     String path = ctx.path();
     if (credentialPaths.isEmpty()) {
       return path;
@@ -342,11 +351,11 @@ public class ArmeriaServerBuilder {
     } catch (IllegalArgumentException e) {
       decoded = path;
     }
-    String logged = withoutWhatFollows(credentialPaths, decoded);
-    if (logged == null && ctx.config().route().isFallback()) {
-      logged = withoutWhatFollows(credentialBasePaths, decoded);
+    String redacted = withoutWhatFollows(credentialPaths, decoded);
+    if (redacted == null && ctx.config().route().isFallback()) {
+      redacted = withoutWhatFollows(credentialBasePaths, decoded);
     }
-    return logged == null ? path : logged;
+    return redacted == null ? path : redacted;
   }
 
   /** {@code path} without what follows the first of {@code prefixes} it begins with, or null. */
@@ -436,6 +445,87 @@ public class ArmeriaServerBuilder {
     apiVirtualHost.decorator(
         MetricCollectingService.newDecorator(MeterIdPrefixFunction.ofDefault("http.server")));
     return this;
+  }
+
+  /**
+   * Installs a decorator on the API virtual host that opens one OpenTelemetry server span per
+   * request, named after the route pattern ({@code http.route}) and carrying the method and
+   * response status. Register it last so it wraps the auth, exception and metrics decorators:
+   * rejected requests get spans too, with the status the client saw. Not on the observability
+   * virtual host, so probes and scrapes are not traced.
+   *
+   * <p>The route is the handler's own pattern with path parameters in OpenAPI's braces ({@code
+   * /catalogs/{name}}, not Armeria's {@code /catalogs/:name}). It can differ from the path in the
+   * API specification, for example where one specified path has a handler per securable type.
+   *
+   * <p>With a no-op {@link OpenTelemetry} the decorator records nothing. The server passes the
+   * instance given to {@link UnityCatalogServer.Builder#openTelemetry}, or else {@link
+   * io.opentelemetry.api.GlobalOpenTelemetry}, which records spans only when an OpenTelemetry agent
+   * or SDK registers itself there (for example the OpenTelemetry Java agent, or dd-java-agent with
+   * {@code DD_TRACE_OTEL_ENABLED=true}).
+   */
+  ArmeriaServerBuilder withRequestTracing(OpenTelemetry openTelemetry) {
+    ArmeriaServerTelemetry telemetry =
+        ArmeriaServerTelemetry.builder(openTelemetry)
+            .addAttributesExtractor(new RequestSpanAttributes())
+            .setSpanNameExtractorCustomizer(unused -> ArmeriaServerBuilder::requestSpanName)
+            .build();
+    // Armeria carries its own context to the blocking pool and the event loop, but not
+    // OpenTelemetry's. This decorator runs inside the span's scope and makes the span current
+    // wherever Armeria's context is, so spans started by the auth checks and handlers are its
+    // children.
+    apiVirtualHost.decorator(
+        (delegate, ctx, req) -> {
+          Context spanContext = Context.current();
+          ctx.hook(spanContext::makeCurrent);
+          return delegate.serve(ctx, req);
+        });
+    apiVirtualHost.decorator(telemetry.createDecorator());
+    return this;
+  }
+
+  private static final AttributeKey<String> HTTP_ROUTE = AttributeKey.stringKey("http.route");
+  private static final AttributeKey<String> URL_PATH = AttributeKey.stringKey("url.path");
+  private static final Pattern PATH_PARAMETER = Pattern.compile("/:([^/]+)");
+
+  /** The method and route, or only the method for a request that finds no route. */
+  private static String requestSpanName(ServiceRequestContext ctx) {
+    String method = ctx.method().name();
+    return ctx.config().route().isFallback() ? method : method + " " + openApiRoute(ctx);
+  }
+
+  /** The matched route with path parameters as {@code {name}}, e.g. {@code /catalogs/{name}}. */
+  private static String openApiRoute(ServiceRequestContext ctx) {
+    return PATH_PARAMETER.matcher(ctx.config().route().patternString()).replaceAll("/{$1}");
+  }
+
+  /**
+   * Overwrites the {@code http.route} the instrumentation set with {@link #openApiRoute}, or
+   * removes it for a request that finds no route, and overwrites its {@code url.path} with {@link
+   * #redactedPath}. Runs after the built-in HTTP extractor, so its values win.
+   */
+  private final class RequestSpanAttributes
+      implements AttributesExtractor<ServiceRequestContext, RequestLog> {
+    @Override
+    public void onStart(
+        AttributesBuilder attributes, Context parentContext, ServiceRequestContext ctx) {
+      if (!ctx.config().route().isFallback()) {
+        attributes.put(HTTP_ROUTE, openApiRoute(ctx));
+      } else if (attributes instanceof Attributes recorded) {
+        // The instrumentation has already recorded Armeria's catch-all pattern, and its builder
+        // ignores AttributesBuilder#remove.
+        recorded.asMap().remove(HTTP_ROUTE);
+      }
+      attributes.put(URL_PATH, redactedPath(ctx));
+    }
+
+    @Override
+    public void onEnd(
+        AttributesBuilder attributes,
+        Context context,
+        ServiceRequestContext ctx,
+        RequestLog log,
+        Throwable error) {}
   }
 
   /** Registers a server lifecycle listener (used to start/stop background probes). */

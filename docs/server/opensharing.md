@@ -119,9 +119,10 @@ on the volume, or is deleted or disabled, the request finds no such table or vol
 it is read or vended. The listings of a share's tables and volumes show what was shared, so they
 still name it.
 
-The server keeps activation codes out of its request log, because whoever has a code gets the
-recipient's token. A request under `/api/1.0/opensharing` that finds no route may be a misspelled
-activation link, so the log records only that base path for it.
+The server keeps activation codes out of its request log and its
+[request spans](observability.md#request-tracing), because whoever has a code gets the recipient's
+token. A request under `/api/1.0/opensharing` that finds no route may be a misspelled activation link,
+so they record only that base path for it. A tracing agent's own spans can still record the full path.
 
 ## Storage credentials
 
