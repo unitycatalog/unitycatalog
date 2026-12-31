@@ -39,7 +39,7 @@ public class UCTableProperties {
           PROP_TABLE_TYPE);
 
   // Carries the `updated_at` of a loaded view to `replaceView`, since `ALTER VIEW` copies the
-  // properties of the view Spark loaded into the replacement. Never persisted.
+  // properties of the view Spark loaded into the replacement. Views never persist it.
   public static final String VIEW_LOADED_UPDATED_AT = "io.unitycatalog.view.loadedUpdatedAt";
 
   // Spark HiveExternalCatalog packages StructType JSON into TBLPROPERTIES so Hive metastore
@@ -108,10 +108,10 @@ public class UCTableProperties {
    * are first-class columns on the UC payload, but an {@code option.} key of the same name, such as
    * the CSV {@code comment} option, is a reader and writer option and is kept; {@code fs.*} is
    * session-scoped credential config; Spark datasource schema JSON duplicates {@code uc_columns}
-   * and overflows varchar(255); {@link #VIEW_LOADED_UPDATED_AT} describes one load of a view.
+   * and overflows varchar(255).
    */
   public static boolean shouldPersistProperty(String key) {
-    if (V2_TABLE_PROPERTIES.contains(key) || key.equals(VIEW_LOADED_UPDATED_AT)) {
+    if (V2_TABLE_PROPERTIES.contains(key)) {
       return false;
     }
     if (withoutOptionPrefix(key).startsWith("fs.")) {

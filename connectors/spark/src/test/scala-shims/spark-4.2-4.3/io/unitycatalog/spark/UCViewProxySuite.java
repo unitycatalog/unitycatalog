@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -36,10 +37,12 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateTable;
 import java.util.Arrays;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
@@ -958,6 +961,103 @@ public class UCViewProxySuite {
     UpdateTable update = captureUpdate("v1");
     assertThat(update.getExpectedUpdatedAt()).isEqualTo(2L);
     assertThat(update.getProperties()).doesNotContainKey(UCTableProperties.VIEW_LOADED_UPDATED_AT);
+  }
+
+  /**
+   * A stored property named like the load time survives ALTER VIEW, which does not see it. CREATE
+   * OR REPLACE VIEW drops it like any other property the statement does not list.
+   */
+  @Test
+  public void testAlterViewKeepsAStoredPropertyNamedLikeTheLoadTime() throws Exception {
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+    stubGetTable(
+        "v1",
+        plainViewRow()
+            .updatedAt(2L)
+            .properties(Map.of(UCTableProperties.VIEW_LOADED_UPDATED_AT, "custom")));
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), loaded);
+    UpdateTable altered = captureUpdate("v1");
+    assertThat(altered.getExpectedUpdatedAt()).isEqualTo(2L);
+    assertThat(altered.getProperties())
+        .containsEntry(UCTableProperties.VIEW_LOADED_UPDATED_AT, "custom");
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.createOrReplaceView(Identifier.of(NAMESPACE, "v1"), loaded);
+    assertThat(captureUpdate("v1").getProperties())
+        .doesNotContainKey(UCTableProperties.VIEW_LOADED_UPDATED_AT);
+  }
+
+  /**
+   * The HTTP client resends an update whose response was lost, and the resend conflicts with the
+   * first send. The replace succeeds if the stored view is the requested one, and fails if any part
+   * of it differs.
+   */
+  @Test
+  public void testReplaceViewConflictWithItsOwnResendSucceeds() throws Exception {
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    View view =
+        loadedViewBuilder()
+            .withComment("new")
+            .withViewDependencies(
+                org.apache.spark.sql.connector.catalog.DependencyList.of(
+                    new org.apache.spark.sql.connector.catalog.Dependency[] {
+                      org.apache.spark.sql.connector.catalog.Dependency.table(
+                          new String[] {CATALOG_NAME, SCHEMA_NAME, "events"})
+                    }))
+            .build();
+    AtomicReference<TableInfo> stored = new AtomicReference<>();
+    doAnswer(invocation -> stored.get())
+        .when(mockTablesApi)
+        .getTable(eq("test_catalog.test_schema.v1"), eq(true), eq(true), eq(false));
+    List<UnaryOperator<TableInfo>> otherClientChanges =
+        List.of(
+            row -> row.comment("other"),
+            row -> row.viewDefinition("SELECT 2 AS c"),
+            row -> row.putPropertiesItem("k", "v"),
+            row -> row.columns(List.of()),
+            row -> row.tableType(TableType.METRIC_VIEW),
+            row -> row.viewDependencies(tableDependency("other")));
+
+    stubUpdateCommitsThenConflicts(stored, UnaryOperator.identity());
+    assertThat(proxyViews.replaceView(ident, view).properties())
+        .containsEntry(TableCatalog.PROP_COMMENT, "new");
+
+    for (UnaryOperator<TableInfo> change : otherClientChanges) {
+      stubUpdateCommitsThenConflicts(stored, change);
+      assertThatThrownBy(() -> proxyViews.replaceView(ident, view))
+          .isInstanceOf(ConcurrentModificationException.class)
+          .hasMessageContaining("was changed concurrently");
+    }
+  }
+
+  private static DependencyList tableDependency(String table) {
+    String fullName = String.join(".", CATALOG_NAME, SCHEMA_NAME, table);
+    return new DependencyList()
+        .dependencies(
+            List.of(new Dependency().table(new TableDependency().tableFullName(fullName))));
+  }
+
+  /** The update is stored, then {@code change} is applied, and the caller sees a conflict. */
+  private void stubUpdateCommitsThenConflicts(
+      AtomicReference<TableInfo> stored, UnaryOperator<TableInfo> change) throws Exception {
+    stored.set(plainViewRow().viewDependencies(tableDependency("events")));
+    doAnswer(
+            invocation -> {
+              UpdateTable update = invocation.getArgument(1);
+              stored.set(
+                  change.apply(
+                      plainViewRow()
+                          .viewDependencies(tableDependency("events"))
+                          .comment(update.getComment())
+                          .properties(new HashMap<>(update.getProperties()))));
+              throw new ApiException(
+                  409, "conflict", null, "{\"error_code\":\"UPDATE_REQUIREMENT_CONFLICT\"}");
+            })
+        .when(mockTablesApi)
+        .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
   }
 
   /** A FAILED_PRECONDITION on an object that is still a view is not a missing view. */

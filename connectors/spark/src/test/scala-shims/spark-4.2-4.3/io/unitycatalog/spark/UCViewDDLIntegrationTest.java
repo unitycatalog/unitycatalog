@@ -27,9 +27,11 @@ import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.SneakyThrows;
+import org.assertj.core.api.ThrowingConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Spark 4.2 exposes the v2 {@code ViewCatalog}, so view create/drop route to Unity Catalog through
@@ -451,6 +453,28 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .hasMessageContaining("was changed concurrently");
   }
 
+  /**
+   * The HTTP client resends an update when the response to the first send is lost. The server then
+   * reports a conflict with that first send, and the statement must still succeed.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "ALTER VIEW %s AS SELECT id FROM employees WHERE id = 1",
+        "CREATE OR REPLACE VIEW %s (person COMMENT 'x') COMMENT 'c' AS SELECT name FROM employees"
+      })
+  public void testReplaceViewSucceedsWhenItsUpdateIsResent(String statement) {
+    createSessionAndView();
+    AtomicReference<TableInfo> firstSend = new AtomicReference<>();
+    onNextViewUpdate(invocation -> firstSend.set((TableInfo) invocation.callRealMethod()));
+
+    sql(statement, VIEW_FULL_NAME);
+
+    assertThat(firstSend.get()).as("the update was sent twice").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(firstSend.get());
+  }
+
   /** Without the time of the load, the update could overwrite a concurrent change unnoticed. */
   @ParameterizedTest
   @ValueSource(
@@ -505,19 +529,24 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
   }
 
   /** Runs {@code action} once, between the connector's read of the view and its update. */
-  @SneakyThrows
   private void runBeforeNextViewUpdate(Runnable action) {
+    onNextViewUpdate(invocation -> action.run());
+  }
+
+  /** Runs {@code action} once, on the connector's next update of the view and before it is sent. */
+  @SneakyThrows
+  private void onNextViewUpdate(ThrowingConsumer<InvocationOnMock> action) {
     UCSingleCatalog catalog =
         (UCSingleCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
     UCProxy proxy = spy(catalog.ucProxy());
     TablesApi tablesApi = spy(proxy.tablesApi());
-    AtomicReference<Runnable> pending = new AtomicReference<>(action);
+    AtomicReference<ThrowingConsumer<InvocationOnMock>> pending = new AtomicReference<>(action);
     doAnswer(
             invocation -> {
               // Cleared first, since the action updates the view through this catalog too.
-              Runnable next = pending.getAndSet(null);
+              ThrowingConsumer<InvocationOnMock> next = pending.getAndSet(null);
               if (next != null) {
-                next.run();
+                next.accept(invocation);
               }
               return invocation.callRealMethod();
             })

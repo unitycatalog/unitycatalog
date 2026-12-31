@@ -182,9 +182,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       case _: NoSuchViewException => createView(ident, view)
     }
 
-  /** `ALTER VIEW`: conditional on the view that Spark loaded and built `view` from. */
+  /**
+   * `ALTER VIEW`: conditional on the view that Spark loaded and built `view` from. [[toView]] hides
+   * a stored property named like the load time, so keep the stored value.
+   */
   override def replaceView(ident: Identifier, view: View): View =
-    replaceExistingView(ident, view, _ => loadedUpdatedAt(view))
+    replaceExistingView(
+      ident, view, _ => loadedUpdatedAt(view), Set(UCTableProperties.VIEW_LOADED_UPDATED_AT))
 
   /**
    * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
@@ -195,12 +199,14 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    * would keep the old one.
    *
    * The update is conditional on `expectedUpdatedAt`, which gets the row read here. A conflict is
-   * not retried, since `view` would still be the old one.
+   * not retried, since `view` would still be the old one. The properties named in `keptProperties`
+   * keep their stored value.
    */
   private def replaceExistingView(
       ident: Identifier,
       view: View,
-      expectedUpdatedAt: UCTableInfo => java.lang.Long): View = {
+      expectedUpdatedAt: UCTableInfo => java.lang.Long,
+      keptProperties: Set[String] = Set.empty): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
       .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -211,6 +217,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
           "drop it and create it again")
     }
+    Option(existing.getProperties).foreach(_.asScala.foreach { case (k, v) =>
+      if (keptProperties(k)) ct.putPropertiesItem(k, v)
+    })
     val update = new UpdateTable()
       .properties(ct.getProperties)
       .expectedUpdatedAt(expectedUpdatedAt(existing))
@@ -227,10 +236,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // derived, and then the stored lineage stays. So does none: a view created without lineage
     // has nothing to compare with.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    val storedDependencies = dependencyNames(existing.getViewDependencies)
-    val dependenciesChanged = ct.getViewDependencies != null && storedDependencies.nonEmpty &&
-      dependencyNames(ct.getViewDependencies) != storedDependencies
-    if (definitionChanged || dependenciesChanged) {
+    if (definitionChanged || dependenciesDiffer(ct, existing)) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }
     // Columns follow the definition, so a property-only change does not write back columns that
@@ -244,9 +250,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       // The view was dropped after the read above.
       case e: ApiException if UCSingleCatalog.hasErrorCode(e, "TABLE_NOT_FOUND") =>
         throw new NoSuchViewException(ident)
+      // The client resends a request after a 5xx, so the conflict may be with this same update.
       case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UPDATE_REQUIREMENT_CONFLICT") =>
-        throw new util.ConcurrentModificationException(
-          s"The view $ident was changed concurrently; run the statement again", e)
+        getUCTableLike(ident).filter(isReplacedBy(_, ct)).map(toView).getOrElse(
+          throw new util.ConcurrentModificationException(
+            s"The view $ident was changed concurrently; run the statement again", e))
       // FAILED_PRECONDITION and UNIMPLEMENTED also come back when a table replaced the view after
       // the read above, so re-read to tell that apart from another precondition or an older server.
       case e: ApiException
@@ -261,13 +269,29 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     }
   }
 
+  private def dependenciesDiffer(requested: CreateTable, stored: UCTableInfo): Boolean = {
+    val storedDependencies = dependencyNames(stored.getViewDependencies)
+    requested.getViewDependencies != null && storedDependencies.nonEmpty &&
+      dependencyNames(requested.getViewDependencies) != storedDependencies
+  }
+
+  /** Whether `stored` is already the view that `requested` describes. */
+  private def isReplacedBy(stored: UCTableInfo, requested: CreateTable): Boolean =
+    stored.getTableType == requested.getTableType &&
+      stored.getViewDefinition == requested.getViewDefinition &&
+      stored.getProperties == requested.getProperties &&
+      Option(stored.getComment).getOrElse("") == Option(requested.getComment).getOrElse("") &&
+      !dependenciesDiffer(requested, stored) &&
+      !columnsDiffer(requested.getColumns, stored.getColumns)
+
   /** When the row last changed: `updated_at`, else `created_at`, else 0, as the server does. */
   private def lastChangedAt(t: UCTableInfo): java.lang.Long =
     Option(t.getUpdatedAt).orElse(Option(t.getCreatedAt)).getOrElse(java.lang.Long.valueOf(0L))
 
   /**
    * The time [[toView]] put in the properties of the view Spark loaded. It is missing or not a
-   * number only if the statement unset or set the property, and then the check cannot be made.
+   * number only if the statement unset or set the property, and then the check cannot be made. A
+   * number that the statement set is used as is.
    */
   private def loadedUpdatedAt(view: View): java.lang.Long =
     Option(view.properties().get(UCTableProperties.VIEW_LOADED_UPDATED_AT))
@@ -317,7 +341,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 
     val propertiesToServer = new util.HashMap[String, String]()
     properties.asScala.foreach { case (k, v) =>
-      if (UCTableProperties.shouldPersistProperty(k)) {
+      if (UCTableProperties.shouldPersistProperty(k) &&
+          k != UCTableProperties.VIEW_LOADED_UPDATED_AT) {
         propertiesToServer.put(k, v)
       }
     }

@@ -1265,6 +1265,28 @@ public class UCProxySuite {
         .doesNotContainKey("comment");
   }
 
+  /** Only views use the load-time key, so a table keeps a property of that name. */
+  @Test
+  public void testCreateTableKeepsPropertyNamedLikeTheViewLoadTime() throws Exception {
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(mockTablesApi, tables);
+
+    proxy.createTable(
+        Identifier.of(NAMESPACE, "t_load_key"),
+        new StructType().add("i", DataTypes.IntegerType),
+        new Transform[0],
+        Map.of(
+            "provider",
+            "parquet",
+            "location",
+            "file:/tmp/uc/t_load_key",
+            UCTableProperties.VIEW_LOADED_UPDATED_AT,
+            "custom"));
+
+    assertThat(tables.get("test_catalog.test_schema.t_load_key").getProperties())
+        .containsEntry(UCTableProperties.VIEW_LOADED_UPDATED_AT, "custom");
+  }
+
   /** With the Delta API on, a name without a schema must not reach Delta's own UC client either. */
   @Test
   public void testNameWithoutASchemaWithTheDeltaApiEnabled(@TempDir Path dir) {

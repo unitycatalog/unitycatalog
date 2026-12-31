@@ -59,10 +59,8 @@ public class UCTablePropertiesTest {
   }
 
   @Test
-  public void shouldPersistProperty_dropsCredentialsSchemaAndLoadKeys() {
+  public void shouldPersistProperty_dropsCredentialsAndSchemaKeys() {
     assertThat(UCTableProperties.shouldPersistProperty("fs.s3a.session.token")).isFalse();
-    assertThat(UCTableProperties.shouldPersistProperty(UCTableProperties.VIEW_LOADED_UPDATED_AT))
-        .isFalse();
     assertThat(
             UCTableProperties.shouldPersistProperty(
                 TableCatalog.OPTION_PREFIX + "fs.s3a.session.token"))
