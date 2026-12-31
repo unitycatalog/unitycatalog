@@ -55,17 +55,18 @@ public interface CleanupTaskRepository {
   boolean reportFailure(UUID resourceId, UUID leaseToken, CleanupFailureReport report);
 
   /**
-   * Completes a task only while the matching lease is live. Registered-table tasks retain a
-   * permanent directory reservation; other tasks are deleted. Returns false when ownership expired
-   * or changed.
+   * Completes a task, whose files were deleted or are abandoned, only while the matching lease is
+   * live. Registered-table tasks retain a permanent directory reservation; other tasks are deleted.
+   * Returns false when ownership expired or changed.
    */
   boolean finish(UUID resourceId, UUID leaseToken);
 
   /**
    * Drops the pending tasks that kept this credential, in the caller's transaction, since they
    * can't succeed once it is deleted. Their files stay. A registered table's task is completed
-   * instead, which keeps its directory reserved. A task that a worker holds is left alone, as the
-   * worker may still be deleting files.
+   * instead, which keeps its directory reserved. A task with a lease token is left alone, even if
+   * its lease expired, as a worker may still be deleting files; if that attempt does not finish it,
+   * the next one abandons it.
    *
    * @return the storage locations whose files are left behind
    */

@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.CleanupCredentialDeletedException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.observability.UcMetric;
 import io.unitycatalog.server.observability.UcMetricConstants;
@@ -209,6 +210,21 @@ class StorageCleanupWorkerTest {
     assertThat(worker.runOnce()).isTrue();
 
     verify(taskRepository).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isZero();
+  }
+
+  /** Without its kept credential a cleanup can never succeed, so it is ended, not retried. */
+  @Test
+  void endsTheTaskWhenItsCredentialWasDeleted() {
+    when(fileOperations.getCleanupFileIO(eq(LOCATION), eq(RESOURCE_ID), any()))
+        .thenThrow(new CleanupCredentialDeletedException("deleted"));
+
+    assertThat(worker.runOnce()).isTrue();
+
+    verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
+    verify(taskRepository, never()).reportFailure(any(), any(), any());
+    verifyNoInteractions(fileIO);
     assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isEqualTo(1.0);
     assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isZero();
   }

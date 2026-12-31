@@ -1,0 +1,1 @@
+CREATE INDEX uc_storage_cleanup_tasks_credential_idx ON uc_storage_cleanup_tasks (credential_id);

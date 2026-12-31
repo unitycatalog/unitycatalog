@@ -177,7 +177,8 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
     List<String> locations =
         session
             .createSelectionQuery(
-                "FROM StorageCleanupTaskDAO" + abandonable, StorageCleanupTaskDAO.class)
+                "FROM StorageCleanupTaskDAO" + abandonable + " ORDER BY id",
+                StorageCleanupTaskDAO.class)
             .setParameter("credentialId", credentialId)
             .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
             .getResultList()

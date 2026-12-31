@@ -39,7 +39,7 @@ public final class StorageCleanupMetrics {
     successes.get(resourceType).increment();
   }
 
-  /** Records an attempt that failed and leaves its task to be retried. */
+  /** Records an attempt that failed, whether its task is retried or abandoned. */
   public void recordFailure(ManagedResourceType resourceType) {
     failures.get(resourceType).increment();
   }

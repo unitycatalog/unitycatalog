@@ -313,6 +313,33 @@ class StorageCleanupWorkerE2ETest {
             "root/tables/other/keep", "root/tables/" + tableId + "/part-0.parquet");
   }
 
+  /**
+   * A cleanup whose worker crashed is not abandoned when its credential is deleted with force. The
+   * attempt after its lease expires abandons it, and leaves the files.
+   */
+  @Test
+  void nextAttemptAbandonsTheCleanupOfADeletedCredential() {
+    UUID tableId = dropTableUnderS3Location();
+    repositories.getExternalLocationRepository().deleteExternalLocation(LOCATION, true);
+    assertThat(
+            repositories
+                .getStorageCleanupTaskRepository()
+                .claim(Duration.ofMinutes(5), Duration.ZERO))
+        .isPresent();
+    repositories.getCredentialRepository().deleteCredential(CREDENTIAL, true);
+    assertThat(findTask(tableId)).isNotNull();
+    sessionFactory.inTransaction(
+        session ->
+            session.find(StorageCleanupTaskDAO.class, tableId).setLeaseExpiresAt(new Date(0)));
+
+    assertThat(serverWorker().runOnce()).isTrue();
+
+    assertThat(findTask(tableId)).isNull();
+    assertThat(remainingKeys())
+        .containsExactlyInAnyOrder(
+            "root/tables/other/keep", "root/tables/" + tableId + "/part-0.parquet");
+  }
+
   @ParameterizedTest(name = "nested model cleanup: modelFirst={0}")
   @ValueSource(booleans = {true, false})
   void workerCompletesNestedModelCleanupInEitherOrder(boolean modelFirst) throws Exception {

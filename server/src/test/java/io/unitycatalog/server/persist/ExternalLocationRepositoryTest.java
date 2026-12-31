@@ -13,6 +13,7 @@ import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.CleanupCredentialDeletedException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
@@ -26,6 +27,7 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
@@ -52,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
@@ -61,6 +64,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class ExternalLocationRepositoryTest {
@@ -314,7 +318,19 @@ class ExternalLocationRepositoryTest {
                   new S3CompatibleAccessKeyRequest().accessKeyId("id").secretAccessKey("secret"));
       assertThatThrownBy(() -> credentials.updateCredential("other_role", newType))
           .isInstanceOf(BaseException.class)
-          .hasMessageContaining("while a pending storage cleanup uses it");
+          .hasMessageContaining("while a pending storage cleanup uses it")
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+      // The same type can still change, such as to rotate the role.
+      String role = "arn:aws:iam::123456789012:role/rotated";
+      credentials.updateCredential(
+          "other_role",
+          new UpdateCredentialRequest().awsIamRole(new AwsIamRoleRequest().roleArn(role)));
+      assertThat(cleanupCredential("s3://other/path/table", task))
+          .hasValueSatisfying(
+              found ->
+                  assertThat(found.credential().getAwsIamRoleResponse().getRoleArn())
+                      .isEqualTo(role));
     }
 
     credentials.deleteCredential("other_role", /* force= */ true);
@@ -327,7 +343,10 @@ class ExternalLocationRepositoryTest {
   void abandonedRegisteredTableCleanupKeepsItsReservation() {
     UUID task = seedCleanupTask("s3://other/path/table", ManagedResourceType.REGISTERED_TABLE);
     List<UUID> others =
-        List.of(seedCleanupTask("s3://other/path/a"), seedCleanupTask("s3://other/path/b"));
+        List.of(
+            seedCleanupTask("s3://other/path/a"),
+            seedCleanupTask("s3://other/path/b", ManagedResourceType.VOLUME),
+            seedCleanupTask("s3://other/path/c", ManagedResourceType.REGISTERED_MODEL));
     forceChange("delete");
 
     repositories.getCredentialRepository().deleteCredential("other_role", /* force= */ true);
@@ -340,7 +359,8 @@ class ExternalLocationRepositoryTest {
 
   /**
    * A cleanup that is running when its credential is deleted with force is kept, since it may still
-   * delete files. Its next attempt fails, rather than fall back to the server's own configuration.
+   * delete files. Its next attempt finds the credential gone, rather than fall back to the server's
+   * own configuration, and is abandoned (see StorageCleanupWorkerE2ETest).
    */
   @Test
   void runningCleanupIsNotAbandoned() {
@@ -353,20 +373,109 @@ class ExternalLocationRepositoryTest {
 
     assertThat(findTask(task).getCompletedAt()).isNull();
     assertThatThrownBy(() -> cleanupCredential("s3://other/path/table", task))
-        .isInstanceOf(BaseException.class)
-        .hasMessageContaining("no longer exists")
-        .extracting(e -> ((BaseException) e).getErrorCode())
-        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+        .isInstanceOf(CleanupCredentialDeletedException.class);
+  }
+
+  /**
+   * A forced location change that races a forced delete of its credential waits for it, then keeps
+   * the deleted credential's ID, so the cleanup is abandoned on its next attempt.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"delete", "update"})
+  void forcedChangeWaitsForAForcedDeleteOfItsCredential(String change) throws Exception {
+    UUID credentialId = credentialId("other_role");
+    UUID task = seedCleanupTask("s3://other/path/table");
+
+    testDatabase.runBlockedByHeldWrite(
+        session -> session.remove(session.find(CredentialDAO.class, credentialId)),
+        // Not yet changed: the change locks the credential before the cleanups.
+        () -> assertThat(findTask(task).getCredentialId()).isNull(),
+        () -> {
+          forceChange(change);
+          return null;
+        });
+
+    assertThat(findTask(task).getCredentialId()).isEqualTo(credentialId);
+    assertThatThrownBy(() -> cleanupCredential("s3://other/path/table", task))
+        .isInstanceOf(CleanupCredentialDeletedException.class);
+  }
+
+  /**
+   * A location moved over a pending cleanup with the credential that the cleanup kept, while that
+   * credential is deleted with force: both lock the credential before the cleanup, so they take
+   * turns instead of deadlocking. The delete starts once the move has changed the cleanup.
+   */
+  @Test
+  void movingALocationDoesNotDeadlockWithAForcedCredentialDelete() throws Exception {
+    UUID task = seedCleanupTask("s3://other/path/table");
+    forceChange("delete");
+    create(repositories.getExternalLocationRepository(), "moving", "s3://moving/path", "role");
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    AtomicBoolean cleanupChanged = new AtomicBoolean();
+    AtomicReference<Future<UUID>> delete = new AtomicReference<>();
+    UnaryOperator<String> deleteAfterCleanupChange =
+        sql -> {
+          if (cleanupChanged.get() && delete.get() == null) {
+            delete.set(
+                executor.submit(
+                    () ->
+                        repositories
+                            .getCredentialRepository()
+                            .deleteCredential("other_role", /* force= */ true)));
+            try {
+              testDatabase.awaitLockWaitOrDone(delete.get());
+            } catch (InterruptedException e) {
+              throw new IllegalStateException(e);
+            }
+          }
+          if (sql.startsWith("update uc_storage_cleanup_tasks")) {
+            cleanupChanged.set(true);
+          }
+          return sql;
+        };
+    SessionFactory sessionFactory = spy(testDatabase.sessionFactory());
+    doAnswer(
+            invocation ->
+                testDatabase
+                    .sessionFactory()
+                    .withOptions()
+                    .statementInspector(deleteAfterCleanupChange)
+                    .openSession())
+        .when(sessionFactory)
+        .openSession();
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+      new ExternalLocationRepository(repositories, sessionFactory)
+          .updateExternalLocation(
+              "moving",
+              new UpdateExternalLocation()
+                  .url("s3://other/path")
+                  .credentialName("other_role")
+                  .force(true));
+      delete.get().get(30, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+
+    // The move went first, so the cleanup no longer kept the credential and was not abandoned.
+    assertThat(findTask(task))
+        .isNotNull()
+        .extracting(StorageCleanupTaskDAO::getCredentialId)
+        .isNull();
   }
 
   /** Once the cleanup is done, the credential can be deleted without force. */
-  @Test
-  void keptCredentialCanBeDeletedAfterTheCleanup() {
-    UUID task = seedCleanupTask("s3://other/path/table");
+  @ParameterizedTest
+  @EnumSource(
+      value = ManagedResourceType.class,
+      names = {"TABLE", "REGISTERED_TABLE"})
+  void keptCredentialCanBeDeletedAfterTheCleanup(ManagedResourceType type) {
+    UUID task = seedCleanupTask("s3://other/path/table", type);
     forceChange("delete");
-    testDatabase
-        .sessionFactory()
-        .inTransaction(session -> session.remove(session.find(StorageCleanupTaskDAO.class, task)));
+    CleanupTaskRepository tasks = repositories.getStorageCleanupTaskRepository();
+    UUID leaseToken = tasks.claim(LEASE, Duration.ZERO).orElseThrow().leaseToken();
+    assertThat(tasks.finish(task, leaseToken)).isTrue();
 
     UUID credentialId = credentialId("other_role");
     assertThat(repositories.getCredentialRepository().deleteCredential("other_role", false))

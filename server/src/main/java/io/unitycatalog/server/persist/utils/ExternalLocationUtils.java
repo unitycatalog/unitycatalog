@@ -6,6 +6,7 @@ import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_SCHEMA_PREF
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.CleanupCredentialDeletedException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableType;
@@ -150,6 +151,7 @@ public class ExternalLocationUtils {
   private static final DaoClassInfo PENDING_CLEANUP_TASK_DAO_INFO =
       new DaoClassInfo(StorageCleanupTaskDAO.class, "storageLocation", "completedAt IS NULL");
 
+  /** Keeps each statement's parameters well under the 65,535 that PostgreSQL and MySQL allow. */
   private static final int PIN_BATCH_SIZE = 1000;
 
   private static final DaoClassInfo REGISTERED_TABLE_RESERVATION_DAO_INFO =
@@ -626,8 +628,8 @@ public class ExternalLocationUtils {
    * @param url the storage path to clean up
    * @param resourceId the dropped object's ID, which is its cleanup task's ID
    * @return the location and credential, or empty if no location covers the path and none was kept
-   * @throws BaseException with FAILED_PRECONDITION if the kept credential was deleted, and as for
-   *     {@link #getExternalLocationCredentialForPath(NormalizedURL)}
+   * @throws CleanupCredentialDeletedException if the kept credential was deleted
+   * @throws BaseException as for {@link #getExternalLocationCredentialForPath(NormalizedURL)}
    */
   public Optional<LocationCredential> getCleanupCredential(NormalizedURL url, UUID resourceId) {
     return TransactionManager.executeWithTransaction(
@@ -649,12 +651,8 @@ public class ExternalLocationUtils {
     CredentialDAO credential = session.get(CredentialDAO.class, task.getCredentialId());
     if (credential == null) {
       // Falling back to the server's own configuration could delete as an unrelated identity.
-      throw new BaseException(
-          ErrorCode.FAILED_PRECONDITION,
-          String.format(
-              "The storage credential to clean up '%s' no longer exists. Create an external"
-                  + " location that covers this path.",
-              url));
+      throw new CleanupCredentialDeletedException(
+          String.format("The storage credential to clean up '%s' no longer exists.", url));
     }
     // Stands in for the removed location; never persisted.
     ExternalLocationDAO location =
@@ -712,9 +710,19 @@ public class ExternalLocationUtils {
                 /* includeSubdir= */ true)
             .stream()
             .map(StorageCleanupTaskDAO::getId)
+            // The order in which the database sorts UUIDs, unlike UUID#compareTo.
+            .sorted(Comparator.comparing(UUID::toString))
             .toList();
     // Updates only these columns: writing the whole entity could undo a worker's concurrent lease.
     for (List<UUID> batch : Lists.partition(taskIds, PIN_BATCH_SIZE)) {
+      // Locked in id order, as CleanupTaskRepository#abandonForCredential locks them, so the two
+      // can't deadlock.
+      session
+          .createSelectionQuery(
+              "SELECT id FROM StorageCleanupTaskDAO WHERE id IN (:ids) ORDER BY id", UUID.class)
+          .setParameter("ids", batch)
+          .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+          .getResultList();
       session
           .createMutationQuery(
               "UPDATE StorageCleanupTaskDAO SET credentialId = :credentialId, endpoint = :endpoint,"
