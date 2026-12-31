@@ -1110,6 +1110,32 @@ public class AuthServiceAllowlistTest {
       assertThat(direct.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
       assertThat(direct.contentUtf8()).contains("Access token has no sub claim.");
     }
+
+    @Test
+    public void testMachineTokenIsLinkedBySubjectClaimNotClientId() throws IOException {
+      createEnabledUser("machine@example.com", "machine-client");
+      String machineToken = idpToken(Map.of("azp", "machine-client", "sub", "machine-subject"));
+      String form =
+          "grant_type=urn:ietf:params:oauth:grant-type:token-exchange"
+              + "&requested_token_type=urn:ietf:params:oauth:token-type:access_token"
+              + "&subject_token_type=urn:ietf:params:oauth:token-type:access_token"
+              + "&subject_token="
+              + machineToken;
+      RequestHeaders headers =
+          RequestHeaders.builder()
+              .method(HttpMethod.POST)
+              .path(TOKEN_ENDPOINT)
+              .contentType(MediaType.FORM_DATA)
+              .build();
+      // The exchange resolves the machine by azp, so it works.
+      assertThat(client.execute(headers, HttpData.ofUtf8(form)).aggregate().join().status())
+          .isEqualTo(HttpStatus.OK);
+      // Sent directly, the token links by the subject-claim value (sub), not by azp, so a row
+      // keyed by the client id gets 401 until a user's externalId is the sub.
+      assertThat(listCatalogs(machineToken).status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      createEnabledUser("machine-by-sub@example.com", "machine-subject");
+      assertThat(listCatalogs(machineToken).status()).isEqualTo(HttpStatus.OK);
+    }
   }
 
   /** A block's issuer with {@code *}: one DNS label per {@code *}, as in the allowed issuers. */

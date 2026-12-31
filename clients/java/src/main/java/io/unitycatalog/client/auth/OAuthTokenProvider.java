@@ -49,7 +49,10 @@ import org.slf4j.LoggerFactory;
  * reads and an {@code aud} that contains the server's {@code audience}. A client whose tokens lack
  * either, such as a machine token without {@code sub}, keeps this option. Against a server in
  * external mode, such a client also needs {@code
- * server.authentication.external.accept-internal-tokens=true}, which is off by default.
+ * server.authentication.external.accept-internal-tokens=true}, which is off by default. Before
+ * dropping this option, check that the token sent directly gets the same Unity Catalog user: a
+ * token without an {@code email} claim links the user whose {@code externalId} equals the {@code
+ * subject-claim} value, while the exchange finds the user by the client ID.
  *
  * <p>A token is cached until it is about to expire. The expiry comes from the response's {@code
  * expires_in}, which OAuth makes optional, or else from the token's own {@code exp} claim when it
@@ -169,7 +172,9 @@ class OAuthTokenProvider implements TokenProvider {
               + " identity provider's token directly, unless the token lacks the claim the server's"
               + " subject-claim reads or its aud doesn't contain the server's audience. The server"
               + " setting server.authentication.external.accept-internal-tokens keeps the exchange"
-              + " working for those clients.",
+              + " working for those clients. Before dropping the flag, check that the direct token"
+              + " gets the same Unity Catalog user, see the migration section of the server's"
+              + " auth documentation.",
           AuthConfigs.OAUTH_EXCHANGE_FOR_UC_TOKEN);
     }
 

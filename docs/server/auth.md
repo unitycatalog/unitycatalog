@@ -1106,8 +1106,9 @@ fetches a new token; the provider logs a warning the first time.
     block's `subject-claim` reads and whose `aud` contains the block's `audience`. A client whose tokens do not,
     such as a machine token without `sub` under `subject-claim=SUB`, or one with a per-client or per-tenant `aud`,
     cannot migrate yet: it keeps `oauth.exchangeForUcToken`, and against an `external`-mode server the server
-    keeps `server.authentication.external.accept-internal-tokens=true`. See
-    [Migrating off the exchange](#migrating-off-the-exchange).
+    keeps `server.authentication.external.accept-internal-tokens=true`. A machine token without an `email`
+    claim also needs a user whose `externalId` is the `subject-claim` value, while the exchange finds the user by
+    the client id. See [Migrating off the exchange](#migrating-off-the-exchange).
 
 By default the OAuth token provider sends the Identity Provider's token to Unity Catalog as is.
 The Unity Catalog server only accepts tokens it issued itself on API calls in internal mode (the default), so
@@ -1170,16 +1171,22 @@ Map<String, String> configs = Map.of(
 
 #### Migrating off the exchange
 
-To move clients from the exchange to the Identity Provider's token without downtime:
+To move clients from the exchange to the Identity Provider's token one client at a time:
 
 1. Set `server.authentication.type=external` and `server.authentication.external.accept-internal-tokens=true`
    (see [External authentication mode](#external-authentication-mode)). The exchange keeps working and the
    Identity Provider's token is accepted too.
-2. Move each engine to plain `type=oauth` (drop `oauth.exchangeForUcToken` and `catalogUri`).
-3. When every client sends the Identity Provider's token, set `accept-internal-tokens` back to `false`. While a
-   client remains whose tokens the server cannot accept directly (no claim for the block's `subject-claim`, or an
-   `aud` other than the block's `audience`), keep `accept-internal-tokens=true` and the client's
-   `oauth.exchangeForUcToken`.
+2. Move each engine to plain `type=oauth` (drop `oauth.exchangeForUcToken` and `catalogUri`). Before you drop it
+   for a client, check that its request with the Identity Provider's token succeeds as the same Unity Catalog
+   user as through the exchange. The two find the user differently for a token without an `email` claim: the
+   exchange uses the client id (`azp` or `client_id`) as the `externalId`, while a direct request uses the value
+   of the claim `subject-claim` reads (`sub` with `SUB`, `oid` with `ENTRA`, `cid` with `OKTA`) and gets 401
+   when no unlinked user has that `externalId`. Set the machine user's `externalId` to that value first.
+3. Turn `accept-internal-tokens` back to `false` only when no client needs the exchange any more. `bin/uc auth
+   login` and the web sign-in still call `POST /auth/tokens`, which returns 501 once the setting is `false`, so
+   keep it `true` while people sign in through them. While a client remains whose tokens the server cannot
+   accept directly (no claim for the block's `subject-claim`, or an `aud` other than the block's `audience`),
+   keep `accept-internal-tokens=true` and the client's `oauth.exchangeForUcToken`.
 
 ### Sharing OAuth tokens across clients
 
