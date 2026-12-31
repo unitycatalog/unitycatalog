@@ -1474,9 +1474,15 @@ paths:
         URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
         URL; one whose credential is `azure_service_principal` must have an
         `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
-        `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
-        credential other than `s3_compatible_access_key` must not have an `endpoint`. Otherwise the
-        request fails with `INVALID_ARGUMENT`.
+        `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL with a lowercase host
+        and no port, query, or fragment. The Azure service principal path must contain neither
+        percent escapes nor characters that require them (for example, both `/café` and
+        `/caf%C3%A9` are rejected). A location with a credential other than
+        `s3_compatible_access_key` must not have an `endpoint`.
+        An Azure URL must not name the same path as, a parent of, or a child of another external
+        location, including through an alias such as an `abfs`/`abfss` scheme change, a host case
+        difference, or a percent-encoded path spelling.
+        A request that breaks these rules fails with `INVALID_ARGUMENT`.
       operationId: createExternalLocation
       requestBody:
         required: true
@@ -1590,13 +1596,20 @@ paths:
         URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
         URL; one whose credential is `azure_service_principal` must have an
         `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
-        `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
-        credential other than `s3_compatible_access_key` must not have an `endpoint`. An update
+        `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL with a lowercase host
+        and no port, query, or fragment. The Azure service principal path must contain neither
+        percent escapes nor characters that require them (for example, both `/café` and
+        `/caf%C3%A9` are rejected). A location with a credential other than
+        `s3_compatible_access_key` must not have an `endpoint`. An update
         without `endpoint` keeps the stored one. A location keeps its storage
         kind, even after its credential was force-deleted: one with an `endpoint` can only get an
         `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
         such a credential. To move a location to other storage, delete it and create a new one. An
         update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
+        A new Azure URL must not name the same path as, a parent of, or a child of another external
+        location, including through an alias such as an `abfs`/`abfss` scheme change, a host case
+        difference, or a percent-encoded path spelling.
+        Such an overlap fails with `INVALID_ARGUMENT`.
         Whoever may update a location is trusted with
         where the data under it lives: changing `endpoint` moves data access for every path under
         the location, including tables and volumes other principals own, to the new host, which the

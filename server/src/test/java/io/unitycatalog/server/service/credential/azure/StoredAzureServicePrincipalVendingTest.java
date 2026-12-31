@@ -62,6 +62,9 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
   private static final String DIRECTORY_ID = "00000000-0000-0000-0000-000000000001";
   private static final String APPLICATION_ID = "00000000-0000-0000-0000-000000000002";
   private static final String CLIENT_SECRET = "test-azure-client-secret";
+  private static final String LEGACY_DIRECTORY_ID = "00000000-0000-0000-0000-000000000003";
+  private static final String LEGACY_APPLICATION_ID = "00000000-0000-0000-0000-000000000004";
+  private static final String LEGACY_CLIENT_SECRET = "legacy-azure-client-secret";
   private static final String STATIC_ACCOUNT = "precedenceacct";
   private static final String STATIC_TENANT_ID = "00000000-0000-0000-0000-000000000091";
   private static final String STATIC_CLIENT_ID = "00000000-0000-0000-0000-000000000092";
@@ -73,7 +76,6 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
 
   private final StubAzureHttpClient stubAzure = new StubAzureHttpClient();
   private TemporaryCredentialsApi temporaryCredentialsApi;
-  private UUID credentialId;
 
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
@@ -114,18 +116,16 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
     var apiClient = TestUtils.createApiClient(serverConfig);
     temporaryCredentialsApi = new TemporaryCredentialsApi(apiClient);
     try {
-      var credential =
-          new CredentialsApi(apiClient)
-              .createCredential(
-                  new CreateCredentialRequest()
-                      .name(CREDENTIAL_NAME)
-                      .purpose(CredentialPurpose.STORAGE)
-                      .azureServicePrincipal(
-                          new AzureServicePrincipalRequest()
-                              .directoryId(DIRECTORY_ID)
-                              .applicationId(APPLICATION_ID)
-                              .clientSecret(CLIENT_SECRET)));
-      credentialId = UUID.fromString(credential.getId());
+      new CredentialsApi(apiClient)
+          .createCredential(
+              new CreateCredentialRequest()
+                  .name(CREDENTIAL_NAME)
+                  .purpose(CredentialPurpose.STORAGE)
+                  .azureServicePrincipal(
+                      new AzureServicePrincipalRequest()
+                          .directoryId(DIRECTORY_ID)
+                          .applicationId(APPLICATION_ID)
+                          .clientSecret(CLIENT_SECRET)));
       new ExternalLocationsApi(apiClient)
           .createExternalLocation(
               new CreateExternalLocation()
@@ -283,6 +283,22 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT", "percent escapes");
             });
 
+    // The legacy row gets its own service principal, whose generator is still cold, so the
+    // Entra request for it can come neither from a cached key nor from the static adls.* setup.
+    UUID legacyCredentialId =
+        UUID.fromString(
+            new CredentialsApi(apiClient)
+                .createCredential(
+                    new CreateCredentialRequest()
+                        .name("azure_sp_legacy_credential")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .azureServicePrincipal(
+                            new AzureServicePrincipalRequest()
+                                .directoryId(LEGACY_DIRECTORY_ID)
+                                .applicationId(LEGACY_APPLICATION_ID)
+                                .clientSecret(LEGACY_CLIENT_SECRET)))
+                .getId());
+
     // Simulate a legacy location created before the API rejected escaped Azure paths.
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
@@ -292,7 +308,7 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
                   .id(UUID.randomUUID())
                   .name("azure_encoded_location")
                   .url(encodedLocation)
-                  .credentialId(credentialId)
+                  .credentialId(legacyCredentialId)
                   .createdAt(new Date())
                   .build());
           return null;
@@ -368,10 +384,15 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
               assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT").contains("abfss://");
             });
 
+    // A stored encoded location still vends through its own service principal.
     TemporaryCredentials legacy = vend(encodedLocation + "/table1", PathOperation.PATH_READ);
     assertThat(
             StubAzureHttpClient.parseQueryParams(legacy.getAzureUserDelegationSas().getSasToken()))
         .containsEntry("skoid", "oid-" + STATIC_ACCOUNT);
+    assertThat(stubAzure.entraTokenPaths)
+        .containsExactly("/" + LEGACY_DIRECTORY_ID + "/oauth2/v2.0/token");
+    assertThat(stubAzure.entraTokenParams).hasSize(1);
+    assertThat(stubAzure.entraTokenParams.get(0)).containsEntry("client_id", LEGACY_APPLICATION_ID);
     stubAzure.reset();
   }
 

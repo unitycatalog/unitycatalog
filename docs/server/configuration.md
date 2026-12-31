@@ -130,14 +130,26 @@ The server config file is at the location `etc/conf/server.properties` (relative
 
 !!! note "Registration storage and Azure upgrade checks"
     Iceberg registration requires canonical local URLs and cloud paths without queries or fragments.
-    It rejects cloud percent escapes and noncanonical Azure paths, including raw non-ASCII characters.
-    These restrictions apply to registration, including embedded metadata paths. Existing create APIs,
-    path-credential syntax, credential policy decoding, and `storage-root.*` startup validation keep
-    their previous behavior. See the [registration contract](../usage/api/iceberg.md#register-an-existing-table).
+    Azure paths must contain neither percent escapes nor characters that require them.
+    These restrictions apply to registration, including embedded metadata paths. See the
+    [registration contract](../usage/api/iceberg.md#register-an-existing-table).
+
+    Creating an Azure external location or changing its URL fails with `INVALID_ARGUMENT` if its
+    path is equal to, above, or below another external location's Azure path, including through an
+    alias. Examples include switching `abfs` and `abfss`, changing host case, or using a percent-encoded
+    spelling of the same path.
+
+    An external location using an `azure_service_principal` credential requires an
+    `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+    `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL with a lowercase host
+    and no port, query, or fragment. The path must contain neither percent escapes nor characters
+    that require them. Both `/café` and `/caf%C3%A9` are rejected on create and update.
 
     Before upgrading, check all stored Azure external locations for equal or nested paths. This includes
     same-scheme pairs and pairs that overlap through the `abfs`/`abfss` scheme alias. The server refuses
-    to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations. Stop affected
+    to start with `FAILED_PRECONDITION` if it finds such a pair, and names both locations. The startup
+    check compares URLs as stored, without lowercasing the host or decoding percent escapes, so a pair
+    that differs only in one of those spellings must be found by inspecting the stored URLs. Stop affected
     clients and use the earlier server to retain one covering location with the intended credential
     and grants. Remove the other location. Do not merge grants without checking their scope.
     Changing a storage setting or external location does not move files or rewrite stored resource locations.

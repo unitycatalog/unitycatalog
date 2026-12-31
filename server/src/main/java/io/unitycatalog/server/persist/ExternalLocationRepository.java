@@ -87,8 +87,8 @@ public class ExternalLocationRepository {
    * storage's endpoint; a {@code gcp_service_account_key} credential reaches Google Cloud Storage,
    * so its locations must be {@code gs://} paths; an {@code azure_service_principal} credential
    * reaches Azure Data Lake Storage Gen2, so its locations must be {@code abfss://} paths on a
-   * valid Azure DFS host without percent escapes; and non-S3-compatible credentials' locations have
-   * neither an endpoint nor a path-style setting.
+   * valid Azure DFS host without percent escapes or characters that require them. Locations with
+   * non-S3-compatible credentials have neither an endpoint nor a path-style setting.
    *
    * @param url the location URL
    * @param endpoint the location's endpoint, or null if it has none

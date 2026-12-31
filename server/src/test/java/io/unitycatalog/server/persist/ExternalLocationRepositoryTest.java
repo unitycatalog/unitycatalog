@@ -124,7 +124,10 @@ class ExternalLocationRepositoryTest {
       strings = {
         "abfss://container@ACCOUNT.dfs.core.windows.net/data",
         "abfss://container@ACCOUNT.dfs.core.windows.net",
-        "abfs://container@ACCOUNT.dfs.core.windows.net/data/sub"
+        "abfs://container@ACCOUNT.dfs.core.windows.net/data/sub",
+        "abfss://container@account.dfs.core.windows.net/dat%61",
+        "abfss://container@account.dfs.core.windows.net/data?x",
+        "abfss://container@account.dfs.core.windows.net/data#x"
       })
   void updateExternalLocationRejectsAzureAliasOfAnotherLocation(String aliasUrl) {
     ExternalLocationRepository locations = repositories.getExternalLocationRepository();
@@ -139,6 +142,19 @@ class ExternalLocationRepositoryTest {
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     assertThat(locations.getExternalLocation("azure_other").getUrl())
         .isEqualTo("abfss://container@account.dfs.core.windows.net/other");
+  }
+
+  @Test
+  void addExternalLocationRejectsAzureAliasOfStoredEscapedSpelling() {
+    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    create(
+        locations, "azure_legacy", "abfss://container@account.dfs.core.windows.net/dat%61", "role");
+
+    assertThatThrownBy(() -> create(locations, "alias", AZURE_DATA, "role"))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("duplicates or overlaps with existing external location")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   @Test
@@ -166,28 +182,30 @@ class ExternalLocationRepositoryTest {
   @ValueSource(
       strings = {
         "abfss://container@account.dfs.core.windows.net/my%20data",
-        "abfss://container@account.dfs.core.windows.net/dat%61"
+        "abfss://container@account.dfs.core.windows.net/dat%61",
+        "abfss://container@account.dfs.core.windows.net/café",
+        "abfss://container@account.dfs.core.windows.net/caf%C3%A9"
       })
-  void azureServicePrincipalRejectsPercentEscapedPaths(String escapedUrl) {
+  void azureServicePrincipalRejectsPathsUsingOrRequiringEscapes(String url) {
     addAzureCredential("azure_sp");
     ExternalLocationRepository locations = repositories.getExternalLocationRepository();
 
-    assertThatThrownBy(() -> create(locations, "escaped", escapedUrl, "azure_sp"))
+    assertThatThrownBy(() -> create(locations, "escaped", url, "azure_sp"))
         .isInstanceOf(BaseException.class)
-        .hasMessageContaining("must not contain percent escapes")
+        .hasMessageContaining("must not contain percent escapes or characters that require them")
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
 
     create(locations, "clean", AZURE_DATA, "azure_sp");
-    assertThatThrownBy(() -> updateUrl(locations, "clean", escapedUrl))
+    assertThatThrownBy(() -> updateUrl(locations, "clean", url))
         .isInstanceOf(BaseException.class)
-        .hasMessageContaining("must not contain percent escapes")
+        .hasMessageContaining("must not contain percent escapes or characters that require them")
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     assertThat(locations.getExternalLocation("clean").getUrl()).isEqualTo(AZURE_DATA);
 
-    // A sibling percent-escaped location can still be stored with a non-Azure credential.
-    String legacyUrl = escapedUrl.replace("/dat%61", "/legacy%20data");
+    // A sibling location with this spelling can still be stored with a non-Azure credential.
+    String legacyUrl = url.replace("/dat%61", "/legacy%20data");
     create(locations, "legacy_escape", legacyUrl, "role");
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
@@ -196,16 +214,16 @@ class ExternalLocationRepositoryTest {
                   locations.updateExternalLocation(
                       "legacy_escape", new UpdateExternalLocation().credentialName("azure_sp")))
           .isInstanceOf(BaseException.class)
-          .hasMessageContaining("must not contain percent escapes")
+          .hasMessageContaining("must not contain percent escapes or characters that require them")
           .extracting(e -> ((BaseException) e).getErrorCode())
           .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     }
     assertThat(locations.getExternalLocation("legacy_escape").getCredentialName())
         .isEqualTo("role");
 
-    assertThat(ADLSLocationUtils.parseDatalakeLocation(NormalizedURL.from(escapedUrl)).path())
-        .isEqualTo(NormalizedURL.from(escapedUrl).toUri().getPath());
-    assertThat(ADLSLocationUtils.isAbfssDatalakePath(escapedUrl)).isTrue();
+    assertThat(ADLSLocationUtils.parseDatalakeLocation(NormalizedURL.from(url)).path())
+        .isEqualTo(NormalizedURL.from(url).toUri().getPath());
+    assertThat(ADLSLocationUtils.isAbfssDatalakePath(url)).isTrue();
   }
 
   /**

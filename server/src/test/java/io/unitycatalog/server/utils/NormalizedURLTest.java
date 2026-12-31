@@ -21,22 +21,23 @@ public class NormalizedURLTest {
   void azureRegistrationRejectsUnsupportedStoredSpellings(String scheme) {
     String root = scheme + "://container@account.dfs.core.windows.net/root/";
     for (String path :
-        List.of("a%20b", "a%25b", "a%2Db", "a%2db", "%2520", "a%41", "caf%C3%A9", "caf%c3%a9")) {
+        List.of(
+            "a%20b",
+            "a%25b", "a%2Db", "a%2db", "%2520", "a%41", "café", "caf%C3%A9", "caf%c3%a9")) {
       NormalizedURL location = NormalizedURL.from(root + path);
       location.validateCloudStoragePath();
       assertThat(location.toString()).isEqualTo(root + path);
       assertThatThrownBy(location::validateNewCloudStoragePath)
-          .isInstanceOf(BaseException.class)
-          .hasMessageContaining("must not contain percent escapes");
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("must not contain percent escapes or characters that require them");
     }
     for (String path : List.of("a%2Fb", "%2e%2e/other")) {
       assertThatThrownBy(() -> NormalizedURL.from(root + path).validateCloudStoragePath())
           .isInstanceOf(BaseException.class)
           .hasMessageContaining("without encoded separators or dot segments");
     }
-    assertThatThrownBy(() -> NormalizedURL.from(root + "café").validateNewCloudStoragePath())
-        .isInstanceOf(BaseException.class)
-        .hasMessageContaining("canonical path escapes");
     assertThatThrownBy(
             () -> NormalizedURL.from(scheme + ":relative/path").validateCloudStoragePath())
         .isInstanceOf(BaseException.class)
