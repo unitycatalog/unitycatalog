@@ -396,7 +396,7 @@ public class DeltaCommitRepository {
    *
    * <p>Replaying a commit already accepted for this table is an idempotent no-op success (not a
    * conflict), so a client that lost the response can safely resend. See {@link
-   * #exceptionForAlreadyTakenVersion}.
+   * #readNewestCommitsOrThrowIfTaken}.
    *
    * @param commit the commit request containing version info, metadata, and backfill information
    * @throws BaseException if the commit is invalid, table is not found, or commit limits are
@@ -458,9 +458,8 @@ public class DeltaCommitRepository {
   private void postCommitInTransaction(DeltaCommit commit, boolean filesChecked) {
     serverProperties.checkManagedTableEnabled();
     validateCommit(commit);
-    // Extract + shape-validate uniform fields outside the transaction. The subpath check (which
-    // needs the table URL) happens later inside validateTableForCommit; everything else
-    // uniform-related is settled here.
+    // Extract + shape-validate uniform fields outside the transaction. The subpath, presence and
+    // base-version checks need the table, so they run inside the transaction.
     Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields =
         DeltaUniformUtils.getUniformFields(commit);
     TransactionManager.executeWithTransaction(
@@ -477,15 +476,20 @@ public class DeltaCommitRepository {
           // atomic against a concurrent commit or backfill.
           RepositoryUtils.lockTableForCommit(
               session, tableInfoDAO, tableId, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
-          validateTableForCommit(session, commit, tableInfoDAO, uniformFields);
+          validateTableForCommit(commit, tableInfoDAO, uniformFields);
+          List<DeltaCommitDAO> newestCommits;
+          if (commit.getCommitInfo() == null) {
+            newestCommits = getNewestCommits(session, tableId);
+          } else {
+            // Settle a taken version before the uniform presence check, which may read the table's
+            // current properties: a later commit may have changed them since this one was accepted.
+            // This call repeats checks made above, because the Delta update path relies on them.
+            newestCommits =
+                readNewestCommitsOrThrowIfTaken(session, tableInfoDAO, commit.getCommitInfo());
+            validateUniformMetadataPresence(session, commit, tableInfoDAO);
+          }
           postCommitCore(
-              session,
-              tableId,
-              tableInfoDAO,
-              commit,
-              uniformFields,
-              getNewestCommits(session, tableId),
-              filesChecked);
+              session, tableId, tableInfoDAO, commit, uniformFields, newestCommits, filesChecked);
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
@@ -503,8 +507,7 @@ public class DeltaCommitRepository {
    * #handleNormalCommit} (prior commits + commit info present). A backfill-only request against an
    * empty commit log is rejected here directly with a caller-aware message.
    *
-   * <p>An idempotent replay is detected within {@link #handleNormalCommit}, which throws {@link
-   * CommitAlreadyAcceptedException}.
+   * <p>Taken add-commits are settled first by {@link #readNewestCommitsOrThrowIfTaken}.
    */
   private void postCommitCore(
       Session session,
@@ -656,7 +659,8 @@ public class DeltaCommitRepository {
    *     deltaCommitOpt}, the helper runs both in one read of the commit log.
    * @param newestCommits the commit log head that {@link #readNewestCommitsOrThrowIfTaken} read
    *     earlier in this transaction for the same commit, which also ran the managed-table and
-   *     commit-info checks; when empty, those checks run and the commit log is read here.
+   *     commit-info checks. Required for {@code add-commit}; when empty (backfill-only), the
+   *     managed-table check runs and the log is read here.
    * @param filesChecked true on the retry, after the published files for this request were HEADed
    */
   void applyCommitAndBackfillInSession(
@@ -673,6 +677,10 @@ public class DeltaCommitRepository {
     if (uniformFields.isPresent() && commitInfoOpt.isEmpty()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, UNIFORM_WITHOUT_COMMIT_MESSAGE);
     }
+    if (commitInfoOpt.isPresent() && newestCommits.isEmpty()) {
+      throw new BaseException(
+          ErrorCode.INTERNAL, "The commit version must be checked before applying an add-commit.");
+    }
     if (newestCommits.isEmpty()) {
       serverProperties.checkManagedTableEnabled();
     }
@@ -682,10 +690,6 @@ public class DeltaCommitRepository {
                 uf.metadataLocation(),
                 NormalizedURL.from(dao.getUrl()),
                 DeltaUniformUtils.FieldNames.DELTA_REST));
-    if (newestCommits.isEmpty()) {
-      // Same per-field commit-info check as the UC REST validateCommit path.
-      commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
-    }
     postCommitCore(
         session,
         dao.getId(),
@@ -712,18 +716,11 @@ public class DeltaCommitRepository {
    * <p>The method validates that:
    *
    * <ul>
-   *   <li>The new version is greater than the current version
    *   <li>If metadata includes a schema, it has at least one column
-   *   <li>The new version is exactly the next version (no gaps)
+   *   <li>The new version is exactly the next version
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
    * </ul>
-   *
-   * <p>A commit at an already-taken version is resolved by {@link
-   * #exceptionForAlreadyTakenVersion}: a recognized replay throws {@link
-   * CommitAlreadyAcceptedException}; a version no longer retained, which needs an
-   * out-of-transaction content check, throws {@link CommitContentCheckRequiredException}; anything
-   * else is a genuine conflict.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -732,10 +729,9 @@ public class DeltaCommitRepository {
    * @param backfilledThrough the table's current backfilled version
    * @param lastCommitDAO the last commit already in the database
    * @param filesChecked true on the retry, after the published files for this request were HEADed
-   * @throws CommitAlreadyAcceptedException if this is an idempotent replay of an accepted commit
-   * @throws CommitContentCheckRequiredException if an unretained version needs a content check
    * @throws BackfillVerificationRequiredException if the published files still need a HEAD
-   * @throws BaseException if the commit version is invalid, already exists, or violates constraints
+   * @throws BaseException if the commit's {@code metadata.schema} has no columns, the commit
+   *     version is not the next one, or constraints are violated
    */
   private static void handleNormalCommit(
       Session session,
@@ -749,18 +745,8 @@ public class DeltaCommitRepository {
     DeltaCommitInfo commitInfo = Objects.requireNonNull(commit.getCommitInfo());
     long lastCommitVersion = lastCommitDAO.getCommitVersion();
     long newCommitVersion = commitInfo.getVersion();
-    if (newCommitVersion <= lastCommitVersion) {
-      // This version is already taken: throw the outcome (replay, content-check, or conflict).
-      throw exceptionForAlreadyTakenVersion(
-          session,
-          tableInfoDAO,
-          newCommitVersion,
-          commitInfo.getFileName(),
-          backfilledThrough,
-          lastCommitDAO);
-    }
     validateMetadataSchemaForNewCommit(commit.getMetadata());
-    if (newCommitVersion > lastCommitVersion + 1) {
+    if (newCommitVersion != lastCommitVersion + 1) {
       throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
     // getLatestBackfilledVersion may or may not be null because normal commit may or may
@@ -1269,11 +1255,10 @@ public class DeltaCommitRepository {
   /**
    * Resolves an {@code add-commit} whose version is already taken, before the request's other
    * updates are applied. A replay must resolve to its original outcome, and checks that depend on
-   * the table's current state would wrongly reject it, so the request is settled first. Runs the
-   * same checks as {@link #postCommitCore} for a commit with commit info: a recognized replay
-   * throws {@link CommitAlreadyAcceptedException}, an unretained version throws {@link
-   * CommitContentCheckRequiredException}, and anything else at a taken version is a conflict.
-   * Returns normally when the version is free, leaving the commit path to validate it.
+   * the table's current state would wrongly reject it, so the request is settled first: a
+   * recognized replay throws {@link CommitAlreadyAcceptedException}, an unretained version throws
+   * {@link CommitContentCheckRequiredException}, and anything else at a taken version is a
+   * conflict. Returns normally when the version is free, leaving the commit path to validate it.
    *
    * <p>The caller must hold the table lock (see {@link RepositoryUtils#lockTableForCommit}).
    *
@@ -1495,8 +1480,8 @@ public class DeltaCommitRepository {
 
   /**
    * Validates the 5 required fields of a commit-info block (version, timestamp, file name, file
-   * size, file modification timestamp). Shared by {@link #validateCommit} (UC REST) and {@link
-   * #applyCommitAndBackfillInSession} (Delta update path, via {@code toUcCommitInfo} first).
+   * size, file modification timestamp). Shared by {@link #validateCommit} and {@link
+   * #readNewestCommitsOrThrowIfTaken}.
    */
   private static void validateCommitInfo(DeltaCommitInfo commitInfo) {
     ValidationUtils.checkArgument(
@@ -1571,16 +1556,12 @@ public class DeltaCommitRepository {
    *       normalization.
    *   <li>UniForm subpath: when {@code uniformFields} is present, its {@code metadata-location}
    *       must be a subpath of the table's storage root.
-   *   <li>UniForm property/block consistency via {@link #validateUniformMetadataPresence}, only
-   *       when the request adds a commit. A backfill-only request converts nothing, so it carries
-   *       no uniform block even on a UniForm table.
    * </ul>
    *
    * <p>{@code uniformFields} is the already-validated, already-normalized output of {@link
    * DeltaUniformUtils#getUniformFields(DeltaCommit)}; this method only does the table-aware checks.
    */
   private static void validateTableForCommit(
-      Session session,
       DeltaCommit commit,
       TableInfoDAO tableInfoDAO,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
@@ -1596,10 +1577,6 @@ public class DeltaCommitRepository {
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
                 uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
-    // validateCommit has already rejected a uniform block on a request without a commit.
-    if (commit.getCommitInfo() != null) {
-      validateUniformMetadataPresence(session, commit, tableInfoDAO);
-    }
   }
 
   /**
@@ -1607,6 +1584,9 @@ public class DeltaCommitRepository {
    * after incoming commit, uniform metadata must exist inside commit Otherwise, if the table
    * doesn't have UniForm enabled after incoming commit, uniform metadata must not exist inside
    * commit
+   *
+   * <p>Only for a request that adds a commit: a backfill-only request converts nothing, so it
+   * carries no uniform block even on a UniForm table.
    *
    * @param session the Hibernate session for database operations
    * @param commit the commit request that may contain uniform metadata

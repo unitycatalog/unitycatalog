@@ -38,6 +38,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -201,6 +202,63 @@ public class DeltaCommitRepositoryTest {
     DeltaGetCommits getCommits =
         new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
     assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(1L);
+  }
+
+  @Test
+  public void applyCommitWithoutNewestCommitsIsRejected() {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
+
+    TransactionManager.executeWithTransaction(
+        testDatabase.sessionFactory(),
+        session -> {
+          TableInfoDAO dao = session.get(TableInfoDAO.class, tableId);
+          for (long version : List.of(1L, 2L)) {
+            assertThatThrownBy(
+                    () ->
+                        commits.applyCommitAndBackfillInSession(
+                            session,
+                            dao,
+                            Optional.of(commit(version, null).getCommitInfo()),
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            /* filesChecked= */ true))
+                .isInstanceOf(BaseException.class)
+                .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INTERNAL)
+                .hasMessage("The commit version must be checked before applying an add-commit.");
+          }
+          return null;
+        },
+        "Failed to test applyCommitAndBackfillInSession",
+        /* readOnly= */ false);
+
+    DeltaGetCommits getCommits =
+        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
+    var afterReject = commits.getCommits(getCommits);
+    assertThat(afterReject.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(afterReject.getCommits()).hasSize(1);
+
+    TransactionManager.executeWithTransaction(
+        testDatabase.sessionFactory(),
+        session -> {
+          TableInfoDAO dao = session.get(TableInfoDAO.class, tableId);
+          commits.applyCommitAndBackfillInSession(
+              session,
+              dao,
+              Optional.empty(),
+              Optional.empty(),
+              Optional.of(1L),
+              Optional.empty(),
+              /* filesChecked= */ true);
+          return null;
+        },
+        "Failed to test backfill-only applyCommitAndBackfillInSession",
+        /* readOnly= */ false);
+
+    var afterBackfill = commits.getCommits(getCommits);
+    assertThat(afterBackfill.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(afterBackfill.getCommits()).isNullOrEmpty();
   }
 
   private DeltaCommit commit(long version, DeltaMetadata metadata) {
