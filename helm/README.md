@@ -370,6 +370,9 @@ not set
 </td>
 			<td>Extra config properties that will be added to server.properties
 
+Whole numbers with magnitude below 2^53 are written without scientific notation.
+Quote a number if its exact text matters, for example "9007199254740993".
+
 Example:
 ```yaml
 extraProperties:
