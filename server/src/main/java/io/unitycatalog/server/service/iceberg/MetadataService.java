@@ -326,20 +326,32 @@ public class MetadataService {
       NormalizedURL persistedTableLocation) {
     validateTableMetadataLocation(tableMetadata, persistedTableLocation);
     validateMetadataLocation(metadataLocation, persistedTableLocation);
+    metadataLocation.validateCloudStoragePath();
     try (FileIO fileIO =
         fileOperations.getFileIO(persistedTableLocation, CredentialContext.READ_WRITE)) {
-      TableMetadataParser.write(tableMetadata, fileIO.newOutputFile(metadataLocation.toString()));
+      // The name is unique (UUID). TableMetadataParser.write uses OutputFile.create(), whose
+      // existence check is a HEAD; some S3-compatible storage answers HEAD of a missing key with
+      // 403 under a vended session that grants s3:ListBucket only with s3:prefix.
+      // validateCloudStoragePath() rejects cloud queries/fragments that S3FileIO would cut from
+      // the key, so the UUID file name yields a unique object key.
+      TableMetadataParser.overwrite(
+          tableMetadata, fileIO.newOutputFile(metadataLocation.toString()));
     }
   }
 
   /**
    * For local file locations, pre-creates the table's directory layout so staged creates can write
    * data and manifest files before the first metadata commit. Object stores have no directories.
-   * Prepares the directories only after validating the table's client-supplied locations.
+   * Prepares the directories only after validating the table's client-supplied locations, including
+   * a cloud {@code write.metadata.path} that the first commit would later write.
    */
   public void prepareTableLocation(
       TableMetadata tableMetadata, NormalizedURL persistedTableLocation) {
     validateTableMetadataLocation(tableMetadata, persistedTableLocation);
+    // Staged create returns credentials after this call. Reject a cloud write.metadata.path with a
+    // query or fragment now, so the first commit is not the first 400 after the client may have
+    // started writing data.
+    requireReadableLocation(metadataDirectory(tableMetadata)).validateCloudStoragePath();
     NormalizedURL location = persistedTableLocation;
     // The table location first: creating a directory at a symbolic link is refused, so a linked
     // table location fails here, before metadata/ or data/ could be created through it.
@@ -547,15 +559,20 @@ public class MetadataService {
     return spelling.split("\\?", -1)[0].split("#", -1)[0].replaceFirst("^abfss:", "abfs:");
   }
 
+  /** The write-metadata directory from table properties, or {@code {location}/metadata}. */
+  private static String metadataDirectory(TableMetadata tableMetadata) {
+    return tableMetadata
+        .properties()
+        .getOrDefault(
+            TableProperties.WRITE_METADATA_LOCATION, tableMetadata.location() + "/metadata");
+  }
+
   /** Builds the location of the next metadata file, following Iceberg's naming scheme. */
   private static NormalizedURL newMetadataLocation(TableMetadata tableMetadata, int version) {
-    String metadataDirectory =
-        tableMetadata
-            .properties()
-            .getOrDefault(
-                TableProperties.WRITE_METADATA_LOCATION, tableMetadata.location() + "/metadata");
     return requireReadableLocation(
-        String.format("%s/%05d-%s.metadata.json", metadataDirectory, version, UUID.randomUUID()));
+        String.format(
+            "%s/%05d-%s.metadata.json",
+            metadataDirectory(tableMetadata), version, UUID.randomUUID()));
   }
 
   /** Builds and validates the next metadata location against the persisted table root. */
@@ -564,6 +581,7 @@ public class MetadataService {
     validateTableMetadataLocation(tableMetadata, persistedTableLocation);
     NormalizedURL metadataLocation = newMetadataLocation(tableMetadata, version);
     validateMetadataLocation(metadataLocation, persistedTableLocation);
+    metadataLocation.validateCloudStoragePath();
     return metadataLocation;
   }
 
