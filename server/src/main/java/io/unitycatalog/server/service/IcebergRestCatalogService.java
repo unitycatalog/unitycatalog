@@ -1120,7 +1120,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * @param builder the builder of the table metadata the commit produces
    * @param request the commit whose updates are applied
    * @return the table metadata the updates produce
-   * @throws BadRequestException if an update applies only to a view
+   * @throws BadRequestException if an update applies only to a view, or the default partition spec
+   *     or sort order does not exist
    */
   private static TableMetadata applyUpdates(
       TableMetadata.Builder builder, UpdateTableRequest request) {
@@ -1132,7 +1133,39 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       }
       update.applyTo(builder);
     }
-    return builder.build();
+    TableMetadata metadata;
+    try {
+      metadata = builder.build();
+    } catch (NullPointerException e) {
+      // The builder takes any default spec or sort order ID and fails here if it does not exist.
+      // Build again with defaults that do exist: if that works, they were the cause. If not, the
+      // failure is not the caller's, and the new exception stays a server error.
+      builder
+          .setDefaultPartitionSpec(PartitionSpec.unpartitioned())
+          .setDefaultSortOrder(SortOrder.unsorted())
+          .build();
+      throw new BadRequestException(
+          e, "Invalid table metadata: the default partition spec or sort order does not exist");
+    }
+    // The builder still finds a spec that the same commit removed, so build() accepts it as the
+    // default and only a later build of this metadata would fail.
+    if (metadata.spec() == null) {
+      throw new BadRequestException(
+          "Invalid table metadata: unknown default partition spec %s", metadata.defaultSpecId());
+    }
+    return metadata;
+  }
+
+  /** Rejects a create commit without an update that every new table needs. */
+  private static void requireCreateUpdate(
+      UpdateTableRequest request,
+      Class<? extends MetadataUpdate> type,
+      String action,
+      String fullName) {
+    if (request.updates().stream().noneMatch(type::isInstance)) {
+      throw new BadRequestException(
+          "Create commit for %s must include an %s update", fullName, action);
+    }
   }
 
   /**
@@ -1257,6 +1290,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             "Invalid requirement for a create commit: %s", requirement.getClass().getSimpleName());
       }
     }
+    requireCreateUpdate(request, MetadataUpdate.AddSchema.class, "add-schema", fullName);
+    requireCreateUpdate(request, MetadataUpdate.AddPartitionSpec.class, "add-spec", fullName);
+    requireCreateUpdate(request, MetadataUpdate.AddSortOrder.class, "add-sort-order", fullName);
     // Pick the format version out of the updates before building, like CatalogHandlers.create:
     // buildFromEmpty defaults to v2, and applying an upgrade-format-version update for a lower
     // version would otherwise fail as a downgrade.
