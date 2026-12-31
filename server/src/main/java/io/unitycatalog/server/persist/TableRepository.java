@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1994,11 +1995,13 @@ public class TableRepository {
   }
 
   /**
-   * Renames a table within the same schema. Looks up the source table by its three-part name
-   * (throwing {@link ErrorCode#TABLE_NOT_FOUND} if absent) and rejects a collision with an existing
-   * table of the target name in the same schema (throwing {@link ErrorCode#TABLE_ALREADY_EXISTS}).
-   * Renaming a table to its current name is an idempotent no-op. Metadata-only: the table UUID,
-   * schema, and storage location are all unchanged.
+   * Renames a table within the same schema. Locks the source row by its id and old name, so a drop
+   * or rename that committed while this waited makes it throw {@link ErrorCode#TABLE_NOT_FOUND}
+   * rather than act on another table. Throws {@link ErrorCode#TABLE_ALREADY_EXISTS} if the target
+   * name is taken in the same schema. Writes only {@code name}, {@code updated_at} and {@code
+   * updated_by}, so a commit that landed meanwhile keeps its columns. Renaming a table to its
+   * current name is an idempotent no-op. Metadata-only: the table UUID, schema, and storage
+   * location are all unchanged.
    */
   public void renameTable(String catalog, String schema, String table, String newName) {
     renameTable(catalog, schema, table, newName, dao -> {});
@@ -2031,10 +2034,13 @@ public class TableRepository {
             return null;
           }
           requireTableNameAvailable(session, schemaId, newName);
-          tableInfoDAO.setName(newName);
-          tableInfoDAO.setUpdatedAt(new Date());
-          tableInfoDAO.setUpdatedBy(callerId);
-          session.merge(tableInfoDAO);
+          // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
+          Map<String, Object> changes = new HashMap<>();
+          changes.put("name", newName);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session, tableInfoDAO, Map.of("name", table), changes, () -> tableNotFound(table));
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
