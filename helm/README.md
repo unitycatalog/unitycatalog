@@ -1330,8 +1330,11 @@ true
 </td>
 			<td>Create keypair secret
 
-If set to true, the chart creates the secret with a random private key on install and keeps
-it on upgrade. **Deprecated:** a later release will stop generating the key. Set `create` to
+If set to true and `name` is not set, the chart creates the secret with a random private key
+on install and keeps it on upgrade. It checks for the secret with `lookup`, which finds
+nothing under `helm template` or Argo CD, so with the default name these render a new key
+on every run.
+**Deprecated:** a later release will stop generating the key. Set `create` to
 false and `name` to the secret the chart generated (`<server full name>-jwt-key`), which
 keeps the current key, or to a secret you created; a new key makes existing tokens fail.
 </td>
@@ -1355,6 +1358,12 @@ Create one with:
 openssl genrsa -out private_key.pem 2048
 kubectl create secret generic <name> --from-file=private_key.pem
 ```
+
+The chart never generates a Secret it is given the name of, even with `create: true`, so it
+must exist before the install. Without it the server pods do not start. With `--wait`, the
+install or upgrade then times out waiting for the server Deployment. Without `--wait`, it
+times out waiting for the create-users job if `auth.enabled` is true and `auth.users` is not
+empty.
 </td>
 		</tr>
 		<tr>
