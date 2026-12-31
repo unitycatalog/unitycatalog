@@ -1244,9 +1244,9 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         NOTE: To unify the behavior of creating a valid Python callable, existing indentation in the
         stored function body will be unified to a consistent indentation level of `4` spaces.
 
-        NOTE: If the function name is a Python keyword, such as `return`, the definition uses
-        an `_uc_` prefix, for example `def _uc_return(...)`, since a Python function cannot be
-        named `return`. The catalog name is unchanged.
+        NOTE: If the function name is a Python keyword, such as `return`, or is not a valid
+        Python identifier, such as `get-weather`, the definition uses an encoded `_uc_`
+        prefix, for example `def _uc_return(...)`. The catalog name is unchanged.
 
         Args:
             function_name: The name of the function to retrieve the Python callable definition for.
@@ -1270,9 +1270,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         This function can only parse and extract the full callable definition for Python functions and
         cannot be used on SQL or TABLE functions.
 
-        If the function name is a Python keyword, such as `return`, the callable is named with
-        an `_uc_` prefix, for example `_uc_return`, and that is the name it is registered under
-        in `namespace`. The catalog name is unchanged.
+        If the function name is a Python keyword, such as `return`, or is not a valid Python
+        identifier, such as `get-weather`, the callable is named with an encoded `_uc_`
+        prefix, for example `_uc_return`, and that is the name it is registered under in
+        `namespace`. The catalog name is unchanged.
 
         Args:
             function_name: The name of the function to retrieve the Python callable for.

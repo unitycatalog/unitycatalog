@@ -1073,6 +1073,28 @@ async def test_execute_function_with_keyword_name(local_execution_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["get-weather", "1st_tool", "a@b"])
+async def test_execute_function_with_non_identifier_name(local_execution_client, name):
+    function_info = FunctionInfo(
+        name=name,
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        full_name=f"{CATALOG}.{SCHEMA}.{name}",
+        input_params=FunctionParameterInfos(parameters=[]),
+        data_type="STRING",
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='return "ok"',
+        external_language="PYTHON",
+    )
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(function_info.full_name, {})
+
+    assert result.error is None
+    assert result.value == "ok"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("type_name", "type_text", "param_value", "expected"),
     [

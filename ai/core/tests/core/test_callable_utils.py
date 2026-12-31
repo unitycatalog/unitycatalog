@@ -464,6 +464,54 @@ def test_keyword_function_name_gets_prefix(build_definition, keyword_name):
     assert namespace[f"_uc_{keyword_name}"]() == "ok"
 
 
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("name", ["get-weather", "1st_tool", "a@b"])
+def test_non_identifier_function_name_is_encoded(build_definition, name):
+    function_info = FunctionInfo(
+        name=name,
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='    return "ok"',
+    )
+    namespace = {}
+
+    definition = build_definition(function_info)
+    exec(definition, namespace)
+
+    generated = [key for key in namespace if key.startswith("_uc_")]
+    assert len(generated) == 1
+    assert namespace[generated[0]]() == "ok"
+    if name == "get-weather":
+        assert generated == ["_uc_get_2d_weather"]
+
+
+def test_generated_names_do_not_collide_in_one_namespace():
+    namespace = {}
+    for name, value in [
+        ("_uc_return", "prefixed"),
+        ("return", "keyword"),
+        ("a@b", "at"),
+        ("a-b", "dash"),
+        ("fi", "plain"),
+        ("ﬁ", "ligature"),
+    ]:
+        function_info = FunctionInfo(
+            name=name,
+            input_params=FunctionParameterInfos(parameters=[]),
+            full_data_type="STRING",
+            routine_body="EXTERNAL",
+            routine_definition=f'    return "{value}"',
+        )
+        exec(get_callable_definition(function_info), namespace)
+
+    assert namespace["_uc_return"]() == "keyword"
+    results = {func() for key, func in namespace.items() if not key.startswith("__")}
+    assert results == {"prefixed", "keyword", "at", "dash", "plain", "ligature"}
+
+
 def stored_letter(name: str) -> str:
     """
     Renders a letter.
