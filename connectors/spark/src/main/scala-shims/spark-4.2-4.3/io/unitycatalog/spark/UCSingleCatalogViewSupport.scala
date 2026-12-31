@@ -26,14 +26,17 @@ trait UCSingleCatalogViewSupport extends RelationCatalog { self: UCSingleCatalog
     ucProxy.listViews(namespace)
 
   /**
-   * Route `SHOW TABLES` summaries straight to `ucProxy` (bypassing the `delegate`/Delta chain,
+   * Route table summaries straight to `ucProxy` (bypassing the `delegate`/Delta chain,
    * like the `listViews` delegate above) so the listing uses the connector's credential-free
-   * `listTableSummaries` override rather than the default that `loadTable`s every table. Spark's
-   * default `listRelationSummaries` composes this with `listViews`; see
+   * `listTableSummaries` override rather than the default that `loadTable`s every table; see
    * [[UCProxyViewSupport.listTableSummaries]] for the credential-vending bug this avoids.
    */
   override def listTableSummaries(namespace: Array[String]): Array[TableSummary] =
     ucProxy.listTableSummaries(namespace)
+
+  /** Serves `SHOW TABLES`; see [[UCProxyViewSupport.listRelationSummaries]]. */
+  override def listRelationSummaries(namespace: Array[String]): Array[TableSummary] =
+    ucProxy.listRelationSummaries(namespace)
 
   override def loadView(ident: Identifier): View =
     ucProxy.loadView(ident)
