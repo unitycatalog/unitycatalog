@@ -15,10 +15,27 @@ import io.unitycatalog.client.model.CatalogInfo;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.server.base.BaseCRUDTest;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.hibernate.LockMode;
+import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.Test;
 
 public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
@@ -46,7 +63,7 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testCatalogCRUD() throws ApiException {
+  public void testCatalogCRUD() throws Exception {
     // Create a catalog
     System.out.println("Testing create catalog..");
     CreateCatalog createCatalog =
@@ -128,6 +145,164 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertThat(catalogList).isNotNull();
     assertCatalogNotExists(catalogList, CATALOG_NEW_NAME);
     assertCatalogNotExists(catalogList, COMMON_ENTITY_NAME);
+
+    // Updates that race a concurrent write, each on its own catalogs. The gap lock case goes first
+    // because it needs the property table empty.
+    assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock();
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
+    assertUpdateRacingARenameIsNotFound();
+    assertUpdateStampsAuditFields();
+  }
+
+  /** An update replaces the stored updated_at and updated_by, which a test seeds stale. */
+  private void assertUpdateStampsAuditFields() throws Exception {
+    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("audit")).getId());
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          setColumn(session, CatalogInfoDAO.class, id, "updatedAt", new Date(1000L));
+          setColumn(session, CatalogInfoDAO.class, id, "updatedBy", "stale-user");
+          return null;
+        },
+        "Failed to seed audit fields",
+        /* readOnly= */ false);
+
+    CatalogInfo response =
+        catalogOperations.updateCatalog("audit", new UpdateCatalog().comment("c"));
+
+    assertThat(response.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(response.getUpdatedBy()).isNotEqualTo("stale-user");
+    CatalogInfo loaded = catalogOperations.getCatalog("audit");
+    assertThat(loaded.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(loaded.getUpdatedBy()).isNotEqualTo("stale-user");
+  }
+
+  /** A rename that waits for a concurrent edit of another column keeps that edit. */
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
+    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("edit_race")).getId());
+
+    CatalogInfo response =
+        runBlockedByHeldWrite(
+            held -> setColumn(held, CatalogInfoDAO.class, id, "comment", "held comment"),
+            () ->
+                catalogOperations.updateCatalog(
+                    "edit_race", new UpdateCatalog().newName("edited")));
+
+    assertThat(response.getComment()).isEqualTo("held comment");
+    CatalogInfo renamed = catalogOperations.getCatalog("edited");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  /**
+   * A properties update that waits for a concurrent one replaces the committed properties, not the
+   * ones it saw before the wait (stale under MySQL's REPEATABLE READ).
+   */
+  private void assertPropertiesUpdateReplacesConcurrentlyCommittedProperties() throws Exception {
+    CreateCatalog create = newCatalog("props_race").properties(Map.of("a", "1"));
+    UUID id = UUID.fromString(catalogOperations.createCatalog(create).getId());
+
+    runBlockedByHeldWrite(
+        held -> {
+          // Like an update in flight: it holds the catalog row and swaps property "a" for "b".
+          setColumn(held, CatalogInfoDAO.class, id, "updatedBy", "held");
+          held.createMutationQuery(
+                  "delete from PropertyDAO p where p.entityId = :id and p.key = 'a'")
+              .setParameter("id", id)
+              .executeUpdate();
+          PropertyDAO.from(Map.of("b", "2"), id, Constants.CATALOG).forEach(held::persist);
+        },
+        () ->
+            catalogOperations.updateCatalog(
+                "props_race", new UpdateCatalog().properties(Map.of("c", "3"))));
+
+    assertThat(catalogOperations.getCatalog("props_race").getProperties())
+        .isEqualTo(Map.of("c", "3"));
+  }
+
+  /**
+   * A properties update must not hold a range lock on the property table. On MySQL's REPEATABLE
+   * READ a locking read that finds no rows gap-locks the whole (shared) empty range, so two such
+   * transactions on different property-less catalogs each wait for the other's gap lock on their
+   * insert and one is a deadlock victim. The held side stands in for the other transaction.
+   *
+   * <p>The test can only go red on MySQL, and only if the update both goes back to REPEATABLE READ
+   * and reads the properties with a locking read: a plain read takes no locks, and a locking read
+   * at READ COMMITTED takes no gap locks. Reverting only the isolation level is caught by {@link
+   * #assertPropertiesUpdateReplacesConcurrentlyCommittedProperties}. On H2 and PostgreSQL, which
+   * have no gap locks, this only checks that the update completes.
+   *
+   * <p>The gap lock covers only the gap around the held side's id, so the property table must be
+   * empty for the other catalog's insert to land in it. The test removes its catalogs afterwards.
+   */
+  private void assertPropertiesUpdatesOfPropertylessCatalogsDoNotDeadlock() throws Exception {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session.createQuery("select count(p) from PropertyDAO p", Long.class).uniqueResult())
+          .as("property rows before the gap lock case")
+          .isZero();
+    }
+    UUID first = UUID.fromString(catalogOperations.createCatalog(newCatalog("gap_a")).getId());
+    catalogOperations.createCatalog(newCatalog("gap_b"));
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      held.createQuery(
+              "FROM PropertyDAO p WHERE p.entityId = :id and p.entityType = :type",
+              PropertyDAO.class)
+          .setParameter("id", first)
+          .setParameter("type", Constants.CATALOG)
+          .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+          .list();
+      Future<CatalogInfo> update =
+          executor.submit(
+              () ->
+                  catalogOperations.updateCatalog(
+                      "gap_b", new UpdateCatalog().properties(Map.of("k", "v"))));
+      // On MySQL the update now waits for the held side's gap lock; elsewhere it just finishes.
+      testDatabase.awaitLockWaitOrDone(update);
+      if (update.isDone()) {
+        update.get();
+      }
+      if (SupportedDatabase.selected() == SupportedDatabase.MYSQL_8) {
+        assertThat(testDatabase.hasLockWaiter())
+            .as("the update waits for the held side's gap lock")
+            .isTrue();
+      }
+      PropertyDAO.from(Map.of("k", "v"), first, Constants.CATALOG).forEach(held::persist);
+      held.flush();
+      transaction.commit();
+
+      assertThat(update.get(30, TimeUnit.SECONDS).getProperties()).isEqualTo(Map.of("k", "v"));
+      assertThat(catalogOperations.getCatalog("gap_a").getProperties()).isEqualTo(Map.of("k", "v"));
+    } finally {
+      executor.shutdownNow();
+    }
+    catalogOperations.deleteCatalog("gap_a", Optional.of(false));
+    catalogOperations.deleteCatalog("gap_b", Optional.of(false));
+  }
+
+  /** An update that waits for a concurrent rename of the catalog misses it and changes nothing. */
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
+    UUID id = UUID.fromString(catalogOperations.createCatalog(newCatalog("update_race")).getId());
+    AtomicBoolean waited = new AtomicBoolean();
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, CatalogInfoDAO.class, id, "name", "update_race_renamed"),
+                () -> waited.set(true),
+                () ->
+                    catalogOperations.updateCatalog(
+                        "update_race", new UpdateCatalog().comment("lost"))),
+        ErrorCode.CATALOG_NOT_FOUND,
+        "Catalog not found");
+    assertThat(waited).isTrue();
+
+    CatalogInfo renamed = catalogOperations.getCatalog("update_race_renamed");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isNotEqualTo("lost");
   }
 
   /** Renaming a catalog to its current name changes nothing, as for tables. */
@@ -145,5 +320,9 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
             CATALOG_NAME, new UpdateCatalog().newName(CATALOG_NAME).comment(CATALOG_NEW_COMMENT));
     assertThat(updated.getName()).isEqualTo(CATALOG_NAME);
     assertThat(updated.getComment()).isEqualTo(CATALOG_NEW_COMMENT);
+  }
+
+  private static CreateCatalog newCatalog(String name) {
+    return new CreateCatalog().name(name).comment(COMMENT);
   }
 }
