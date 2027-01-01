@@ -278,10 +278,10 @@ ALL_DATABASES_LEGS = [("Test", "H2", "test-reports"),
 ALIASES = {}
 
 
-def all_databases_alias(sbt) -> tuple:
-    """Returns the setup commands and the tasks of the testAllDatabases alias.
+def sbt_aliases(sbt) -> dict:
+    """Returns sbt's command aliases as a mapping from name to definition.
 
-    The alias does not depend on the environment, so one sbt launch serves every check.
+    The aliases do not depend on the environment, so one sbt launch serves every check.
     """
     key = tuple(sbt)
     if key not in ALIASES:
@@ -290,13 +290,20 @@ def all_databases_alias(sbt) -> tuple:
         output = result.stdout + result.stderr
         assert result.returncode == 0, (
             f"{sbt + ['alias']!r} exited with {result.returncode}\n{output}")
-        match = re.search(r"^\s*testAllDatabases = (.*)$", result.stdout, re.MULTILINE)
-        assert match, f"testAllDatabases missing from:\n{output}"
-        alias = match.group(1)
-        assert " all " in f" {alias}", f"testAllDatabases has no `all` command: {alias}"
-        setup, tasks = (" " + alias).split(" all ", 1)
-        ALIASES[key] = setup.strip(" ;"), tasks.split()
+        aliases = dict(re.findall(r"^\s+(\S+) = (.*)$", result.stdout, re.MULTILINE))
+        assert aliases, f"no sbt aliases found in:\n{output}"
+        ALIASES[key] = aliases
     return ALIASES[key]
+
+
+def all_databases_alias(sbt) -> tuple:
+    """Returns the setup commands and the tasks of the testAllDatabases alias."""
+    aliases = sbt_aliases(sbt)
+    assert "testAllDatabases" in aliases, f"testAllDatabases missing from: {sorted(aliases)}"
+    alias = aliases["testAllDatabases"]
+    assert " all " in f" {alias}", f"testAllDatabases has no `all` command: {alias}"
+    setup, tasks = (" " + alias).split(" all ", 1)
+    return setup.strip(" ;"), tasks.split()
 
 
 def check_all_databases_h2_leg() -> None:
@@ -441,6 +448,39 @@ def check_all_databases_h2_leg_every_project() -> None:
         f"{ran} project, not of every project\n{output}")
 
 
+def check_database_and_storage_aliases_every_project() -> None:
+    # The testOnDatabase and testOnStorage aliases must run every aggregated project's tests, even
+    # in a session that has selected one project (a bare `test` then runs only that project's).
+    # Each alias runs after `project server` with Test / test replaced by a marker, and its count
+    # is compared with `root/Test/test` in the same session.
+    sbt = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch"]
+    aliases = {
+        name: body for name, body in sbt_aliases(sbt).items()
+        if name.startswith("test") and name != "testAllDatabases"
+        and ("UC_TEST_DATABASE" in body or "UC_TEST_STORAGE" in body)
+    }
+    assert {"testPostgres18", "testMinIO"} <= aliases.keys(), (
+        f"database or storage aliases missing from: {sorted(aliases)}")
+
+    commands = ["project server", 'set every Test / test := { println("RAN:root") }',
+                "root/Test/test"]
+    for name in aliases:
+        commands += ["project server", f'set every Test / test := {{ println("RAN:{name}") }}',
+                     name]
+    result = subprocess.run(sbt + commands, cwd=UC_ROOT, capture_output=True, text=True,
+                            check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, f"{sbt + commands!r} exited with {result.returncode}\n{output}"
+
+    expected = len(re.findall(r"^RAN:root$", output, re.MULTILINE))
+    assert expected > 1, f"root/Test/test ran only {expected} project\n{output}"
+    for name, body in aliases.items():
+        ran = len(re.findall(rf"^RAN:{re.escape(name)}$", output, re.MULTILINE))
+        assert ran == expected, (
+            f"after `project server` {name} ({body}) ran the tests of {ran} of "
+            f"{expected} projects\n{output}")
+
+
 def check_database_legs_run_tests() -> None:
     # Each leg runs the suites it takes from Test and writes its reports to its own directory. The
     # suite needs no Docker, so the PostgreSQL and MySQL legs run it without a container.
@@ -516,6 +556,7 @@ def main() -> None:
     check_all_databases_guard_checkout_with_spaces()
     check_all_databases_guard_reads_test_scope()
     check_all_databases_h2_leg_every_project()
+    check_database_and_storage_aliases_every_project()
     check_database_legs_run_tests()
     check_sbt_errors_plain_under_ci()
     check_parallel_run()
