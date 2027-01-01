@@ -8,6 +8,7 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.util.Date;
 import java.util.UUID;
 import lombok.AllArgsConstructor;
@@ -20,7 +21,13 @@ import org.hibernate.annotations.DynamicUpdate;
 
 @Entity
 @DynamicUpdate
-@Table(name = "uc_volumes")
+@Table(
+    name = "uc_volumes",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_volumes_schema_id_name_key",
+          columnNames = {"schema_id", "name"})
+    })
 // lombok annotations
 @Getter
 @Setter

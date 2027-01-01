@@ -100,6 +100,67 @@ public class SdkTableAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
   }
 
   @Test
+  void mixedCaseNamesAreLowercasedBeforeAuthzAndHandler() throws Exception {
+    CatalogsApi catalogs = new CatalogsApi(adminApiClient);
+    SchemasApi schemas = new SchemasApi(adminApiClient);
+    TablesApi tables = new TablesApi(adminApiClient);
+    assertThat(
+            catalogs
+                .createCatalog(new io.unitycatalog.client.model.CreateCatalog().name("Sales"))
+                .getName())
+        .isEqualTo("sales");
+    assertThat(catalogs.getCatalog("SALES", false).getName()).isEqualTo("sales");
+    assertThat(schemas.createSchema(new CreateSchema().name("Q1").catalogName("Sales")).getName())
+        .isEqualTo("q1");
+    StagingTableInfo staging =
+        tables.createStagingTable(
+            new CreateStagingTable().catalogName("Sales").schemaName("Q1").name("Orders"));
+    TableInfo created =
+        tables.createTable(
+            new CreateTable()
+                .name("Orders")
+                .catalogName("Sales")
+                .schemaName("Q1")
+                .columns(
+                    List.of(
+                        new io.unitycatalog.client.model.ColumnInfo()
+                            .name("MixedCol")
+                            .typeText("INT")
+                            .typeJson(
+                                "{\"name\":\"MixedCol\",\"type\":\"integer\","
+                                    + "\"nullable\":true,\"metadata\":{}}")
+                            .typeName(io.unitycatalog.client.model.ColumnTypeName.INT)
+                            .position(0)
+                            .nullable(true)))
+                .tableType(TableType.MANAGED)
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .storageLocation(staging.getStagingLocation())
+                .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
+    assertThat(created.getName()).isEqualTo("orders");
+    assertThat(created.getSchemaName()).isEqualTo("q1");
+    assertThat(created.getCatalogName()).isEqualTo("sales");
+    assertThat(created.getColumns().get(0).getName()).isEqualTo("MixedCol");
+    assertThat(tables.getTable("SALES.Q1.ORDERS", false, false, false).getName())
+        .isEqualTo("orders");
+    assertThat(tables.listTables("SALES", "Q1", 10, null, false).getTables())
+        .extracting(TableInfo::getName)
+        .containsExactly("orders");
+
+    // Authz resolved the lowercase name (not a 404 shortcut): a user without privileges is denied.
+    createTestUser(REGULAR_1);
+    var userClient = TestUtils.createApiClient(createTestUserServerConfig(REGULAR_1));
+    assertPermissionDenied(() -> new CatalogsApi(userClient).getCatalog("SALES", false));
+    assertPermissionDenied(
+        () -> new TablesApi(userClient).getTable("SALES.Q1.ORDERS", false, false, false));
+    // Grants on a mixed-case full name reach the lowercase table, and unlock the user.
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, "SALES", Privileges.USE_CATALOG);
+    grantPermissions(REGULAR_1, SecurableType.SCHEMA, "SALES.Q1", Privileges.USE_SCHEMA);
+    grantPermissions(REGULAR_1, SecurableType.TABLE, "SALES.Q1.ORDERS", Privileges.SELECT);
+    assertThat(new TablesApi(userClient).getTable("Sales.Q1.Orders", false, false, false).getName())
+        .isEqualTo("orders");
+  }
+
+  @Test
   void auditRecordsGrantsRevokeDropAndUserDelete() throws Exception {
     String admin = JWT.decode(adminConfig.getAuthToken()).getSubject();
     UserResource user = createTestUser(REGULAR_1);

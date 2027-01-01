@@ -379,6 +379,27 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
         serverConfig, observabilityServerConfig, fallbackService, "GET", 404, 1.0);
   }
 
+  /** The name front door runs after authentication, inside the metrics: its 400 is counted. */
+  @Test
+  @SneakyThrows
+  public void frontDoorRejectionIsRecordedWithAuthorization() {
+    var response =
+        TestUtils.sendRawJsonPost(
+            adminConfig,
+            "/api/2.1/unity-catalog/catalogs",
+            "{\"name\":\"Bar\"}",
+            "application/json; charset=utf-16");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    TestUtils.assertHttpRequestMetric(
+        serverConfig,
+        observabilityServerConfig,
+        "io.unitycatalog.server.service.CatalogService",
+        "createCatalog",
+        400,
+        1.0);
+  }
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------

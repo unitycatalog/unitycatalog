@@ -107,10 +107,24 @@ final class UniqueKeys {
   private static final Map<String, Consumer<String>> VALIDATORS =
       Map.of(
           "object-name", ValidationUtils::validateSqlObjectName,
+          "shared-object-name", UniqueKeys::validateSharedObjectName,
           "email", ValidationUtils::validateEmail);
 
   private static final Pattern UNIQUE_INDEX =
       Pattern.compile("index (\\S+)\\.(\\S+) unique=true column=(\\S+)#(\\d+).*");
+
+  /**
+   * A shared object's name is a Unity Catalog full name, catalog.schema.table, which the column
+   * holds up to 512 characters; the sharing server can't resolve any other value.
+   */
+  private static void validateSharedObjectName(String value) {
+    if (value.isBlank() || value.length() > 512) {
+      throw new IllegalArgumentException("A shared object's name has 1 to 512 characters");
+    }
+    for (String part : ValidationUtils.splitFullName(value, 3, "Expected catalog.schema.table")) {
+      ValidationUtils.validateSqlObjectName(part);
+    }
+  }
 
   /**
    * Why {@code value} is no valid value for {@code validator}, or null when it is valid.
@@ -391,6 +405,42 @@ final class UniqueKeys {
     return taken[0];
   }
 
+  /** The values of one column that are too long once lower-cased: how many, and the first. */
+  record Expansion(String table, String column, int width, long values, String example) {}
+
+  /**
+   * The values of {@code table.column} that are longer than {@code width} characters once {@link
+   * UniqueKeyMigration#lowercase lower-cased}, or null when there are none. A step writes the
+   * lower-cased value in place, so one that no longer fits would fail the step. A character is what
+   * the database counts as one: a UTF-16 unit on H2, a code point on PostgreSQL and MySQL.
+   */
+  static Expansion expansion(
+      Connection connection, DatabaseKind kind, String table, String column, int width)
+      throws SQLException {
+    long[] count = {0};
+    String[] first = {null};
+    stream(
+        connection,
+        "SELECT %s FROM %s".formatted(column, table),
+        null,
+        rs -> {
+          String value = rs.getString(1);
+          String lowered = UniqueKeyMigration.lowercase(table, column, value);
+          if (lowered != null && length(kind, lowered) > width) {
+            if (count[0]++ == 0) {
+              first[0] = value;
+            }
+          }
+          return true;
+        });
+    return count[0] == 0 ? null : new Expansion(table, column, width, count[0], first[0]);
+  }
+
+  /** The length of {@code value} as {@code kind} counts it against a column's width. */
+  private static int length(DatabaseKind kind, String value) {
+    return kind == DatabaseKind.H2 ? value.length() : value.codePointCount(0, value.length());
+  }
+
   /** What a row of a streamed query is handed to; returns false to stop reading. */
   @FunctionalInterface
   private interface RowHandler {
@@ -484,7 +534,7 @@ final class UniqueKeys {
    */
   private static Object normalized(Key key, String column, Object value) {
     if (key.isLowercased(column)) {
-      return UniqueKeyMigration.lowercase((String) value);
+      return UniqueKeyMigration.lowercase(key.table(), column, (String) value);
     }
     return value instanceof byte[] bytes ? ByteBuffer.wrap(bytes) : value;
   }

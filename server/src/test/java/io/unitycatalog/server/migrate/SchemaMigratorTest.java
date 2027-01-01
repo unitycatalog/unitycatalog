@@ -158,11 +158,13 @@ public class SchemaMigratorTest {
 
     new SchemaMigrator(db.dataSource()).upgradeSchema();
 
+    // The upgrade also lower-cases every credential name.
     for (Map.Entry<String, String> stored : byType.entrySet()) {
-      assertThat(storedCredential(stored.getKey())).isEqualTo(stored.getValue());
+      assertThat(storedCredential(stored.getKey().toLowerCase(java.util.Locale.ROOT)))
+          .isEqualTo(stored.getValue());
     }
     insertCredential(
-        "AZURE_SERVICE_PRINCIPAL",
+        "azure_service_principal",
         "'{\"directory_id\":\"00000000-0000-0000-0000-000000000001\","
             + "\"application_id\":\"00000000-0000-0000-0000-000000000002\","
             + "\"client_secret\":\"enc-azure\"}'",
@@ -194,7 +196,7 @@ public class SchemaMigratorTest {
         assertThat(
                 session
                     .createQuery("FROM CredentialDAO WHERE name = :name", CredentialDAO.class)
-                    .setParameter("name", type)
+                    .setParameter("name", type.toLowerCase(java.util.Locale.ROOT))
                     .getSingleResult()
                     .getCredentialType())
             .isEqualTo(CredentialDAO.CredentialType.valueOf(type));

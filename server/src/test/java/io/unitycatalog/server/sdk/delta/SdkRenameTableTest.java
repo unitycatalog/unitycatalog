@@ -250,7 +250,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
             runBlockedByHeldWrite(
                 held ->
                     TestDatabase.setColumn(
-                        held, TableInfoDAO.class, table.tableId(), "name", "renameWinnerTarget"),
+                        held, TableInfoDAO.class, table.tableId(), "name", "renamewinnertarget"),
                 () -> waited.set(true),
                 () -> {
                   deltaTablesApi.renameTable(
@@ -266,7 +266,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
 
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       assertThat(session.get(TableInfoDAO.class, table.tableId()).getName())
-          .isEqualTo("renameWinnerTarget");
+          .isEqualTo("renamewinnertarget");
     }
   }
 
@@ -291,7 +291,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
 
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       TableInfoDAO renamed = session.get(TableInfoDAO.class, table.tableId());
-      assertThat(renamed.getName()).isEqualTo("renameCommitTarget");
+      assertThat(renamed.getName()).isEqualTo("renamecommittarget");
       assertThat(renamed.getIcebergMetadataLocation()).isEqualTo(committedLocation);
     }
   }
@@ -313,7 +313,7 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
                       "icebergMetadataLocation",
                       "file:///held/metadata.json");
                   TestDatabase.setColumn(
-                      held, TableInfoDAO.class, other.tableId(), "name", "renameRaceTarget");
+                      held, TableInfoDAO.class, other.tableId(), "name", "renameracetarget");
                 },
                 () -> waited.set(true),
                 () -> {

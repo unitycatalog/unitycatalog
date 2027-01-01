@@ -1,0 +1,2 @@
++ index uc_registered_models.uc_registered_models_schema_id_name_key unique=true column=name#2
++ index uc_registered_models.uc_registered_models_schema_id_name_key unique=true column=schema_id#1

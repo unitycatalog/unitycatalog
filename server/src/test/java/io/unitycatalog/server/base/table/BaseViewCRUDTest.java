@@ -389,6 +389,8 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
 
     CreateTable createRequest =
         validViewRequest()
+            // A dependency sent in mixed case is stored and returned lower-case.
+            .viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME.toUpperCase()))
             .comment("A simple SQL view")
             .properties(PROPERTIES)
             // Out of position order: reads must still return columns in position order.

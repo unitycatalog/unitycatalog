@@ -1,0 +1,2 @@
++ index uc_functions.uc_functions_schema_id_name_key unique=true column=name#2
++ index uc_functions.uc_functions_schema_id_name_key unique=true column=schema_id#1

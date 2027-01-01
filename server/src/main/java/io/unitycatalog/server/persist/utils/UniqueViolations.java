@@ -27,8 +27,16 @@ public final class UniqueViolations {
    */
   public static void flushOrAlreadyExists(
       Session session, Map<String, Conflict> conflictByConstraint) {
+    orAlreadyExists(session::flush, conflictByConstraint);
+  }
+
+  /**
+   * Runs a write that can lose the race to a unique key, such as a bulk update, and turns the
+   * violation into a conflict as {@link #flushOrAlreadyExists} does.
+   */
+  public static void orAlreadyExists(Runnable write, Map<String, Conflict> conflictByConstraint) {
     try {
-      session.flush();
+      write.run();
     } catch (ConstraintViolationException e) {
       boolean isUnique = e.getKind() == ConstraintKind.UNIQUE || "23505".equals(e.getSQLState());
       String name = e.getConstraintName();

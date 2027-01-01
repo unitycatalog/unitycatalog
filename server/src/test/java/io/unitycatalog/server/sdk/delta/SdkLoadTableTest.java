@@ -128,6 +128,16 @@ public class SdkLoadTableTest extends BaseServerTest {
 
       assertThat(tableExists(tableName).getStatusCode()).isEqualTo(204);
 
+      // The names in the URL are lower-cased, so the table answers to any case of its name.
+      String catalog = TestUtils.CATALOG_NAME.toUpperCase();
+      String schema = TestUtils.SCHEMA_NAME.toUpperCase();
+      assertThat(
+              deltaTablesApi
+                  .tableExistsWithHttpInfo(catalog, schema, tableName.toUpperCase())
+                  .getStatusCode())
+          .isEqualTo(204);
+      assertThat(deltaTablesApi.loadTable(catalog, schema, tableName.toUpperCase())).isNotNull();
+
       DeltaLoadTableResponse response = loadTable(tableName);
       DeltaTableMetadata metadata = response.getMetadata();
 

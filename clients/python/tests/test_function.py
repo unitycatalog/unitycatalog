@@ -80,7 +80,7 @@ async def test_function_create(functions_api):
     )
 
     try:
-        assert function_info.name == "myFunction"
+        assert function_info.name == "myfunction"
         assert function_info.catalog_name == "unity"
         assert function_info.schema_name == "default"
         assert function_info.external_language == "python"

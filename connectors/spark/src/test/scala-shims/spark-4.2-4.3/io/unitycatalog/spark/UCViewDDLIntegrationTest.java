@@ -173,6 +173,21 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(after.getColumns()).isEqualTo(before.getColumns());
   }
 
+  /** A mixed-case table name in the query is stored lower-case, so it must still match. */
+  @Test
+  public void testAlterViewSetPropertiesAfterMixedCaseSourceTableIsDropped() {
+    createSessionAndView();
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM Employees", VIEW_FULL_NAME);
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    sql("DROP TABLE %s", EMPLOYEES_TABLE_FULL_NAME);
+
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+
+    TableInfo after = getServerTable(VIEW_FULL_NAME);
+    assertThat(after.getProperties()).containsEntry("k", "v");
+    assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+  }
+
   /**
    * The same query text under another schema names another table, so the replace sends the lineage
    * derived in that schema, even though the definition is unchanged.

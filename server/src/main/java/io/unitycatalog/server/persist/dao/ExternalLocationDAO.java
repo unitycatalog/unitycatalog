@@ -7,6 +7,7 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.util.Date;
 import java.util.UUID;
 import lombok.AllArgsConstructor;
@@ -21,6 +22,11 @@ import org.hibernate.annotations.DynamicUpdate;
 @DynamicUpdate
 @Table(
     name = "uc_external_locations",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_external_locations_name_key",
+          columnNames = {"name"})
+    },
     indexes = {
       @Index(name = "idx_url", columnList = "url"),
       @Index(name = "idx_credential_id", columnList = "credential_id"),

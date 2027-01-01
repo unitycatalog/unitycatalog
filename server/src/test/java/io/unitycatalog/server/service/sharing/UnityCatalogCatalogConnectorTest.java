@@ -173,6 +173,60 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
+  public void mixedCaseTableNameIsLowercasedBeforeLookup() {
+    ordersTable(/* maySelect= */ true);
+    ResolvedAsset resolved =
+        connector.resolveAsset(
+            new Asset(AssetType.TABLE, "Main.SALES.Orders"), ResolveOptions.DEFAULT, auth());
+    assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
+  }
+
+  @Test
+  public void mixedCaseVolumeNameIsLowercasedBeforeLookupAndVending() {
+    filesVolume(/* mayRead= */ true);
+    ResolvedAsset resolved =
+        connector.resolveAsset(
+            new Asset(AssetType.VOLUME, "Main.SALES.Files"), ResolveOptions.DEFAULT, auth());
+    assertThat(resolved.fullName()).isEqualTo(FILES.fullName());
+    vend(awsCredentialsValidFor(EXPIRATION));
+    CredentialRequest request =
+        new CredentialRequest(
+            AssetType.VOLUME,
+            "Main.SALES.Files",
+            VOLUME_ID.toString(),
+            FILES_LOCATION,
+            StorageOperation.READ,
+            null);
+    assertThat(connector.getStorageCredentials(request, auth())).hasSize(1);
+  }
+
+  /**
+   * A catalog that the schema steps lowercased alone ends in a final sigma (ς). Its full name is
+   * lowercased part by part, so it reaches that catalog; lowercased whole, the capital sigma before
+   * the dot would become σ.
+   */
+  @Test
+  public void fullNameIsLowercasedPartByPartBeforeLookupAndVending() {
+    filesVolume(/* mayRead= */ true);
+    VolumeInfo files = volumes.getVolume(FILES.fullName());
+    when(volumes.getVolume("ας.sales.files")).thenReturn(files);
+    ResolvedAsset resolved =
+        connector.resolveAsset(
+            new Asset(AssetType.VOLUME, "ΑΣ.Sales.Files"), ResolveOptions.DEFAULT, auth());
+    assertThat(resolved.fullName()).isEqualTo(FILES.fullName());
+    vend(awsCredentialsValidFor(EXPIRATION));
+    CredentialRequest request =
+        new CredentialRequest(
+            AssetType.VOLUME,
+            "ΑΣ.Sales.Files",
+            VOLUME_ID.toString(),
+            FILES_LOCATION,
+            StorageOperation.READ,
+            null);
+    assertThat(connector.getStorageCredentials(request, auth())).hasSize(1);
+  }
+
+  @Test
   public void tableTheUserMayNotReadIsDenied() {
     ordersTable(/* maySelect= */ false);
     assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))

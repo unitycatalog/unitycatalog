@@ -41,6 +41,7 @@ import net.sf.jsqlparser.statement.create.index.CreateIndex;
 import net.sf.jsqlparser.statement.create.table.CheckConstraint;
 import net.sf.jsqlparser.statement.create.table.CreateTable;
 import net.sf.jsqlparser.statement.create.table.Index;
+import org.flywaydb.core.api.migration.JavaMigration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1208,6 +1209,21 @@ public class MigrationStepRulesTest {
         m.group(1).toLowerCase(Locale.ROOT),
         Long.parseLong(m.group(2)),
         Long.parseLong(m.group(3)));
+  }
+
+  /**
+   * A Java step's name says its track, as {@code dev/check-migration-steps.sh} reads it: an
+   * OpenSharing step is named {@code V<n>__opensharing_<description>}, and only an OpenSharing step
+   * is. The script checks a step's number against the steps of the track its name gives.
+   */
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void javaStepNamesGiveTheirTrack(SchemaTrack track) {
+    for (JavaMigration step : track.javaMigrations()) {
+      assertThat(step.getClass().getSimpleName().contains("__opensharing_"))
+          .as(track + " step " + step.getClass().getSimpleName())
+          .isEqualTo(track == SchemaTrack.OPENSHARING);
+    }
   }
 
   @Test

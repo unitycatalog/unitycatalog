@@ -196,8 +196,21 @@ class EventLoopStallTest {
     ArmeriaServerBuilder builder =
         new ArmeriaServerBuilder(
             findAvailablePort(), "/api/", "/control/", serverProperties, blockingTaskExecutor);
+    DefaultEventLoop[] eventLoopHolder = new DefaultEventLoop[1];
     builder.withSecurityDecorators(
         (delegate, ctx, req) -> {
+          // Hold the event loop until UnityAccessDecorator.runAfterRequest has returned, so that
+          // its split() runs before the event-loop hop to the delegate. The hold is queued here
+          // rather than before the request: authentication, the name front door and access each
+          // hop through the event loop, so a hold from the start would block access itself.
+          eventLoopHolder[0].execute(
+              () -> {
+                try {
+                  afterAccess.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+              });
           HttpResponse r = accessDecorator.serve(delegate, ctx, req);
           afterAccess.countDown();
           return r;
@@ -233,17 +246,7 @@ class EventLoopStallTest {
               .findFirst()
               .orElseThrow();
 
-      // Hold the event loop until UnityAccessDecorator.runAfterRequest has returned so split()
-      // runs before the event-loop delegate task (or, without offEventLoop, does not matter since
-      // the delegate runs synchronously on the pool thread before split()).
-      eventLoop.execute(
-          () -> {
-            try {
-              afterAccess.await(WAIT_SECONDS, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-            }
-          });
+      eventLoopHolder[0] = eventLoop;
 
       HttpRequest req = HttpRequest.of(HttpMethod.POST, "/api/probe/create");
       ServiceRequestContext ctx =

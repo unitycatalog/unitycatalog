@@ -57,6 +57,32 @@ import org.junit.jupiter.api.Test;
 public class SdkModelAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest {
 
   @Test
+  void mixedCaseFullNameInPathAndBodyOfFinalizeModelVersionMatch() throws Exception {
+    var models = new io.unitycatalog.client.api.RegisteredModelsApi(adminApiClient);
+    var versions = new io.unitycatalog.client.api.ModelVersionsApi(adminApiClient);
+    String cat = TestUtils.CATALOG_NAME.toUpperCase();
+    String sch = TestUtils.SCHEMA_NAME.toUpperCase();
+    RegisteredModelInfo model =
+        models.createRegisteredModel(
+            new CreateRegisteredModel().name("MixedModel").catalogName(cat).schemaName(sch));
+    assertThat(model.getName()).isEqualTo("mixedmodel");
+    versions.createModelVersion(
+        new CreateModelVersion()
+            .catalogName(cat)
+            .schemaName(sch)
+            .modelName("MixedModel")
+            .source("model_source"));
+    String mixed = cat + "." + sch + ".MixedModel";
+    // Path and body carry different mixed-case spellings of the same name; no mismatch error.
+    ModelVersionInfo finalized =
+        versions.finalizeModelVersion(
+            mixed,
+            1L,
+            new FinalizeModelVersion().fullName(model.getFullName().toUpperCase()).version(1L));
+    assertThat(finalized.getModelName()).isEqualTo("mixedmodel");
+  }
+
+  @Test
   @SneakyThrows
   public void testModelRenamePermissions() {
     createCommonTestUsers();

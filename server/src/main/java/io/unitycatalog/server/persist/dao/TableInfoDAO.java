@@ -14,6 +14,7 @@ import jakarta.persistence.Index;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
@@ -31,6 +32,11 @@ import org.hibernate.annotations.DynamicUpdate;
 @DynamicUpdate
 @Table(
     name = "uc_tables",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_tables_schema_id_name_key",
+          columnNames = {"schema_id", "name"})
+    },
     indexes = {
       @Index(name = "idx_name", columnList = "name"),
     })

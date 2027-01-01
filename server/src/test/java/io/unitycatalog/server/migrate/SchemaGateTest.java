@@ -87,6 +87,42 @@ public class SchemaGateTest {
     assertThat(runCommand(false, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
   }
 
+  /** A refused OpenSharing step must come before Unity Catalog's steps run. */
+  @Test
+  void sharedObjectNameRefusalLeavesUnityCatalogAtItsStartingVersion(@TempDir Path conf)
+      throws IOException {
+    UpgradeTestUtils.migrateTo(db, SchemaTrack.UNITY_CATALOG, "36");
+    UpgradeTestUtils.migrateTo(db, SchemaTrack.OPENSHARING, "8");
+    String now = "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP";
+    boolean mysql = DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL;
+    String share =
+        mysql
+            ? "UNHEX('00000000000000000000000000000001')"
+            : "'00000001-0000-0000-0000-000000000000'";
+    String object =
+        mysql
+            ? "UNHEX('00000000000000000000000000000002')"
+            : "'00000002-0000-0000-0000-000000000000'";
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO os_shares (created_at, updated_at, id, name, owner_id)"
+                + " VALUES (%s, %s, 'share1', 'owner')")
+            .formatted(now, share));
+    UpgradeTestUtils.execute(
+        db,
+        ("INSERT INTO os_shared_data_objects (created_at, updated_at, type, id, share_id,"
+                + " full_name, shared_as_schema, shared_as_name)"
+                + " VALUES (%s, 'TABLE', %s, %s, '%s', 's', 'a')")
+            .formatted(now, object, share, "İ".repeat(257)));
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+
+    assertThat(runCommand(true, conf, new PrintStream(new ByteArrayOutputStream()))).isOne();
+
+    assertThat(new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).recordedVersion())
+        .isEqualTo("8");
+    assertThat(new SchemaMigrator(db.dataSource()).recordedVersion()).isEqualTo("36");
+  }
+
   /**
    * A check goes through every enabled track, so a difference in Unity Catalog's schema doesn't
    * hide OpenSharing's state. OpenSharing's steps would run, so its part allows the upgrade.

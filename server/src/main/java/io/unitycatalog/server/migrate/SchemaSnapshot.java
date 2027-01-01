@@ -161,6 +161,18 @@ record SchemaSnapshot(List<String> entries) {
         && columns.stream().allMatch(c -> entries.stream().anyMatch(e -> isColumn(e, table, c)));
   }
 
+  /** The size of {@code table.column} (its width, for a text column), or -1 when it has none. */
+  int columnSize(String table, String column) {
+    Pattern size =
+        Pattern.compile("column " + Pattern.quote(table + "." + column) + " .* size=(\\d+)\\b.*");
+    return entries.stream()
+        .map(size::matcher)
+        .filter(Matcher::matches)
+        .mapToInt(m -> Integer.parseInt(m.group(1)))
+        .findFirst()
+        .orElse(-1);
+  }
+
   private static boolean isColumn(String entry, String table, String column) {
     return entry.startsWith("column " + table + "." + column + " ");
   }

@@ -1380,7 +1380,12 @@ public class UCProxySuite {
   // element.
   static Stream<Arguments> sameSchemaRenameTargetNamespaces() {
     return Stream.of(
-            new String[0], new String[] {SCHEMA_NAME}, new String[] {CATALOG_NAME, SCHEMA_NAME})
+            new String[0],
+            new String[] {SCHEMA_NAME},
+            new String[] {CATALOG_NAME, SCHEMA_NAME},
+            // Schema names are case-insensitive, so this names the same schema.
+            new String[] {"TEST_SCHEMA"},
+            new String[] {CATALOG_NAME, "TEST_SCHEMA"})
         .map(ns -> Arguments.of((Object) ns));
   }
 
@@ -1392,10 +1397,44 @@ public class UCProxySuite {
         .updateTable("test_catalog.test_schema.src", new UpdateTable().newName("dst"));
   }
 
+  // Spark resolves its session catalog's name without regard to case, so a target that writes it in
+  // another case still names the source's catalog.
+  @Test
+  public void testRenameTableAcceptsSessionCatalogNameInAnyCase() throws Exception {
+    UCProxyTestFixture sessionFixture = new UCProxyTestFixture().build("spark_catalog");
+    sessionFixture.proxy.renameTable(
+        RENAME_SOURCE, Identifier.of(new String[] {"SPARK_CATALOG", SCHEMA_NAME}, "dst"));
+    verify(sessionFixture.mockTablesApi)
+        .updateTable("spark_catalog.test_schema.src", new UpdateTable().newName("dst"));
+  }
+
+  // The session catalog's name is matched without regard to case, but another catalog or another
+  // schema is still refused.
+  @ParameterizedTest
+  @MethodSource("otherSessionCatalogRenameTargetNamespaces")
+  public void testRenameTableRejectsOtherCatalogOrSchemaForSessionCatalog(String[] namespace)
+      throws Exception {
+    UCProxyTestFixture sessionFixture = new UCProxyTestFixture().build("spark_catalog");
+    assertThatThrownBy(
+            () -> sessionFixture.proxy.renameTable(RENAME_SOURCE, Identifier.of(namespace, "dst")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("another catalog or schema");
+    verifyNoInteractions(sessionFixture.mockTablesApi);
+  }
+
+  static Stream<Arguments> otherSessionCatalogRenameTargetNamespaces() {
+    return Stream.of(
+            new String[] {"other_catalog", SCHEMA_NAME},
+            new String[] {"SPARK_CATALOG", "other_schema"})
+        .map(ns -> Arguments.of((Object) ns));
+  }
+
   static Stream<Arguments> otherSchemaRenameTargetNamespaces() {
     return Stream.of(
             new String[] {"other_schema"},
             new String[] {"other_catalog", SCHEMA_NAME},
+            // Spark keeps catalog aliases that differ only in case apart: another catalog.
+            new String[] {"TEST_CATALOG", SCHEMA_NAME},
             new String[] {CATALOG_NAME, "other_schema"},
             new String[] {CATALOG_NAME, SCHEMA_NAME, "x"})
         .map(ns -> Arguments.of((Object) ns));
