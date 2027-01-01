@@ -68,12 +68,25 @@ def test_invalid_import():
     assert "ImportError: The import of module 'sys' is restricted" in result
 
 
-@pytest.mark.parametrize("override", ["decimal, math", '["decimal", "math"]'])
+@pytest.mark.parametrize("override", ["decimal, math", '["decimal", "math"]', "decimal,,math,"])
 def test_disallowed_modules_override_blocks_import(monkeypatch, override):
     monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
     succeeded, result = run_in_sandbox(allowed_import_function, {})
     assert not succeeded
     assert "ImportError: The import of module 'math' is restricted" in result
+
+
+@pytest.mark.parametrize("override", ["", "decimal,,math,", '["", "  "]'])
+def test_blank_entries_allow_relative_imports(monkeypatch, override):
+    from . import test_envs
+
+    def relative_import():
+        from . import test_envs
+
+        return test_envs.__name__
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
+    assert run_in_sandbox(relative_import, {}) == (True, test_envs.__name__)
 
 
 @pytest.mark.asyncio

@@ -70,15 +70,24 @@ def test_list_env_var_json(monkeypatch):
     assert var.get() == ["p", "q", "r"]
 
 
-def test_executor_disallowed_modules_returns_full_module_names(monkeypatch):
+@pytest.mark.parametrize(
+    "override",
+    ["decimal, math", '["decimal", "math"]', "decimal,,math,", '["decimal", "  ", "math"]'],
+)
+def test_executor_disallowed_modules_override(monkeypatch, override):
     from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
 
-    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", "sys, socket, os")
-    modules = EXECUTOR_DISALLOWED_MODULES.get()
-    # Membership checks in the executor sandbox rely on whole module names; a
-    # character-split list (["s", "y", "s", ...]) would never match "os".
-    assert modules == ["sys", "socket", "os"]
-    assert "os" in modules
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == ["decimal", "math"]
+
+
+@pytest.mark.parametrize("override", ["", "  ", ",,", '["", "  "]', '"  "', "[]"])
+def test_executor_disallowed_modules_empty_override_uses_defaults(monkeypatch, override):
+    from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
+    from unitycatalog.ai.core.executor.common import DISALLOWED_MODULES
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == sorted(DISALLOWED_MODULES)
 
 
 def test_executor_disallowed_modules_default_round_trip(monkeypatch):
