@@ -21,9 +21,11 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.StructField;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -328,7 +330,9 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
    * Loading a managed Delta table hands UC's stored column metadata, such as Delta's {@code
    * __CHAR_VARCHAR_TYPE_STRING}, to the V1 table that {@code UCProxy.toStructField} builds and
    * {@code DeltaCatalog} replaces, but leaves out the {@code delta.columnMapping.*} keys the Delta
-   * log owns. Reads, writes, comments and VARCHAR length checks must behave as before.
+   * log owns. Reads, writes, comments and VARCHAR length checks must behave as before. ALTER TABLE
+   * ADD COLUMNS replaces the columns UC stores, so the new column must be added and the existing
+   * ones, including their metadata, kept.
    */
   @Test
   @EnabledIf("canUpdateColumnsToUC")
@@ -362,6 +366,47 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
         .isEqualTo("note");
     assertThatThrownBy(() -> sql("INSERT INTO %s VALUES (2, 'abcd')", fullTableName))
         .hasStackTraceContaining("char/varchar type length limitation");
+
+    sql("ALTER TABLE %s ADD COLUMNS (d DOUBLE COMMENT 'added')", fullTableName);
+    List<ColumnInfo> columns = loadTableInfo(fullTableName).getColumns();
+    assertThat(columns)
+        .extracting(
+            ColumnInfo::getName,
+            ColumnInfo::getPosition,
+            ColumnInfo::getTypeName,
+            ColumnInfo::getTypeText,
+            ColumnInfo::getComment,
+            ColumnInfo::getNullable)
+        .containsExactly(
+            tuple("i", 0, ColumnTypeName.INT, "int", null, true),
+            tuple("s", 1, ColumnTypeName.STRING, "string", "note", true),
+            tuple("d", 2, ColumnTypeName.DOUBLE, "double", "added", true));
+    // Check that type_json agrees with the stored column type and nullability.
+    JsonNode addedTypeJson = new ObjectMapper().readTree(columns.get(2).getTypeJson());
+    assertThat(addedTypeJson.get("type").asText()).isEqualTo("double");
+    assertThat(addedTypeJson.get("nullable").asBoolean()).isTrue();
+    StructField added = proxy.toStructField(columns.get(2));
+    assertThat(added.dataType()).isEqualTo(DataTypes.DoubleType);
+    assertThat(added.nullable()).isTrue();
+    // toStructField strips the column mapping keys, so check them in the type_json UC stores.
+    JsonNode addedMetadata = addedTypeJson.path("metadata");
+    JsonNode alteredMetadata =
+        new ObjectMapper().readTree(columns.get(1).getTypeJson()).path("metadata");
+    for (String key : List.of("delta.columnMapping.id", "delta.columnMapping.physicalName")) {
+      assertThat(addedMetadata.hasNonNull(key)).as("new column d: %s", key).isTrue();
+      assertThat(stored.hasNonNull(key)).as("column s before ALTER: %s", key).isTrue();
+      assertThat(alteredMetadata.get(key))
+          .as("column s after ALTER: %s", key)
+          .isEqualTo(stored.get(key));
+    }
+    // The ALTER sends every column back to UC, so s must keep its VARCHAR length.
+    Metadata altered = proxy.toStructField(columns.get(1)).metadata();
+    assertThat(altered.getString("__CHAR_VARCHAR_TYPE_STRING")).isEqualTo("varchar(3)");
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s", "d");
+
+    sql("INSERT INTO %s VALUES (3, 'xy', 2.5)", fullTableName);
+    assertThat(sql("SELECT i, s, d FROM %s ORDER BY i", fullTableName))
+        .containsExactly(RowFactory.create(1, "abc", null), RowFactory.create(3, "xy", 2.5));
   }
 
   /**
