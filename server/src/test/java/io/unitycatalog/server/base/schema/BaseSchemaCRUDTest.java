@@ -13,9 +13,12 @@ import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
@@ -218,13 +221,47 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertDropRacingARenameDoesNotDeleteTheRenamedSchema();
     assertForceDeleteFailsClosedWhenATableWasRenamedWhileItWasBlocked();
     assertForceDeleteFailsClosedWhenATableWasDroppedWhileItWasBlocked();
+    assertForceDeleteFailsClosedWhenAVolumeFunctionOrModelWasDropped();
     assertForceDeleteDoesNotWaitForARowOfAnotherSchema();
+    assertForceDeleteFailsClosedWhenALateChildIsCommitted();
 
     // Creates that race a delete or rename of their parent, each on its own catalog.
     assertCreateRacingACatalogDeleteFindsNoCatalog();
     assertCreateRacingACatalogRenameFindsNoCatalog();
     assertForceDeleteWaitsForATableCreateAndDeletesTheTable();
     assertDeleteWaitsForATableCreateAndRejectsTheNonEmptySchema();
+  }
+
+  /**
+   * A volume, function or model committed after the cascade listed its type fails the delete
+   * closed. The cascade waits on a listed model, which it deletes last, while the child commits.
+   */
+  private void assertForceDeleteFailsClosedWhenALateChildIsCommitted() throws Exception {
+    for (String type : List.of("Volume", "Function", "RegisteredModel")) {
+      String catalog = "late_" + type.toLowerCase();
+      String schemaFullName = catalog + "." + TestUtils.SCHEMA_NAME;
+      UUID schemaId = createRaceSchema(catalog);
+      UUID blocker = insertChild("RegisteredModel", schemaId, "blocker");
+      UUID late = UUID.randomUUID();
+
+      TestUtils.assertApiException(
+          () ->
+              runBlockedByHeldWrite(
+                  held -> {
+                    setColumn(held, RegisteredModelInfoDAO.class, blocker, "comment", "held");
+                    held.persist(newChild(type, late, schemaId, "z_late"));
+                  },
+                  () -> {
+                    schemaOperations.deleteSchema(schemaFullName, Optional.of(true));
+                    return null;
+                  }),
+          ErrorCode.UNAVAILABLE,
+          "Concurrent modification in progress on schema " + schemaFullName);
+
+      assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
+          .isEqualTo(schemaId.toString());
+      assertThat(countRows(type + "InfoDAO x where x.id = :id", late)).isEqualTo(1);
+    }
   }
 
   /** Creates a catalog and its schema {@link TestUtils#SCHEMA_NAME}, and returns the schema id. */
@@ -537,6 +574,87 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
         .isEqualTo(schemaId.toString());
     assertThat(tableNames(schemaId)).containsExactly("a_kept");
+  }
+
+  /** The drop race of a table, for a volume, a function and a registered model. */
+  private void assertForceDeleteFailsClosedWhenAVolumeFunctionOrModelWasDropped() throws Exception {
+    for (String type : List.of("Volume", "Function", "RegisteredModel")) {
+      String catalog = "cascade_drop_" + type.toLowerCase();
+      String schemaFullName = catalog + "." + TestUtils.SCHEMA_NAME;
+      UUID schemaId = createRaceSchema(catalog);
+      UUID dropped = insertChild(type, schemaId, "z_dropped");
+      insertChild(type, schemaId, "a_kept");
+
+      TestUtils.assertApiException(
+          () ->
+              runBlockedByHeldWrite(
+                  held ->
+                      held.createMutationQuery("delete from " + type + "InfoDAO where id = :id")
+                          .setParameter("id", dropped)
+                          .executeUpdate(),
+                  () -> {
+                    schemaOperations.deleteSchema(schemaFullName, Optional.of(true));
+                    return null;
+                  }),
+          ErrorCode.UNAVAILABLE,
+          "Concurrent modification in progress on schema " + schemaFullName);
+
+      assertThat(schemaOperations.getSchema(schemaFullName).getSchemaId())
+          .isEqualTo(schemaId.toString());
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select name from " + type + "InfoDAO where schemaId = :schemaId",
+                        String.class)
+                    .setParameter("schemaId", schemaId)
+                    .getResultList())
+            .containsExactly("a_kept");
+      }
+    }
+  }
+
+  private UUID insertChild(String type, UUID schemaId, String name) {
+    UUID id = UUID.randomUUID();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session.persist(newChild(type, id, schemaId, name));
+      session.getTransaction().commit();
+    }
+    return id;
+  }
+
+  /** Builds a volume, function or registered model row, named by its DAO prefix. */
+  private static Object newChild(String type, UUID id, UUID schemaId, String name) {
+    switch (type) {
+      case "Volume":
+        return VolumeInfoDAO.builder()
+            .id(id)
+            .name(name)
+            .schemaId(schemaId)
+            .volumeType("EXTERNAL")
+            .storageLocation("file:/tmp/" + id)
+            .createdAt(new Date())
+            .build();
+      case "Function":
+        return FunctionInfoDAO.builder()
+            .id(id)
+            .name(name)
+            .schemaId(schemaId)
+            .createdAt(System.currentTimeMillis())
+            .inputParams(new ArrayList<>())
+            .returnParams(new ArrayList<>())
+            .build();
+      default:
+        return RegisteredModelInfoDAO.builder()
+            .id(id)
+            .name(name)
+            .schemaId(schemaId)
+            .createdAt(new Date())
+            .url("file:/tmp/" + id)
+            .maxVersionNumber(0L)
+            .build();
+    }
   }
 
   /** A force delete of one schema does not wait for a lock held on a table of another schema. */
