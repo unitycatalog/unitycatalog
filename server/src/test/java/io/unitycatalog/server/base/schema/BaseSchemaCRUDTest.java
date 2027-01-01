@@ -9,15 +9,23 @@ import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.client.model.UpdateSchema;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
 
   @Test
-  public void testSchemaCRUDL() throws ApiException {
+  public void testSchemaCRUDL() throws Exception {
     // Create a schema
     System.out.println("Testing create schema..");
     CreateSchema createSchema =
@@ -182,6 +190,238 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                 schemaOperations.getSchema(
                     TestUtils.CATALOG_NEW_NAME + "." + TestUtils.SCHEMA_NAME))
         .isInstanceOf(Exception.class);
+
+    assertUpdateStampsAuditFields();
+
+    // Updates that race a concurrent write, each on its own catalog.
+    assertRenameKeepsAConcurrentCommentEdit();
+    assertRenameRacingAParentCatalogRenameSucceeds();
+    assertRenameRacingAnotherCatalogTakingTheOldNameSucceeds();
+    assertRenameToAnExistingSiblingNameFails();
+    assertUpdateRacingARenameIsNotFound();
+    assertPropertiesUpdateRacingADropIsNotFound();
+    assertPropertiesUpdateReplacesConcurrentlyCommittedProperties();
+  }
+
+  /** Creates a catalog and its schema {@link TestUtils#SCHEMA_NAME}, and returns the schema id. */
+  private UUID createRaceSchema(String catalog) throws ApiException {
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    return UUID.fromString(
+        schemaOperations
+            .createSchema(new CreateSchema().name(TestUtils.SCHEMA_NAME).catalogName(catalog))
+            .getSchemaId());
+  }
+
+  /** A rename that waits for a concurrent edit of another column keeps that edit. */
+  private void assertRenameKeepsAConcurrentCommentEdit() throws Exception {
+    String catalog = "edit_race";
+    UUID id = createRaceSchema(catalog);
+
+    SchemaInfo response =
+        runBlockedByHeldWrite(
+            held -> setColumn(held, SchemaInfoDAO.class, id, "comment", "held comment"),
+            () ->
+                schemaOperations.updateSchema(
+                    catalog + "." + TestUtils.SCHEMA_NAME,
+                    new UpdateSchema().newName("renamed_schema")));
+
+    assertThat(response.getComment()).isEqualTo("held comment");
+    SchemaInfo renamed = schemaOperations.getSchema(catalog + ".renamed_schema");
+    assertThat(renamed.getSchemaId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  /** A schema rename that waits behind a parent catalog rename still checks its own catalog. */
+  private void assertRenameRacingAParentCatalogRenameSucceeds() throws Exception {
+    String catalog = "parent_race";
+    UUID schemaId = createRaceSchema(catalog);
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(catalog).getId());
+
+    SchemaInfo updated =
+        runBlockedByHeldWrite(
+            held -> {
+              setColumn(held, CatalogInfoDAO.class, catalogId, "name", "parent_race_renamed");
+              setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+            },
+            () ->
+                schemaOperations.updateSchema(
+                    catalog + "." + TestUtils.SCHEMA_NAME,
+                    new UpdateSchema().newName("renamed_schema")));
+
+    assertThat(updated.getCatalogName()).isEqualTo("parent_race_renamed");
+    assertThat(updated.getFullName()).isEqualTo("parent_race_renamed.renamed_schema");
+    assertThat(schemaOperations.getSchema("parent_race_renamed.renamed_schema").getSchemaId())
+        .isEqualTo(schemaId.toString());
+  }
+
+  /**
+   * A schema rename that waits behind a parent catalog rename checks its own catalog, not the new
+   * catalog that now has the old catalog's name.
+   */
+  private void assertRenameRacingAnotherCatalogTakingTheOldNameSucceeds() throws Exception {
+    String catalog = "taken_race";
+    UUID schemaId = createRaceSchema(catalog);
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(catalog).getId());
+
+    SchemaInfo updated =
+        runBlockedByHeldWrite(
+            held -> {
+              setColumn(held, CatalogInfoDAO.class, catalogId, "name", "taken_race_renamed");
+              setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+              UUID otherCatalogId = UUID.randomUUID();
+              held.persist(
+                  CatalogInfoDAO.builder()
+                      .id(otherCatalogId)
+                      .name(catalog)
+                      .createdAt(new Date())
+                      .build());
+              held.persist(
+                  SchemaInfoDAO.builder()
+                      .id(UUID.randomUUID())
+                      .name("renamed_schema")
+                      .catalogId(otherCatalogId)
+                      .createdAt(new Date())
+                      .build());
+            },
+            () ->
+                schemaOperations.updateSchema(
+                    catalog + "." + TestUtils.SCHEMA_NAME,
+                    new UpdateSchema().newName("renamed_schema")));
+
+    assertThat(updated.getFullName()).isEqualTo("taken_race_renamed.renamed_schema");
+    assertThat(schemaOperations.getSchema("taken_race_renamed.renamed_schema").getSchemaId())
+        .isEqualTo(schemaId.toString());
+  }
+
+  /** A rename onto the name of a sibling schema fails and leaves both schemas as they were. */
+  private void assertRenameToAnExistingSiblingNameFails() throws Exception {
+    String catalog = "sibling_race";
+    createRaceSchema(catalog);
+    schemaOperations.createSchema(new CreateSchema().name("other").catalogName(catalog));
+
+    TestUtils.assertApiException(
+        () ->
+            schemaOperations.updateSchema(
+                catalog + ".other", new UpdateSchema().newName(TestUtils.SCHEMA_NAME)),
+        ErrorCode.SCHEMA_ALREADY_EXISTS,
+        "Schema already exists");
+
+    assertThat(schemaOperations.getSchema(catalog + ".other")).isNotNull();
+    assertThat(schemaOperations.getSchema(catalog + "." + TestUtils.SCHEMA_NAME)).isNotNull();
+  }
+
+  /** An update replaces the stored updated_at and updated_by, which a test seeds stale. */
+  private void assertUpdateStampsAuditFields() throws Exception {
+    UUID id = createRaceSchema("audit");
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> {
+              setColumn(session, SchemaInfoDAO.class, id, "updatedAt", new Date(1000L));
+              setColumn(session, SchemaInfoDAO.class, id, "updatedBy", "stale-user");
+            });
+    String fullName = "audit." + TestUtils.SCHEMA_NAME;
+
+    SchemaInfo response = schemaOperations.updateSchema(fullName, new UpdateSchema().comment("c"));
+
+    assertThat(response.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(response.getUpdatedBy()).isNotEqualTo("stale-user");
+    SchemaInfo loaded = schemaOperations.getSchema(fullName);
+    assertThat(loaded.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(loaded.getUpdatedBy()).isNotEqualTo("stale-user");
+  }
+
+  /** An update that waits for a concurrent rename of the schema misses it and changes nothing. */
+  private void assertUpdateRacingARenameIsNotFound() throws Exception {
+    String catalog = "update_race";
+    UUID id = createRaceSchema(catalog);
+    String comment = schemaOperations.getSchema(catalog + "." + TestUtils.SCHEMA_NAME).getComment();
+    AtomicBoolean waited = new AtomicBoolean();
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, SchemaInfoDAO.class, id, "name", "renamed_schema"),
+                () -> waited.set(true),
+                () ->
+                    schemaOperations.updateSchema(
+                        catalog + "." + TestUtils.SCHEMA_NAME, new UpdateSchema().comment("lost"))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+    assertThat(waited).isTrue();
+
+    SchemaInfo renamed = schemaOperations.getSchema(catalog + ".renamed_schema");
+    assertThat(renamed.getSchemaId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo(comment);
+  }
+
+  /** A properties update that waits for a concurrent drop misses the schema and leaves no rows. */
+  private void assertPropertiesUpdateRacingADropIsNotFound() throws Exception {
+    String catalog = "drop_race";
+    String fullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    UUID id = createRaceSchema(catalog);
+    schemaOperations.updateSchema(fullName, new UpdateSchema().properties(Map.of("a", "1")));
+    AtomicBoolean waited = new AtomicBoolean();
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  held.createMutationQuery("delete from PropertyDAO p where p.entityId = :id")
+                      .setParameter("id", id)
+                      .executeUpdate();
+                  held.createMutationQuery("delete from SchemaInfoDAO s where s.id = :id")
+                      .setParameter("id", id)
+                      .executeUpdate();
+                },
+                () -> waited.set(true),
+                () ->
+                    schemaOperations.updateSchema(
+                        fullName, new UpdateSchema().properties(Map.of("c", "3")))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+    assertThat(waited).isTrue();
+
+    assertThat(countRows("SchemaInfoDAO s where s.id = :id", id)).isZero();
+    assertThat(countRows("PropertyDAO p where p.entityId = :id", id)).isZero();
+  }
+
+  private long countRows(String fromAndWhere, UUID id) {
+    return testDatabase
+        .sessionFactory()
+        .fromSession(
+            session ->
+                session
+                    .createSelectionQuery("select count(*) from " + fromAndWhere, Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult());
+  }
+
+  /**
+   * A properties update that waits for a concurrent one replaces the properties that one committed,
+   * not the ones it saw before the wait (stale under MySQL's REPEATABLE READ).
+   */
+  private void assertPropertiesUpdateReplacesConcurrentlyCommittedProperties() throws Exception {
+    String catalog = "props_race";
+    String fullName = catalog + "." + TestUtils.SCHEMA_NAME;
+    UUID id = createRaceSchema(catalog);
+    schemaOperations.updateSchema(fullName, new UpdateSchema().properties(Map.of("a", "1")));
+
+    runBlockedByHeldWrite(
+        held -> {
+          // Like an update in flight: it holds the schema row and swaps property "a" for "b".
+          setColumn(held, SchemaInfoDAO.class, id, "updatedBy", "held");
+          held.createMutationQuery(
+                  "delete from PropertyDAO p where p.entityId = :id and p.key = 'a'")
+              .setParameter("id", id)
+              .executeUpdate();
+          PropertyDAO.from(Map.of("b", "2"), id, Constants.SCHEMA).forEach(held::persist);
+        },
+        () ->
+            schemaOperations.updateSchema(
+                fullName, new UpdateSchema().properties(Map.of("c", "3"))));
+
+    assertThat(schemaOperations.getSchema(fullName).getProperties()).isEqualTo(Map.of("c", "3"));
   }
 
   /** Renaming a schema to its current name changes nothing, as for tables. */
