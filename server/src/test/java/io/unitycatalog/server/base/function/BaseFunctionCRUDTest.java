@@ -26,10 +26,14 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.assertj.core.api.Assertions;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.hibernate.Session;
@@ -236,6 +240,7 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
 
     // A create that races a delete of its schema, on its own schema.
     assertCreateRacingASchemaDeleteFindsNoSchema();
+    assertCreatesShareTheSchemaLock();
   }
 
   /**
@@ -360,5 +365,36 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
         "Schema not found");
 
     assertThat(countChildren(FunctionInfoDAO.class, "schemaId", id)).isZero();
+  }
+
+  /**
+   * A function create does not wait for another create's shared lock on the schema row on
+   * PostgreSQL and MySQL; H2 has no shared row lock and waits.
+   */
+  private void assertCreatesShareTheSchemaLock() throws Exception {
+    String schema = "shared_lock";
+    createSchemaWithFunctions(schema);
+    UUID id =
+        UUID.fromString(schemaOperations.getSchema(CATALOG_NEW_NAME + "." + schema).getSchemaId());
+
+    if (SupportedDatabase.selected() == SupportedDatabase.H2) {
+      runBlockedByHeldWrite(
+          held -> lockShared(held, SchemaInfoDAO.class, id),
+          () -> functionOperations.createFunction(functionRequest(schema, FUNCTION_NAME)));
+      return;
+    }
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Session held = hibernateConfigurator.getSessionFactory().openSession()) {
+      held.beginTransaction();
+      lockShared(held, SchemaInfoDAO.class, id);
+      // Returns before the holder commits, or times out and fails.
+      executor
+          .submit(() -> functionOperations.createFunction(functionRequest(schema, FUNCTION_NAME)))
+          .get(20, TimeUnit.SECONDS);
+      held.getTransaction().commit();
+    } finally {
+      executor.shutdownNow();
+    }
+    assertThat(countChildren(FunctionInfoDAO.class, "schemaId", id)).isEqualTo(1);
   }
 }

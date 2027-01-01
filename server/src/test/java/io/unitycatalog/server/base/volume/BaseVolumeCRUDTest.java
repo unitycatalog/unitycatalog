@@ -255,6 +255,7 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
     assertRenameChecksDuplicateInOwnSchemaAfterNameReuse();
     assertRenameChecksDuplicateCommittedWhileWaiting();
     assertCreateRacingASchemaDeleteFindsNoSchema();
+    assertCreateRacingASchemaRenameFindsNoSchema();
     assertUpdateStampsAuditFields();
   }
 
@@ -450,6 +451,22 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
         () ->
             runBlockedByHeldWrite(
                 held -> deleteRow(held, SchemaInfoDAO.class, id),
+                () -> createExternalVolume(schema, "orphan")),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countChildren(VolumeInfoDAO.class, "schemaId", id)).isZero();
+  }
+
+  /** A volume create that waits for a rename of its schema finds no schema and leaves no orphan. */
+  private void assertCreateRacingASchemaRenameFindsNoSchema() throws Exception {
+    String schema = "create_rename_race";
+    UUID id = createRaceSchema(schema);
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, SchemaInfoDAO.class, id, "name", "create_renamed"),
                 () -> createExternalVolume(schema, "orphan")),
         ErrorCode.SCHEMA_NOT_FOUND,
         "Schema not found");
