@@ -89,6 +89,14 @@ public class SdkVolumeCRUDTest extends BaseVolumeCRUDTest {
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
 
+    // Nor can it have a location without a bucket or container.
+    for (String location : List.of("s3:///", "gs:///", "abfss:///")) {
+      TestUtils.assertApiException(
+          () -> volumeOperations.createVolume(rootLocation.storageLocation(location)),
+          ErrorCode.INVALID_ARGUMENT,
+          "Cloud storage location has no bucket or container: " + location);
+    }
+
     // A create without a volume_type is refused and creates no volume.
     CreateVolumeRequestContent noVolumeType =
         new CreateVolumeRequestContent()

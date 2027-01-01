@@ -198,6 +198,13 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
+
+    for (String location : List.of("s3:///", "gs:///", "abfss:///")) {
+      TestUtils.assertApiException(
+          () -> localTablesApi.createTable(request.storageLocation(location)),
+          ErrorCode.INVALID_ARGUMENT,
+          "Cloud storage location has no bucket or container: " + location);
+    }
   }
 
   /** Properties the database cannot store are a 400, and create no table. */

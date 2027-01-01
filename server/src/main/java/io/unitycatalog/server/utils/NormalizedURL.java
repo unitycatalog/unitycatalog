@@ -301,8 +301,22 @@ public final class NormalizedURL {
               inputPath);
       // A host is read as the first directory (file://tmp/x is /tmp/x): check after folding it in.
       case FILE -> validateLocalFileURI(localFileURIToString(uri), inputPath);
-      case S3, GS, ABFS, ABFSS -> removeExtraSlashes(uri.toString());
+      case S3, GS, ABFS, ABFSS -> cloudURIToString(uri, inputPath);
     };
+  }
+
+  /**
+   * Removes the trailing slashes of a cloud URI and rejects one that has nothing else after its
+   * scheme: s3:/// would become s3:, which is not a URI.
+   */
+  private static String cloudURIToString(URI uri, String inputPath) {
+    String uriString = removeExtraSlashes(uri.toString());
+    if (uriString.endsWith(":")) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Cloud storage location has no bucket or container: " + inputPath);
+    }
+    return uriString;
   }
 
   /**
