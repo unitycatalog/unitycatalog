@@ -1,5 +1,4 @@
 import array
-import ast
 import datetime
 import decimal
 import io
@@ -29,6 +28,7 @@ from unitycatalog.ai.core.executor.common import (
     TIMEOUT_ERROR_MESSAGE,
     no_result_error_message,
 )
+from unitycatalog.ai.core.utils.callable_utils import defined_function_name
 from unitycatalog.ai.core.utils.code_layout import dedent_code
 from unitycatalog.ai.core.utils.type_utils import raise_json_key_collision
 
@@ -618,22 +618,6 @@ def _raise_scalar_without_json_form(value: Any, kind: str) -> None:
             raise ValueError(f"the result holds an int that JSON can't hold: {e}") from None
 
 
-def _extract_function_name(function_source: str) -> str:
-    """
-    Extracts the name of the first function defined in the provided source code
-    using the ast module.
-    """
-    try:
-        module_ast = ast.parse(function_source)
-    except SyntaxError as e:
-        raise ValueError("Invalid Python source code") from e
-
-    for node in module_ast.body:
-        if isinstance(node, ast.FunctionDef):
-            return node.name
-    raise ValueError("No function definition found in the provided source code.")
-
-
 def _generate_runner_script(
     function_source: str, cpu_time_limit: int, memory_limit: int, function_path: str
 ) -> str:
@@ -642,7 +626,7 @@ def _generate_runner_script(
     at `function_path`, which holds the source written by `_function_file_source`.
     """
     function_source = dedent_code(function_source)
-    function_name = _extract_function_name(function_source)
+    function_name = defined_function_name(function_source)
     script = f"""
 import sys, cloudpickle, json, pickle, traceback, asyncio, os, types
 

@@ -1,4 +1,5 @@
 import ast
+import builtins
 import logging
 from enum import Enum
 
@@ -83,7 +84,8 @@ def load_function_from_string(
 
     Example usage:
 
-    With default global registration (does not work in interactive environments):
+    Without a namespace, the function reads only builtins and its own module-level names, and
+    is registered in a private dict that the caller cannot reach, so use the returned callable:
     ```python
     func_str = '''
     def multiply_numbers(a: int, b: int) -> int:
@@ -95,28 +97,16 @@ def load_function_from_string(
         \"\"\"
         return a * b
     '''
-    function_def = load_function_from_string(func_str, register_function=True)
+    multiply_numbers = load_function_from_string(func_str)
     multiply_numbers(a=2, b=4)  # returns 8
     ```
 
-    With default global registration in an interactive environment (i.e. Jupyter):
+    To make the function a global of your own module (or of an interactive environment such as
+    Jupyter), assign the returned callable there:
     ```python
-    func_str = '''
-    def multiply_numbers(a: int, b: int) -> int:
-        \"\"\"
-        Multiplies two numbers.
-            Args:
-                a (int): first number.
-                b (int): second number.
-        \"\"\"
-        return a * b
-    '''
+    function_def = load_function_from_string(func_str, register_function=False)
 
-    function_def = load_function_from_string(func_str, register_function=True)
-
-    globals()["multiply_numbers"] = (
-        function_def  # directly applying to globals outside of the callable is required for Jupyter
-    )
+    globals()["multiply_numbers"] = function_def
 
     multiply_numbers(a=2, b=4)  # returns 8
     ```
@@ -168,19 +158,24 @@ def load_function_from_string(
 
     Args:
         func_def_str: A string containing a valid Python function definition.
-        register_function: If True, registers the function in either the specified
-            `namespace` entry or, if `namespace` is not specified, the global namespace.
-            If False, the function is not registered and is only accessible via the
-            returned callable function object.
+        register_function: If True, registers the function in `namespace`, or, if `namespace`
+            is not specified, in a private dict, so the function can still call itself. If False, the function is not registered and is only
+            accessible via the returned callable function object.
         namespace: Optional dictionary the function reads unresolved globals from, live, at
-            call time. Defaults to this module's globals. Names the loaded source defines or
-            assigns with `global` are not written back to it.
+            call time. Names the loaded source defines or assigns with `global` are not
+            written back to it. Defaults to a new dict for each call that holds only
+            `__builtins__` and `__name__`, so nothing is written to this module and functions
+            loaded without a namespace do not see each other. Such a function is not
+            reachable by name from this module, so it cannot be pickled by reference.
 
     Returns:
         callable: The function object created from the string.
     """
 
-    namespace = namespace if namespace is not None else globals()
+    if namespace is None:
+        # A private dict per call: the function must not read or write this module's globals,
+        # whose names (compile, exec, ast, ...) a function of the same name would shadow.
+        namespace = {"__builtins__": builtins, "__name__": __name__}
 
     function_error = "Function definition not found in the provided string."
 

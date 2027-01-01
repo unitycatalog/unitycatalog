@@ -524,8 +524,10 @@ my_callable(2, 4)
 
 This API exposes 2 additional parameters:
 
-- `register_function`: boolean value that determines whether to register the recreated function to the global (or, if provided, a custom) namespace.
-- `namespace`: A dict representing a namespace definition that can be used to register the recreated function to if a global scope is not desired for function reference usage.
+- `register_function`: boolean value that determines whether to register the recreated function in `namespace`. Without a `namespace`, the function is registered in a private dict that you cannot reach, so use the returned callable.
+- `namespace`: A dict representing a namespace definition that the recreated function reads names from and is registered in. Without one, each call uses a new private dict, so loaded functions do not see each other and nothing is added to the library's own globals. To use the function by name, pass your own dict, or assign the returned callable in your own module.
+
+The recreated function is named like the catalog function unless that name cannot be used as it is in a Python `def`. A keyword (`return`), a name that is not a Python identifier (`my-func`), a reserved dunder name such as `__debug__`, or a non-NFKC name, and a builtin name that the function body reads (`sum` whose body calls `sum(...)`) get an `_uc_` prefix, for example `_uc_my_func`, and the function is registered in the namespace under that name. The catalog name is unchanged. Two catalog names can share one `_uc_` symbol (`my-func` and `my@func`): if the namespace already holds a different catalog function under that name, `get_function_as_callable` raises a `ValueError` instead of replacing it.
 
 ### Fetch a Python Callable as a string
 
@@ -812,18 +814,19 @@ def multiply_numbers(a: int, b: int) -> int:
     return a * b
 """
 
-# If specifying `register_global=False`, the original function name cannot be called and must be used
+# If specifying `register_function=False`, the function is not registered anywhere and must be used
 # with the returned callable reference.
-my_new_multiplier = load_function_from_string(func_str, register_global=False)
+my_new_multiplier = load_function_from_string(func_str, register_function=False)
 my_new_multiplier(a=1, b=2)  # returns `2`
 
-# Alternatively, if allowing for global reference `register_global=True` (default)
-# The original callable name can be used. This will not work in interactive environments like Jupyter.
-load_function_from_string(func_str)
-multiply_numbers(a=2, b=2)  # returns `4`
+# Without a `namespace`, the function is registered (`register_function=True`, the default) only in a private
+# dict that you cannot reach, so the original function name is not defined in your module.
+# Use the returned callable reference.
+my_multiplier = load_function_from_string(func_str)
+my_multiplier(a=2, b=2)  # returns `4`
 
-# For interactive environments, setting the return object directly within globals() is required in order
-# to utilize the original function name
+# To utilize the original function name, set the return object directly within globals(),
+# which also works in interactive environments like Jupyter
 alias = load_function_from_string(func_str)
 globals()["multiply_numbers"] = alias
 multiply_numbers(a=3, b=3)  # returns `9`

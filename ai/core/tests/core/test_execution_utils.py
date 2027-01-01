@@ -185,12 +185,38 @@ def test_load_function_default_namespace_metadata_and_isolation():
     func = load_function_from_string(
         "import fractions\n\ndef half(x: int) -> float:\n    return float(fractions.Fraction(x, 2))\n"
     )
-    try:
-        assert func(3) == 1.5
-        assert func.__module__ == "unitycatalog.ai.core.utils.execution_utils"
-        assert set(vars(execution_utils)) - before == {"half"}
-    finally:
-        vars(execution_utils).pop("half", None)
+
+    assert func(3) == 1.5
+    assert func.__module__ == "unitycatalog.ai.core.utils.execution_utils"
+    assert set(vars(execution_utils)) == before
+
+
+def test_load_function_named_like_a_module_name_does_not_break_later_loads():
+    import unitycatalog.ai.core.utils.execution_utils as execution_utils
+
+    load_function_from_string("def compile(x):\n    return x\n")
+    other = load_function_from_string("def other(x):\n    return x + 1\n")
+
+    assert other(1) == 2
+    assert "compile" not in vars(execution_utils)
+
+
+@pytest.mark.parametrize("register_function", [True, False])
+def test_load_function_recursion_works_in_the_default_namespace(register_function):
+    fact = load_function_from_string(
+        "def fact(n):\n    return 1 if n <= 1 else n * fact(n - 1)\n",
+        register_function=register_function,
+    )
+
+    assert fact(5) == 120
+
+
+def test_functions_loaded_without_a_namespace_do_not_see_each_other():
+    load_function_from_string("def b():\n    return 1\n")
+    a = load_function_from_string("def a():\n    return b()\n")
+
+    with pytest.raises(NameError):
+        a()
 
 
 def test_load_function_module_level_code_reads_namespace():

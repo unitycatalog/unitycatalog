@@ -1039,6 +1039,247 @@ def serving_function(client: UnitycatalogFunctionClient, function_info: Function
 
 
 @pytest.mark.asyncio
+async def test_execute_function_with_keyword_name(local_execution_client):
+    function_info = FunctionInfo(
+        name="return",
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        full_name=f"{CATALOG}.{SCHEMA}.return",
+        input_params=FunctionParameterInfos(parameters=[]),
+        data_type="STRING",
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='return "ok"',
+        external_language="PYTHON",
+    )
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(function_info.full_name, {})
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {}
+        )
+        source = local_execution_client.get_function_source(function_info.full_name)
+        namespace = {}
+        func = local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+
+    assert result.error is None
+    assert result.value == "ok"
+    assert async_result.value == "ok"
+    assert function_info.full_name in local_execution_client.func_cache
+    assert "def _uc_return(" in source
+    assert namespace["_uc_return"] is func
+    assert func() == "ok"
+
+
+def unsafe_name_function_info(name: str, routine_definition: str) -> FunctionInfo:
+    return FunctionInfo(
+        name=name,
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        full_name=f"{CATALOG}.{SCHEMA}.{name}",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="values",
+                    type_name="ARRAY",
+                    type_text="array<int>",
+                    type_json="",
+                    position=0,
+                )
+            ]
+        ),
+        data_type="INT",
+        full_data_type="INT",
+        routine_body="EXTERNAL",
+        routine_definition=routine_definition,
+        external_language="PYTHON",
+    )
+
+
+UNSAFE_NAME_CASES = pytest.mark.parametrize(
+    ("name", "routine_definition", "symbol", "expected"),
+    [
+        ("sum", "return sum(values)", "_uc_sum", 6),
+        ("my-func", "return len(values)", "_uc_my_func", 3),
+        ("__builtins__", "return len(values)", "_uc___builtins__", 3),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@UNSAFE_NAME_CASES
+async def test_execute_function_with_unsafe_python_name_in_local_mode(
+    local_execution_client, name, routine_definition, symbol, expected
+):
+    function_info = unsafe_name_function_info(name, routine_definition)
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"values": [1, 2, 3]}
+        )
+        cached = local_execution_client.func_cache.get(function_info.full_name)
+        again = local_execution_client.execute_function(
+            function_info.full_name, {"values": [1, 2, 3]}
+        )
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {"values": [1, 2, 3]}
+        )
+
+    assert (result.value, result.error) == (expected, None)
+    assert (async_result.value, async_result.error) == (expected, None)
+    assert again.value == expected
+    assert cached is not None
+    assert local_execution_client.func_cache[function_info.full_name] is cached
+
+
+@pytest.mark.asyncio
+@UNSAFE_NAME_CASES
+async def test_execute_function_with_unsafe_python_name_in_sandbox_mode(
+    local_execution_client, name, routine_definition, symbol, expected
+):
+    local_execution_client.execution_mode = "sandbox"
+    function_info = unsafe_name_function_info(name, routine_definition)
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"values": [1, 2, 3]}
+        )
+
+    assert (result.value, result.error) == (expected, None)
+
+
+@pytest.mark.asyncio
+@UNSAFE_NAME_CASES
+async def test_get_function_source_and_callable_with_unsafe_python_name(
+    local_execution_client, name, routine_definition, symbol, expected
+):
+    function_info = unsafe_name_function_info(name, routine_definition)
+    with serving_function(local_execution_client, function_info):
+        source = local_execution_client.get_function_source(function_info.full_name)
+        namespace = {}
+        func = local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+
+    assert f"def {symbol}(" in source
+    assert namespace[symbol] is func
+    assert name not in namespace or name == "__builtins__"
+    assert func([1, 2, 3]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (("my-func", "return 1"), ("my@func", "return 2")),
+        (("_uc_sum", "return 99"), ("sum", "return sum(values)")),
+        (("sum", "return sum(values)"), ("_uc_sum", "return 99")),
+    ],
+)
+async def test_get_function_as_callable_rejects_a_symbol_held_by_another_function(
+    local_execution_client, first, second
+):
+    first_info = unsafe_name_function_info(*first)
+    second_info = unsafe_name_function_info(*second)
+    namespace = {}
+    with serving_function(local_execution_client, first_info):
+        loaded = local_execution_client.get_function_as_callable(
+            first_info.full_name, namespace=namespace
+        )
+    symbol = next(key for key in namespace if namespace[key] is loaded)
+
+    with serving_function(local_execution_client, second_info):
+        with pytest.raises(ValueError, match="already holds the function"):
+            local_execution_client.get_function_as_callable(
+                second_info.full_name, namespace=namespace
+            )
+
+    assert namespace[symbol] is loaded
+
+
+@pytest.mark.asyncio
+async def test_get_function_as_callable_reloads_the_same_function_into_a_namespace(
+    local_execution_client,
+):
+    function_info = unsafe_name_function_info("my-func", "return len(values)")
+    namespace = {}
+    with serving_function(local_execution_client, function_info):
+        local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+        reloaded = local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+
+    assert namespace["_uc_my_func"] is reloaded
+
+
+@pytest.mark.asyncio
+async def test_function_named_annotations_keeps_the_namespace_annotations(local_execution_client):
+    function_info = unsafe_name_function_info("__annotations__", "return len(values)")
+    namespace = {}
+    with serving_function(local_execution_client, function_info):
+        local_execution_client.get_function_as_callable(
+            function_info.full_name, namespace=namespace
+        )
+
+    exec("answer: int = 42", namespace)
+
+    assert namespace["answer"] == 42
+    assert namespace["__annotations__"]["answer"] is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("register_function", [True, False])
+async def test_recursive_function_named_like_module_metadata_runs_through_get_function_as_callable(
+    local_execution_client, register_function
+):
+    function_info = unsafe_name_function_info(
+        "__all__", "return 1 if len(values) <= 1 else len(values) * __all__(values[1:])"
+    )
+    namespace = {}
+    with serving_function(local_execution_client, function_info):
+        func = local_execution_client.get_function_as_callable(
+            function_info.full_name, register_function=register_function, namespace=namespace
+        )
+
+    assert func([1, 1, 1, 1, 1]) == 120
+
+
+@pytest.mark.asyncio
+async def test_get_function_as_callable_without_a_namespace_leaves_execution_utils_alone(
+    local_execution_client,
+):
+    import unitycatalog.ai.core.utils.execution_utils as execution_utils
+
+    function_info = unsafe_name_function_info("compile", "return sum(values)")
+    before = set(vars(execution_utils))
+    with serving_function(local_execution_client, function_info):
+        func = local_execution_client.get_function_as_callable(function_info.full_name)
+
+    assert func([1, 2, 3]) == 6
+    assert set(vars(execution_utils)) == before
+
+
+@pytest.mark.asyncio
+async def test_function_named_builtins_does_not_break_a_later_load_into_the_same_namespace(
+    local_execution_client,
+):
+    builtins_info = unsafe_name_function_info("__builtins__", "return len(values)")
+    other_info = unsafe_name_function_info("count", "return sum(values)")
+    namespace = {}
+    with serving_function(local_execution_client, builtins_info):
+        local_execution_client.get_function_as_callable(
+            builtins_info.full_name, namespace=namespace
+        )
+    with serving_function(local_execution_client, other_info):
+        other = local_execution_client.get_function_as_callable(
+            other_info.full_name, namespace=namespace
+        )
+
+    assert other([1, 2, 3]) == 6
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("type_name", "type_text", "param_value", "expected"),
     [
