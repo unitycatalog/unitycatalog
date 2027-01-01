@@ -252,7 +252,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         throw new NoSuchViewException(ident)
       // The client resends a request after a 5xx, so the conflict may be with this same update.
       case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UPDATE_REQUIREMENT_CONFLICT") =>
-        getUCTableLike(ident).filter(isReplacedBy(_, ct)).map(toView).getOrElse(
+        // The server replaces the dependencies with the definition, and keeps them otherwise.
+        val dependencies =
+          if (update.getViewDefinition != null) update.getViewDependencies
+          else existing.getViewDependencies
+        getUCTableLike(ident).filter(isReplacedBy(_, ct, dependencies)).map(toView).getOrElse(
           throw new util.ConcurrentModificationException(
             s"The view $ident was changed concurrently; run the statement again", e))
       // FAILED_PRECONDITION and UNIMPLEMENTED also come back when a table replaced the view after
@@ -275,13 +279,16 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       dependencyNames(requested.getViewDependencies) != storedDependencies
   }
 
-  /** Whether `stored` is already the view that `requested` describes. */
-  private def isReplacedBy(stored: UCTableInfo, requested: CreateTable): Boolean =
+  /** Whether `stored` is already the view that `requested` describes, with `dependencies`. */
+  private def isReplacedBy(
+      stored: UCTableInfo,
+      requested: CreateTable,
+      dependencies: UCDependencyList): Boolean =
     stored.getTableType == requested.getTableType &&
       stored.getViewDefinition == requested.getViewDefinition &&
       stored.getProperties == requested.getProperties &&
       Option(stored.getComment).getOrElse("") == Option(requested.getComment).getOrElse("") &&
-      !dependenciesDiffer(requested, stored) &&
+      dependencyNames(stored.getViewDependencies) == dependencyNames(dependencies) &&
       !columnsDiffer(requested.getColumns, stored.getColumns)
 
   /**

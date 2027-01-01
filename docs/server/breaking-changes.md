@@ -24,6 +24,11 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   by file name (200 replay or 409 conflict), and pruned versions compare file contents (200, 409,
   or 500 `COMMIT_STATE_UNKNOWN` if a file cannot be read).
 
+**Delta table etags change once.**
+
+- The etag of the UC Delta API now contains the table ID. A client that sends an etag it read before the upgrade in
+  `assert-etag` gets HTTP 409 `UPDATE_REQUIREMENT_CONFLICT`. Load the table again and retry with the new etag.
+
 ## 0.8.0
 
 ### Breaking changes

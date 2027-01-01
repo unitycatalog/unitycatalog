@@ -1011,14 +1011,18 @@ public class UCViewProxySuite {
             row -> row.putPropertiesItem("k", "v"),
             row -> row.columns(List.of()),
             row -> row.tableType(TableType.METRIC_VIEW),
-            row -> row.viewDependencies(tableDependency("other")));
+            row -> row.viewDependencies(tableDependency("other")),
+            row -> row.viewDependencies(null));
 
-    stubUpdateCommitsThenConflicts(stored, UnaryOperator.identity());
-    assertThat(proxyViews.replaceView(ident, view).properties())
-        .containsEntry(TableCatalog.PROP_COMMENT, "new");
+    // A view stored without dependencies keeps none, since the update does not send them.
+    for (DependencyList dependencies : Arrays.asList(tableDependency("events"), null)) {
+      stubUpdateCommitsThenConflicts(stored, dependencies, UnaryOperator.identity());
+      assertThat(proxyViews.replaceView(ident, view).properties())
+          .containsEntry(TableCatalog.PROP_COMMENT, "new");
+    }
 
     for (UnaryOperator<TableInfo> change : otherClientChanges) {
-      stubUpdateCommitsThenConflicts(stored, change);
+      stubUpdateCommitsThenConflicts(stored, tableDependency("events"), change);
       assertThatThrownBy(() -> proxyViews.replaceView(ident, view))
           .isInstanceOf(ConcurrentModificationException.class)
           .hasMessageContaining("was changed concurrently");
@@ -1034,15 +1038,18 @@ public class UCViewProxySuite {
 
   /** The update is stored, then {@code change} is applied, and the caller sees a conflict. */
   private void stubUpdateCommitsThenConflicts(
-      AtomicReference<TableInfo> stored, UnaryOperator<TableInfo> change) throws Exception {
-    stored.set(plainViewRow().viewDependencies(tableDependency("events")));
+      AtomicReference<TableInfo> stored,
+      DependencyList dependencies,
+      UnaryOperator<TableInfo> change)
+      throws Exception {
+    stored.set(plainViewRow().viewDependencies(dependencies));
     doAnswer(
             invocation -> {
               UpdateTable update = invocation.getArgument(1);
               stored.set(
                   change.apply(
                       plainViewRow()
-                          .viewDependencies(tableDependency("events"))
+                          .viewDependencies(dependencies)
                           .comment(update.getComment())
                           .properties(new HashMap<>(update.getProperties()))));
               throw new ApiException(
