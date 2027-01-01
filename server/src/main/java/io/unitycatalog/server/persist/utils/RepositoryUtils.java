@@ -283,6 +283,31 @@ public class RepositoryUtils {
     session.detach(locked);
   }
 
+  /** Whether any {@code type} row has {@code parentId} as its {@code parentAttribute}. */
+  public static boolean hasChildren(
+      Session session, Class<?> type, String parentAttribute, UUID parentId) {
+    return !session
+        .createSelectionQuery(
+            "select id from " + type.getSimpleName() + " where " + parentAttribute + " = :parentId",
+            UUID.class)
+        .setParameter("parentId", parentId)
+        .setMaxResults(1)
+        .getResultList()
+        .isEmpty();
+  }
+
+  /** The error for a change that raced this request: the request did nothing and can be retried. */
+  public static BaseException concurrentModification(String description) {
+    return concurrentModification(description, null);
+  }
+
+  private static BaseException concurrentModification(String description, Throwable cause) {
+    return new BaseException(
+        ErrorCode.UNAVAILABLE,
+        "Concurrent modification in progress on " + description + "; retry the request.",
+        cause);
+  }
+
   /**
    * Runs {@code work} in the transaction open on {@code session} with each row lock wait bounded by
    * {@code seconds}, instead of the database's own lock timeout, which by default is to wait
@@ -401,10 +426,7 @@ public class RepositoryUtils {
       if (!isLockFailure(e) && !isLockFailure(e.getCause())) {
         throw e;
       }
-      throw new BaseException(
-          ErrorCode.UNAVAILABLE,
-          "Concurrent modification in progress on " + description + "; retry the request.",
-          e);
+      throw concurrentModification(description, e);
     }
   }
 

@@ -149,6 +149,14 @@ public final class TestDatabase implements AutoCloseable {
   }
 
   /**
+   * A session factory on this database whose connections give up waiting for a lock quickly (50 ms;
+   * 1 s on MySQL, its minimum). {@link #close()} closes it.
+   */
+  public SessionFactory impatientSessionFactory() {
+    return openHibernateConfigurator(hibernatePropertiesWithLockTimeout(50)).getSessionFactory();
+  }
+
+  /**
    * Whether some connection to this database is blocked waiting for a row lock that another
    * connection holds. Tests poll this to know a racing operation has reached its lock, instead of
    * sleeping. On MySQL, {@code performance_schema.data_lock_waits} covers the whole server, not
@@ -252,6 +260,22 @@ public final class TestDatabase implements AutoCloseable {
         .setParameter("value", value)
         .setParameter("id", id)
         .executeUpdate();
+  }
+
+  /** How many {@code entity} rows have {@code parentId} as their {@code parentAttribute}. */
+  public long countChildren(Class<?> entity, String parentAttribute, UUID parentId) {
+    try (Session session = sessionFactory().openSession()) {
+      return session
+          .createSelectionQuery(
+              "select count(*) from "
+                  + entity.getSimpleName()
+                  + " where "
+                  + parentAttribute
+                  + " = :parentId",
+              Long.class)
+          .setParameter("parentId", parentId)
+          .getSingleResult();
+    }
   }
 
   @Override

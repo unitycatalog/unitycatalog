@@ -1933,10 +1933,48 @@ public class TableRepository {
       String tableName,
       Consumer<TableInfoDAO> check,
       boolean shouldCleanUpStorageAndCommits) {
+    TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, tableName);
+    if (tableInfoDAO == null) {
+      throw tableNotFound(tableName);
+    }
+    return deleteTable(
+        session,
+        tableInfoDAO.getId(),
+        tableName,
+        () -> tableNotFound(tableName),
+        check,
+        shouldCleanUpStorageAndCommits);
+  }
+
+  /**
+   * Deletes the table {@code tableId} named {@code tableName}; {@code notFound} is thrown if no
+   * such row exists, for example because it was renamed or dropped since the caller found it.
+   */
+  TableInfoDAO deleteTable(
+      Session session, UUID tableId, String tableName, Supplier<BaseException> notFound) {
+    return deleteTable(
+        session,
+        tableId,
+        tableName,
+        notFound,
+        dao -> {},
+        /* shouldCleanUpStorageAndCommits= */ true);
+  }
+
+  /** As above, running {@code check} on the locked row, so it sees the row that is deleted. */
+  private TableInfoDAO deleteTable(
+      Session session,
+      UUID tableId,
+      String tableName,
+      Supplier<BaseException> notFound,
+      Consumer<TableInfoDAO> check,
+      boolean shouldCleanUpStorageAndCommits) {
+    Map<String, Object> key = Map.of("name", tableName);
     // A commit rewrites the table's columns under this lock; waiting for it lets the column delete
     // below see the rows the commit wrote.
     TableInfoDAO tableInfoDAO =
-        lockTable(session, schemaId, tableName, () -> tableNotFound(tableName));
+        RepositoryUtils.lockByKey(
+            session, TableInfoDAO.class, tableId, key, "table " + tableName, notFound);
     check.accept(tableInfoDAO);
     if (shouldCleanUpStorageAndCommits
         && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
@@ -1968,8 +2006,7 @@ public class TableRepository {
         .createMutationQuery("delete from ColumnInfoDAO where table.id = :id")
         .setParameter("id", tableInfoDAO.getId())
         .executeUpdate();
-    RepositoryUtils.deleteByKey(
-        session, tableInfoDAO, Map.of("name", tableName), () -> tableNotFound(tableName));
+    RepositoryUtils.deleteByKey(session, tableInfoDAO, key, notFound);
     return tableInfoDAO;
   }
 

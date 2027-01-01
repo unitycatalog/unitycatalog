@@ -265,4 +265,15 @@ public abstract class BaseServerTest {
       Consumer<Session> heldWrite, Runnable beforeRelease, Callable<T> operation) throws Exception {
     return testDatabase.runBlockedByHeldWrite(heldWrite, beforeRelease, operation);
   }
+
+  /** Sets one column of the {@code entity} row {@code id} in {@code session}, for a held write. */
+  protected static void setColumn(
+      Session session, Class<?> entity, UUID id, String attribute, Object value) {
+    TestDatabase.setColumn(session, entity, id, attribute, value);
+  }
+
+  /** How many {@code entity} rows have {@code parentId} as their {@code parentAttribute}. */
+  protected long countChildren(Class<?> entity, String parentAttribute, UUID parentId) {
+    return testDatabase.countChildren(entity, parentAttribute, parentId);
+  }
 }

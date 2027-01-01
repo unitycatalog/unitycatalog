@@ -32,6 +32,7 @@ import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -68,6 +69,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
@@ -109,6 +111,7 @@ import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequestParser;
+import org.apache.iceberg.rest.requests.UpdateNamespacePropertiesRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.CreateNamespaceResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
@@ -2349,6 +2352,83 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     return loaded.tableMetadata().snapshots().stream().map(Snapshot::snapshotId).toList();
   }
 
+  /**
+   * Two property updates both survive: one that removed a property and is still uncommitted, and
+   * one that sets another property and waits for it. It runs on its own catalog.
+   */
+  private void assertConcurrentNamespacePropertyUpdatesBothSurvive() throws Exception {
+    String catalog = "concurrent_update";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID schemaId =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(catalog)
+                        .name(TestUtils.SCHEMA_NAME)
+                        .properties(Map.of("a", "1", "b", "2")))
+                .getSchemaId());
+
+    runBlockedByHeldWrite(
+        held -> {
+          // Like an update in flight: it holds the schema row and has removed property "b".
+          setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+          held.createMutationQuery(
+                  "delete from PropertyDAO p where p.entityId = :id and p.key = 'b'")
+              .setParameter("id", schemaId)
+              .executeUpdate();
+        },
+        () ->
+            icebergClient.updateNamespaceProperties(
+                catalog,
+                TestUtils.SCHEMA_NAME,
+                UpdateNamespacePropertiesRequest.builder().update("c", "3").build()));
+
+    assertThat(icebergClient.loadNamespace(catalog, TestUtils.SCHEMA_NAME).properties())
+        .containsEntry("a", "1")
+        .containsEntry("c", "3")
+        .doesNotContainKey("b");
+  }
+
+  /**
+   * A property update that waits for a concurrent rename of the namespace misses it and changes
+   * nothing. It runs on its own catalog.
+   */
+  private void assertNamespacePropertyUpdateRacingARenameIsNotFound() throws Exception {
+    String catalog = "update_race";
+    catalogOperations.createCatalog(new CreateCatalog().name(catalog));
+    UUID schemaId =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(catalog)
+                        .name(TestUtils.SCHEMA_NAME)
+                        .properties(Map.of("a", "1")))
+                .getSchemaId());
+    String renamed = TestUtils.SCHEMA_NAME + "_renamed";
+    AtomicBoolean waited = new AtomicBoolean();
+
+    TestUtils.assertIcebergApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, SchemaInfoDAO.class, schemaId, "name", renamed),
+                () -> waited.set(true),
+                () ->
+                    icebergClient.updateNamespaceProperties(
+                        catalog,
+                        TestUtils.SCHEMA_NAME,
+                        UpdateNamespacePropertiesRequest.builder().update("c", "3").build())),
+        404,
+        NoSuchNamespaceException.class,
+        "Schema not found");
+    assertThat(waited).isTrue();
+
+    assertThat(icebergClient.loadNamespace(catalog, renamed).properties())
+        .containsEntry("a", "1")
+        .doesNotContainKey("c");
+  }
+
   @Test
   public void testUpdateNamespaceProperties() throws Exception {
     catalogOperations.createCatalog(
@@ -2378,6 +2458,26 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(namespaceProperties(TestUtils.SCHEMA_NAME))
         .containsOnly(Map.entry("keep", "me"), Map.entry("added", "value"));
 
+    // The patch stamps updated_at and updated_by over stale stored values.
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .getSchema(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME)
+                .getSchemaId());
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> {
+              setColumn(session, SchemaInfoDAO.class, id, "updatedAt", new java.util.Date(1000L));
+              setColumn(session, SchemaInfoDAO.class, id, "updatedBy", "stale-user");
+            });
+    updateNamespace(propertiesPath, "{\"updates\": {\"stamp\": \"x\"}}");
+    SchemaInfo stamped =
+        schemaOperations.getSchema(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME);
+    assertThat(stamped.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(stamped.getUpdatedBy()).isNotEqualTo("stale-user");
+    updateNamespace(propertiesPath, "{\"removals\": [\"stamp\"]}");
+
     // Removing every key leaves the namespace with none. Worth pinning separately: a patch that
     // ends in an empty property set is what a later "nothing to write" shortcut would get wrong.
     resp = postJson(propertiesPath, "{\"removals\": [\"keep\", \"added\"], \"updates\": {}}");
@@ -2400,6 +2500,9 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             TEST_BASE_PREFIX + "/namespaces/noSuchSchema/properties",
             "{\"removals\": [], \"updates\": {\"a\": \"b\"}}");
     assertThat(resp.status().code()).isEqualTo(404);
+
+    assertConcurrentNamespacePropertyUpdatesBothSurvive();
+    assertNamespacePropertyUpdateRacingARenameIsNotFound();
   }
 
   /**

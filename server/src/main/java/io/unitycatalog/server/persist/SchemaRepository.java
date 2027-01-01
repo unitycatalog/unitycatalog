@@ -1,5 +1,7 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
+
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateSchema;
@@ -16,8 +18,12 @@ import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.UpdateSchema;
 import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
@@ -28,7 +34,6 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
-import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -39,6 +44,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 
@@ -47,6 +53,12 @@ public class SchemaRepository {
   private final SessionFactory sessionFactory;
   private static final PagedListingHelper<SchemaInfoDAO> LISTING_HELPER =
       new PagedListingHelper<>(SchemaInfoDAO.class);
+  private static final List<Class<?>> CHILD_TYPES =
+      List.of(
+          TableInfoDAO.class,
+          VolumeInfoDAO.class,
+          FunctionInfoDAO.class,
+          RegisteredModelInfoDAO.class);
 
   public SchemaRepository(Repositories repositories, SessionFactory sessionFactory) {
     this.repositories = repositories;
@@ -68,7 +80,7 @@ public class SchemaRepository {
               repositories
                   .getCatalogRepository()
                   .getCatalogDaoOrThrow(session, createSchema.getCatalogName());
-          validateSchemaNotExistInCatalog(session, catalogDAO, createSchema.getName());
+          validateSchemaNotExistInCatalog(session, catalogDAO.getId(), createSchema.getName());
           Long createTime = System.currentTimeMillis();
           UUID schemaId = UUID.randomUUID();
           SchemaInfo schemaInfo =
@@ -110,7 +122,7 @@ public class SchemaRepository {
         },
         "Failed to create schema",
         /* readOnly= */ false,
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private void addNamespaceData(SchemaInfo schemaInfo, String catalogName) {
@@ -119,7 +131,12 @@ public class SchemaRepository {
   }
 
   private SchemaInfo convertFromDAO(Session session, SchemaInfoDAO schemaInfoDAO, String fullName) {
-    String catalogName = splitSchemaFullName(fullName).catalogName();
+    return convertFromDAOInCatalog(
+        session, schemaInfoDAO, splitSchemaFullName(fullName).catalogName());
+  }
+
+  private SchemaInfo convertFromDAOInCatalog(
+      Session session, SchemaInfoDAO schemaInfoDAO, String catalogName) {
     SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
     addNamespaceData(schemaInfo, catalogName);
     return RepositoryUtils.attachProperties(
@@ -129,11 +146,11 @@ public class SchemaRepository {
   public SchemaInfoDAO getSchemaDaoOrThrow(
       Session session, UUID catalogId, String catalogName, String schemaName) {
     return RepositoryUtils.getSchemaDaoOpt(session, catalogId, schemaName)
-        .orElseThrow(
-            () ->
-                new BaseException(
-                    ErrorCode.SCHEMA_NOT_FOUND,
-                    "Schema not found: " + catalogName + "." + schemaName));
+        .orElseThrow(() -> schemaNotFound(catalogName + "." + schemaName));
+  }
+
+  private static BaseException schemaNotFound(String fullName) {
+    return new BaseException(ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + fullName);
   }
 
   public SchemaInfoDAO getSchemaDaoOrThrow(Session session, String catalogName, String schemaName) {
@@ -183,6 +200,18 @@ public class SchemaRepository {
   }
 
   /**
+   * Returns the catalog's name as it is now. A scalar query reads the database: the catalog entity
+   * this session loaded by the name the request used may still hold a name a concurrent rename has
+   * changed.
+   */
+  private static String currentCatalogName(Session session, UUID catalogId) {
+    return session
+        .createSelectionQuery("select name from CatalogInfoDAO where id = :id", String.class)
+        .setParameter("id", catalogId)
+        .getSingleResult();
+  }
+
+  /**
    * Returns the UUID of the named schema. Opens its own transaction, so callers that already have a
    * {@code Session} should use {@link #getSchemaIdOrThrow(Session, String, String)} directly.
    */
@@ -194,16 +223,8 @@ public class SchemaRepository {
         /* readOnly= */ true);
   }
 
-  private void validateSchemaNotExistInCatalog(
-      Session session, String catalogName, String schemaName) {
-    CatalogInfoDAO catalogDAO =
-        repositories.getCatalogRepository().getCatalogDaoOrThrow(session, catalogName);
-    validateSchemaNotExistInCatalog(session, catalogDAO, schemaName);
-  }
-
-  private void validateSchemaNotExistInCatalog(
-      Session session, CatalogInfoDAO catalogDao, String schemaName) {
-    RepositoryUtils.getSchemaDaoOpt(session, catalogDao.getId(), schemaName)
+  private void validateSchemaNotExistInCatalog(Session session, UUID catalogId, String schemaName) {
+    RepositoryUtils.getSchemaDaoOpt(session, catalogId, schemaName)
         .ifPresent(
             schemaInfoDAO -> {
               throw new BaseException(
@@ -297,8 +318,9 @@ public class SchemaRepository {
    * other. The check runs on the schema read in this transaction, so a missing schema is reported
    * first.
    *
-   * <p>The property rows are deleted before the schema row is written, whether or not the comment
-   * changes, so two patches of one schema take their row locks in the same order.
+   * <p>The schema row is locked first, by catalog id and name, so two patches of one schema apply
+   * one after the other. A schema renamed or dropped while this one waits for the lock is reported
+   * as not found.
    *
    * @param commentKey the key that is the schema's comment rather than a property
    * @param locationKey the key that is the schema's storage root rather than a property
@@ -316,6 +338,13 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          CatalogAndSchemaNames names = splitSchemaFullName(fullName);
+          lockSchema(
+              session,
+              schemaInfoDAO.getCatalogId(),
+              schemaInfoDAO.getId(),
+              names.catalogName(),
+              names.schemaName());
           if (updates.containsKey(locationKey)
               || (removals.contains(locationKey) && schemaInfoDAO.getStorageRoot() != null)) {
             throw new BaseException(
@@ -353,17 +382,23 @@ public class SchemaRepository {
           stored.forEach(session::remove);
           session.flush();
           replacement.forEach(session::persist);
-          // Changed only after the flush above, so the property rows are always locked first.
+          Map<String, Object> changes = new HashMap<>();
           if (setsComment || removesComment) {
-            schemaInfoDAO.setComment(comment);
+            changes.put("comment", comment);
           }
-          schemaInfoDAO.setUpdatedAt(new Date());
-          schemaInfoDAO.setUpdatedBy(callerId);
-          session.merge(schemaInfoDAO);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session,
+              schemaInfoDAO,
+              Map.of("catalogId", schemaInfoDAO.getCatalogId(), "name", names.schemaName()),
+              changes,
+              () -> schemaNotFound(fullName));
           return new PropertyChanges(new LinkedHashSet<>(updates.keySet()), removed, missing);
         },
         "Failed to update schema properties",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   public SchemaInfo updateSchema(String fullName, UpdateSchema updateSchema) {
@@ -384,27 +419,37 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
-          if (updateSchema.getOwner() != null) {
-            schemaInfoDAO.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
-          }
-          if (isRename) {
-            validateSchemaNotExistInCatalog(session, names.catalogName(), newName);
-          }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
               && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
-          // Update the schema with new values
-          if (updateSchema.getComment() != null) {
-            schemaInfoDAO.setComment(updateSchema.getComment());
+          lockSchema(
+              session,
+              schemaInfoDAO.getCatalogId(),
+              schemaInfoDAO.getId(),
+              names.catalogName(),
+              names.schemaName());
+          Map<String, Object> changes = new HashMap<>();
+          if (updateSchema.getOwner() != null) {
+            changes.put(
+                "owner",
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
           if (isRename) {
-            schemaInfoDAO.setName(newName);
+            // Check under the schema's own catalog id, after the source is locked: the catalog
+            // name may have changed since the schema was read.
+            validateSchemaNotExistInCatalog(session, schemaInfoDAO.getCatalogId(), newName);
+          }
+          // Update the schema with new values
+          if (updateSchema.getComment() != null) {
+            changes.put("comment", updateSchema.getComment());
+          }
+          if (isRename) {
+            changes.put("name", newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
             List<PropertyDAO> stored =
@@ -416,16 +461,20 @@ public class SchemaRepository {
             session.flush();
             replacement.forEach(session::persist);
           }
-          schemaInfoDAO.setUpdatedAt(new Date());
-          schemaInfoDAO.setUpdatedBy(callerId);
-          session.merge(schemaInfoDAO);
-          return convertFromDAO(session, schemaInfoDAO, fullName);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session,
+              schemaInfoDAO,
+              Map.of("catalogId", schemaInfoDAO.getCatalogId(), "name", names.schemaName()),
+              changes,
+              () -> schemaNotFound(fullName));
+          return convertFromDAOInCatalog(
+              session, schemaInfoDAO, currentCatalogName(session, schemaInfoDAO.getCatalogId()));
         },
         "Failed to update schema",
         /* readOnly= */ false,
-        updateSchema.getOwner() == null
-            ? Optional.empty()
-            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteSchema(String fullName, boolean force) {
@@ -442,12 +491,13 @@ public class SchemaRepository {
         },
         "Failed to delete schema",
         /* readOnly= */ false,
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private List<DeletedResource> deleteChildTables(
       Session session, UUID schemaId, String catalogName, String schemaName, boolean force) {
     List<DeletedResource> deleted = new ArrayList<>();
+    Supplier<BaseException> childVanished = childVanished(catalogName, schemaName);
     // first check if there are any child tables
     List<TableInfo> tables =
         repositories
@@ -484,7 +534,13 @@ public class SchemaRepository {
           deleted.add(
               new DeletedResource(
                   SecurableType.TABLE, tableInfo.getTableId(), schemaId.toString()));
-          repositories.getTableRepository().deleteTable(session, schemaId, tableInfo.getName());
+          repositories
+              .getTableRepository()
+              .deleteTable(
+                  session,
+                  UUID.fromString(tableInfo.getTableId()),
+                  tableInfo.getName(),
+                  childVanished);
         }
         nextToken = listTablesResponse.getNextPageToken();
       } while (nextToken != null);
@@ -495,6 +551,7 @@ public class SchemaRepository {
   private List<DeletedResource> deleteChildVolumes(
       Session session, UUID schemaId, String catalogName, String schemaName, boolean force) {
     List<DeletedResource> deleted = new ArrayList<>();
+    Supplier<BaseException> childVanished = childVanished(catalogName, schemaName);
     // first check if there are any child volumes
     List<VolumeInfo> volumes =
         repositories
@@ -522,7 +579,13 @@ public class SchemaRepository {
           deleted.add(
               new DeletedResource(
                   SecurableType.VOLUME, volumeInfo.getVolumeId(), schemaId.toString()));
-          repositories.getVolumeRepository().deleteVolume(session, schemaId, volumeInfo.getName());
+          repositories
+              .getVolumeRepository()
+              .deleteVolume(
+                  session,
+                  UUID.fromString(volumeInfo.getVolumeId()),
+                  volumeInfo.getName(),
+                  childVanished);
         }
         nextToken = listVolumesResponse.getNextPageToken();
       } while (nextToken != null);
@@ -533,6 +596,7 @@ public class SchemaRepository {
   private List<DeletedResource> deleteChildFunctions(
       Session session, UUID schemaId, String catalogName, String schemaName, boolean force) {
     List<DeletedResource> deleted = new ArrayList<>();
+    Supplier<BaseException> childVanished = childVanished(catalogName, schemaName);
     // first check if there are any child functions
     List<FunctionInfo> functions =
         repositories
@@ -563,7 +627,11 @@ public class SchemaRepository {
                   SecurableType.FUNCTION, functionInfo.getFunctionId(), schemaId.toString()));
           repositories
               .getFunctionRepository()
-              .deleteFunction(session, schemaId, functionInfo.getName());
+              .deleteFunction(
+                  session,
+                  UUID.fromString(functionInfo.getFunctionId()),
+                  functionInfo.getName(),
+                  childVanished);
         }
         nextToken = listFunctionsResponse.getNextPageToken();
       } while (nextToken != null);
@@ -574,6 +642,7 @@ public class SchemaRepository {
   private List<DeletedResource> deleteChildModels(
       Session session, UUID schemaId, String catalogName, String schemaName, boolean force) {
     List<DeletedResource> deleted = new ArrayList<>();
+    Supplier<BaseException> childVanished = childVanished(catalogName, schemaName);
     // first check if there are any child Models
     List<RegisteredModelInfo> registeredModels =
         repositories
@@ -606,12 +675,22 @@ public class SchemaRepository {
                   schemaId.toString()));
           repositories
               .getModelRepository()
-              .deleteRegisteredModel(session, schemaId, registeredModelInfo.getName(), true);
+              .deleteRegisteredModel(
+                  session,
+                  UUID.fromString(registeredModelInfo.getId()),
+                  catalogName + "." + schemaName + "." + registeredModelInfo.getName(),
+                  true,
+                  childVanished);
         }
         nextToken = listRegisteredModelsResponse.getNextPageToken();
       } while (nextToken != null);
     }
     return deleted;
+  }
+
+  /** What a cascade throws when a child it listed has since been renamed or dropped. */
+  private static Supplier<BaseException> childVanished(String catalogName, String schemaName) {
+    return () -> RepositoryUtils.concurrentModification("schema " + catalogName + "." + schemaName);
   }
 
   /**
@@ -628,18 +707,52 @@ public class SchemaRepository {
         "catalog '" + catalogName + "'",
         () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
-    schemaInfo = lockSchema(session, catalogId, schemaInfo.getId(), catalogName, schemaName);
-    UUID schemaId = schemaInfo.getId();
+    return deleteSchema(
+        session,
+        schemaInfo.getId(),
+        catalogId,
+        catalogName,
+        schemaName,
+        force,
+        () -> schemaNotFound(catalogName + "." + schemaName));
+  }
+
+  /**
+   * Deletes the schema {@code schemaId} named {@code schemaName}; {@code notFound} is thrown if no
+   * such row exists, for example because it was renamed or dropped since the caller found it. A
+   * child that is renamed or dropped while the schema is deleted, or that is committed before the
+   * final no-children check reads, fails the delete closed. A child committed after that read is
+   * not caught here.
+   */
+  List<DeletedResource> deleteSchema(
+      Session session,
+      UUID schemaId,
+      UUID catalogId,
+      String catalogName,
+      String schemaName,
+      boolean force,
+      Supplier<BaseException> notFound) {
+    String fullName = catalogName + "." + schemaName;
+    // The catalog id is part of the key, so a schema under another catalog is not found.
+    Map<String, Object> key = Map.of("catalogId", catalogId, "name", schemaName);
+    SchemaInfoDAO schemaInfo =
+        RepositoryUtils.lockByKey(
+            session, SchemaInfoDAO.class, schemaId, key, "schema " + fullName, notFound);
     List<DeletedResource> deleted = new ArrayList<>();
     deleted.addAll(deleteChildTables(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildVolumes(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildFunctions(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildModels(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(repositories.getStagingTableRepository().deleteStagingTables(session, schemaId));
+    for (Class<?> childType : CHILD_TYPES) {
+      if (RepositoryUtils.hasChildren(session, childType, "schemaId", schemaId)) {
+        throw childVanished(catalogName, schemaName).get();
+      }
+    }
     PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA).forEach(session::remove);
     deleted.add(
         new DeletedResource(SecurableType.SCHEMA, schemaId.toString(), catalogId.toString()));
-    session.remove(schemaInfo);
+    RepositoryUtils.deleteByKey(session, schemaInfo, key, notFound);
     return deleted;
   }
 
