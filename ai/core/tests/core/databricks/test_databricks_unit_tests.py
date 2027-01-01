@@ -2768,6 +2768,168 @@ def test_local_execution_returns_result_of_function_that_prints():
     assert (result.value, result.error) == (3, None)
 
 
+def test_local_execution_with_keyword_function_name():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="return",
+        full_name="catalog.schema.return",
+        data_type=ColumnTypeName.STRING,
+        full_data_type="STRING",
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition='return "ok"',
+        input_params=FunctionParameterInfos(parameters=[]),
+    )
+    client.get_function = MagicMock(return_value=info)
+
+    result = client.execute_function("catalog.schema.return", {})
+    source = client.get_function_source("catalog.schema.return")
+    namespace = {}
+    func = client.get_function_as_callable("catalog.schema.return", namespace=namespace)
+
+    assert (result.value, result.error) == ("ok", None)
+    assert "def _uc_return(" in source
+    assert namespace["_uc_return"] is func
+    assert "return" not in namespace
+    assert func() == "ok"
+
+
+@pytest.mark.parametrize(
+    ("name", "routine_definition", "symbol", "expected"),
+    [
+        ("sum", "return sum(values)", "_uc_sum", 6),
+        ("my-func", "return len(values)", "_uc_my_func", 3),
+    ],
+)
+def test_local_execution_with_unsafe_python_function_name(
+    name, routine_definition, symbol, expected
+):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name=name,
+        full_name=f"catalog.schema.{name}",
+        data_type=ColumnTypeName.INT,
+        full_data_type="INT",
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition=routine_definition,
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="values",
+                    type_name=ColumnTypeName.ARRAY,
+                    type_text="array<int>",
+                    type_json="",
+                    position=0,
+                )
+            ]
+        ),
+    )
+    client.get_function = MagicMock(return_value=info)
+
+    result = client.execute_function(f"catalog.schema.{name}", {"values": [1, 2, 3]})
+    source = client.get_function_source(f"catalog.schema.{name}")
+    namespace = {}
+    func = client.get_function_as_callable(f"catalog.schema.{name}", namespace=namespace)
+
+    assert (result.value, result.error) == (expected, None)
+    assert f"def {symbol}(" in source
+    assert namespace[symbol] is func
+    assert name not in namespace
+    assert func([1, 2, 3]) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "routine_definition", "expected"),
+    [
+        ("__file__", "return __file__.endswith('.py')", True),
+        ("__dict__", "return 'ok'", "ok"),
+        ("__class__", "return 'ok'", "ok"),
+        ("__doc__", "return __doc__ is None", True),
+    ],
+)
+def test_local_execution_of_a_function_named_like_a_module_attribute(
+    name, routine_definition, expected
+):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name=name,
+        full_name=f"catalog.schema.{name}",
+        data_type=ColumnTypeName.STRING,
+        full_data_type="STRING",
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition=routine_definition,
+        input_params=FunctionParameterInfos(parameters=[]),
+    )
+    client.get_function = MagicMock(return_value=info)
+
+    result = client.execute_function(f"catalog.schema.{name}", {})
+
+    assert (result.value, result.error) == (expected, None)
+
+
+def test_local_execution_of_a_recursive_function_named_like_module_metadata():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="__all__",
+        full_name="catalog.schema.__all__",
+        data_type=ColumnTypeName.INT,
+        full_data_type="INT",
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition="return 1 if n <= 1 else n * __all__(n - 1)",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="n",
+                    type_name=ColumnTypeName.INT,
+                    type_text="int",
+                    type_json="",
+                    position=0,
+                )
+            ]
+        ),
+    )
+    client.get_function = MagicMock(return_value=info)
+
+    result = client.execute_function("catalog.schema.__all__", {"n": 5})
+
+    assert (result.value, result.error) == (120, None)
+
+
+def test_get_function_as_callable_rejects_a_symbol_held_by_another_function():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+
+    def info(name, routine_definition):
+        return FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name=name,
+            full_name=f"catalog.schema.{name}",
+            data_type=ColumnTypeName.INT,
+            full_data_type="INT",
+            routine_body=CreateFunctionRoutineBody.EXTERNAL,
+            routine_definition=routine_definition,
+            input_params=FunctionParameterInfos(parameters=[]),
+        )
+
+    infos = {"my-func": info("my-func", "return 1"), "my@func": info("my@func", "return 2")}
+    client.get_function = MagicMock(side_effect=lambda name: infos[name.rsplit(".", 1)[1]])
+    namespace = {}
+    first = client.get_function_as_callable("catalog.schema.my-func", namespace=namespace)
+
+    with pytest.raises(ValueError, match="already holds the function"):
+        client.get_function_as_callable("catalog.schema.my@func", namespace=namespace)
+
+    assert namespace["_uc_my_func"] is first
+    assert first() == 1
+
+
 @pytest.mark.parametrize(
     ("data_type", "type_text", "routine_definition", "expected"),
     [

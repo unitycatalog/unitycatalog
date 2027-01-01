@@ -5,9 +5,12 @@ import functools
 import inspect
 import itertools
 import json
+import keyword
 import math
 import re
+import symtable
 import sys
+import unicodedata
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal
@@ -35,6 +38,7 @@ from unitycatalog.ai.core.utils.code_layout import (
     to_databricks_body,
 )
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
+from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
@@ -1820,6 +1824,242 @@ def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
     return repr(converted)
 
 
+_GENERATED_NAME_PREFIX = "_uc_"
+
+# Reserved dunder names that the namespace a function runs in defines itself: the local runner
+# sets `__file__`, and `exec` adds `__builtins__`. A body that reads one of them means that
+# metadata, not the function, so `_self_reference_alias` leaves them alone. The other metadata
+# names that a namespace defines (`__name__`, `__doc__`, ...) are builtins-module attributes and
+# are skipped for that reason.
+_NAMESPACE_DEFINED_DUNDER_NAMES = frozenset({"__builtins__", "__file__"})
+
+# Dunder names that a generated definition must not take. `__debug__` is a SyntaxError as a def
+# name. The others are module metadata or module hooks that Python or this library reads from the
+# namespace the function is defined in: `_ExecNamespace` copies `__builtins__`, `__name__`,
+# `__package__` and `__spec__`, the subprocess runner sets `__file__` and finds the function with
+# `getattr` on its module (which `__dict__` and `__class__` would answer instead), and a caller's
+# namespace uses `__annotations__`, `__doc__` and the rest. A function bound to one of them
+# would break the namespace or the runner. Any other dunder name is a valid Python name, and a
+# body that calls itself by it keeps working only while the name is unchanged.
+_RESERVED_DUNDER_NAMES = frozenset(
+    {
+        "__debug__",
+        "__builtins__",
+        "__name__",
+        "__package__",
+        "__spec__",
+        "__loader__",
+        "__doc__",
+        "__file__",
+        "__cached__",
+        "__path__",
+        "__all__",
+        "__annotations__",
+        "__dict__",
+        "__class__",
+        "__getattr__",
+        "__dir__",
+    }
+)
+
+
+def generated_function_name(name: str) -> str:
+    """
+    Returns the Python symbol name for a catalog function, from the name alone.
+
+    A catalog name that Python cannot use as written in a ``def`` statement gets an ``_uc_``
+    prefix, for example ``_uc_return``. That covers a keyword such as ``return`` or ``class``,
+    a name that is not an identifier (``my-func`` becomes ``_uc_my_func``), one of the dunder names
+    in ``_RESERVED_DUNDER_NAMES`` (``__debug__``, ``__builtins__``, ``__file__``,
+    ``__annotations__`` and other module metadata), and a name that changes under NFKC normalization
+    (``ﬁ`` becomes ``_uc_fi``), which Python would bind as a different name. Soft keywords such
+    as ``match`` and ``type`` are valid names and stay as they are. Any other name is returned
+    unchanged.
+
+    The catalog name itself is unchanged: it stays the lookup key in ``func_cache`` and the name
+    callers pass to ``execute_function``. Only the generated definition uses the prefixed name,
+    so ``get_function_source`` emits ``def _uc_return(...)`` and ``get_function_as_callable``
+    binds ``_uc_return`` in the namespace it registers the function in. Whether a builtin name
+    also needs the prefix depends on the function body; see ``_python_symbol``.
+    """
+    if (
+        keyword.iskeyword(name)
+        or not name.isidentifier()
+        or unicodedata.normalize("NFKC", name) != name
+        or name in _RESERVED_DUNDER_NAMES
+    ):
+        normalized = unicodedata.normalize("NFKC", name)
+        safe = "".join(ch if ("_" + ch).isidentifier() else "_" for ch in normalized)
+        return _GENERATED_NAME_PREFIX + safe
+    return name
+
+
+def _global_symbols(probe: str, name: str) -> List["symtable.Symbol"]:
+    """
+    Returns the symbols named `name` that are global in the function defined by the source
+    `probe`, in its body, its nested functions, lambdas, comprehensions or class bodies.
+    Parameters, locals, closures over locals and attributes do not count. A source that does not
+    compile has none.
+    """
+    try:
+        pending = list(symtable.symtable(probe, "<uc>", "exec").get_children())
+    except (SyntaxError, ValueError):
+        return []
+    found = []
+    while pending:
+        table = pending.pop()
+        try:
+            symbol = table.lookup(name)
+            if symbol.is_global():
+                found.append(symbol)
+        except KeyError:
+            pass
+        pending.extend(table.get_children())
+    return found
+
+
+def _binds_locally(probe: str, name: str) -> bool:
+    """
+    Returns whether the function defined by the source `probe` binds `name` as a local or a
+    parameter in its own scope. A source that does not compile binds nothing.
+    """
+    try:
+        table = symtable.symtable(probe, "<uc>", "exec").get_children()[0]
+        return table.lookup(name).is_local()
+    except (SyntaxError, ValueError, KeyError):
+        return False
+
+
+def _probe_source(param_names: List[str], shifted_body: str) -> str:
+    return f"def _p({', '.join(param_names)}):\n{shifted_body}\n"
+
+
+def _python_symbol(
+    name: str,
+    param_names: List[str],
+    routine_definition: str,
+    shifted_body: Optional[str] = None,
+) -> str:
+    """
+    Returns the Python symbol that both generators write in `def <symbol>(...)`.
+
+    It is `generated_function_name(name)` and, when that leaves the name as it is, the name with
+    an ``_uc_`` prefix if the name is a builtin that the body reads as a global. Without the
+    prefix, a function ``sum`` whose body calls ``sum(...)`` would call itself instead of the
+    builtin. The builtin wins over a body that meant to recurse on its own builtin name, and a
+    function whose body does not read the builtin keeps its name. Only the body counts, not the
+    annotations, defaults or imports of the signature. `shifted_body` is the stored body already
+    laid out by `shift_stored_body`, to save laying it out twice.
+    """
+    symbol = generated_function_name(name)
+    if symbol != name or name not in vars(builtins):
+        return symbol
+    if shifted_body is None:
+        shifted_body = shift_stored_body(routine_definition)
+    reads_builtin = bool(_global_symbols(_probe_source(param_names, shifted_body), name))
+    return _GENERATED_NAME_PREFIX + name if reads_builtin else name
+
+
+def _self_reference_alias(
+    name: str,
+    symbol: str,
+    param_names: List[str],
+    routine_definition: str,
+    shifted_body: Optional[str] = None,
+) -> str:
+    """
+    Returns the statement that keeps a function able to call itself by its catalog name after
+    `_python_symbol` renamed it, or an empty string when none is needed.
+
+    A body that recurses on a name that is a plain identifier, such as the reserved dunder
+    ``__all__`` or the NFKC form ``fi`` of ``ﬁ``, would find nothing under that name once the def
+    is ``_uc_<name>``. The statement ``<name> = globals().get(<name>, <symbol>)`` at the start of
+    the body binds the name inside the function, to the namespace's own value when the namespace
+    has one, and to the function otherwise. A body that reads a name that the namespace binds
+    therefore keeps reading it, and a recursive call reaches the function, while the
+    module-level name stays unbound and the module metadata is left alone. It is added only when
+    the body reads the name as a global and does not declare it ``global``, and when the body
+    binds neither the symbol nor ``globals`` itself, since the statement reads both. It is never
+    added for a builtin name, where the builtin wins (see ``_python_symbol``), or for a name that
+    the namespace defines itself (``_NAMESPACE_DEFINED_DUNDER_NAMES``), where the namespace's
+    value wins.
+    """
+    alias = unicodedata.normalize("NFKC", name)
+    if (
+        symbol == name
+        or alias == symbol
+        or not alias.isidentifier()
+        or keyword.iskeyword(alias)
+        or alias in vars(builtins)
+        or alias in _NAMESPACE_DEFINED_DUNDER_NAMES
+    ):
+        return ""
+    if shifted_body is None:
+        shifted_body = shift_stored_body(routine_definition)
+    probe = _probe_source(param_names, shifted_body)
+    uses = _global_symbols(probe, alias)
+    if (
+        not uses
+        or any(use.is_declared_global() for use in uses)
+        or _binds_locally(probe, symbol)
+        or _binds_locally(probe, "globals")
+    ):
+        return ""
+    return f"{PRIMARY_INDENT}{alias} = globals().get({alias!r}, {symbol})\n"
+
+
+def defined_function_name(source: str) -> str:
+    """
+    Returns the name of the first top-level function that `source` defines. That is the Python
+    symbol the generators wrote, so a loader can find the function without recomputing the name.
+
+    Raises:
+        ValueError: If `source` is not valid Python, or defines no function.
+    """
+    try:
+        module_ast = ast.parse(source)
+    except SyntaxError as e:
+        raise ValueError("Invalid Python source code") from e
+
+    for node in module_ast.body:
+        if isinstance(node, ast.FunctionDef):
+            return node.name
+    raise ValueError("No function definition found in the provided source code.")
+
+
+_CATALOG_NAME_ATTRIBUTE = "_uc_catalog_name"
+
+
+def load_function_info_as_callable(
+    function_info: "FunctionInfo", register_function: bool = True, namespace: Optional[dict] = None
+) -> Callable[..., Any]:
+    """
+    Rebuilds the Python callable of `function_info` with `load_function_from_string`, and
+    records the catalog name on it.
+
+    Two catalog names can share one Python symbol (``my-func`` and ``my@func`` are both
+    ``_uc_my_func``, and a function named ``sum`` that reads the builtin is ``_uc_sum``, as
+    is a function that is named ``_uc_sum``). Registering the second in the `namespace` of the
+    first would silently replace it and change what its other callers compute, so this raises
+    a ``ValueError`` instead. Loading the same catalog name again, for example from another
+    catalog or schema, replaces the earlier callable as it always did.
+    """
+    source = dynamically_construct_python_function(function_info)
+    if register_function and namespace is not None:
+        symbol = defined_function_name(source)
+        holder = getattr(namespace.get(symbol), _CATALOG_NAME_ATTRIBUTE, None)
+        if holder is not None and holder != function_info.name:
+            raise ValueError(
+                f"Cannot register function '{function_info.name}' as '{symbol}': the namespace "
+                f"already holds the function '{holder}' under that name."
+            )
+    func = load_function_from_string(
+        source, register_function=register_function, namespace=namespace
+    )
+    setattr(func, _CATALOG_NAME_ATTRIBUTE, function_info.name)
+    return func
+
+
 def dynamically_construct_python_function(
     function_info: "FunctionInfo",
 ) -> str:
@@ -1853,7 +2093,12 @@ def dynamically_construct_python_function(
         for param, param_type, default in zip(params, param_types, defaults, strict=True)
     ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
-    function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
+    symbol = _python_symbol(
+        function_info.name,
+        [param.name for param in params],
+        function_info.routine_definition,
+    )
+    function_head = f"{symbol}({', '.join(param_names)}) -> {return_type}"
     func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
@@ -1863,6 +2108,12 @@ def dynamically_construct_python_function(
     if docstring:
         func_def += docstring
 
+    func_def += _self_reference_alias(
+        function_info.name,
+        symbol,
+        [param.name for param in params],
+        function_info.routine_definition,
+    )
     adjusted_body = _parse_routine_definition(function_info.routine_definition)
     func_def += adjusted_body + "\n"
 
@@ -1895,6 +2146,16 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
     param_names = []
     if function_info.input_params and function_info.input_params.parameters:
         param_names = [param.name for param in function_info.input_params.parameters]
-    function_head = f"{function_info.name}({', '.join(param_names)})"
     body = shift_stored_body(function_info.routine_definition)
-    return f"def {function_head}:\n{body}\n"
+    symbol = _python_symbol(
+        function_info.name, param_names, function_info.routine_definition, shifted_body=body
+    )
+    alias = _self_reference_alias(
+        function_info.name,
+        symbol,
+        param_names,
+        function_info.routine_definition,
+        shifted_body=body,
+    )
+    function_head = f"{symbol}({', '.join(param_names)})"
+    return f"def {function_head}:\n{alias}{body}\n"

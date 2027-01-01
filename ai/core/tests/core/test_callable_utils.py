@@ -1,3 +1,5 @@
+import ast
+import builtins
 import datetime
 import decimal
 import functools
@@ -20,11 +22,13 @@ from unitycatalog.ai.core.utils.callable_utils import (
     construct_credentials_statement,
     construct_dependency_statement,
     construct_secrets_statement,
+    defined_function_name,
     dynamically_construct_python_function,
     extract_function_metadata,
     format_default_value,
     generate_sql_function_body,
     generate_wrapped_sql_function_body,
+    generated_function_name,
     get_callable_definition,
 )
 from unitycatalog.ai.core.utils.callable_utils_oss import generate_function_info
@@ -441,6 +445,357 @@ Bye.
 
     assert body == '    note = """Hi {name},\nBye.\n"""\n    return note.format(name=name)'
     assert namespace["render_note"]("Bo") == "Hi Bo,\nBye.\n"
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("keyword_name", ["return", "class"])
+def test_keyword_function_name_gets_prefix(build_definition, keyword_name):
+    function_info = FunctionInfo(
+        name=keyword_name,
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='    return "ok"',
+    )
+    namespace = {}
+
+    definition = build_definition(function_info)
+    exec(definition, namespace)
+
+    assert f"def _uc_{keyword_name}(" in definition
+    assert namespace[f"_uc_{keyword_name}"]() == "ok"
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+def test_builtin_function_name_used_by_body_reaches_the_builtin(build_definition):
+    function_info = FunctionInfo(
+        name="sum",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="values",
+                    type_text="array<int>",
+                    type_name="ARRAY",
+                    type_json="",
+                    position=0,
+                )
+            ]
+        ),
+        full_data_type="INT",
+        routine_body="EXTERNAL",
+        routine_definition="    return sum(values)",
+    )
+    namespace = {}
+
+    definition = build_definition(function_info)
+    exec(definition, namespace)
+    def_name = next(
+        node.name for node in ast.parse(definition).body if isinstance(node, ast.FunctionDef)
+    )
+
+    assert namespace[def_name]([1, 2, 3]) == 6
+
+
+_BUILD_DEFINITIONS = pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+
+
+def _function_info_named(name, body, parameters=("values",)):
+    return FunctionInfo(
+        name=name,
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name=parameter,
+                    type_text="array<int>",
+                    type_name="ARRAY",
+                    type_json="",
+                    position=position,
+                )
+                for position, parameter in enumerate(parameters)
+            ]
+        ),
+        full_data_type="INT",
+        routine_body="EXTERNAL",
+        routine_definition=body,
+    )
+
+
+def _run_definition(build_definition, function_info, *args, **kwargs):
+    """Returns the def name of the definition and the result of calling that function."""
+    definition = build_definition(function_info)
+    namespace = {}
+    exec(definition, namespace)
+    return defined_function_name(definition), namespace[defined_function_name(definition)](
+        *args, **kwargs
+    )
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("body", "parameters", "kwargs", "expected_name", "expected_result"),
+    [
+        ("    return 1", (), {}, "sum", 1),
+        ("    return sum", ("sum",), {"sum": 5}, "sum", 5),
+        ("    sum = 3\n    return sum", (), {}, "sum", 3),
+        ("    return v.sum", ("v",), {"v": SimpleNamespace(sum=4)}, "sum", 4),
+        ("    return (lambda: sum([1, 2]))()", (), {}, "_uc_sum", 3),
+        ("    def inner():\n        return sum([1, 2])\n    return inner()", (), {}, "_uc_sum", 3),
+        ("    return [sum([i]) for i in range(3)]", (), {}, "_uc_sum", [0, 1, 2]),
+        (
+            "    class Holder:\n        total = sum([1, 2])\n    return Holder.total",
+            (),
+            {},
+            "_uc_sum",
+            3,
+        ),
+        ("    global sum\n    sum = 2\n    return 1", (), {}, "_uc_sum", 1),
+    ],
+)
+def test_builtin_function_name_is_renamed_only_when_the_body_reads_the_builtin(
+    build_definition, body, parameters, kwargs, expected_name, expected_result
+):
+    function_info = _function_info_named("sum", body, parameters)
+
+    def_name, result = _run_definition(build_definition, function_info, **kwargs)
+
+    assert (def_name, result) == (expected_name, expected_result)
+
+
+@_BUILD_DEFINITIONS
+def test_function_named_like_a_builtin_keeps_its_name_attribute_when_not_renamed(build_definition):
+    namespace = {}
+    exec(build_definition(_function_info_named("sum", "    return 1", ())), namespace)
+
+    assert namespace["sum"].__name__ == "sum"
+
+
+@_BUILD_DEFINITIONS
+def test_recursion_on_a_name_that_is_not_a_builtin_still_works(build_definition):
+    function_info = _function_info_named(
+        "fact", "    return 1 if n <= 1 else n * fact(n - 1)", ("n",)
+    )
+
+    assert _run_definition(build_definition, function_info, n=5) == ("fact", 120)
+
+
+@_BUILD_DEFINITIONS
+def test_recursion_on_a_dunder_name_that_python_accepts_still_works(build_definition):
+    function_info = _function_info_named(
+        "__fact__", "    return 1 if n <= 1 else n * __fact__(n - 1)", ("n",)
+    )
+
+    assert _run_definition(build_definition, function_info, n=5) == ("__fact__", 120)
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("name", "called_as", "expected_name"),
+    [
+        ("__all__", "__all__", "_uc___all__"),
+        ("__annotations__", "__annotations__", "_uc___annotations__"),
+        ("__class__", "__class__", "_uc___class__"),
+        ("ﬁ", "fi", "_uc_fi"),
+    ],
+)
+def test_recursion_on_a_renamed_name_that_python_can_read_still_works(
+    build_definition, name, called_as, expected_name
+):
+    function_info = _function_info_named(
+        name, f"    return 1 if n <= 1 else n * {called_as}(n - 1)", ("n",)
+    )
+
+    assert _run_definition(build_definition, function_info, n=5) == (expected_name, 120)
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("body", "parameters", "kwargs", "expected"),
+    [
+        ("    return 1", (), {}, 1),
+        ("    return __all__", ("__all__",), {"__all__": 5}, 5),
+        ("    __all__ = 3\n    return __all__", (), {}, 3),
+    ],
+)
+def test_renamed_name_that_the_body_does_not_read_as_a_global_adds_no_alias(
+    build_definition, body, parameters, kwargs, expected
+):
+    function_info = _function_info_named("__all__", body, parameters)
+
+    definition = build_definition(function_info)
+
+    assert "globals().get(" not in definition
+    assert _run_definition(build_definition, function_info, **kwargs) == ("_uc___all__", expected)
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize("name", ["__file__", "__builtins__", "__name__"])
+def test_body_that_reads_a_name_the_namespace_defines_keeps_reading_the_namespace(
+    build_definition, name
+):
+    function_info = _function_info_named(name, f"    return {name}", ())
+
+    definition = build_definition(function_info)
+    value = builtins if name == "__builtins__" else "value from the namespace"
+    namespace = {name: value}
+    exec(definition, namespace)
+
+    assert "globals().get(" not in definition
+    assert namespace[f"_uc_{name}"]() is value
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("name", "body", "key", "value"),
+    [
+        (
+            "__annotations__",
+            "    return __annotations__['answer']",
+            "__annotations__",
+            {"answer": 1},
+        ),
+        ("ﬁ", "    return fi", "fi", "helper value"),
+    ],
+)
+def test_renamed_function_reads_a_name_the_namespace_already_binds(
+    build_definition, name, body, key, value
+):
+    definition = build_definition(_function_info_named(name, body, ()))
+    namespace = {key: value}
+    exec(definition, namespace)
+
+    result = namespace[defined_function_name(definition)]()
+
+    assert result == (value["answer"] if key == "__annotations__" else value)
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("body", "parameters", "kwargs"),
+    [
+        ("    _uc___all__ = 7\n    return 1 if n <= 1 else n * __all__(n - 1)", ("n",), {"n": 1}),
+        (
+            "    return 1 if n <= 1 else n * __all__(n - 1)",
+            ("n", "_uc___all__"),
+            {"n": 1, "_uc___all__": 7},
+        ),
+        ("    globals = 7\n    return 1 if n <= 1 else n * __all__(n - 1)", ("n",), {"n": 1}),
+    ],
+)
+def test_body_that_binds_a_name_the_alias_needs_still_starts(
+    build_definition, body, parameters, kwargs
+):
+    function_info = _function_info_named("__all__", body, parameters)
+
+    definition = build_definition(function_info)
+    namespace = {}
+    exec(definition, namespace)
+
+    assert namespace["_uc___all__"](**kwargs) == 1
+
+
+@_BUILD_DEFINITIONS
+def test_builtin_function_name_with_a_body_that_does_not_compile_keeps_its_name(
+    build_definition,
+):
+    definition = build_definition(_function_info_named("sum", "    return (", ()))
+
+    assert "def sum(" in definition
+
+
+@_BUILD_DEFINITIONS
+@pytest.mark.parametrize(
+    ("name", "expected_name"),
+    [
+        ("my-func", "_uc_my_func"),
+        ("a@b", "_uc_a_b"),
+        ("1st", "_uc_1st"),
+        ("__debug__", "_uc___debug__"),
+        ("__builtins__", "_uc___builtins__"),
+        ("ﬁ", "_uc_fi"),
+        ("__name__", "_uc___name__"),
+        ("__package__", "_uc___package__"),
+        ("__spec__", "_uc___spec__"),
+        ("__loader__", "_uc___loader__"),
+        ("__doc__", "_uc___doc__"),
+        ("__file__", "_uc___file__"),
+        ("__cached__", "_uc___cached__"),
+        ("__path__", "_uc___path__"),
+        ("__all__", "_uc___all__"),
+        ("__annotations__", "_uc___annotations__"),
+        ("__dict__", "_uc___dict__"),
+        ("__class__", "_uc___class__"),
+        ("__getattr__", "_uc___getattr__"),
+        ("__dir__", "_uc___dir__"),
+    ],
+)
+def test_unsafe_function_name_gets_a_prefixed_symbol_that_runs(
+    build_definition, name, expected_name
+):
+    function_info = _function_info_named(name, '    return "ok"', ())
+
+    assert _run_definition(build_definition, function_info) == (expected_name, "ok")
+
+
+@_BUILD_DEFINITIONS
+def test_fullwidth_builtin_function_name_does_not_shadow_the_builtin(build_definition):
+    function_info = _function_info_named("ｓｕｍ", "    return sum(values)")
+
+    assert _run_definition(build_definition, function_info, [1, 2, 3]) == ("_uc_sum", 6)
+
+
+@pytest.mark.parametrize(
+    "name", ["sum", "return", "class", "my-func", "a@b", "1st", "__debug__", "__builtins__", "ﬁ"]
+)
+def test_both_generators_write_the_same_def_name(name):
+    function_info = _function_info_named(name, "    return sum(values)")
+
+    assert defined_function_name(get_callable_definition(function_info)) == defined_function_name(
+        dynamically_construct_python_function(function_info)
+    )
+
+
+def test_generated_function_name_prefixes_only_names_that_python_cannot_use():
+    assert generated_function_name("return") == "_uc_return"
+    assert generated_function_name("sum") == "sum"
+    assert generated_function_name("match") == "match"
+
+
+def test_defined_function_name_reads_the_def_after_signature_imports():
+    function_info = FunctionInfo(
+        name="return",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="day", type_text="date", type_name="DATE", type_json="", position=0
+                )
+            ]
+        ),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='    return "ok"',
+    )
+    definition = dynamically_construct_python_function(function_info)
+
+    assert definition.startswith("import datetime")
+    assert defined_function_name(definition) == "_uc_return"
+
+
+def test_defined_function_name_rejects_source_that_does_not_parse():
+    with pytest.raises(ValueError, match="^Invalid Python source code$"):
+        defined_function_name("def (:")
+
+
+def test_defined_function_name_rejects_source_without_a_function():
+    with pytest.raises(
+        ValueError, match="^No function definition found in the provided source code.$"
+    ):
+        defined_function_name("x = 1")
 
 
 def stored_letter(name: str) -> str:

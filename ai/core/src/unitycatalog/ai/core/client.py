@@ -23,14 +23,16 @@ from unitycatalog.ai.core.executor.local import (
 )
 from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.callable_utils import (
+    defined_function_name,
     dynamically_construct_python_function,
     get_callable_definition,
+    load_function_info_as_callable,
 )
 from unitycatalog.ai.core.utils.callable_utils_oss import (
     generate_function_info,
     generate_wrapped_function_info,
 )
-from unitycatalog.ai.core.utils.execution_utils import ExecutionMode, load_function_from_string
+from unitycatalog.ai.core.utils.execution_utils import ExecutionMode
 from unitycatalog.ai.core.utils.function_processing_utils import (
     is_null_default,
     process_function_parameter_defaults,
@@ -1116,7 +1118,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             return cached_func
         namespace = {}
         exec(python_function, namespace)
-        func = namespace[function_info.name]
+        func = namespace[defined_function_name(python_function)]
         func._uc_source = python_function
         self.func_cache[function_info.full_name] = func
         return func
@@ -1243,18 +1245,30 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         NOTE: To unify the behavior of creating a valid Python callable, existing indentation in the
         stored function body will be unified to a consistent indentation level of `4` spaces.
 
+        NOTE: The definition uses an `_uc_` prefix when the catalog name cannot be used as it is in a
+        Python `def`: a keyword such as `return` (`def _uc_return(...)`), a name that is not a Python
+        identifier such as `my-func` (`def _uc_my_func(...)`), a reserved dunder name such as
+        `__debug__`, a non-NFKC name, or a builtin name that the function body reads, such as `sum`
+        whose body calls `sum(...)` (`def _uc_sum(...)`). A function named like a builtin whose body
+        does not read it keeps its name. The catalog name is unchanged.
+
         Args:
             function_name: The name of the function to retrieve the Python callable definition for.
 
         Returns:
             str: The Python callable definition as a string.
         """
+        return dynamically_construct_python_function(
+            function_info=self._get_external_function_info(function_name)
+        )
+
+    def _get_external_function_info(self, function_name: str) -> FunctionInfo:
         function_info = self.get_function(function_name)
         if function_info.routine_body != "EXTERNAL":
             raise ValueError(
                 f"Function {function_name} is not an EXTERNAL Python function and cannot be retrieved."
             )
-        return dynamically_construct_python_function(function_info=function_info)
+        return function_info
 
     @override
     def get_function_as_callable(
@@ -1265,17 +1279,34 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         This function can only parse and extract the full callable definition for Python functions and
         cannot be used on SQL or TABLE functions.
 
+        If the catalog name cannot be used as it is in a Python `def` (a keyword such as `return`,
+        a name that is not a Python identifier such as `my-func`, a reserved dunder name such as
+        `__debug__`, a non-NFKC name, or a builtin name that the function body reads, such as `sum`
+        whose body calls `sum(...)`), the callable is named with an `_uc_` prefix, for example
+        `_uc_return`, `_uc_my_func` or `_uc_sum`, and that is the name it is registered under in
+        `namespace`. A function named like a builtin whose body does not read it keeps its name.
+        The catalog name is unchanged.
+
+        Two catalog names can share one `_uc_` symbol, such as `my-func` and `my@func`. If
+        `namespace` already holds a different catalog function under the symbol, this raises a
+        `ValueError` instead of replacing it.
+
         Args:
             function_name: The name of the function to retrieve the Python callable for.
             register_function: Whether to register the function in the namespace. Defaults to True.
-            namespace: The namespace to register the function in. Defaults to None (global)
+            namespace: The namespace to register the function in. Defaults to None, which uses a
+                new private dict for each call, so the function is not registered anywhere you
+                can reach and is not visible to other functions; use the returned callable.
 
         Returns:
             Callable[..., Any]: The Python callable for the function.
+
+        Raises:
+            ValueError: If `namespace` already holds a different catalog function under the
+                generated symbol.
         """
-        source = self.get_function_source(function_name)
-        return load_function_from_string(
-            func_def_str=source, register_function=register_function, namespace=namespace
+        return load_function_info_as_callable(
+            self._get_external_function_info(function_name), register_function, namespace
         )
 
 
