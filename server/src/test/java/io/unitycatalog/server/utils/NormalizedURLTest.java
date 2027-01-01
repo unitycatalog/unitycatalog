@@ -65,6 +65,16 @@ public class NormalizedURLTest {
     assertThat(NormalizedURL.isGsPath(url)).isEqualTo(expected);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"s3:///", "gs:///", "abfs:///", "abfss:///", "s3:/", "s3:////"})
+  public void testRejectsCloudLocationWithoutBucketOrContainer(String location) {
+    assertThatThrownBy(() -> NormalizedURL.from(location))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Cloud storage location has no bucket or container: " + location)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
   @Test
   public void testToStandardizedURIString() {
     assertNormalizedURL("s3://my-bucket///", "s3://my-bucket");
