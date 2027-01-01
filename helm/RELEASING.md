@@ -68,12 +68,19 @@ show the same one.
 
 ## Publish the chart
 
-From the release tag, after the images are on Docker Hub:
+Run this from the release tag `vX.Y.Z`, after the images are on Docker Hub. The block stops before packaging or pushing
+unless `HEAD` is the tag's commit.
 
 ```sh
-helm/package-chart.sh X.Y.Z
-helm registry login registry-1.docker.io
-helm push unitycatalog-chart-X.Y.Z.tgz oci://registry-1.docker.io/unitycatalog
+(
+  set -e
+  version=X.Y.Z
+  want=$(git rev-parse --verify "refs/tags/v$version^{commit}")
+  [ "$(git rev-parse --verify HEAD)" = "$want" ]
+  helm/package-chart.sh "$version"
+  helm registry login registry-1.docker.io
+  helm push "unitycatalog-chart-$version.tgz" oci://registry-1.docker.io/unitycatalog
+)
 ```
 
 `package-chart.sh` sets the chart version to X.Y.Z and the app version to vX.Y.Z. Don't edit `Chart.yaml` for a

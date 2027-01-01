@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 RELEASING = Path(__file__).resolve().parent.parent / "RELEASING.md"
+PACKAGE_CHART = Path(__file__).resolve().parent.parent / "package-chart.sh"
 
 # Stands in for `gh`. `gh run view ... -q <query>` applies the query to a run described by $GH_WORKFLOW, $GH_EVENT and
 # $GH_CONCLUSION. `gh run download ... --dir <dir>` lays out two archives in <dir>, built from commit $GH_COMMIT (the
@@ -33,6 +35,11 @@ for image in $GH_CORRUPT; do printf 'tampered' > "$dir/$image-oci/$image.oci.tar
 
 SKOPEO_STUB = """#!/bin/sh
 echo "$@" >> "$SKOPEO_LOG"
+"""
+
+HELM_STUB = """#!/bin/sh
+echo "$@" >> "$HELM_LOG"
+if [ "$1" = package ] && [ -n "$HELM_PACKAGE_FAILS" ]; then exit 1; fi
 """
 
 
@@ -193,6 +200,93 @@ class ReleaseImagesTest(unittest.TestCase):
             names = subprocess.run(["tar", "tzf", str(archive)], check=True, capture_output=True, text=True).stdout
         self.assertIn("unitycatalog-chart/templates/tests/test-connection.yaml", names)
         self.assertNotIn("unitycatalog-chart/tests/test_releasing.py", names)
+
+    def publish_chart(
+        self,
+        version="1.2.3",
+        init_git=True,
+        create_tag=True,
+        extra_commit=False,
+        same_name_branch=False,
+        package_fails=False,
+    ):
+        """Runs the chart publish block of RELEASING.md and returns the process result and the helm calls."""
+        text = RELEASING.read_text()
+        block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "helm push" in b)
+        block = block.replace("X.Y.Z", version)
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            helm_stub = bin_dir / "helm"
+            helm_stub.write_text(HELM_STUB)
+            helm_stub.chmod(0o755)
+            work = Path(tmp, "work")
+            (work / "helm").mkdir(parents=True)
+            shutil.copy2(PACKAGE_CHART, work / "helm" / "package-chart.sh")
+            if init_git:
+                git = [
+                    "git",
+                    "-c", "commit.gpgsign=false",
+                    "-c", "tag.gpgsign=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "user.name=t",
+                    "-c", "user.email=t@t",
+                    "-C", str(work),
+                ]
+                subprocess.run(git + ["init", "-q"], check=True)
+                subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "release"], check=True)
+                if create_tag:
+                    subprocess.run(git + ["tag", "-a", f"v{version}", "-m", "release"], check=True)
+                if extra_commit:
+                    subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "later"], check=True)
+                if same_name_branch:
+                    subprocess.run(git + ["branch", f"v{version}"], check=True)
+            log = Path(tmp, "helm.log")
+            log.touch()
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ['PATH']}",
+                HELM_LOG=str(log),
+                HELM_PACKAGE_FAILS="1" if package_fails else "",
+                GIT_CEILING_DIRECTORIES=str(Path(tmp).resolve()),
+            )
+            result = subprocess.run(["bash", "-c", block], cwd=work, env=env, capture_output=True, text=True)
+            return result, log.read_text().splitlines()
+
+    def test_chart_publish_from_the_tag_is_pushed(self):
+        text = RELEASING.read_text()
+        block = next(b for b in re.findall(r"```sh\n(.*?)```", text, re.S) if "helm push" in b)
+        self.assertEqual(1, block.count("X.Y.Z"))
+        result, calls = self.publish_chart()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            [
+                "package helm --version 1.2.3 --app-version v1.2.3 --destination .",
+                "registry login registry-1.docker.io",
+                "push unitycatalog-chart-1.2.3.tgz oci://registry-1.docker.io/unitycatalog",
+            ],
+            calls,
+        )
+
+    def test_chart_publish_from_another_commit_is_not_pushed(self):
+        result, calls = self.publish_chart(extra_commit=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], calls)
+
+    def test_chart_publish_branch_without_tag_is_not_pushed(self):
+        result, calls = self.publish_chart(create_tag=False, same_name_branch=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], calls)
+
+    def test_chart_publish_outside_git_repo_is_not_pushed(self):
+        result, calls = self.publish_chart(init_git=False)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], calls)
+
+    def test_chart_publish_stops_when_packaging_fails(self):
+        result, calls = self.publish_chart(package_fails=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(["package helm --version 1.2.3 --app-version v1.2.3 --destination ."], calls)
 
     def test_release_runbook_runs_after_pinned_helm_setup(self):
         root = Path(__file__).resolve().parent.parent.parent
