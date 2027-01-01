@@ -255,6 +255,7 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
     assertRenameChecksDuplicateInOwnSchemaAfterNameReuse();
     assertRenameChecksDuplicateCommittedWhileWaiting();
     assertCreateRacingASchemaDeleteFindsNoSchema();
+    assertUpdateStampsAuditFields();
   }
 
   /**
@@ -406,6 +407,30 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
                         new UpdateVolumeRequestContent().newName("dup_dst"))),
         ErrorCode.RESOURCE_ALREADY_EXISTS,
         "Volume already exists");
+  }
+
+  /** An update replaces the stored updated_at and updated_by, which a test seeds stale. */
+  private void assertUpdateStampsAuditFields() throws Exception {
+    String schema = "audit";
+    createRaceSchema(schema);
+    UUID id = UUID.fromString(createExternalVolume(schema, "audit").getVolumeId());
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              setColumn(session, VolumeInfoDAO.class, id, "updatedAt", new Date(1000L));
+              setColumn(session, VolumeInfoDAO.class, id, "updatedBy", "stale-user");
+            });
+    String fullName = CATALOG_NAME + "." + schema + ".audit";
+
+    VolumeInfo response =
+        volumeOperations.updateVolume(fullName, new UpdateVolumeRequestContent().comment("c"));
+
+    assertThat(response.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(response.getUpdatedBy()).isNotEqualTo("stale-user");
+    VolumeInfo loaded = volumeOperations.getVolume(fullName);
+    assertThat(loaded.getUpdatedAt()).isGreaterThan(1000L);
+    assertThat(loaded.getUpdatedBy()).isNotEqualTo("stale-user");
   }
 
   /** Creates the schema {@code schema} in the test catalog and returns its id. */
