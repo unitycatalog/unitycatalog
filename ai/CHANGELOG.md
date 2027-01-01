@@ -64,6 +64,7 @@
 - Fixed LlamaIndex `extract_properties` listing the colliding keys in an order that could change from run to run, in the `KeyError` it raises when a key of `properties` is also a top-level key. The keys are now listed in sorted order, as in `Key collision detected for keys: metadata, name. Cannot merge 'properties'.`
 - Fixed the Gemini `generate_tool_call_messages` running the earlier function calls of a response before failing on a later call that names an unknown tool or a declaration without a Python callable. Every function call is now checked before any runs. An unknown tool still raises `KeyError`, and a declaration without a Python callable raises a `ValueError`, both naming the tool.
 - Fixed duplicate SQL warehouse parameter names in `DatabricksFunctionClient`. An `ARRAY`, `MAP` or `STRUCT` parameter `items` sends its type as `items_type`, and a scalar function's name is sent as `function_name`. For a function that declares a parameter with such a name, the client now adds the first available suffix (`_1`, `_2`, etc.) to the generated name, even if the caller omits that argument. Other statements are unchanged.
+- Fixed `UnitycatalogFunctionClient`, and `DatabricksFunctionClient` in `local` execution mode, failing to run a function whose name is a Python keyword, such as `return` or `class`, since the generated definition was `def return():` (a `SyntaxError`, or `ValueError: Invalid Python source code` from the local sandbox). The generated Python symbol now gets an `_uc_` prefix, for example `_uc_return`. Names that are not valid Python identifiers are encoded under the same prefix, for example `get-weather` becomes `_uc_get_2d_weather`, names that already start with `_uc_` are encoded too, so `_uc_foo` is now registered as `_uc__5f_uc_5f_foo` rather than `_uc_foo`, and so are names that are not in Unicode NFKC normal form. The catalog name is unchanged and is still the name passed to `execute_function`, but `get_function_source` emits the encoded definition and `get_function_as_callable` registers the callable under the encoded name in the namespace, so look it up by that name there.
 
 ### Change Log
 
@@ -98,6 +99,7 @@
 - Share execution namespace when loading Python callables by @greglum in #2582
 - Keep parameter defaults in get_function_as_callable and get_function_source by @maharanay22 in #2546
 - List colliding keys in sorted order in the LlamaIndex extract_properties error by @maharanay22 in #2621
+- Prefix keyword function names in generated callables by @ksaiharshavinay in #2890
 
 ## Unity Catalog AI 0.4.0
 

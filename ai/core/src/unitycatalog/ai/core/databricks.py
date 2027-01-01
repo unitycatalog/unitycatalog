@@ -886,6 +886,14 @@ class DatabricksFunctionClient(BaseFunctionClient):
         is stored within Unity Catalog. This function can only parse and extract the full callable
         definition for Python functions and cannot be used on SQL or TABLE functions.
 
+        If the function name is a Python keyword, such as `return`, is not a valid Python
+        identifier, such as `get-weather`, already starts with `_uc_`, or is not in
+        Unicode NFKC normal form, the definition uses an encoded `_uc_` prefix,
+        for example `def _uc_return(...)` for `return` and
+        `def _uc_get_2d_weather(...)` for `get-weather`. A name that already starts
+        with `_uc_`, such as `_uc_foo`, is encoded too, so it is now defined as
+        `_uc__5f_uc_5f_foo` rather than `_uc_foo`. The catalog name is unchanged.
+
         Args:
             function_name: The name of the function to retrieve the Python callable definition for.
 
@@ -908,6 +916,16 @@ class DatabricksFunctionClient(BaseFunctionClient):
         Returns the Python callable for an EXTERNAL Python function that is stored within Unity Catalog.
         This function can only parse and extract the full callable definition for Python functions and
         cannot be used on SQL or TABLE functions.
+
+        If the function name is a Python keyword, such as `return`, is not a valid Python
+        identifier, such as `get-weather`, already starts with `_uc_`, or is not in
+        Unicode NFKC normal form, the callable is named with an encoded `_uc_`
+        prefix, for example `_uc_return` for `return` and `_uc_get_2d_weather`
+        for `get-weather`, and that is the name it is registered
+        under in `namespace`. A name that already starts with `_uc_`, such as `_uc_foo`,
+        is encoded too, so it is now registered as `_uc__5f_uc_5f_foo` rather than
+        `_uc_foo`, and should be looked up by the encoded name. The catalog name is
+        unchanged.
 
         Args:
             function_name: The name of the function to retrieve the Python callable for.

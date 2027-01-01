@@ -5,9 +5,11 @@ import functools
 import inspect
 import itertools
 import json
+import keyword
 import math
 import re
 import sys
+import unicodedata
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal
@@ -1820,6 +1822,45 @@ def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
     return repr(converted)
 
 
+def generated_function_name(name: str) -> str:
+    """
+    Returns the Python symbol name for a catalog function.
+
+    A catalog name that is a Python keyword, such as ``return`` or ``class``, cannot be
+    used in a ``def`` statement, so the generated Python symbol gets an ``_uc_`` prefix,
+    for example ``_uc_return``. The same applies to a catalog name that is not a valid
+    Python identifier at all, such as ``get-weather`` or ``1st_tool``: it is encoded
+    under the ``_uc_`` prefix, with every character other than an ASCII letter or
+    digit, including ``_``, written as ``_<hex>_``, so ``get-weather`` becomes
+    ``_uc_get_2d_weather`` and ``1st_tool`` becomes ``_uc_1st_5f_tool``. Encoding
+    ``_`` as well is what keeps the encoding from ever producing the same symbol
+    for two different names. A catalog name that already starts with ``_uc_`` is
+    encoded the same way, as is a name that is not in Unicode NFKC normal form,
+    so ``return`` and ``_uc_return`` never generate the same symbol and
+    registering both in one namespace cannot silently replace the first
+    callable. The catalog name itself is unchanged: it stays the lookup key in
+    ``func_cache`` and the name callers pass to ``execute_function``. Only the
+    generated definition uses the prefixed name, so ``get_function_source``
+    emits ``def _uc_return(...)`` and ``get_function_as_callable`` binds ``_uc_return`` in the namespace it registers the
+    function in.
+    """
+    # Python normalises identifiers to NFKC when parsing, so a name that is not already
+    # in NFKC form would be bound under a different symbol than the one returned here.
+    if (
+        name.isidentifier()
+        and unicodedata.normalize("NFKC", name) == name
+        and not keyword.iskeyword(name)
+        and not name.startswith("_uc_")
+    ):
+        return name
+    if keyword.iskeyword(name):
+        return f"_uc_{name}"
+    encoded = "".join(
+        char if char.isascii() and char.isalnum() else f"_{ord(char):x}_" for char in name
+    )
+    return f"_uc_{encoded}"
+
+
 def dynamically_construct_python_function(
     function_info: "FunctionInfo",
 ) -> str:
@@ -1853,7 +1894,9 @@ def dynamically_construct_python_function(
         for param, param_type, default in zip(params, param_types, defaults, strict=True)
     ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
-    function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
+    function_head = (
+        f"{generated_function_name(function_info.name)}({', '.join(param_names)}) -> {return_type}"
+    )
     func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
@@ -1895,6 +1938,6 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
     param_names = []
     if function_info.input_params and function_info.input_params.parameters:
         param_names = [param.name for param in function_info.input_params.parameters]
-    function_head = f"{function_info.name}({', '.join(param_names)})"
+    function_head = f"{generated_function_name(function_info.name)}({', '.join(param_names)})"
     body = shift_stored_body(function_info.routine_definition)
     return f"def {function_head}:\n{body}\n"
