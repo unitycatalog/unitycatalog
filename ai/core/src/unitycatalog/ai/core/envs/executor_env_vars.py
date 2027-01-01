@@ -1,6 +1,14 @@
 from unitycatalog.ai.core.envs.base import _EnvironmentVariable
 from unitycatalog.ai.core.executor.common import DISALLOWED_MODULES
 
+
+class _DisallowedModulesEnvironmentVariable(_EnvironmentVariable):
+    def get(self) -> list[str]:
+        # Relative imports such as `from . import x` pass an empty module name.
+        modules = [name for name in super().get() if name.strip()]
+        return modules or self.default_value
+
+
 EXECUTOR_MAX_CPU_TIME_LIMIT = _EnvironmentVariable(
     "EXECUTOR_MAX_CPU_TIME_LIMIT",
     int,
@@ -24,9 +32,9 @@ EXECUTOR_TIMEOUT = _EnvironmentVariable(
     "Maximum timeout for the executor measured in seconds (wall clock time).",
 )
 
-EXECUTOR_DISALLOWED_MODULES = _EnvironmentVariable(
+EXECUTOR_DISALLOWED_MODULES = _DisallowedModulesEnvironmentVariable(
     "EXECUTOR_DISALLOWED_MODULES",
-    list[str],
-    DISALLOWED_MODULES,
+    list,
+    sorted(DISALLOWED_MODULES),
     "List of disallowed modules for the executor sandbox execution mode.",
 )

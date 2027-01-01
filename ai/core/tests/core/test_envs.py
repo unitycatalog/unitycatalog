@@ -70,6 +70,39 @@ def test_list_env_var_json(monkeypatch):
     assert var.get() == ["p", "q", "r"]
 
 
+@pytest.mark.parametrize(
+    "override",
+    ["decimal, math", '["decimal", "math"]', "decimal,,math,", '["decimal", "  ", "math"]'],
+)
+def test_executor_disallowed_modules_override(monkeypatch, override):
+    from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == ["decimal", "math"]
+
+
+@pytest.mark.parametrize("override", ["", "  ", ",,", '["", "  "]', '"  "', "[]"])
+def test_executor_disallowed_modules_empty_override_uses_defaults(monkeypatch, override):
+    from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
+    from unitycatalog.ai.core.executor.common import DISALLOWED_MODULES
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", override)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == sorted(DISALLOWED_MODULES)
+
+
+def test_executor_disallowed_modules_default_round_trip(monkeypatch):
+    from unitycatalog.ai.core.envs.executor_env_vars import EXECUTOR_DISALLOWED_MODULES
+    from unitycatalog.ai.core.executor.common import DISALLOWED_MODULES
+
+    monkeypatch.setenv("EXECUTOR_DISALLOWED_MODULES", "[]")
+    EXECUTOR_DISALLOWED_MODULES.remove()
+    default = EXECUTOR_DISALLOWED_MODULES.get()
+
+    EXECUTOR_DISALLOWED_MODULES.set(default)
+    assert EXECUTOR_DISALLOWED_MODULES.get() == default
+    assert set(default) == DISALLOWED_MODULES
+
+
 def test_set_and_remove(monkeypatch):
     var = _EnvironmentVariable("TEST_ENV", int, 0, "Test set and remove operations.")
     assert var.get() == 0
