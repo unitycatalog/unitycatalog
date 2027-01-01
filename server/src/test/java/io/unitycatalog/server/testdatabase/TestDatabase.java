@@ -25,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import javax.sql.DataSource;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
@@ -149,6 +150,14 @@ public final class TestDatabase implements AutoCloseable {
   }
 
   /**
+   * A session factory on this database whose connections give up waiting for a lock quickly (50 ms;
+   * 1 s on MySQL, its minimum). {@link #close()} closes it.
+   */
+  public SessionFactory impatientSessionFactory() {
+    return openHibernateConfigurator(hibernatePropertiesWithLockTimeout(50)).getSessionFactory();
+  }
+
+  /**
    * Whether some connection to this database is blocked waiting for a row lock that another
    * connection holds. Tests poll this to know a racing operation has reached its lock, instead of
    * sleeping. On MySQL, {@code performance_schema.data_lock_waits} covers the whole server, not
@@ -252,6 +261,42 @@ public final class TestDatabase implements AutoCloseable {
         .setParameter("value", value)
         .setParameter("id", id)
         .executeUpdate();
+  }
+
+  /** Deletes the {@code entity} row {@code id} in {@code session}, for a held write. */
+  public static void deleteRow(Session session, Class<?> entity, UUID id) {
+    session
+        .createMutationQuery("delete from " + entity.getSimpleName() + " where id = :id")
+        .setParameter("id", id)
+        .executeUpdate();
+  }
+
+  /**
+   * Takes a shared lock on the {@code entity} row {@code id} in {@code session}, as a create does
+   * on its parent.
+   */
+  public static void lockShared(Session session, Class<?> entity, UUID id) {
+    session
+        .createSelectionQuery("from " + entity.getSimpleName() + " where id = :id", entity)
+        .setParameter("id", id)
+        .setHibernateLockMode(LockMode.PESSIMISTIC_READ)
+        .getSingleResult();
+  }
+
+  /** How many {@code entity} rows have {@code parentId} as their {@code parentAttribute}. */
+  public long countChildren(Class<?> entity, String parentAttribute, UUID parentId) {
+    try (Session session = sessionFactory().openSession()) {
+      return session
+          .createSelectionQuery(
+              "select count(*) from "
+                  + entity.getSimpleName()
+                  + " where "
+                  + parentAttribute
+                  + " = :parentId",
+              Long.class)
+          .setParameter("parentId", parentId)
+          .getSingleResult();
+    }
   }
 
   @Override

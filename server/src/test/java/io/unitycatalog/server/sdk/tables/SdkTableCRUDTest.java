@@ -466,6 +466,39 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .isEqualTo(columns);
   }
 
+  /** The table CRUD scenario, then a staging table create that races a delete of its schema. */
+  @Test
+  @Override
+  public void testTableCRUD() throws Exception {
+    super.testTableCRUD();
+    assertStagingCreateRacingASchemaDeleteFindsNoSchema();
+  }
+
+  /** A staging table create that waits for a delete of its schema finds no schema. */
+  private void assertStagingCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
+    String schema = "staging_create_race";
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(new CreateSchema().name(schema).catalogName(TestUtils.CATALOG_NAME))
+                .getSchemaId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> deleteRow(held, SchemaInfoDAO.class, id),
+                () ->
+                    localTablesApi.createStagingTable(
+                        new CreateStagingTable()
+                            .catalogName(TestUtils.CATALOG_NAME)
+                            .schemaName(schema)
+                            .name("orphan"))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countChildren(StagingTableDAO.class, "schemaId", id)).isZero();
+  }
+
   /**
    * Deleting a schema, or its catalog, removes the schema's staging tables. An uncommitted staging
    * table's location is queued for storage cleanup; a committed one is cleaned up as its table.

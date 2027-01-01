@@ -6,16 +6,23 @@ import static org.assertj.core.api.Assertions.fail;
 
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateTable;
+import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateSchema;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.utils.TestUtils;
-import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -29,7 +36,7 @@ import org.junit.jupiter.api.Test;
 public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
 
   @Test
-  public void testTableCRUD() throws IOException, ApiException {
+  public void testTableCRUD() throws Exception {
     assertThatThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME))
         .isInstanceOf(Exception.class);
 
@@ -56,6 +63,39 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
 
     // Test schema update and deletion scenarios
     testTableAfterSchemaUpdateAndDeletion();
+
+    // A create that races a delete of its schema, on its own schema.
+    assertCreateRacingASchemaDeleteFindsNoSchema();
+  }
+
+  /** A table create that waits for a delete of its schema finds no schema and leaves no orphan. */
+  private void assertCreateRacingASchemaDeleteFindsNoSchema() throws Exception {
+    String schema = "create_race";
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(new CreateSchema().name(schema).catalogName(TestUtils.CATALOG_NAME))
+                .getSchemaId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> deleteRow(held, SchemaInfoDAO.class, id),
+                () ->
+                    tableOperations.createTable(
+                        new CreateTable()
+                            .name("orphan")
+                            .catalogName(TestUtils.CATALOG_NAME)
+                            .schemaName(schema)
+                            .columns(COLUMNS)
+                            .storageLocation(
+                                Files.createTempDirectory(testDirectoryRoot, "table").toString())
+                            .tableType(TableType.EXTERNAL)
+                            .dataSourceFormat(DataSourceFormat.DELTA))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countChildren(TableInfoDAO.class, "schemaId", id)).isZero();
   }
 
   private void verifyTableInfo(TableInfo retrievedTable, TableInfo expectedTable) {
