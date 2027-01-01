@@ -80,7 +80,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import software.amazon.awssdk.services.sts.model.Credentials;
@@ -194,34 +193,46 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
         Privileges.CREATE_VOLUME);
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"abfs", "abfss"})
+  @Test
   @SneakyThrows
-  public void storedAzureRootEscapesKeepTheirAuthorizedIdentity(String scheme) {
-    String root = scheme + "://container@account.dfs.core.windows.net/root%2Dold";
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session -> {
-              ExternalLocationDAO location =
-                  session
-                      .createSelectionQuery(
-                          "FROM ExternalLocationDAO WHERE name = :name", ExternalLocationDAO.class)
-                      .setParameter("name", TEST_EXTERNAL_LOCATION_NAME)
-                      .getSingleResult();
-              location.setUrl(root);
-            });
-    clearInvocations(mockCloudCredentialVendor);
-    String path = root + "/child";
-    TemporaryCredentials response =
-        locationOwnerTempCredsApi.generateTemporaryPathCredentials(
-            new GenerateTemporaryPathCredential().url(path).operation(PATH_READ));
-    assertThat(response.getUrl()).isEqualTo(path);
-    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
-    verify(mockCloudCredentialVendor).vendCredential(context.capture());
-    assertThat(context.getValue().getLocations()).containsExactly(NormalizedURL.from(path));
-    assertThat(context.getValue().getCredentialDAO().orElseThrow().getName())
-        .isEqualTo(TEST_CREDENTIAL_NAME);
+  public void storedAzureRootEscapesKeepTheirAuthorizedIdentity() {
+    for (String scheme : List.of("abfs", "abfss")) {
+      String root = scheme + "://container@account.dfs.core.windows.net/root%2Dold";
+      hibernateConfigurator
+          .getSessionFactory()
+          .inTransaction(
+              session -> {
+                ExternalLocationDAO location =
+                    session
+                        .createSelectionQuery(
+                            "FROM ExternalLocationDAO WHERE name = :name",
+                            ExternalLocationDAO.class)
+                        .setParameter("name", TEST_EXTERNAL_LOCATION_NAME)
+                        .getSingleResult();
+                location.setUrl(root);
+              });
+      clearInvocations(mockCloudCredentialVendor);
+      String path = root + "/child";
+      TemporaryCredentials response =
+          locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+              new GenerateTemporaryPathCredential().url(path).operation(PATH_READ));
+      assertThat(response.getUrl()).isEqualTo(path);
+      ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+      verify(mockCloudCredentialVendor).vendCredential(context.capture());
+      assertThat(context.getValue().getLocations()).containsExactly(NormalizedURL.from(path));
+      assertThat(context.getValue().getCredentialDAO().orElseThrow().getName())
+          .isEqualTo(TEST_CREDENTIAL_NAME);
+
+      // An equivalent decoded spelling of the stored percent-encoded root must fail closed with
+      // HTTP 403 and must never reach the credential vendor.
+      clearInvocations(mockCloudCredentialVendor);
+      String decodedAlias = scheme + "://container@account.dfs.core.windows.net/root-old/child";
+      assertPermissionDenied(
+          () ->
+              locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+                  new GenerateTemporaryPathCredential().url(decodedAlias).operation(PATH_READ)));
+      verify(mockCloudCredentialVendor, never()).vendCredential(any());
+    }
   }
 
   @SneakyThrows
