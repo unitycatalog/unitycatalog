@@ -10,6 +10,7 @@
 | **view\_definition** | **String** | Definition text for the view. | [optional] [default to null] |
 | **view\_dependencies** | [**DependencyList**](DependencyList.md) |  | [optional] [default to null] |
 | **owner** | **String** | Username of the new owner. Only a metastore admin can transfer a view to another user. | [optional] [default to null] |
+| **expected\_etag** | **String** | The __etag__ of the table that this update is based on. If the table has changed since, the update fails with UPDATE_REQUIREMENT_CONFLICT. If omitted, the update is unconditional. | [optional] [default to null] |
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

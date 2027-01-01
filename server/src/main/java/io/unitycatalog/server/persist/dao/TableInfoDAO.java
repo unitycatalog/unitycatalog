@@ -142,6 +142,15 @@ public class TableInfoDAO extends IdentifiableDAO {
         .build();
   }
 
+  /**
+   * Identifies the table and the version of its metadata, for {@code expected_etag} and the Delta
+   * API's {@code assert-etag}. It has the ID since a recreated table can have the same {@code
+   * updated_at}. Clients must not parse it.
+   */
+  public String etag() {
+    return "etag-" + getId() + (updatedAt != null ? "-" + updatedAt.getTime() : "");
+  }
+
   public TableInfo toTableInfo(boolean fetchColumns, String catalogName, String schemaName) {
     TableInfo tableInfo =
         new TableInfo()
@@ -159,7 +168,8 @@ public class TableInfoDAO extends IdentifiableDAO {
             .createdAt(createdAt != null ? createdAt.getTime() : null)
             .createdBy(createdBy)
             .updatedAt(updatedAt != null ? updatedAt.getTime() : null)
-            .updatedBy(updatedBy);
+            .updatedBy(updatedBy)
+            .etag(etag());
     if (fetchColumns) {
       tableInfo.columns(ColumnInfoDAO.toList(columns));
     }

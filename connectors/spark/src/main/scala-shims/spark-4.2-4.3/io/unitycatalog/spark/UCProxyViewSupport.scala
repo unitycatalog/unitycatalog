@@ -171,16 +171,42 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
-   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
-   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
-   * fails and Spark reports its "cannot replace a table with a view" error.
+   * `CREATE OR REPLACE VIEW`: `view` is not based on a loaded view, so the replace is conditional
+   * on the row it reads. Over a table, `createView` fails and Spark reports its "cannot replace a
+   * table with a view" error.
+   */
+  override def createOrReplaceView(ident: Identifier, view: View): View =
+    try {
+      replaceExistingView(ident, view, _.getEtag)
+    } catch {
+      case _: NoSuchViewException => createView(ident, view)
+    }
+
+  /**
+   * `ALTER VIEW`: conditional on the view that Spark loaded and built `view` from. [[toView]] hides
+   * a stored property named like the loaded etag, so keep the stored value.
+   */
+  override def replaceView(ident: Identifier, view: View): View =
+    replaceExistingView(
+      ident, view, loadedEtag(view, _), Set(UCTableProperties.VIEW_LOADED_ETAG))
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
+   * view or a non-view at `ident` is reported as `NoSuchViewException`.
    *
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
+   *
+   * The update is conditional on `expectedEtag`, which gets the row read here. A conflict is
+   * not retried, since `view` would still be the old one. The properties named in `keptProperties`
+   * keep their stored value.
    */
-  override def replaceView(ident: Identifier, view: View): View = {
+  private def replaceExistingView(
+      ident: Identifier,
+      view: View,
+      expectedEtag: UCTableInfo => String,
+      keptProperties: Set[String] = Set.empty): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
       .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -191,7 +217,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
           "drop it and create it again")
     }
-    val update = new UpdateTable().properties(ct.getProperties)
+    Option(existing.getProperties).foreach(_.asScala.foreach { case (k, v) =>
+      if (keptProperties(k)) ct.putPropertiesItem(k, v)
+    })
+    val update = new UpdateTable()
+      .properties(ct.getProperties)
+      .expectedEtag(expectedEtag(existing))
     // An empty comment clears the old one; a view that has none keeps none.
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
@@ -205,10 +236,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // derived, and then the stored lineage stays. So does none: a view created without lineage
     // has nothing to compare with.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    val storedDependencies = dependencyNames(existing.getViewDependencies)
-    val dependenciesChanged = ct.getViewDependencies != null && storedDependencies.nonEmpty &&
-      dependencyNames(ct.getViewDependencies) != storedDependencies
-    if (definitionChanged || dependenciesChanged) {
+    if (definitionChanged || dependenciesDiffer(ct, existing)) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }
     // Columns follow the definition, so a property-only change does not write back columns that
@@ -222,6 +250,15 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       // The view was dropped after the read above.
       case e: ApiException if UCSingleCatalog.hasErrorCode(e, "TABLE_NOT_FOUND") =>
         throw new NoSuchViewException(ident)
+      // The client resends a request after a 5xx, so the conflict may be with this same update.
+      case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UPDATE_REQUIREMENT_CONFLICT") =>
+        // The server replaces the dependencies with the definition, and keeps them otherwise.
+        val dependencies =
+          if (update.getViewDefinition != null) update.getViewDependencies
+          else existing.getViewDependencies
+        getUCTableLike(ident).filter(isReplacedBy(_, ct, dependencies)).map(toView).getOrElse(
+          throw new util.ConcurrentModificationException(
+            s"The view $ident was changed concurrently; run the statement again", e))
       // FAILED_PRECONDITION and UNIMPLEMENTED also come back when a table replaced the view after
       // the read above, so re-read to tell that apart from another precondition or an older server.
       case e: ApiException
@@ -235,6 +272,36 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         throw e
     }
   }
+
+  private def dependenciesDiffer(requested: CreateTable, stored: UCTableInfo): Boolean = {
+    val storedDependencies = dependencyNames(stored.getViewDependencies)
+    requested.getViewDependencies != null && storedDependencies.nonEmpty &&
+      dependencyNames(requested.getViewDependencies) != storedDependencies
+  }
+
+  /** Whether `stored` is already the view that `requested` describes, with `dependencies`. */
+  private def isReplacedBy(
+      stored: UCTableInfo,
+      requested: CreateTable,
+      dependencies: UCDependencyList): Boolean =
+    stored.getTableType == requested.getTableType &&
+      stored.getViewDefinition == requested.getViewDefinition &&
+      stored.getProperties == requested.getProperties &&
+      Option(stored.getComment).getOrElse("") == Option(requested.getComment).getOrElse("") &&
+      dependencyNames(stored.getViewDependencies) == dependencyNames(dependencies) &&
+      !columnsDiffer(requested.getColumns, stored.getColumns)
+
+  /**
+   * The etag that [[toView]] put in the properties of the view Spark loaded. An older server sends
+   * none, and then the update is unconditional. Otherwise it is missing only if the statement unset
+   * the property.
+   */
+  private def loadedEtag(view: View, existing: UCTableInfo): String =
+    if (existing.getEtag == null) null
+    else Option(view.properties().get(UCTableProperties.VIEW_LOADED_ETAG)).getOrElse(
+      throw new IllegalArgumentException(
+        s"The view property ${UCTableProperties.VIEW_LOADED_ETAG} is set by the connector " +
+          "and cannot be changed"))
 
   private def isViewNow(ident: Identifier): Boolean =
     getUCTableLike(ident).exists(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -276,7 +343,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
 
     val propertiesToServer = new util.HashMap[String, String]()
     properties.asScala.foreach { case (k, v) =>
-      if (UCTableProperties.shouldPersistProperty(k)) {
+      if (UCTableProperties.shouldPersistProperty(k) &&
+          k != UCTableProperties.VIEW_LOADED_ETAG) {
         propertiesToServer.put(k, v)
       }
     }
@@ -367,6 +435,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // `withSchemaMode`; drop them from `props` so they don't also leak into the user-visible
     // `properties()` map and get re-persisted (double-counted) on a createView/replace round-trip.
     UCViewProperties.stripInternalViewProperties(props)
+    Option(t.getEtag).foreach(props.put(UCTableProperties.VIEW_LOADED_ETAG, _))
 
     val builder = new View.Builder()
       .withColumns(columns)

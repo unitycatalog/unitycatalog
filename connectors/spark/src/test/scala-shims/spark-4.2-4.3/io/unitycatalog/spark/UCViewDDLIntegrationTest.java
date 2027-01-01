@@ -6,18 +6,33 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
+import java.util.ConcurrentModificationException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.SneakyThrows;
+import org.assertj.core.api.ThrowingConsumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Spark 4.2 exposes the v2 {@code ViewCatalog}, so view create/drop route to Unity Catalog through
@@ -377,6 +392,170 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
                 "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":true,\"metadata\":{}}", name, type))
         .nullable(true)
         .position(position);
+  }
+
+  /**
+   * Another client replaces the view after {@code replaceView} reads it and before it sends the
+   * update. The statement must then fail and leave the other client's view as it is, not store
+   * fields computed from the old one (issue 2522).
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "CREATE OR REPLACE VIEW %s (id COMMENT 'x') AS SELECT id FROM employees"
+      })
+  public void testReplaceViewFailsWhenViewIsReplacedAfterTheRead(String staleStatement) {
+    createSessionAndView();
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM employees", VIEW_FULL_NAME);
+    AtomicReference<TableInfo> concurrent = new AtomicReference<>();
+    runBeforeNextViewUpdate(
+        () -> {
+          sql(
+              "CREATE OR REPLACE VIEW %s AS SELECT name AS person, dept_id FROM employees",
+              VIEW_FULL_NAME);
+          concurrent.set(getServerTable(VIEW_FULL_NAME));
+        });
+
+    Throwable failure = catchThrowable(() -> sql(staleStatement, VIEW_FULL_NAME));
+
+    assertThat(concurrent.get()).as("the concurrent replace ran").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(concurrent.get());
+    assertThat(failure)
+        .isInstanceOf(ConcurrentModificationException.class)
+        .hasMessageContaining("was changed concurrently");
+  }
+
+  /** As above, but the other client replaces the view before {@code replaceView} reads it. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "ALTER VIEW %s UNSET TBLPROPERTIES ('k')",
+        "ALTER VIEW %s AS SELECT id FROM employees WHERE id = 1",
+        "ALTER VIEW %s WITH SCHEMA TYPE EVOLUTION"
+      })
+  public void testAlterViewFailsWhenViewIsReplacedBeforeTheRead(String staleStatement) {
+    createSessionAndView();
+    sql("CREATE OR REPLACE VIEW %s AS SELECT id FROM employees", VIEW_FULL_NAME);
+    AtomicReference<TableInfo> concurrent = new AtomicReference<>();
+    runBeforeNextReplaceView(
+        () -> {
+          sql("CREATE OR REPLACE VIEW %s AS SELECT name AS person FROM employees", VIEW_FULL_NAME);
+          concurrent.set(getServerTable(VIEW_FULL_NAME));
+        });
+
+    Throwable failure = catchThrowable(() -> sql(staleStatement, VIEW_FULL_NAME));
+
+    assertThat(concurrent.get()).as("the concurrent replace ran").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(concurrent.get());
+    assertThat(failure)
+        .isInstanceOf(ConcurrentModificationException.class)
+        .hasMessageContaining("was changed concurrently");
+  }
+
+  /**
+   * The HTTP client resends an update when the response to the first send is lost. The server then
+   * reports a conflict with that first send, and the statement must still succeed.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')",
+        "ALTER VIEW %s AS SELECT id FROM employees WHERE id = 1",
+        "CREATE OR REPLACE VIEW %s (person COMMENT 'x') COMMENT 'c' AS SELECT name FROM employees"
+      })
+  public void testReplaceViewSucceedsWhenItsUpdateIsResent(String statement) {
+    createSessionAndView();
+    AtomicReference<TableInfo> firstSend = new AtomicReference<>();
+    onNextViewUpdate(invocation -> firstSend.set((TableInfo) invocation.callRealMethod()));
+
+    sql(statement, VIEW_FULL_NAME);
+
+    assertThat(firstSend.get()).as("the update was sent twice").isNotNull();
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(firstSend.get());
+  }
+
+  /** The connector owns the property, so an ALTER VIEW that changes it fails. */
+  @ParameterizedTest
+  @CsvSource(
+      quoteCharacter = '"',
+      value = {
+        "UNSET TBLPROPERTIES ('%s'), is set by the connector",
+        "\"SET TBLPROPERTIES ('k' = 'v', '%s' = 'x')\", was changed concurrently"
+      })
+  public void testAlterViewCannotChangeTheLoadedEtag(String change, String error) {
+    createSessionAndView();
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    String statement = String.format(change, UCTableProperties.VIEW_LOADED_ETAG);
+
+    assertThatThrownBy(() -> sql("ALTER VIEW %s %s", VIEW_FULL_NAME, statement))
+        .hasMessageContaining(error);
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(before);
+  }
+
+  /**
+   * {@code SHOW CREATE TABLE} prints the loaded etag as a property. Running that DDL again
+   * later works, and the property is not stored.
+   */
+  @Test
+  public void testReplaceViewIgnoresTheLoadedEtagInCopiedDdl() {
+    createSessionAndView();
+    String ddl = sql("SHOW CREATE TABLE %s", VIEW_FULL_NAME).get(0).getString(0);
+    assertThat(ddl).startsWith("CREATE VIEW").contains(UCTableProperties.VIEW_LOADED_ETAG);
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+
+    session.sql(ddl.replaceFirst("CREATE VIEW", "CREATE OR REPLACE VIEW"));
+
+    assertThat(getServerTable(VIEW_FULL_NAME).getProperties())
+        .doesNotContainKeys("k", UCTableProperties.VIEW_LOADED_ETAG);
+  }
+
+  /** Runs {@code action} once, after Spark loaded the view and before the connector reads it. */
+  private void runBeforeNextReplaceView(Runnable action) {
+    UCSingleCatalog catalog =
+        (UCSingleCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+    UCProxy proxy = spy(catalog.ucProxy());
+    AtomicReference<Runnable> pending = new AtomicReference<>(action);
+    doAnswer(
+            invocation -> {
+              Runnable next = pending.getAndSet(null);
+              if (next != null) {
+                next.run();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(proxy)
+        .replaceView(any(), any());
+    catalog.ucProxy_$eq(proxy);
+  }
+
+  /** Runs {@code action} once, between the connector's read of the view and its update. */
+  private void runBeforeNextViewUpdate(Runnable action) {
+    onNextViewUpdate(invocation -> action.run());
+  }
+
+  /** Runs {@code action} once, on the connector's next update of the view and before it is sent. */
+  @SneakyThrows
+  private void onNextViewUpdate(ThrowingConsumer<InvocationOnMock> action) {
+    UCSingleCatalog catalog =
+        (UCSingleCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+    UCProxy proxy = spy(catalog.ucProxy());
+    TablesApi tablesApi = spy(proxy.tablesApi());
+    AtomicReference<ThrowingConsumer<InvocationOnMock>> pending = new AtomicReference<>(action);
+    doAnswer(
+            invocation -> {
+              // Cleared first, since the action updates the view through this catalog too.
+              ThrowingConsumer<InvocationOnMock> next = pending.getAndSet(null);
+              if (next != null) {
+                next.accept(invocation);
+              }
+              return invocation.callRealMethod();
+            })
+        .when(tablesApi)
+        .updateTable(eq(VIEW_FULL_NAME), any(UpdateTable.class));
+    doReturn(tablesApi).when(proxy).tablesApi();
+    catalog.ucProxy_$eq(proxy);
   }
 
   @SneakyThrows

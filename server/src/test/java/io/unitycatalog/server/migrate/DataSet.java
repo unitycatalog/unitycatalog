@@ -75,8 +75,8 @@ final class DataSet {
    */
   private static final String LONG_TEXT = "réle-日-𝄞 ".repeat(30);
 
-  /** The fields a server fills in itself: ids, names derived from names, owner and audit. */
-  private static final String GENERATED = "id|.*Id|fullName|owner|(created|updated)(At|By)";
+  /** The fields a server fills in itself: ids, names derived from names, owner, audit and etag. */
+  private static final String GENERATED = "id|.*Id|fullName|owner|(created|updated)(At|By)|etag";
 
   /** Literal defaults for the parameters whose type has a simple literal. */
   private static final Map<ColumnTypeName, String> DEFAULTS =

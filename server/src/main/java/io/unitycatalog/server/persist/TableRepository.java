@@ -429,7 +429,7 @@ public class TableRepository {
           // an idempotent replay must bypass the etag entirely (it throws mid-apply and rolls back
           // before the deferred check runs).
           DeltaUpdateTableMapper.checkTableUuidRequirement(dao, collected);
-          String preApplyEtag = DeltaUpdateTableMapper.computeEtag(dao);
+          String preApplyEtag = dao.etag();
           MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
           boolean hadUniformMetadata = dao.getIcebergMetadataLocation() != null;
           // The request is validated against the table's current state, which would wrongly
@@ -472,7 +472,7 @@ public class TableRepository {
           boolean clearedUniformMetadata =
               hadUniformMetadata && dao.getIcebergMetadataLocation() == null;
           if (collected.updates().changesTableMetadata() || clearedUniformMetadata) {
-            dao.setUpdatedAt(new Date());
+            dao.setUpdatedAt(nextUpdatedAt(dao));
             dao.setUpdatedBy(callerId);
           }
           session.merge(dao);
@@ -553,7 +553,7 @@ public class TableRepository {
       String schema,
       String table) {
     DeltaTableMetadata metadata = new DeltaTableMetadata();
-    metadata.setEtag(DeltaUpdateTableMapper.computeEtag(dao));
+    metadata.setEtag(dao.etag());
     metadata.setTableType(toDeltaTableType(dao.getType()));
     metadata.setTableUuid(dao.getId());
     metadata.setLocation(NormalizedURL.normalize(dao.getUrl()));
@@ -818,7 +818,7 @@ public class TableRepository {
           properties.flush(session, dao.getId());
 
           dao.setIcebergMetadataLocation(newMetadataLocation.toString());
-          dao.setUpdatedAt(new Date());
+          dao.setUpdatedAt(nextUpdatedAt(dao));
           dao.setUpdatedBy(callerId);
           session.merge(dao);
           return null;
@@ -1323,6 +1323,7 @@ public class TableRepository {
             tableInfo.setViewDependencies(
                 new DependencyList().dependencies(DependencyDAO.toDependencyList(depDAOs)));
           }
+          tableInfo.setEtag(tableInfoDAO.etag());
           return mapper.apply(session, tableInfoDAO, tableInfo);
         },
         "Error creating table: " + fullName,
@@ -1589,7 +1590,8 @@ public class TableRepository {
    * @throws BaseException TABLE_NOT_FOUND if no table has the name; FAILED_PRECONDITION if
    *     view_definition or view_dependencies is set on a table that is not a view; UNIMPLEMENTED if
    *     comment, properties, or columns is set on one; INVALID_ARGUMENT if the updated view is
-   *     invalid
+   *     invalid; UPDATE_REQUIREMENT_CONFLICT if expected_etag is set and differs from the table's
+   *     etag
    */
   public TableInfo updateTable(
       String fullName,
@@ -1632,7 +1634,7 @@ public class TableRepository {
           if (dao == null) {
             throw notFound.get();
           }
-          if (updatesView) {
+          if (updatesView || updateTable.getExpectedEtag() != null) {
             // Lock by name too, so a concurrent rename or delete makes this miss the row.
             dao =
                 RepositoryUtils.lockByKey(
@@ -1644,8 +1646,11 @@ public class TableRepository {
                     () ->
                         new BaseException(
                             ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName));
+          }
+          if (updatesView) {
             requireViewForUpdate(dao, fullName, updateTable);
           }
+          requireExpectedEtag(dao, fullName, updateTable.getExpectedEtag());
           if (updateTable.getOwner() != null) {
             String owner =
                 repositories
@@ -1670,7 +1675,7 @@ public class TableRepository {
             updateView(session, dao, targetParts, updateTable);
           }
           if (updateTable.getOwner() != null || isRename || updatesView) {
-            dao.setUpdatedAt(new Date());
+            dao.setUpdatedAt(nextUpdatedAt(dao));
             dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
             session.flush();
           }
@@ -1683,6 +1688,28 @@ public class TableRepository {
         "Failed to update table " + fullName,
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Now, but always after the stored time, so two updates in one millisecond differ. Every write of
+   * updated_at uses it, with the row locked, since the etag relies on it.
+   */
+  static Date nextUpdatedAt(TableInfoDAO dao) {
+    long stored = dao.getUpdatedAt() != null ? dao.getUpdatedAt().getTime() : 0L;
+    return new Date(Math.max(System.currentTimeMillis(), stored + 1));
+  }
+
+  /** Checks the caller's expected_etag, if set, against the locked row {@code dao}. */
+  private static void requireExpectedEtag(TableInfoDAO dao, String fullName, String expected) {
+    if (expected != null && !expected.equals(dao.etag())) {
+      throw new BaseException(
+          ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+          fullName
+              + " changed concurrently: expected etag "
+              + expected
+              + " but found "
+              + dao.etag());
+    }
   }
 
   /** An empty map or list counts as not set, as in the other update RPCs. */
@@ -2040,7 +2067,7 @@ public class TableRepository {
           // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
           Map<String, Object> changes = new HashMap<>();
           changes.put("name", newName);
-          changes.put("updatedAt", new Date());
+          changes.put("updatedAt", nextUpdatedAt(tableInfoDAO));
           changes.put("updatedBy", callerId);
           RepositoryUtils.updateByKey(
               session, tableInfoDAO, Map.of("name", table), changes, () -> tableNotFound(table));

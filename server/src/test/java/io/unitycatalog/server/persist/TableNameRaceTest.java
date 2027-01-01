@@ -7,6 +7,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
@@ -18,10 +19,12 @@ import io.unitycatalog.server.model.ColumnTypeName;
 import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateSchema;
 import io.unitycatalog.server.model.CreateTable;
+import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -36,6 +39,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -153,6 +157,68 @@ class TableNameRaceTest {
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.TABLE_NOT_FOUND);
     assertThat(tableNames()).isEmpty();
+  }
+
+  /**
+   * A conditional owner change that waits for another one compares its expected etag with the
+   * committed row, so it is refused rather than overwriting that change.
+   */
+  @Test
+  void conditionalOwnerChangeWaitingForAnotherIsRefused() throws Exception {
+    for (String email : List.of("a@example.com", "b@example.com")) {
+      repositories
+          .getUserRepository()
+          .createUser(CreateUser.builder().name(email).email(email).active(true).build());
+    }
+    String fullName = CATALOG + "." + SCHEMA + ".src";
+    String expected = repositories.getTableRepository().getTable(fullName).getEtag();
+    CountDownLatch paused = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    TableRepository tables = tablesWithLockTimeout(30_000);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<TableInfo> first =
+          executor.submit(
+              () ->
+                  changeOwner(
+                      tables,
+                      "a@example.com",
+                      expected,
+                      () -> {
+                        paused.countDown();
+                        Uninterruptibles.awaitUninterruptibly(resume, 30, TimeUnit.SECONDS);
+                      }));
+      assertThat(paused.await(30, TimeUnit.SECONDS)).isTrue();
+      Future<TableInfo> second =
+          executor.submit(() -> changeOwner(tables, "b@example.com", expected, () -> {}));
+      testDatabase.awaitLockWaitOrDone(second);
+      resume.countDown();
+
+      first.get(30, TimeUnit.SECONDS);
+      assertThatThrownBy(() -> second.get(30, TimeUnit.SECONDS))
+          .cause()
+          .isInstanceOf(BaseException.class)
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.UPDATE_REQUIREMENT_CONFLICT);
+      assertThat(repositories.getTableRepository().getTable(fullName).getOwner())
+          .isEqualTo("a@example.com");
+    } finally {
+      resume.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  private static TableInfo changeOwner(
+      TableRepository tables, String owner, String expectedEtag, Runnable beforeCommit)
+      throws Exception {
+    return inRequest(
+        HttpMethod.PATCH,
+        () ->
+            tables.updateTable(
+                CATALOG + "." + SCHEMA + ".src",
+                new UpdateTable().owner(owner).expectedEtag(expectedEtag),
+                /* canTransferViewToRecipient= */ true,
+                beforeCommit));
   }
 
   /** Creates {@code t}, or renames {@code src} to {@code t}, in a request. */

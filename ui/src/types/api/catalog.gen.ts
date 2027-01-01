@@ -1056,6 +1056,8 @@ export interface components {
       updated_by?: string;
       /** @description Unique identifier for the table. */
       table_id?: string;
+      /** @description Opaque version of the table's metadata. */
+      etag?: string;
       /** @description Definition text for view-like table types such as VIEW, MATERIALIZED_VIEW, STREAMING_TABLE, and METRIC_VIEW. The format depends on the table type (SQL for views, YAML for metric views). */
       view_definition?: string;
       view_dependencies?: components['schemas']['DependencyList'];
@@ -1336,6 +1338,8 @@ export interface components {
       view_dependencies?: components['schemas']['DependencyList'];
       /** @description Username of the new owner. Only a metastore admin can transfer a view to another user. */
       owner?: string;
+      /** @description The __etag__ of the table that this update is based on. If the table has changed since, the update fails with UPDATE_REQUIREMENT_CONFLICT. If omitted, the update is unconditional. */
+      expected_etag?: string;
     };
     /** @description A function that is dependent on a SQL object. */
     FunctionDependency: {

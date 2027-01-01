@@ -207,6 +207,11 @@ are supported. Changing the comment, properties, or columns of a table that is n
 `view_dependencies` whenever its definition is set, and a null entry in the list is rejected with
 `INVALID_ARGUMENT`.
 
+To update a table or view only if it has not changed since you read it, send the `etag` you read as
+`expected_etag`. If it changed, the update fails with `UPDATE_REQUIREMENT_CONFLICT` (409) and changes
+nothing: read it again before you retry. The `etag` is opaque, so do not parse it. A Delta commit that
+changes no table metadata, such as an append, does not change it.
+
 ## How to delete a table
 
 Use the DELETE command at the `/tables/<full-table-name>` endpoint to delete a specific table. The full name is the 3-level namespace reference to your table: `catalog.schema.table`. For example, to delete the table that was just created:

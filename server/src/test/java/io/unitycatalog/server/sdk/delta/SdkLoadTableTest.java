@@ -136,7 +136,9 @@ public class SdkLoadTableTest extends BaseServerTest {
       assertThat(metadata.getLocation()).isNotNull();
       assertThat(metadata.getCreatedTime()).isNotNull();
       assertThat(metadata.getUpdatedTime()).isNotNull();
-      assertThat(metadata.getEtag()).isNotNull();
+      assertThat(metadata.getEtag())
+          .isNotNull()
+          .isEqualTo(tableOps.getTable(TestUtils.SCHEMA_FULL_NAME + "." + tableName).getEtag());
       assertThat(metadata.getProperties()).isNotNull();
 
       List<DeltaStructField> fields = metadata.getColumns().getFields();

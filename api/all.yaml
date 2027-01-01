@@ -1972,6 +1972,9 @@ components:
         table_id:
           description: Unique identifier for the table.
           type: string
+        etag:
+          description: Opaque version of the table's metadata.
+          type: string
         view_definition:
           description: >-
             Definition text for view-like table types such as VIEW,
@@ -2385,6 +2388,12 @@ components:
           $ref: '#/components/schemas/DependencyList'
         owner:
           description: Username of the new owner. Only a metastore admin can transfer a view to another user.
+          type: string
+        expected_etag:
+          description: >-
+            The __etag__ of the table that this update is based on. If the table has changed since,
+            the update fails with UPDATE_REQUIREMENT_CONFLICT. If omitted, the update is
+            unconditional.
           type: string
     FunctionDependency:
       description: A function that is dependent on a SQL object.

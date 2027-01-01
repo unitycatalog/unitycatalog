@@ -164,7 +164,7 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
     assertThat(updated.getProperties()).containsExactly(Map.entry("new", "value"));
     assertThat(updated)
         .usingRecursiveComparison()
-        .ignoringFields("properties", "updatedAt", "updatedBy")
+        .ignoringFields("properties", "updatedAt", "updatedBy", "etag")
         .isEqualTo(created);
     assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
   }
@@ -244,6 +244,46 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
     assertThat(updated.getViewDependencies().getDependencies())
         .extracting(dep -> dep.getTable().getTableFullName())
         .containsExactly(SOURCE_TABLE_FULL_NAME);
+  }
+
+  /** Back-to-back updates get distinct etags, so each one makes the etag read before it stale. */
+  @Test
+  public void testUpdateViewWithExpectedEtag() throws Exception {
+    createSourceTable();
+    TableInfo current = tableOperations.createTable(validViewRequest());
+    for (int i = 0; i < 5; i++) {
+      TableInfo updated =
+          viewOperations.updateTable(
+              VIEW_FULL_NAME, new UpdateTable().comment("c" + i).expectedEtag(current.getEtag()));
+      assertThat(updated.getComment()).isEqualTo("c" + i);
+      assertThat(updated.getEtag()).isNotEqualTo(current.getEtag());
+      current = updated;
+    }
+  }
+
+  /**
+   * A stale expected_etag fails the update, also one that sets nothing else, and leaves the view
+   * unchanged.
+   */
+  @Test
+  public void testUpdateViewRejectsStaleExpectedEtag() throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validViewRequest());
+    TableInfo current =
+        viewOperations.updateTable(VIEW_FULL_NAME, new UpdateTable().comment("concurrent"));
+
+    for (UpdateTable stale :
+        List.of(
+            new UpdateTable().properties(Map.of("k", "v")),
+            new UpdateTable().viewDefinition("SELECT 1"),
+            new UpdateTable().newName(RENAMED_VIEW_NAME),
+            new UpdateTable())) {
+      assertApiException(
+          () -> viewOperations.updateTable(VIEW_FULL_NAME, stale.expectedEtag(created.getEtag())),
+          ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+          VIEW_FULL_NAME + " changed concurrently");
+      assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(current);
+    }
   }
 
   @Test
