@@ -3,6 +3,7 @@ package io.unitycatalog.server.mcp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -142,6 +143,7 @@ class McpProtocolTest {
     private FailureKind failureKind = FailureKind.INTERNAL;
     private Integer nextOffset;
     private List<SearchHit> hits;
+    private boolean partial;
 
     @Override
     public Failure classifyFailure(RuntimeException error) {
@@ -161,7 +163,7 @@ class McpProtocolTest {
       searchCalls++;
       calls++;
       if (failure != null) throw failure;
-      if (hits != null) return new SearchPage(hits, false);
+      if (hits != null) return new SearchPage(hits, partial);
       var link = new LinkRef("SOURCE", "ASSET_TYPE_EXTERNAL_URL", "https://example.invalid", null);
       return new SearchPage(
           List.of(
@@ -354,7 +356,10 @@ class McpProtocolTest {
             "keywords",
             "key nouns",
             "sentence",
-            "fewer");
+            "fewer",
+            "if partial is true, even with no results, use more specific ones",
+            "server limit",
+            "max_results alone does not set partial");
     assertThat(byName.get("ontology_get_asset_info").path("description").asText())
         .contains(
             "permission-checked",
@@ -409,12 +414,25 @@ class McpProtocolTest {
         callEnvelope("ontology_search", "{\"search_query\":\"too many words\"}").path("result");
     var structured = result.path("structuredContent");
     assertThat(structured.path("results")).isEmpty();
+    assertThat(structured.path("partial")).isEqualTo(BooleanNode.FALSE);
     assertThat(structured.path("hint").asText())
-        .contains("Every term", "fewer", "broader", "1 to 3");
+        .contains("Every term", "fewer", "broader", "1 to 3")
+        .doesNotContain("more specific");
     assertThat(JsonRpc.MAPPER.readTree(result.path("content").get(0).path("text").asText()))
         .isEqualTo(structured);
     fake.hits = null;
     assertThat(call("ontology_search", "{\"search_query\":\"revenue\"}").has("hint")).isFalse();
+  }
+
+  @Test
+  void emptyPartialSearchSuggestsMoreSpecificKeywords() throws Exception {
+    fake.hits = List.of();
+    fake.partial = true;
+    var result = call("ontology_search", "{\"search_query\":\"revenue\"}");
+    assertThat(result.path("partial").asBoolean()).isTrue();
+    assertThat(result.path("hint").asText())
+        .contains("server limit", "Every term", "more specific", "1 to 3")
+        .doesNotContain("fewer", "broader");
   }
 
   @Test

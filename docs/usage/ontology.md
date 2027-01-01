@@ -61,7 +61,7 @@ Access depends on the object, and the rules are these:
 
 - **Domains.** Anyone can read a domain, except that a draft domain is visible only to metastore admins. Creating a domain needs `CREATE DOMAIN` on the metastore, or the admin role. Changing or deleting one needs `MANAGE` on it.
 - **Pages.** A published page can be read by any signed-in user who can see its domain. A draft is visible to its owner, to the domain's curators and to metastore admins, and admins can read every page. A page's read rule depends only on its domain and its state.
-- **Links on a page.** Each link is filtered for the reader. A link to a table is hidden from a reader who cannot read that table. A link to another page follows that page's read rule. A link to a URL always shows. Pages are not filtered by tables. Only their links are.
+- **Links on a page.** Each link is filtered for the reader. A link to a table is hidden from a reader who cannot read that table. A link to another page follows that page's read rule. A link to a URL always shows. Pages are not filtered by tables when you list or open them. Only their links and data mappings are. [Search](#agents-and-mcp) can omit a page.
 - **Snippets.** Only metastore admins can list or read snippets directly. Through MCP search, a snippet shows only to a caller who can read every table it links. A snippet with no table links shows to any signed-in user.
 - **Sources, syncs and export.** These need a metastore admin.
 - **Agents.** Every MCP tool runs as the caller. No tool changes or publishes an existing page.
@@ -122,6 +122,17 @@ The endpoint offers five tools:
 | `ontology_list_domains` | Lists the domains the caller can see |
 
 A `tools/list` request returns each tool's parameters. The tool descriptions ask agents to prefer published pages when sources disagree, to cite what they use, and to send feedback once.
+
+`ontology_search` returns at most `max_results` pages and snippets together, 5 by default and 10 at most. `partial` is a separate signal: `true` means that the search reached the server's limit on matching pages or on matching snippets, so it may have missed some. `partial` stays `false` when only `max_results` shortens the list, so a list with `max_results` entries may still leave out matches. The limit is `server.knowledge.search-candidate-cap` in [Server configuration](../server/configuration.md).
+
+When `partial` is `true`, keep two things in mind:
+
+- **The best match can be missing.** The server cuts each kind to the limit in record ID order, before it ranks the matches.
+- **The list can be short or empty even when readable matches exist.** Unreadable snippets can use up slots. So can pages that stop matching after search removes terms from hidden tables or columns. The server checks permission to open the page itself before applying the limit.
+
+More specific keywords can bring the matches under the limit.
+
+Table permissions do not hide an otherwise visible page when the caller lists or opens it. Search omits a page if any keyword matches only a name hidden by table permissions: a linked table, a mapped table, or a mapped column. This can happen even when `partial` is `false`.
 
 ## A worked agent session
 
@@ -197,7 +208,7 @@ To import a formal ontology, `uc-knowledge-import-rdf --file F [--domain D] [--d
 
 **Do I need Unity Catalog tables to use the ontology?** No. Pages and snippets stand on their own, and a travel policy needs no table. Table links add context and help an agent find the data behind a concept.
 
-**Can a table permission hide a page?** No. A table a reader cannot see only hides the link to that table. The page stays visible.
+**Can a table permission hide a page?** Not when you list or open it. A table a reader cannot see only hides links and data mappings to that table. The page stays visible. [Search](#agents-and-mcp) can omit the page if a keyword matches only through that table.
 
 **Can an agent publish a page?** No. An agent can save a draft, and a curator decides whether to publish it.
 

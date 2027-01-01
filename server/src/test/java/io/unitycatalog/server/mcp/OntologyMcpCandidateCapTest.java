@@ -145,6 +145,7 @@ public class OntologyMcpCandidateCapTest extends BaseServerTest {
             .path("structuredContent");
     assertThat(result.path("partial").asBoolean()).isTrue();
     assertThat(result.path("results").size()).isEqualTo(2);
+    assertThat(result.has("hint")).isFalse();
     assertThat(result.path("results").get(0).path("kind").asText()).isEqualTo("page");
     assertThat(result.path("results").get(1).path("kind").asText()).isEqualTo("snippet");
     assertThat(result.path("results").get(1).path("domains").toString()).contains("domains/cap");

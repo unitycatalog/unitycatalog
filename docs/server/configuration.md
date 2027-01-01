@@ -112,8 +112,9 @@ The server config file is at the location `etc/conf/server.properties` (relative
     it finishes. A finish that would remove more than 10 snippets, and more than this share of the source's snippets,
     is refused. Defaults to `0.75`. The value must be greater than 0 and at most 1. A refused run ends as
     `FAILED_SAFE` and removes nothing. To remove the records anyway, start a new run and finish it with `force=true`.
-- `server.knowledge.search-candidate-cap`: The most matching records that one knowledge search examines. Defaults
-    to `2000`. A search that reaches the cap returns `partial=true`, so more readable records may match.
+- `server.knowledge.search-candidate-cap`: The most matching records of each kind, pages and snippets, that one
+    `ontology_search` call examines. Defaults to `2000`. The two kinds are capped separately. If either one reaches the
+    cap, the search returns `partial=true`: more readable records may match, but this is not certain.
 - `server.knowledge.export-page-size`: The most records one page of a knowledge export holds. Domains and pages
     count toward a page. The asset-link lines of a page do not count. Defaults to `1000`.
 - `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table

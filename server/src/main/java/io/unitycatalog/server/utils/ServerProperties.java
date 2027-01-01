@@ -421,7 +421,8 @@ public class ServerProperties {
     // The share of a source's records a sync run finish may drop, above 10 of them, before it
     // refuses to drop them without force.
     KNOWLEDGE_FAIL_SAFE_SHARE("server.knowledge.fail-safe-share", "0.75", SHARE_VALIDATOR),
-    // The most matching records a knowledge search examines before it reports partial.
+    // The most matching pages, and separately snippets, a knowledge search examines; a search that
+    // reaches it for either kind reports partial.
     KNOWLEDGE_SEARCH_CANDIDATE_CAP(
         "server.knowledge.search-candidate-cap", "2000", POSITIVE_INTEGER_VALIDATOR),
     // The most records one knowledge export page holds; a page's asset link lines don't count.
@@ -937,7 +938,7 @@ public class ServerProperties {
     return Double.parseDouble(get(Property.KNOWLEDGE_FAIL_SAFE_SHARE));
   }
 
-  /** The most matching records a knowledge search examines. Defaults to 2000. */
+  /** The maximum number of candidates per record kind in a knowledge search. Defaults to 2000. */
   public int getKnowledgeSearchCandidateCap() {
     return Integer.parseInt(get(Property.KNOWLEDGE_SEARCH_CANDIDATE_CAP));
   }
