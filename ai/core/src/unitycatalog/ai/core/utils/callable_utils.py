@@ -1830,15 +1830,18 @@ def generated_function_name(name: str) -> str:
     used in a ``def`` statement, so the generated Python symbol gets an ``_uc_`` prefix,
     for example ``_uc_return``. The same applies to a catalog name that is not a valid
     Python identifier at all, such as ``get-weather`` or ``1st_tool``: it is encoded
-    under the ``_uc_`` prefix, with each character that cannot appear in an identifier
-    written as its hex code between underscores, so ``get-weather`` becomes
-    ``_uc_get_2d_weather``. A catalog name that already starts with ``_uc_`` is encoded
-    the same way, so ``return`` and ``_uc_return`` never generate the same symbol and
-    registering both in one namespace cannot silently replace the first callable. The
-    catalog name itself is unchanged: it stays the lookup key in ``func_cache`` and the
-    name callers pass to ``execute_function``. Only the generated definition uses the
-    prefixed name, so ``get_function_source`` emits ``def _uc_return(...)`` and
-    ``get_function_as_callable`` binds ``_uc_return`` in the namespace it registers the
+    under the ``_uc_`` prefix, with every character other than an ASCII letter or
+    digit, including ``_``, written as ``_<hex>_``, so ``get-weather`` becomes
+    ``_uc_get_2d_weather`` and ``1st_tool`` becomes ``_uc_1st_5f_tool``. Encoding
+    ``_`` as well is what keeps the encoding from ever producing the same symbol
+    for two different names. A catalog name that already starts with ``_uc_`` is
+    encoded the same way, as is a name that is not in Unicode NFKC normal form,
+    so ``return`` and ``_uc_return`` never generate the same symbol and
+    registering both in one namespace cannot silently replace the first
+    callable. The catalog name itself is unchanged: it stays the lookup key in
+    ``func_cache`` and the name callers pass to ``execute_function``. Only the
+    generated definition uses the prefixed name, so ``get_function_source``
+    emits ``def _uc_return(...)`` and ``get_function_as_callable`` binds ``_uc_return`` in the namespace it registers the
     function in.
     """
     # Python normalises identifiers to NFKC when parsing, so a name that is not already
