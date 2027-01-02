@@ -32,6 +32,7 @@ import io.unitycatalog.server.security.AdminTokenCommand;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.utils.JwksOperations;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
@@ -56,12 +57,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Configurator;
+import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -915,6 +918,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     String entraId = JWT.decode(entra).getSubject();
     String reactivate = OKTA_DEACTIVATE_USER.replace("false", "true");
     Map<String, String> principalIds = Map.of("okta-scim", oktaId, "entra-scim", entraId);
+    // A refused DELETE must leave the target's grants as they are.
+    for (String email : principalIds.keySet()) {
+      assertThat(grantOnMetastore(email, HttpMethod.PATCH, grantBody(email)).status())
+          .isEqualTo(HttpStatus.OK);
+    }
     for (String token : List.of(okta, entra)) {
       for (Map.Entry<String, String> principal : principalIds.entrySet()) {
         String email = principal.getKey();
@@ -928,6 +936,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     }
     assertThat(users.getUserByEmail("entra-scim").getState()).isEqualTo(User.StateEnum.ENABLED);
     assertThat(users.getUserByEmail("okta-scim").getName()).isNotEqualTo("Renamed");
+    for (String email : principalIds.keySet()) {
+      assertThat(grantOnMetastore(email, HttpMethod.GET, null).contentUtf8())
+          .as(email)
+          .contains("CREATE SHARE");
+    }
 
     // The admin disables Okta's principal; Entra's token can't revive it.
     assertThat(scim(HttpMethod.PATCH, "/" + oktaId, OKTA_DEACTIVATE_USER).status())
@@ -936,6 +949,60 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         .isEqualTo(HttpStatus.NOT_FOUND);
     assertThat(scimAs(okta, HttpMethod.GET, "", null).status()).isEqualTo(HttpStatus.FORBIDDEN);
     assertThat(scimAs(entra, HttpMethod.GET, "", null).status()).isEqualTo(HttpStatus.OK);
+
+    // The admin's DELETE clears the grants.
+    assertThat(scim(HttpMethod.DELETE, "/" + oktaId, null).status()).isEqualTo(HttpStatus.OK);
+    AggregatedHttpResponse grants = grantOnMetastore("okta-scim", HttpMethod.GET, null);
+    assertThat(grants.status()).isEqualTo(HttpStatus.OK);
+    assertThat(grants.contentUtf8()).doesNotContain("CREATE SHARE");
+  }
+
+  /**
+   * A SCIM token can't deactivate or delete a user that becomes an IdP principal while the request
+   * waits for the row lock: the principal check has to hold on the locked row.
+   */
+  @Test
+  public void testScimTokenCannotChangeAUserMarkedConcurrently() throws Exception {
+    UserRepository users = new UserRepository(null, hibernateConfigurator.getSessionFactory());
+    createEnabledUser("okta-scim");
+    String okta = mintScimToken(users, "okta-scim", "okta");
+    for (HttpMethod method : List.of(HttpMethod.PATCH, HttpMethod.DELETE)) {
+      String email = "entra-scim-" + Names.lower(method.name());
+      // Okta's own user, so the request passes the owner check before it waits for the lock.
+      assertThat(
+              scimAs(
+                      okta,
+                      HttpMethod.POST,
+                      "",
+                      String.format(
+                          "{\"displayName\":\"Entra\",\"emails\":[{\"value\":\"%s\","
+                              + "\"primary\":true}]}",
+                          email))
+                  .status())
+          .isEqualTo(HttpStatus.CREATED);
+      String entraId = users.getUserByEmail(email).getId();
+      String body = method == HttpMethod.PATCH ? OKTA_DEACTIVATE_USER : null;
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      AggregatedHttpResponse response;
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        session.beginTransaction();
+        session
+            .createNativeMutationQuery(
+                "UPDATE uc_users SET idp_name = 'entra' WHERE email = :email")
+            .setParameter("email", email)
+            .executeUpdate();
+        Future<AggregatedHttpResponse> pending =
+            executor.submit(() -> scimAs(okta, method, "/" + entraId, body));
+        Thread.sleep(2000);
+        session.getTransaction().commit();
+        response = pending.get(30, TimeUnit.SECONDS);
+      } finally {
+        executor.shutdownNow();
+      }
+      assertThat(response.status()).as(method.name()).isEqualTo(HttpStatus.FORBIDDEN);
+      assertThat(users.getUserByEmail(email).getIdpName()).isEqualTo("entra");
+      assertThat(users.getUserByEmail(email).getState()).isEqualTo(User.StateEnum.ENABLED);
+    }
   }
 
   /**
@@ -1305,6 +1372,26 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         new String[] {"--scim-principal", email, "--idp", idp, "--lifetime", "P1D"},
         securityContext.getAlgorithm(),
         users);
+  }
+
+  private static String grantBody(String email) {
+    return "{\"changes\":[{\"principal\":\"" + email + "\",\"add\":[\"CREATE SHARE\"]}]}";
+  }
+
+  /** Reads or changes a principal's grants on the metastore as the admin. */
+  private AggregatedHttpResponse grantOnMetastore(String email, HttpMethod method, String body) {
+    RequestHeaders headers =
+        RequestHeaders.builder(
+                method,
+                "/api/2.1/unity-catalog/permissions/metastore/metastore"
+                    + (body == null ? "?principal=" + email : ""))
+            .contentType(MediaType.JSON)
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
+            .build();
+    return client
+        .execute(headers, body == null ? HttpData.empty() : HttpData.ofUtf8(body))
+        .aggregate()
+        .join();
   }
 
   /** Calls the SCIM users endpoint as the admin. */
