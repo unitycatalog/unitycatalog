@@ -12,6 +12,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.auth0.jwt.JWT;
+import com.auth0.jwt.JWTCreator;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.exceptions.AlgorithmMismatchException;
 import com.auth0.jwt.exceptions.SignatureVerificationException;
@@ -35,6 +36,7 @@ import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.security.SecurityContext;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -43,7 +45,10 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -52,17 +57,22 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * How {@link AuthDecorator} answers a valid internal token whose revocation check or user lookup
- * fails, or finds no enabled user, and an internal token signed with another key. The token is
- * real, signed with keys generated in a temp folder; only the database is mocked.
+ * fails, or finds no enabled user, an internal token signed with another key, and where and for
+ * whom a SCIM token is accepted. The token is real, signed with keys generated in a temp folder;
+ * only the database is mocked.
  */
 class AuthDecoratorTest {
 
   private static final String EMAIL = "user@example.com";
+  private static final String SCIM_PRINCIPAL_ID = "0b6f7a3e-2c1d-4e5f-8a9b-0c1d2e3f4a5b";
+  private static final String SCIM_USERS_PATH = "/api/1.0/unity-control/scim2/Users";
 
   private final UserRepository userRepository = mock();
   private final TokenRevocationRepository tokenRevocationRepository = mock();
@@ -89,7 +99,8 @@ class AuthDecoratorTest {
     when(repositories.getUserRepository()).thenReturn(userRepository);
     when(repositories.getTokenRevocationRepository()).thenReturn(tokenRevocationRepository);
     when(repositories.getSessionFactory()).thenReturn(sessionFactory);
-    decorator = new AuthDecorator(securityContext, repositories);
+    decorator =
+        new AuthDecorator(securityContext, repositories, new ServerProperties(new Properties()));
     token = securityContext.createAccessToken(EMAIL, Duration.ofMinutes(5));
   }
 
@@ -146,6 +157,71 @@ class AuthDecoratorTest {
     when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.DISABLED));
 
     assertDenied(ErrorCode.PERMISSION_DENIED, "User not allowed: " + EMAIL);
+  }
+
+  static Stream<Arguments> tokensWithoutKnownTypeOrExpiry() {
+    String typeMessage =
+        "Access token has a missing or unknown type. Get a new token from this server.";
+    UnaryOperator<JWTCreator.Builder> expiring =
+        b -> b.withExpiresAt(Instant.now().plus(Duration.ofMinutes(5)));
+    return Stream.of(
+        Arguments.of("no type", expiring, typeMessage),
+        Arguments.of(
+            "unknown type",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> expiring.apply(b).withClaim(JwtClaim.TOKEN_TYPE.key(), "BOGUS"),
+            typeMessage),
+        Arguments.of(
+            "lower-case type",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> expiring.apply(b).withClaim(JwtClaim.TOKEN_TYPE.key(), "access"),
+            typeMessage),
+        Arguments.of(
+            "ACCESS without exp",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> b.withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name()),
+            "Access token has no expiry. Get a new token from this server."),
+        Arguments.of(
+            "SCIM without exp",
+            (UnaryOperator<JWTCreator.Builder>)
+                b -> scimClaims(b).withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SCIM.name()),
+            "Access token has no expiry. Get a new token from this server."));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tokensWithoutKnownTypeOrExpiry")
+  void tokenWithoutKnownTypeOrExpiryIsUnauthenticated(
+      String name, UnaryOperator<JWTCreator.Builder> claims, String message) {
+    token = signedToken(claims);
+
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAUTHENTICATED);
+    verify(userRepository, never()).getUserByEmail(any(), any());
+    verify(userRepository, never()).getUserById(any(), any());
+    verifyNotDelegated();
+  }
+
+  @Test
+  void serviceTokenWithoutExpiryIsServed() throws Exception {
+    // The bootstrap admin token has no expiry; it is valid while the signing key is.
+    token = securityContext.createServiceToken();
+    when(userRepository.getUserByEmail(any(), eq("admin")))
+        .thenReturn(user("admin", User.StateEnum.ENABLED));
+    HttpResponse response = HttpResponse.of(200);
+    when(delegate.serve(any(), any())).thenReturn(response);
+
+    assertThat(serve()).isSameAs(response);
+  }
+
+  /** A token signed with the server's key, with the given type and expiry claims. */
+  private String signedToken(UnaryOperator<JWTCreator.Builder> claims) {
+    SecurityConfiguration keys = new SecurityConfiguration(configurationFolder);
+    JWTCreator.Builder builder =
+        JWT.create().withIssuer(INTERNAL).withClaim(JwtClaim.SUBJECT.key(), EMAIL);
+    return claims.apply(builder).sign(Algorithm.RSA512(keys.rsaPublicKey(), keys.rsaPrivateKey()));
   }
 
   @Test
@@ -205,9 +281,13 @@ class AuthDecoratorTest {
   }
 
   private static UserDAO user(User.StateEnum state) {
+    return user(EMAIL, state);
+  }
+
+  private static UserDAO user(String email, User.StateEnum state) {
     return UserDAO.builder()
         .id(UUID.randomUUID())
-        .email(EMAIL)
+        .email(email)
         .state(state.name())
         .createdAt(new Date())
         .build();
@@ -222,10 +302,113 @@ class AuthDecoratorTest {
     verifyNotDelegated();
   }
 
+  @Test
+  void accessTokenOfAnIdpPrincipalIsDenied() {
+    // An ACCESS token issued before the user was marked as an IdP principal stops working.
+    when(userRepository.getUserByEmail(any(), eq(EMAIL)))
+        .thenReturn(scimPrincipal(EMAIL, User.StateEnum.ENABLED, "okta"));
+
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage("User not allowed: " + EMAIL)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.PERMISSION_DENIED);
+    verifyNotDelegated();
+  }
+
+  @Test
+  void scimTokenOfAnEnabledIdpPrincipalIsServedOnTheScimApi() throws Exception {
+    token = scimToken();
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID)))
+        .thenReturn(scimPrincipal(User.StateEnum.ENABLED, "okta"));
+    HttpResponse response = HttpResponse.of(200);
+    when(delegate.serve(any(), any())).thenReturn(response);
+
+    assertThat(serve(SCIM_USERS_PATH)).isSameAs(response);
+    verify(userRepository, never()).getUserByEmail(any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "/api/2.1/unity-catalog/catalogs",
+        "/api/1.0/unity-control/scim2",
+        "/api/1.0/unity-control/scim2Users"
+      })
+  void scimTokenIsRefusedOutsideTheScimApi(String path) {
+    token = scimToken();
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID)))
+        .thenReturn(scimPrincipal(User.StateEnum.ENABLED, "okta"));
+
+    assertThatThrownBy(() -> serve(path))
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage("A SCIM token is accepted only under /api/1.0/unity-control/scim2/.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.PERMISSION_DENIED);
+    verifyNotDelegated();
+  }
+
+  static Stream<Arguments> scimPrincipalsNotAllowed() {
+    return Stream.of(
+        Arguments.of("missing", null),
+        Arguments.of("disabled", scimPrincipal(User.StateEnum.DISABLED, "okta")),
+        Arguments.of("not an IdP principal", scimPrincipal(User.StateEnum.ENABLED, null)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("scimPrincipalsNotAllowed")
+  void scimTokenIsRefusedUnlessItsPrincipalIsAnEnabledIdpPrincipal(String name, UserDAO principal) {
+    token = scimToken();
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID))).thenReturn(principal);
+
+    assertThatThrownBy(() -> serve(SCIM_USERS_PATH))
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage("User not allowed: " + SCIM_PRINCIPAL_ID)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.PERMISSION_DENIED);
+    // Looked up by id: the SCIM token names its principal by the row's UUID.
+    verify(userRepository).getUserById(any(), eq(SCIM_PRINCIPAL_ID));
+    verifyNotDelegated();
+  }
+
+  /** A SCIM token for the principal {@link #SCIM_PRINCIPAL_ID}, valid for five minutes. */
+  private String scimToken() {
+    return signedToken(
+        b ->
+            scimClaims(b)
+                .withJWTId(UUID.randomUUID().toString())
+                .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SCIM.name())
+                .withExpiresAt(Instant.now().plus(Duration.ofMinutes(5))));
+  }
+
+  private static JWTCreator.Builder scimClaims(JWTCreator.Builder builder) {
+    return builder
+        .withClaim(JwtClaim.SUBJECT.key(), SCIM_PRINCIPAL_ID)
+        .withClaim(JwtClaim.IDP.key(), "okta");
+  }
+
+  private static UserDAO scimPrincipal(User.StateEnum state, String idpName) {
+    return scimPrincipal("okta-scim", state, idpName);
+  }
+
+  private static UserDAO scimPrincipal(String email, User.StateEnum state, String idpName) {
+    return UserDAO.builder()
+        .id(UUID.fromString(SCIM_PRINCIPAL_ID))
+        .email(email)
+        .state(state.name())
+        .idpName(idpName)
+        .createdAt(new Date())
+        .build();
+  }
+
   private HttpResponse serve() throws Exception {
+    return serve("/api/2.1/unity-catalog/catalogs");
+  }
+
+  private HttpResponse serve(String path) throws Exception {
     HttpRequest request =
         HttpRequest.of(
-            RequestHeaders.builder(HttpMethod.GET, "/api/2.1/unity-catalog/catalogs")
+            RequestHeaders.builder(HttpMethod.GET, path)
                 .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
                 .build());
     return decorator.serve(delegate, ServiceRequestContext.of(request), request);

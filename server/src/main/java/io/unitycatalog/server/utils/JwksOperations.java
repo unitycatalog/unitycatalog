@@ -8,10 +8,12 @@ import com.auth0.jwk.JwkProvider;
 import com.auth0.jwk.JwkProviderBuilder;
 import com.auth0.jwk.JwksHttpClient;
 import com.auth0.jwk.JwksHttpResponse;
+import com.auth0.jwk.NetworkException;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTVerifier;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -32,6 +34,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import lombok.SneakyThrows;
@@ -44,11 +47,13 @@ public class JwksOperations {
 
   private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(5);
   private static final int MAX_RESPONSE_LENGTH = 1024 * 1024;
-  private static final int MAX_PROVIDERS = 100;
+  private static final int MAX_PROVIDERS = 100; // The default of jwks-cache-size.
   private static final int MAX_CACHED_KEYS = 100;
   private static final Duration CACHE_TTL = Duration.ofHours(1);
   private static final Duration DISCOVERY_FAILURE_TTL = Duration.ofSeconds(30);
   private static final Duration MIN_KEY_REFRESH_INTERVAL = Duration.ofSeconds(6);
+  // How far an issuer's clock may run ahead of the server's for iat and nbf.
+  private static final long CLOCK_SKEW_SECONDS = 60;
 
   private final WebClient webClient;
   private static final ObjectMapper mapper = new ObjectMapper();
@@ -66,12 +71,18 @@ public class JwksOperations {
     this(securityContext, List.of());
   }
 
+  public JwksOperations(SecurityContext securityContext, List<String> allowedJwksUris) {
+    this(securityContext, allowedJwksUris, MAX_PROVIDERS);
+  }
+
   /**
    * @param securityContext internal signing-key configuration
    * @param allowedJwksUris exact URLs permitted in addition to the issuer's own origin
+   * @param maxProviders how many issuers' signing keys, and discovery failures, are cached
    */
-  public JwksOperations(SecurityContext securityContext, List<String> allowedJwksUris) {
-    this(securityContext, allowedJwksUris, Ticker.systemTicker(), RESPONSE_TIMEOUT);
+  public JwksOperations(
+      SecurityContext securityContext, List<String> allowedJwksUris, int maxProviders) {
+    this(securityContext, allowedJwksUris, Ticker.systemTicker(), RESPONSE_TIMEOUT, maxProviders);
   }
 
   JwksOperations(
@@ -79,6 +90,15 @@ public class JwksOperations {
       List<String> allowedJwksUris,
       Ticker ticker,
       Duration responseTimeout) {
+    this(securityContext, allowedJwksUris, ticker, responseTimeout, MAX_PROVIDERS);
+  }
+
+  JwksOperations(
+      SecurityContext securityContext,
+      List<String> allowedJwksUris,
+      Ticker ticker,
+      Duration responseTimeout,
+      int maxProviders) {
     this.internalVerifier =
         securityContext == null
             ? null
@@ -97,14 +117,14 @@ public class JwksOperations {
     // Run cache maintenance inline so these small caches do not use the common pool.
     this.providers =
         Caffeine.newBuilder()
-            .maximumSize(MAX_PROVIDERS)
+            .maximumSize(maxProviders)
             .expireAfterWrite(CACHE_TTL)
             .ticker(ticker)
             .executor(Runnable::run)
             .build();
     this.discoveryFailures =
         Caffeine.newBuilder()
-            .maximumSize(MAX_PROVIDERS)
+            .maximumSize(maxProviders)
             .expireAfterWrite(DISCOVERY_FAILURE_TTL)
             .ticker(ticker)
             .executor(Runnable::run)
@@ -124,23 +144,54 @@ public class JwksOperations {
     JwkProvider jwkProvider = loadJwkProvider(issuer);
     Jwk jwk;
     try {
-      jwk = jwkProvider.get(keyId);
+      jwk = findJwk(jwkProvider, keyId);
     } catch (JwkException e) {
-      LOGGER.warn("Failed to get signing key '{}' for issuer '{}'", keyId, issuer, e);
-      throw new OAuthInvalidRequestException(
-          ErrorCode.INTERNAL,
-          String.format("Could not get signing key '%s' for issuer %s", keyId, issuer),
-          e);
+      if (e instanceof NetworkException && !(e.getCause() instanceof RefreshRateLimitedException)) {
+        LOGGER.warn("Failed to get signing key '{}' for issuer '{}'", keyId, issuer, e);
+        throw new OAuthInvalidRequestException(
+            ErrorCode.INTERNAL,
+            String.format("Could not get signing key '%s' for issuer %s", keyId, issuer),
+            e);
+      }
+      // The fetch checked the key set, so the key set has no key with the caller's key id, or a
+      // refresh that could have published it is rate limited.
+      LOGGER.debug("No usable signing key '{}' for issuer '{}'", keyId, issuer, e);
+      throw new OAuthInvalidRequestException(ErrorCode.UNAUTHENTICATED, "Unknown signing key", e);
     }
 
     Algorithm algorithm = algorithmForJwk(jwk, alg);
 
-    return JWT.require(algorithm).withIssuer(issuer).build();
+    // Tolerates an issuer clock ahead of the server's on iat and nbf; exp gets no leeway.
+    return JWT.require(algorithm)
+        .withIssuer(issuer)
+        .acceptIssuedAt(CLOCK_SKEW_SECONDS)
+        .acceptNotBefore(CLOCK_SKEW_SECONDS)
+        .build();
+  }
+
+  /**
+   * Looks up a key, and once more when the refresh was refused by the rate limit. A lookup that
+   * waited for another request's fetch is refused, but that fetch has by then cached the key set,
+   * so the second lookup finds the key if the set holds it.
+   */
+  private static Jwk findJwk(JwkProvider jwkProvider, String keyId) throws JwkException {
+    try {
+      return jwkProvider.get(keyId);
+    } catch (NetworkException e) {
+      if (!(e.getCause() instanceof RefreshRateLimitedException)) {
+        throw e;
+      }
+      return jwkProvider.get(keyId);
+    }
   }
 
   @SneakyThrows
   private Algorithm algorithmForJwk(Jwk jwk, String alg) {
     String keyType = jwk.getType();
+    if (alg == null) {
+      throw new OAuthInvalidRequestException(
+          ErrorCode.UNAUTHENTICATED, "Missing signing algorithm");
+    }
 
     return switch (keyType) {
       case "RSA" ->
@@ -274,19 +325,33 @@ public class JwksOperations {
 
   private record DiscoveryFailure(ErrorCode errorCode, String message) {}
 
+  /** A refresh refused because the keys were read less than the minimum interval ago. */
+  private static final class RefreshRateLimitedException extends IOException {
+    private RefreshRateLimitedException() {
+      super("Signing-key refresh is rate limited");
+    }
+  }
+
   /** Limits HTTP fetches per provider while keeping its full cached key set available. */
   private JwksHttpClient rateLimitedSigningKeysClient() {
     return new JwksHttpClient() {
       private long nextRefreshNanos = ticker.read();
+      private boolean lastFetchFailed;
 
       @Override
       public synchronized JwksHttpResponse fetch(URL url) throws IOException {
         long now = ticker.read();
         if (now - nextRefreshNanos < 0) {
-          throw new IOException("Signing-key refresh is rate limited");
+          // After a failed fetch no keys were read, so the refusal is a fetch failure (500).
+          throw lastFetchFailed
+              ? new IOException("Signing-key refresh is rate limited")
+              : new RefreshRateLimitedException();
         }
         nextRefreshNanos = now + MIN_KEY_REFRESH_INTERVAL.toNanos();
-        return fetchSigningKeys(url);
+        lastFetchFailed = true;
+        JwksHttpResponse keys = fetchSigningKeys(url);
+        lastFetchFailed = false;
+        return keys;
       }
     };
   }
@@ -297,9 +362,38 @@ public class JwksOperations {
       if (!keys.status().isSuccess()) {
         throw new IOException("Could not get signing keys: HTTP " + keys.status());
       }
-      return new JwksHttpResponse(keys.contentUtf8());
+      String body = keys.contentUtf8();
+      requireNonEmptyKeySet(body);
+      return new JwksHttpResponse(body);
     } catch (CompletionException e) {
       throw new IOException("Could not get signing keys", e);
+    }
+  }
+
+  /**
+   * Checks that the body is a JSON object with a non-empty {@code keys} array, and that jwks-rsa
+   * can convert every entry. Only such a key set can show that a key id is unknown (401); any other
+   * body is a failed fetch (500), including during the refresh cooldown that follows.
+   */
+  private static void requireNonEmptyKeySet(String body) throws IOException {
+    JsonNode keys;
+    try {
+      keys = mapper.readTree(body).path("keys");
+    } catch (JsonProcessingException e) {
+      // The exception message quotes the body, so keep it out.
+      throw new IOException("Could not get signing keys: the response is not JSON");
+    }
+    if (!keys.isArray() || keys.isEmpty()) {
+      throw new IOException("Could not get signing keys: the response has no keys");
+    }
+    for (JsonNode key : keys) {
+      // jwks-rsa rejects the whole key set when one entry is not an object with a "kty".
+      try {
+        Jwk.fromValues(mapper.convertValue(key, new TypeReference<Map<String, Object>>() {}));
+      } catch (IllegalArgumentException | ClassCastException | NullPointerException e) {
+        // jwks-rsa throws the last two for a null entry and for a kid or kty that is not a string.
+        throw new IOException("Could not get signing keys: the response has an invalid key");
+      }
     }
   }
 

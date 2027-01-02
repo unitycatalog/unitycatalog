@@ -1,0 +1,1 @@
++ column uc_users.pinned_issuer type=character varying size=255 nullable=YES default=null
