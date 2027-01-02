@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 from decimal import Decimal
 from pathlib import Path
@@ -253,6 +254,71 @@ def test_stdout_of_a_timed_out_run_is_not_logged(monkeypatch, caplog):
     assert not succeeded
     assert "The function execution has timed out and has been canceled" in result
     assert not [r for r in caplog.records if r.getMessage().startswith("Subprocess stdout")]
+
+
+def start_thread_and_return(seconds: int) -> str:
+    import threading
+    import time
+
+    threading.Thread(target=time.sleep, args=(seconds,)).start()
+    return "returned"
+
+
+def test_function_that_leaves_a_thread_running_returns_its_result(monkeypatch):
+    # The thread runs past the timeout, so waiting for it would time the call out.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    src = inspect.getsource(start_thread_and_return)
+
+    assert run_in_sandbox_subprocess(src, {"seconds": 60}) == (True, "returned")
+
+
+def start_daemon_process_and_return(beat_path: str) -> str:
+    import multiprocessing
+    import os
+    import time
+
+    code = (
+        "import time\n"
+        "for _ in range(400):\n"
+        "    with open(path, 'a') as f:\n"
+        "        f.write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
+    multiprocessing.Process(target=exec, args=(code, {"path": beat_path}), daemon=True).start()
+    while not os.path.exists(beat_path):
+        time.sleep(0.05)
+    return "returned"
+
+
+def test_daemon_process_of_the_function_is_stopped(monkeypatch, tmp_path):
+    # A process that keeps running can hold the output of the runner open until the timeout.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "10")
+    beat_path = tmp_path / "beat"
+    src = inspect.getsource(start_daemon_process_and_return)
+
+    assert run_in_sandbox_subprocess(src, {"beat_path": str(beat_path)}) == (True, "returned")
+    beats = beat_path.stat().st_size
+    time.sleep(1)
+    assert beat_path.stat().st_size == beats
+
+
+def log_to_a_buffer(log_path: str) -> str:
+    import logging
+    import logging.handlers
+
+    target = logging.FileHandler(log_path)
+    handler = logging.handlers.MemoryHandler(capacity=100, target=target)
+    logging.getLogger("tool").addHandler(handler)
+    logging.getLogger("tool").warning("kept")
+    return "returned"
+
+
+def test_buffered_log_records_of_the_function_are_written(tmp_path):
+    log_path = tmp_path / "tool.log"
+    src = inspect.getsource(log_to_a_buffer)
+
+    assert run_in_sandbox_subprocess(src, {"log_path": str(log_path)}) == (True, "returned")
+    assert log_path.read_text() == "kept\n"
 
 
 def test_undecodable_function_stdout_is_logged_at_debug_level(caplog):
