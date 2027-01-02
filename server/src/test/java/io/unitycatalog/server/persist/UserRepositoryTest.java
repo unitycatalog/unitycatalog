@@ -27,6 +27,10 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
@@ -337,6 +341,93 @@ class UserRepositoryTest {
                     .initializeAdmin(mock(UnityCatalogAuthorizer.class)))
         .isSameAs(lookupError);
     verify(failing, never()).createUser(any());
+  }
+
+  @Test
+  void setIdpNameMarksTheUserAndKeepsIt() {
+    var user =
+        userRepository.createUser(CreateUser.builder().name("Okta").email("okta-scim").build());
+
+    assertThat(userRepository.setIdpName("okta-scim", "okta").getId()).isEqualTo(user.getId());
+    // Minting again for the same IdP is allowed.
+    userRepository.setIdpName("okta-scim", "okta");
+    assertThat(userRepository.getUser(user.getId()).getIdpName()).isEqualTo("okta");
+    // A SCIM update leaves the mark in place.
+    userRepository.updateUser(user.getId(), UpdateUser.builder().name("Okta SCIM").build());
+    assertThat(userRepository.getUserByEmail("okta-scim").getIdpName()).isEqualTo("okta");
+  }
+
+  /** Setting the IdP name while a concurrent deactivation is pending keeps the user disabled. */
+  @Test
+  void setIdpNameKeepsAConcurrentDeactivation() throws Exception {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Okta").email("idp-disable-race@example.com").build());
+
+    testDatabase.runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                UserDAO.class,
+                UUID.fromString(user.getId()),
+                "state",
+                User.StateEnum.DISABLED.toString()),
+        () -> userRepository.setIdpName("idp-disable-race@example.com", "okta"));
+
+    var updated = userRepository.getUser(user.getId());
+    assertThat(updated.getIdpName()).isEqualTo("okta");
+    assertThat(updated.getState()).isEqualTo(User.StateEnum.DISABLED);
+  }
+
+  @Test
+  void setIdpNameRefusesAMissingUserTheAdminAndAnotherIdp() {
+    if (userRepository.listUsers(0, 100, u -> "admin".equals(u.getEmail())).isEmpty()) {
+      userRepository.createUser(CreateUser.builder().name("admin").email("admin").build());
+    }
+    userRepository.createUser(CreateUser.builder().name("Entra").email("entra-scim").build());
+    userRepository.setIdpName("entra-scim", "entra");
+
+    assertSetIdpNameRefused("nobody-scim", ErrorCode.NOT_FOUND, "User not found: nobody-scim");
+    assertSetIdpNameRefused(
+        "admin", ErrorCode.INVALID_ARGUMENT, "The admin user can't be an IdP principal.");
+    assertSetIdpNameRefused(
+        "entra-scim",
+        ErrorCode.FAILED_PRECONDITION,
+        "User entra-scim is already the IdP principal of entra, not okta.");
+    assertThat(userRepository.getUserByEmail("entra-scim").getIdpName()).isEqualTo("entra");
+    assertThat(userRepository.getUserByEmail("admin").getIdpName()).isNull();
+  }
+
+  @Test
+  void setIdpNameRefusesAConcurrentAssignmentToAnotherIdp() throws Exception {
+    var user =
+        userRepository.createUser(CreateUser.builder().name("Race").email("race-scim").build());
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      // The mint for okta has written idp_name but not yet committed.
+      UserDAO locked =
+          held.get(UserDAO.class, UUID.fromString(user.getId()), LockMode.PESSIMISTIC_WRITE);
+      locked.setIdpName("okta");
+      held.flush();
+      Future<?> entra = pool.submit(() -> userRepository.setIdpName("race-scim", "entra"));
+      Thread.sleep(1500);
+      transaction.commit();
+      // The second mint must be refused: the user is now the principal of okta.
+      assertThatThrownBy(() -> entra.get(20, TimeUnit.SECONDS))
+          .hasRootCauseInstanceOf(BaseException.class);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertThat(userRepository.getUserByEmail("race-scim").getIdpName()).isEqualTo("okta");
+  }
+
+  private static void assertSetIdpNameRefused(String email, ErrorCode code, String message) {
+    assertThatThrownBy(() -> userRepository.setIdpName(email, "okta"))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(code);
   }
 
   @Test

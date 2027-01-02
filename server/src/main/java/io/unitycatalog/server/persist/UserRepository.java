@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -48,6 +49,7 @@ public class UserRepository {
             .name(createUser.getName())
             .email(email)
             .externalId(createUser.getExternalId())
+            .owner(createUser.getOwner())
             .state(
                 Boolean.FALSE.equals(createUser.getActive())
                     ? User.StateEnum.DISABLED
@@ -195,13 +197,20 @@ public class UserRepository {
   }
 
   public User updateUser(String id, UpdateUser updateUser) {
+    return updateUser(id, updateUser, user -> {});
+  }
+
+  /**
+   * Updates the user, writing only the values the locked row does not already hold. {@code
+   * checkLocked} runs on the locked row before anything is written, so what it checks still holds
+   * when the write commits; it refuses the update by throwing.
+   */
+  public User updateUser(String id, UpdateUser updateUser, Consumer<User> checkLocked) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
-          if (userDAO == null) {
-            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-          }
+          UserDAO userDAO = lockUser(session, UUID.fromString(id), id);
+          checkLocked.accept(userDAO.toUser());
           Map<String, Object> changes = new HashMap<>();
           if (updateUser.getName() != null) {
             changes.put("name", updateUser.getName());
@@ -224,61 +233,123 @@ public class UserRepository {
             }
             changes.put("externalId", updateUser.getExternalId());
           }
-          if (!changes.isEmpty()) {
-            lockAndUpdate(session, userDAO, id, changes);
-          }
+          writeChanges(session, userDAO, id, changes);
           return userDAO.toUser();
         },
         "Failed to update user",
         /* readOnly= */ false);
   }
 
+  /**
+   * Marks the user as the principal of the identity provider {@code idpName}, for its SCIM token.
+   * Refuses the admin user, a user an identity provider owns (only the admin manages a principal),
+   * and a user that is already the principal of another identity provider. The checks run on the
+   * locked row, and only the IdP name is written, so a concurrent mint or deactivation is neither
+   * missed nor undone.
+   */
+  public User setIdpName(String email, String idpName) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          UserDAO found = getUserByEmail(session, email);
+          if (found == null) {
+            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + email);
+          }
+          UserDAO userDAO = lockUser(session, found.getId(), email);
+          // The stored email, so that a case variant of "admin" is refused as well.
+          if ("admin".equals(userDAO.getEmail())) {
+            throw new BaseException(
+                ErrorCode.INVALID_ARGUMENT, "The admin user can't be an IdP principal.");
+          }
+          if (!IdentityUtils.ADMIN_OWNER.equals(userDAO.getOwner())) {
+            throw new BaseException(
+                ErrorCode.FAILED_PRECONDITION,
+                String.format(
+                    "%s is managed by identity provider %s; the SCIM principal must be a user the"
+                        + " admin owns",
+                    email, userDAO.getOwner()));
+          }
+          if (userDAO.getIdpName() != null && !userDAO.getIdpName().equals(idpName)) {
+            throw new BaseException(
+                ErrorCode.FAILED_PRECONDITION,
+                String.format(
+                    "User %s is already the IdP principal of %s, not %s.",
+                    email, userDAO.getIdpName(), idpName));
+          }
+          writeChanges(session, userDAO, email, Map.of("idpName", idpName));
+          return userDAO.toUser();
+        },
+        "Failed to set the IdP name of the user",
+        /* readOnly= */ false);
+  }
+
   public void deleteUser(String id) {
+    deleteUser(id, user -> {});
+  }
+
+  /**
+   * Disables the user and removes its group memberships. {@code checkLocked} runs on the locked row
+   * before anything is written; it refuses the delete by throwing.
+   */
+  public void deleteUser(String id, Consumer<User> checkLocked) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          UserDAO userDAO = getUserById(session, id);
-          if (userDAO != null) {
-            lockAndUpdate(
-                session, userDAO, id, Map.of("state", User.StateEnum.DISABLED.toString()));
-            LOGGER.info("Deleted user: {}", id);
-            return null;
-          } else {
-            throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-          }
+          UserDAO userDAO = lockUser(session, UUID.fromString(id), id);
+          checkLocked.accept(userDAO.toUser());
+          writeChanges(session, userDAO, id, Map.of("state", User.StateEnum.DISABLED.toString()));
+          // The user row is locked and written above, before the memberships: a group add reads
+          // it and then adds a membership, so the other order can deadlock with that add.
+          session
+              .createMutationQuery("DELETE FROM GroupMemberDAO WHERE userId = :userId")
+              .setParameter("userId", userDAO.getId())
+              .executeUpdate();
+          LOGGER.info("Deleted user: {}", id);
+          return null;
         },
         "Failed to delete user",
         /* readOnly= */ false);
   }
 
   /**
-   * Locks the user row and writes the {@code changes} the locked row does not already hold. Users
-   * are addressed by id alone, so the id is the whole key. A change that equals the locked value is
-   * left out, so a request that waited for a write of the same values issues no update that changes
-   * no column.
+   * Locks the user row and returns it, read under the lock. Users are addressed by id alone, so the
+   * id is the whole key. {@code name} (the id or email the request used) names the user in errors.
    */
-  private void lockAndUpdate(
-      Session session, UserDAO userDAO, String id, Map<String, Object> changes) {
-    Supplier<BaseException> notFound =
-        () -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
-    UserDAO locked =
-        RepositoryUtils.lockByKey(
-            session, UserDAO.class, userDAO.getId(), Map.of(), "user " + id, notFound);
+  private static UserDAO lockUser(Session session, UUID id, String name) {
+    return RepositoryUtils.lockByKey(
+        session, UserDAO.class, id, Map.of(), "user " + name, userNotFound(name));
+  }
+
+  /**
+   * Writes the {@code changes} the {@code locked} row does not already hold. A change that equals
+   * the locked value is left out, so a request that waited for a write of the same values issues no
+   * update that changes no column.
+   */
+  private static void writeChanges(
+      Session session, UserDAO locked, String name, Map<String, Object> changes) {
     Map<String, Object> remaining = new HashMap<>(changes);
     remaining.remove("name", locked.getName());
     remaining.remove("state", locked.getState());
     remaining.remove("externalId", locked.getExternalId());
+    remaining.remove("idpName", locked.getIdpName());
     if (!remaining.isEmpty()) {
-      RepositoryUtils.updateByKey(session, locked, Map.of(), remaining, notFound);
+      RepositoryUtils.updateByKey(session, locked, Map.of(), remaining, userNotFound(name));
     }
+  }
+
+  private static Supplier<BaseException> userNotFound(String name) {
+    return () -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + name);
   }
 
   public UUID findPrincipalId() {
     String principalEmailAddress = IdentityUtils.findPrincipalEmailAddress();
-    if (principalEmailAddress != null) {
-      return UUID.fromString(getUserByEmail(principalEmailAddress).getId());
-    } else {
+    if (principalEmailAddress == null) {
       return null;
     }
+    // A SCIM token's subject is already the user's id; AuthDecorator looked the user up by it.
+    if (IdentityUtils.isScimToken()) {
+      return UUID.fromString(principalEmailAddress);
+    }
+    return UUID.fromString(getUserByEmail(principalEmailAddress).getId());
   }
 }
