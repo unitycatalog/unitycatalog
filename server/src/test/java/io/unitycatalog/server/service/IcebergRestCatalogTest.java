@@ -2610,6 +2610,47 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   /**
+   * A commit with an update action or requirement type this server does not know is a 400 that
+   * changes nothing, also when a valid update comes with it. Sent as raw JSON, since Iceberg's
+   * parser is what rejects it.
+   */
+  @Test
+  public void testCommitWithAnUnknownUpdateOrRequirementIsABadRequest() throws Exception {
+    createCatalogAndNamespace();
+    createManagedIcebergTable("unknown_types");
+    String path =
+        TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/tables/unknown_types";
+    String metadataBefore = metadataLocation("unknown_types");
+    String validUpdate = "{\"action\": \"set-properties\", \"updates\": {\"k\": \"v\"}}";
+
+    for (String commit :
+        List.of(
+            "{\"requirements\": [], \"updates\": [%s, {\"action\": \"no-such-type\"}]}",
+            "{\"requirements\": [{\"type\": \"no-such-type\"}], \"updates\": [%s]}")) {
+      AggregatedHttpResponse resp = postJson(path, commit.formatted(validUpdate));
+      assertThat(resp.status().code()).as(commit).isEqualTo(400);
+      ErrorResponse error = ErrorResponseParser.fromJson(resp.contentUtf8());
+      assertThat(error.type()).isEqualTo(BadRequestException.class.getSimpleName());
+      assertThat(error.message())
+          .startsWith("Unsupported value in the request body: ")
+          .endsWith("no-such-type");
+      assertThat(metadataLocation("unknown_types")).isEqualTo(metadataBefore);
+    }
+
+    // The valid update alone is accepted, so the unknown type is what was rejected.
+    String validCommit = "{\"requirements\": [], \"updates\": [%s]}".formatted(validUpdate);
+    assertThat(postJson(path, validCommit).status().code()).isEqualTo(200);
+    assertThat(metadataLocation("unknown_types")).isNotEqualTo(metadataBefore);
+  }
+
+  private String metadataLocation(String table) throws Exception {
+    return icebergClient
+        .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, table)
+        .tableMetadata()
+        .metadataFileLocation();
+  }
+
+  /**
    * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too.
    * A storable update sent with the bad property is not applied either, and the stored properties
    * stay exactly as they were. The null-value case is covered on the UC REST paths.
