@@ -6,8 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.interfaces.DecodedJWT;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
@@ -15,6 +19,7 @@ import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.security.AdminTokenCommand;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
@@ -26,7 +31,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -1082,6 +1092,145 @@ public class SchemaMigratorTest {
 
     assertThat(migrator.upgradeSchema()).isOne();
     assertThat(migrator.recordedVersion()).isEqualTo("1000");
+  }
+
+  /** The real launcher mints a SCIM token on a database the upgrade has brought to this release. */
+  @Test
+  void launcherMintsAScimTokenOnAnUpgradedDatabase(@TempDir Path root) throws Exception {
+    Path source = Path.of("bin", "uc-admin-token").toAbsolutePath();
+    if (!Files.isRegularFile(source)) {
+      source = Path.of("..", "bin", "uc-admin-token").toAbsolutePath().normalize();
+    }
+    Path script = root.resolve("bin/uc-admin-token");
+    Files.createDirectories(script.getParent());
+    Files.copy(source, script);
+    assertThat(script.toFile().setExecutable(true)).isTrue();
+    Path classpath = root.resolve("server/target/classpath");
+    Files.createDirectories(classpath.getParent());
+    Files.writeString(classpath, System.getProperty("java.class.path"));
+
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    KeyPair keyPair = generator.generateKeyPair();
+    Path conf = root.resolve("etc/conf");
+    Files.createDirectories(conf);
+    Files.write(conf.resolve("private_key.der"), keyPair.getPrivate().getEncoded());
+    Files.writeString(conf.resolve("server.properties"), "");
+    String url = "jdbc:h2:file:" + root.resolve("h2db");
+    Files.writeString(
+        conf.resolve("hibernate.properties"),
+        "hibernate.connection.driver_class=org.h2.Driver\nhibernate.connection.url="
+            + url
+            + "\nhibernate.hbm2ddl.auto=update\n");
+    org.h2.jdbcx.JdbcDataSource dataSource = new org.h2.jdbcx.JdbcDataSource();
+    dataSource.setURL(url);
+    new SchemaMigrator(dataSource).upgradeSchema();
+    try (Connection connection = dataSource.getConnection();
+        Statement statement = connection.createStatement()) {
+      statement.execute(
+          "INSERT INTO uc_users (id, name, email, external_id, state, created_at) VALUES"
+              + " ('00000001-0000-0000-0000-000000000000', 'Okta', 'okta-scim', NULL, 'ENABLED',"
+              + " CURRENT_TIMESTAMP)");
+    }
+
+    Process process =
+        new ProcessBuilder(
+                script.toString(),
+                "--scim-principal",
+                "okta-scim",
+                "--idp",
+                "okta",
+                "--lifetime",
+                "P1D")
+            .directory(root.toFile())
+            .redirectErrorStream(true)
+            .start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+    assertThat(process.waitFor()).as(output).isZero();
+    Algorithm algorithm =
+        Algorithm.RSA512((RSAPublicKey) keyPair.getPublic(), (RSAPrivateKey) keyPair.getPrivate());
+    DecodedJWT token = JWT.require(algorithm).build().verify(output.trim());
+    assertThat(token.getSubject()).isEqualTo("00000001-0000-0000-0000-000000000000");
+    assertThat(token.getClaim("type").asString()).isEqualTo("SCIM");
+    assertThat(token.getClaim("idp").asString()).isEqualTo("okta");
+    assertThat(token.getExpiresAtAsInstant()).isNotNull();
+  }
+
+  @Test
+  void scimTokenMintRefusesADatabaseNotAtThisRelease() {
+    UpgradeTestUtils.migrateTo(db, "2");
+    // As etc/conf/hibernate.properties sets it.
+    Properties properties = db.hibernateProperties();
+    properties.setProperty("hibernate.hbm2ddl.auto", "update");
+    properties.remove("hibernate.hbm2ddl.halt_on_error");
+    String[] args = {"--scim-principal", "okta-scim", "--idp", "okta", "--lifetime", "P90D"};
+    // The token is never signed: the mint stops before.
+    Algorithm algorithm = Algorithm.none();
+
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("schema is at version 2, and this release needs version")
+        .hasMessageContaining("bin/start-uc-server --upgrade-schema");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 2);
+    // On the upgraded database, the mint gets past the schema check to the user.
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("User not found: okta-scim");
+
+    // A database of a newer release: the upgrade refuses it too.
+    new SchemaMigrator(db.dataSource(), NEXT_RELEASE).upgradeSchema();
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "The schema is newer than this release (version 1000, this release ends at "
+                + releaseSteps(migrator)
+                + "). Run the newer release.");
+
+    // An in-memory database lives only in the server's process.
+    Properties inMemory = db.hibernateProperties();
+    inMemory.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+    inMemory.setProperty("hibernate.connection.url", "jdbc:h2:mem:scim_token_mint");
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, inMemory))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "The configured database is in memory, so bin/uc-admin-token can't reach the"
+                + " server's users: the server sets up an in-memory database itself.");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"EDITED_STEP", "SCHEMA_DIFFERS"})
+  void scimTokenMintRefusesInvalidCurrentSchema(String problem) {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    if (problem.equals("EDITED_STEP")) {
+      UpgradeTestUtils.execute(
+          db,
+          ("UPDATE %1$suc_schema_history%1$s SET %1$schecksum%1$s = %1$schecksum%1$s + 1"
+                  + " WHERE %1$sversion%1$s = '1'")
+              .formatted(identifierQuote(db.dataSource())));
+    } else {
+      UpgradeTestUtils.execute(db, "ALTER TABLE uc_catalogs ADD extra INT");
+    }
+    String[] args = {"--scim-principal", "okta-scim", "--idp", "okta", "--lifetime", "P90D"};
+
+    assertThatThrownBy(
+            () ->
+                AdminTokenCommand.createScimToken(args, Algorithm.none(), db.hibernateProperties()))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void scimTokenMintDoesNotCreateAMistypedH2Database(@TempDir Path dir) {
+    Properties properties = db.hibernateProperties();
+    properties.remove("hibernate.hikari.dataSourceClassName");
+    properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+    properties.setProperty("hibernate.connection.url", "jdbc:h2:file:" + dir + "/typo");
+    String[] args = {"--scim-principal", "okta-scim", "--idp", "okta", "--lifetime", "P90D"};
+
+    assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, Algorithm.none(), properties))
+        .hasMessageContaining("H2 database file that hibernate.connection.url names is not found");
+    assertThat(dir).isEmptyDirectory();
   }
 
   @Test

@@ -227,6 +227,7 @@ The server does not enable cross-origin access.
 
 `POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
 A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
+A server-signed token without a known `type`, or a token other than `SERVICE` without an expiry, is rejected the same way (see [Upgrading](#upgrading)).
 The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
 Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
 
@@ -304,7 +305,7 @@ where you run `bin/uc auth login`; the server does not read it. The file still w
 
 Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
 working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
-those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+those tokens fail with 401. Some older tokens fail even with the same key (see the token changes below). This setting requires a private key with CRT fields. If the existing key lacks CRT
 fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
 the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
 [Configuration](configuration.md#configuration)).
@@ -327,6 +328,17 @@ error; set `server.token-signing-private-key-file` to an operator-provided key i
 
 Other changes to the server's own tokens:
 
+- A token the server signed must have a known `type` claim (`SERVICE`, `ACCESS` or `SCIM`), and a token other than `SERVICE` must have an
+  expiry (`exp`). Otherwise the request gets 401 `Access token has a missing or unknown type` or an expiry error.
+  The same check applies on `POST /auth/tokens` when `internal` is one of the allowed issuers. Keeping the signing
+  key does not make such a token work again: `ACCESS` tokens without an expiry from UC v0.5.1 and earlier, and the
+  tokens the Helm `create-users` job minted without a type in chart versions through v0.8.0, are rejected. Mint
+  them again: sign in or exchange the identity provider token again, run `bin/uc-admin-token` for an admin token,
+  or run the `create-users` job of this chart version again. `SERVICE` tokens do not need an expiry.
+- An identity provider token whose signing key id is not in the issuer's key set, on token exchange, gets 401
+  `Unknown signing key`. An issuer whose key set cannot be fetched, is not JSON, is empty, or has no `keys` array
+  still gets 500, including for the next 6 seconds, when key fetches are rate limited. The server's own tokens are
+  checked with the server's key and ignore the key id.
 - A token signed with a different key always gets 401. Before, one with a key ID the server did not know got 500,
   which clients such as the Spark connector retried.
 - The server's own tokens must be signed with RS512. Before, RS256 and RS384 tokens signed with the server's key were
@@ -560,6 +572,19 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM provisioning
+
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
+metastore owner can call it.
+
+* `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
+  of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
+  Microsoft Entra ID sends.
+* `excludedAttributes=members` on `GET /Groups` and `GET /Groups/{id}` leaves `members` out of the
+  response. Other attribute names are ignored.
+* `/scim2/ServiceProviderConfig`, `/scim2/ResourceTypes` and `/scim2/Schemas` describe the
+  supported SCIM features, resource types and attributes.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
@@ -584,6 +609,41 @@ The output should look something like this
 │c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin  │admin  │ENABLED│ ... │
 └────────────────────────────────────┴───────┴───────┴───────┴─────┘
 ```
+
+### Give an identity provider a SCIM token
+
+An identity provider such as Okta provisions users through the SCIM API (`/api/1.0/unity-control/scim2/`) with a token
+of its own, not the admin token. Create a user for it, then mint its token; `--lifetime` is an ISO-8601 duration and
+has no default:
+
+```sh
+bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Okta SCIM" --email okta-scim
+bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
+```
+
+- The token is accepted only under `/api/1.0/unity-control/scim2/`, where it can manage users as the metastore owner
+  can, except identity provider principals: it gets 403 when it updates, deactivates or deletes one, its own included.
+  Only the admin manages those. Elsewhere it gets 403.
+- It also gets 403 when it changes the `externalId` or email of an existing user, since token exchange signs in by both.
+  An update that sends the stored values again, or omits them, is accepted. The email is compared in lower case, as
+  everywhere else, so resending it in another case is accepted. A nonempty `emails` list must mark the stored email
+  `primary: true`.
+- `bin/uc-admin-token` opens the server's database from `etc/conf/hibernate.properties`, as
+  `bin/start-uc-server --upgrade-schema` does, and marks the user as the identity provider's principal. That user can no
+  longer sign in, and can't be marked for another identity provider. It refuses the `admin` user.
+- With the default H2 file database, stop the server before you run it: H2 lets one process open the file.
+- Mint after `bin/start-uc-server --upgrade-schema`: `bin/uc-admin-token` refuses the databases that server start
+  refuses (schema steps not applied yet, one of a newer release, a failed or edited step, a schema that differs from the
+  steps, or an H2 file that does not exist), and an in-memory one. It does not change the schema itself. The `--idp`
+  name can have at most 255 characters.
+- To rotate the token, mint a new one, give it to the identity provider, and let the old one expire.
+- To pause the token, disable the user: the token is refused on its next request. Enabling the user again restores
+  its tokens that have not expired.
+- To revoke the token for good, delete the user, for example with
+  `bin/uc --auth_token "$(bin/uc-admin-token)" user delete --id <id>`. This works once a delete removes the user: a
+  user created again with the same email then gets a new id, so the old tokens never work again. Today a delete only
+  disables the user, so creating it again gets 409.
+  <!-- TODO(#2207): a user delete removes the row, so a user created again gets a new id. -->
 
 ### Try to log in with no user in the local database
 

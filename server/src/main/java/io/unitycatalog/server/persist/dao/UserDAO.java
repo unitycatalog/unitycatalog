@@ -47,6 +47,9 @@ public class UserDAO extends IdentifiableDAO {
   @Column(name = "picture_url")
   private String pictureUrl;
 
+  @Column(name = "idp_name")
+  private String idpName;
+
   public static UserDAO from(User user) {
     return UserDAO.builder()
         .id(UUID.fromString(user.getId()))
@@ -55,6 +58,7 @@ public class UserDAO extends IdentifiableDAO {
         .externalId(user.getExternalId())
         .state(user.getState().name())
         .pictureUrl(user.getPictureUrl())
+        .idpName(user.getIdpName())
         .createdAt(new Date(user.getCreatedAt()))
         .updatedAt(user.getUpdatedAt() == null ? null : new Date(user.getUpdatedAt()))
         .build();
@@ -68,6 +72,7 @@ public class UserDAO extends IdentifiableDAO {
         .externalId(getExternalId())
         .state(User.StateEnum.fromValue(getState()))
         .pictureUrl(getPictureUrl())
+        .idpName(getIdpName())
         .createdAt(getCreatedAt().getTime())
         .updatedAt(getUpdatedAt() == null ? null : getUpdatedAt().getTime());
   }

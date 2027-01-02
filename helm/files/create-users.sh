@@ -26,7 +26,12 @@ KEY="$TMP/private_key.pem"
 openssl pkey -in "${SOURCE_KEY}" -passin pass: -out "${KEY}" \
   || { echo "Cannot read the private key in ${SOURCE_KEY}; expected an unencrypted RSA private key in PKCS #8 PEM or DER, or PKCS #1 PEM" >&2; exit 1; }
 
-TOKEN=$(jwt encode --jti $(uuidgen | tr '[:upper:]' '[:lower:]') --iss internal --sub admin --alg RS512 --secret "@${KEY}")
+# The server requires a token type, and the token expires; the wait loop mints a new one on each
+# attempt, so it stays valid however long the server takes to start.
+mint_token() {
+  jwt encode --jti $(uuidgen | tr '[:upper:]' '[:lower:]') --iss internal --sub admin --exp=+1h -P type=SERVICE --alg RS512 --secret "@${KEY}"
+}
+TOKEN=$(mint_token)
 
 USERS_URL="${SERVER_URL}/api/1.0/unity-control/scim2/Users"
 
@@ -36,6 +41,7 @@ until curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
 do
     echo "Waiting for Unity Catalog server API to be available..."
     sleep 1
+    TOKEN=$(mint_token)
 done
 
 METASTORE_ID=$(curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
