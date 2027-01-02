@@ -14,10 +14,12 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
+import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import lombok.Getter;
 import org.hibernate.SessionFactory;
 import org.hibernate.dialect.H2Dialect;
@@ -120,7 +122,16 @@ public class Repositories {
     UnityCatalogMetrics resolvedMetrics =
         Objects.requireNonNullElseGet(metrics, UnityCatalogMetrics::noop);
     this.sessionFactory = sessionFactory;
-    this.externalLocationUtils = new ExternalLocationUtils(sessionFactory);
+    this.externalLocationUtils =
+        new ExternalLocationUtils(
+            sessionFactory,
+            Stream.of(
+                    ServerProperties.Property.TABLE_STORAGE_ROOT,
+                    ServerProperties.Property.MODEL_STORAGE_ROOT)
+                .map(serverProperties::get)
+                .filter(Objects::nonNull)
+                .map(NormalizedURL::from)
+                .toList());
     this.ownedCloudCredentialVendor =
         cloudCredentialVendor != null
             ? Optional.empty()

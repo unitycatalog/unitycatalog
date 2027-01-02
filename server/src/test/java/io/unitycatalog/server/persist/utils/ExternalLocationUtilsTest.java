@@ -1,10 +1,16 @@
 package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -12,6 +18,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
@@ -25,9 +32,15 @@ import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
+import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.CredentialUse;
+import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,10 +52,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Supplier;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
 import org.hibernate.query.SelectionQuery;
+import org.hibernate.stat.Statistics;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,6 +68,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 /**
  * Tests for ExternalLocationUtils including both unit tests for static helper methods and
@@ -73,7 +91,7 @@ public class ExternalLocationUtilsTest {
     properties.setProperty("hibernate.connection.pool_size", "1");
     sessionFactory = testDatabase.openHibernateConfigurator(properties).getSessionFactory();
     session = sessionFactory.openSession();
-    externalLocationUtils = new ExternalLocationUtils(sessionFactory);
+    externalLocationUtils = new ExternalLocationUtils(sessionFactory, List.of());
   }
 
   @AfterEach
@@ -941,6 +959,711 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void testPathAccessRejectsLiteralKeysOfStoredDotSegments(String bucket) {
+    // S3 and GCS keys have no '..' semantics: the catalog's keys stay under external/a/ even though
+    // its decoded path collapses to external/b/.
+    String external = bucket + "/external";
+    String catalogLocation = external + "/a/%2E%2E/b/__unitystorage/catalogs/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dotted")
+            .storageLocation(catalogLocation)
+            .createdAt(new Date())
+            .build());
+    // The candidate query leaves this catalog out, because its bucket is not the requested one. Its
+    // literal key is under external/c.
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("other_bucket")
+            .storageLocation(
+                bucket + "2/external/c/%2E%2E/d/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    // A query or a fragment right after the bucket leaves the bucket root as the location.
+    for (String root : List.of(bucket + "3?x=1", bucket + "4#f")) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(root + "/__unitystorage/catalogs/" + UUID.randomUUID())
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+
+    // An escaped spelling of external/a gets a credential scope that covers the catalog's keys. The
+    // credential vendors also strip leading slashes, so an encoded one (%2F) reaches the same key.
+    // With an encoded trailing slash, an S3 credential can still list the names under external/a/.
+    for (String path :
+        List.of(
+            external + "/a",
+            external + "/%61",
+            external + "/%61/%2E%2E",
+            external + "/%61%2F",
+            bucket + "/%2Fexternal/%61",
+            bucket + "3/data",
+            bucket + "4/data")) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
+    }
+    // Siblings that share only a name prefix, and other folders, stay reachable, also with an
+    // encoded trailing slash.
+    for (String path :
+        List.of(external + "/%61b", external + "/ab", external + "/c", external + "/%61b%2F")) {
+      assertThatCode(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .doesNotThrowAnyException();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void externalStorageCannotReachManagedStorageThroughAnotherSpelling(String bucket) {
+    String external = bucket + "/external";
+    String managed = external + "/a/%2E%2E/b/__unitystorage/catalogs/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    // The keys of these catalogs are under external/a/ and external/d/.
+    for (String location :
+        List.of(managed, external + "/%64/%2E%2E/e/__unitystorage/catalogs/" + UUID.randomUUID())) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+    CloudCredentialVendor cloudVendor = mock();
+    when(cloudVendor.vendCredential(any())).thenAnswer(call -> new TemporaryCredentials());
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            cloudVendor, externalLocationUtils, mock(ServerProperties.class));
+
+    List<String> overlapping = List.of("/%61", "/%61/%2E%2E", "/%61%2F", "/d");
+    List<String> disjoint = List.of("/%61b", "/ab", "/c", "/c%20d");
+    // A new external table or volume cannot claim the catalogs' keys.
+    session.beginTransaction();
+    for (String path : overlapping) {
+      NormalizedURL url = NormalizedURL.from(external + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.INVALID_ARGUMENT,
+          () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+    }
+    for (String path : disjoint) {
+      externalLocationUtils.validateExternalStorageAvailable(
+          session, NormalizedURL.from(external + path));
+    }
+    session.getTransaction().commit();
+
+    // One that is already stored gets no client credential for them.
+    for (String path : overlapping) {
+      NormalizedURL url = NormalizedURL.from(external + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> vendor.vendCredential(url, CredentialContext.READ_ONLY, CredentialUse.CLIENT));
+    }
+    verifyNoInteractions(cloudVendor);
+    for (String path : disjoint) {
+      vendor.vendCredential(
+          NormalizedURL.from(external + path), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    }
+    // Managed tables and the server's own requests are not affected.
+    vendor.vendCredential(
+        NormalizedURL.from(managed + "/tables/" + UUID.randomUUID()),
+        CredentialContext.READ_ONLY,
+        CredentialUse.CLIENT);
+    vendor.vendCredential(
+        NormalizedURL.from(external + "/%61"), CredentialContext.READ_ONLY, CredentialUse.SERVER);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "external/%61,external/a,true",
+    "external/%61,external/a/data,false",
+    "external/a,external/%61,true",
+    "external/a,external,false",
+    "external/%61,external,false",
+    "external/%61,external/ab,false",
+    "external/a,external/%61b,false"
+  })
+  public void azureExternalStorageCannotReachManagedStorageThroughAnotherSpelling(
+      String storageRoot, String path, boolean isAlias) {
+    String account = "://container@account.dfs.core.windows.net/";
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(
+                "abfss" + account + storageRoot + "/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+    for (String scheme : List.of("abfs", "abfss")) {
+      NormalizedURL url = NormalizedURL.from(scheme + account + path);
+      if (isAlias) {
+        session.beginTransaction();
+        assertManagedStorageOverlap(
+            url,
+            ErrorCode.INVALID_ARGUMENT,
+            () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+        session.getTransaction().commit();
+        assertManagedStorageOverlap(
+            url,
+            ErrorCode.PERMISSION_DENIED,
+            () -> externalLocationUtils.getClientCredentialForPath(url));
+      } else {
+        assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
+      }
+    }
+  }
+
+  /**
+   * Azure resolves dot segments, unlike S3 and GCS, and local paths are not checked for aliases.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "abfs://container@account.dfs.core.windows.net,a/%2E%2E/b,%61",
+    "abfss://container@account.dfs.core.windows.net,a/%2E%2E/b,%61",
+    "file:///tmp,%61,a"
+  })
+  public void literalKeysOfManagedStorageAreNotComparedOnAzureOrLocalPaths(
+      String root, String storageRoot, String path) {
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(
+                root + "/external/" + storageRoot + "/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(root + "/external/" + path);
+
+    session.beginTransaction();
+    externalLocationUtils.validateExternalStorageAvailable(session, url);
+    session.getTransaction().commit();
+    assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
+  }
+
+  /** The alias check shares the transaction of the lookup, and reads only possible aliases. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"s3://bucket", "gs://bucket", "abfss://container@account.dfs.core.windows.net"})
+  public void clientCredentialLookupReadsOnlyPossibleAliasesInOneTransaction(String bucket) {
+    // The other bucket's name starts with this one's.
+    String otherBucket =
+        bucket.startsWith("abfss")
+            ? "abfss://container@account.dfs.core.windows.net2"
+            : bucket + "2";
+    String id = "/__unitystorage/catalogs/" + UUID.randomUUID();
+    String plain = bucket + "/plain" + id;
+    String escaped = bucket + "/%65scaped" + id;
+    String otherPlain = otherBucket + "/plain" + id;
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(bucket + "/external")
+            .credentialId(createCredential())
+            .build());
+    for (String location : List.of(plain, escaped, otherPlain)) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+    NormalizedURL plainPath = NormalizedURL.from(bucket + "/external/t");
+    NormalizedURL escapedPath = NormalizedURL.from(bucket + "/external/%74");
+    Statistics statistics = sessionFactory.getStatistics();
+    statistics.setStatisticsEnabled(true);
+
+    for (NormalizedURL path : List.of(plainPath, escapedPath)) {
+      try (MockedStatic<NormalizedURL> urls =
+          mockStatic(NormalizedURL.class, Mockito.CALLS_REAL_METHODS)) {
+        for (Supplier<Optional<ExternalLocationUtils.LocationCredential>> lookup :
+            List.<Supplier<Optional<ExternalLocationUtils.LocationCredential>>>of(
+                () -> externalLocationUtils.getClientCredentialForPath(path),
+                () -> externalLocationUtils.getPathAccessCredential(path))) {
+          statistics.clear();
+          assertThat(lookup.get()).isPresent();
+          assertThat(statistics.getTransactionCount()).isEqualTo(1);
+        }
+        urls.verify(() -> NormalizedURL.from(escaped), atLeastOnce());
+        urls.verify(() -> NormalizedURL.from(plain), never());
+        urls.verify(() -> NormalizedURL.from(otherPlain), never());
+      }
+    }
+
+    // The tables that can be large have no index on the location, so a plain one skips them, and
+    // reads only the managed tables that are outside managed storage as written.
+    statistics.clear();
+    externalLocationUtils.getClientCredentialForPath(plainPath);
+    assertThat(statistics.getQueries())
+        .noneMatch(
+            query -> query.contains("StagingTableDAO") || query.contains("RegisteredModelInfoDAO"))
+        .filteredOn(query -> query.contains("TableInfoDAO"))
+        .singleElement()
+        .asString()
+        .contains("type='MANAGED'", "url NOT LIKE '%!_!_unitystorage%'");
+  }
+
+  /** An escaped location is also compared with plain stored ones, which SQL narrows down. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/%61,s3://bucket/a,true",
+    "s3://bucket/%61,s3://bucket/a/t,true",
+    "s3://bucket/%61/t%20x,s3://bucket/a,true",
+    "s3://bucket/%61,s3://bucket/ab,false",
+    "s3://bucket/%61,s3://bucket2/a,false",
+    "gs://bucket/%61/%2E%2E/b,gs://bucket/a,true",
+    "gs://bucket/a/%2E%2E/b,gs://bucket/b,true",
+    "gs://bucket/a/%2E%2E/b,gs://bucket/c,false",
+    "abfs://c@account.dfs.core.windows.net/%61,abfss://c@account.dfs.core.windows.net/a/t,true",
+    "abfs://c@account.dfs.core.windows.net/%61/t,abfss://c@account.dfs.core.windows.net/a,true",
+    "abfs://c@account.dfs.core.windows.net/%61,abfss://c@account.dfs.core.windows.net/ab,false"
+  })
+  public void escapedLocationIsComparedWithPlainManagedTables(
+      String location, String tableLocation, boolean isOverlap) {
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .url(tableLocation)
+            .build());
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(location);
+    if (isOverlap) {
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> externalLocationUtils.getClientCredentialForPath(url));
+    } else {
+      assertThat(externalLocationUtils.getClientCredentialForPath(url)).isEmpty();
+    }
+  }
+
+  /** The default storage roots are in no catalog or schema row, so they are compared themselves. */
+  @Test
+  public void clientCredentialIsRefusedForAnAliasOfADefaultStorageRoot() {
+    ExternalLocationUtils utils =
+        new ExternalLocationUtils(
+            sessionFactory, List.of(NormalizedURL.from("s3://bucket/%74ables")));
+    NormalizedURL alias = NormalizedURL.from("s3://bucket/tables");
+    assertManagedStorageOverlap(
+        alias, ErrorCode.PERMISSION_DENIED, () -> utils.getClientCredentialForPath(alias));
+    assertThat(utils.getClientCredentialForPath(NormalizedURL.from("s3://bucket/tables/files")))
+        .isEmpty();
+  }
+
+  /** An Azure host names its account in any case, but a container or a path does not. */
+  @ParameterizedTest
+  @CsvSource({"account,ACCOUNT", "ACCOUNT,account", "Account,aCCOUNT"})
+  public void azureHostIsComparedInAnyCase(String requestedAccount, String storedAccount) {
+    String requested = "abfs://c@" + requestedAccount + ".dfs.core.windows.net";
+    String stored = "abfss://c@" + storedAccount + ".dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .url(stored + "/data/a")
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("location")
+            .url(stored + "/files")
+            .credentialId(createCredential())
+            .build());
+    for (String path : List.of("/data/a", "/data/a/t", "/data", "")) {
+      NormalizedURL url = NormalizedURL.from(requested + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.INVALID_ARGUMENT,
+          () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+    }
+    for (String other :
+        List.of(
+            requested + "/data/ab",
+            requested + "/Data/a",
+            requested.replace("c@", "C@") + "/data/a",
+            requested.replace(".dfs", "2.dfs") + "/data/a")) {
+      externalLocationUtils.validateExternalStorageAvailable(session, NormalizedURL.from(other));
+    }
+    session.getTransaction().commit();
+
+    assertThatThrownBy(
+            () ->
+                externalLocationUtils.getExternalLocationCredentialForPath(
+                    NormalizedURL.from(requested + "/files/t")))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    assertThat(
+            externalLocationUtils.getExternalLocationCredentialForPath(
+                NormalizedURL.from(requested + "/Files/t")))
+        .isEmpty();
+  }
+
+  /** Earlier releases stored locations that NormalizedURL now writes differently. */
+  @ParameterizedTest
+  @ValueSource(strings = {"/data/a/", "/data//a", "/data/./a", "/data/x/../a"})
+  public void storedLocationThatIsNotNormalizedIsCompared(String stored) {
+    for (String bucket :
+        List.of("s3://bucket", "gs://bucket", "abfss://c@account.dfs.core.windows.net")) {
+      session.beginTransaction();
+      session.persist(
+          TableInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("orders_" + UUID.randomUUID())
+              .type("MANAGED")
+              .url(bucket + stored)
+              .build());
+      for (String path : List.of("/data/a", "/data/a/t", "/data")) {
+        NormalizedURL url = NormalizedURL.from(bucket + path);
+        assertManagedStorageOverlap(
+            url,
+            ErrorCode.INVALID_ARGUMENT,
+            () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+      }
+      externalLocationUtils.validateExternalStorageAvailable(
+          session, NormalizedURL.from(bucket + "/data/ab"));
+      session.getTransaction().commit();
+    }
+  }
+
+  /** A managed table registered outside catalog and schema locations is managed storage too. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket,/ext/%61",
+    "s3://bucket,/ext/a/",
+    "gs://bucket,/ext/%61",
+    "abfss://c@account.dfs.core.windows.net,/ext/%61"
+  })
+  public void plainPathCannotReachRegisteredTableStoredInAnotherSpelling(
+      String bucket, String stored) {
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("registered")
+            .type("MANAGED")
+            .url(bucket + stored)
+            .build());
+    session.getTransaction().commit();
+
+    for (String path : List.of("/ext/a", "/ext/a/t")) {
+      NormalizedURL url = NormalizedURL.from(bucket + path);
+      assertManagedStorageOverlap(
+          url,
+          ErrorCode.PERMISSION_DENIED,
+          () -> externalLocationUtils.getClientCredentialForPath(url));
+    }
+    assertThat(
+            externalLocationUtils.getClientCredentialForPath(
+                NormalizedURL.from(bucket + "/ext/ab")))
+        .isEmpty();
+  }
+
+  /**
+   * A location that an earlier release stored in a form that is not normalized is still the
+   * resource that its own paths, and the paths above it, belong to.
+   */
+  @ParameterizedTest
+  @CsvSource({"/data/a/,/files/f/", "/data//a,/files//f", "/data/./a,/files/./f"})
+  public void azurePathOfLocationStoredInAnotherFormIsAccepted(String table, String location) {
+    String root = "abfss://c@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("EXTERNAL")
+            .url(root + table)
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("location")
+            .url(root + location)
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+    for (String path :
+        List.of("/data", "/data/a", "/data/a/t", "/files", "/files/f", "/files/f/t")) {
+      NormalizedURL url = NormalizedURL.from(root + path);
+      assertThatCode(() -> externalLocationUtils.validatePathAccess(url))
+          .as(path)
+          .doesNotThrowAnyException();
+      assertThatCode(() -> externalLocationUtils.getExternalLocationCredentialForPath(url))
+          .as(path)
+          .doesNotThrowAnyException();
+    }
+    // Another spelling of the same storage is still refused.
+    for (String path : List.of("/data/%61", "/data/%61/t", "/files/%66/t")) {
+      NormalizedURL url = NormalizedURL.from(root + path);
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(url))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    }
+  }
+
+  /** Credentials leave out a query or a fragment, so the catalog's files are under data/a. */
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket,?x=1",
+    "s3://bucket,#x",
+    "gs://bucket,?x=1",
+    "gs://bucket,#x",
+    "abfss://c@account.dfs.core.windows.net,?x=1",
+    "abfss://c@account.dfs.core.windows.net,#x"
+  })
+  public void plainPathCannotReachManagedStorageStoredWithQueryOrFragment(
+      String bucket, String suffix) {
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(
+                bucket + "/data/a" + suffix + "/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+
+    NormalizedURL url = NormalizedURL.from(bucket + "/data/a/t");
+    session.beginTransaction();
+    assertManagedStorageOverlap(
+        url,
+        ErrorCode.INVALID_ARGUMENT,
+        () -> externalLocationUtils.validateExternalStorageAvailable(session, url));
+    session.getTransaction().commit();
+    assertManagedStorageOverlap(
+        url,
+        ErrorCode.PERMISSION_DENIED,
+        () -> externalLocationUtils.getClientCredentialForPath(url));
+    assertThat(
+            externalLocationUtils.getClientCredentialForPath(
+                NormalizedURL.from(bucket + "/data/ab")))
+        .isEmpty();
+  }
+
+  /**
+   * A path under an external volume can have a managed storage segment as written. Whether it is
+   * allowed depends on where the volume is stored.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"s3://bucket", "gs://bucket", "abfss://container@account.dfs.core.windows.net"})
+  public void externalOwnerCannotReachManagedStorageThroughAManagedSegment(String bucket) {
+    String managed = "/__unitystorage/catalogs/" + UUID.randomUUID();
+    String managedVolume = bucket + "/%62" + managed + "/volumes/" + UUID.randomUUID();
+    session.beginTransaction();
+    for (String location : List.of(bucket + "/a" + managed, bucket + "/%62" + managed)) {
+      session.persist(
+          CatalogInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("catalog_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    for (String location : List.of(bucket + "/%61", managedVolume)) {
+      session.persist(
+          VolumeInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("volume_" + UUID.randomUUID())
+              .storageLocation(location)
+              .build());
+    }
+    session.getTransaction().commit();
+
+    NormalizedURL external = NormalizedURL.from(bucket + "/%61" + managed);
+    assertThatThrownBy(() -> externalLocationUtils.getPathAccessCredential(external))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessageContaining("is not accessible through an external location.");
+    // The managed volume's own files stay reachable.
+    assertThat(
+            externalLocationUtils.getPathAccessCredential(
+                NormalizedURL.from(managedVolume + "/file")))
+        .isEmpty();
+  }
+
+  /** An external table or volume stored before its location was checked gets no path credential. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"s3://bucket", "gs://bucket", "abfss://container@account.dfs.core.windows.net"})
+  public void pathCredentialIsRefusedForAStoredVolumeThatReachesManagedStorage(String bucket) {
+    session.beginTransaction();
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("catalog")
+            .storageLocation(bucket + "/a/__unitystorage/catalogs/" + UUID.randomUUID())
+            .createdAt(new Date())
+            .build());
+    for (String location : List.of("/%61", "/%62")) {
+      session.persist(
+          VolumeInfoDAO.builder()
+              .id(UUID.randomUUID())
+              .name("volume_" + UUID.randomUUID())
+              .storageLocation(bucket + location)
+              .build());
+    }
+    session.getTransaction().commit();
+
+    assertThatThrownBy(
+            () ->
+                externalLocationUtils.getPathAccessCredential(NormalizedURL.from(bucket + "/%61")))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessageContaining("is not accessible through an external location.");
+    assertThat(externalLocationUtils.getPathAccessCredential(NormalizedURL.from(bucket + "/%62")))
+        .isEmpty();
+  }
+
+  private static void assertManagedStorageOverlap(
+      NormalizedURL url, ErrorCode errorCode, ThrowingCallable call) {
+    assertThatThrownBy(call)
+        .as(url.toString())
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(errorCode))
+        .hasMessage("Input path '" + url + "' overlaps with managed storage.");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void registrationRejectsPlainPathAboveLiteralKeysOfStoredAlias(String bucket) {
+    // The table's keys are under warehouse/a/, while its decoded path collapses to warehouse/b.
+    String root = bucket + "/warehouse";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .url(root + "/%61/%2E%2E/b")
+            .build());
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    assertThatThrownBy(
+            () ->
+                ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/a"),
+                    Optional.empty(),
+                    Optional.empty()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("storage alias");
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/ab"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void registrationComparesLiteralKeysUnderStoredDotSegments(String bucket) {
+    // The table's keys stay under warehouse/a/%2E%2E/b/ as written. The first request's literal key
+    // is under them, while the decoded paths (warehouse/b and c) are disjoint.
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(bucket + "/warehouse")
+            .url(bucket + "/warehouse/a/%2E%2E/b")
+            .build());
+    assertInvalidRegistrationOverlap(
+        NormalizedURL.from(bucket + "/warehouse/%61/%2E%2E/b/%2E%2E/%2E%2E/c"));
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(bucket + "/c"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/x/a,s3://bucket/x/%61/%2E%2E/%2E%2E/y,true",
+    "s3://bucket/x/a/%2E%2E/b,s3://bucket/x/%61,false",
+    "gs://bucket/x/a,gs://bucket/x/%61/%2E%2E/%2E%2E/y,true",
+    "gs://bucket/x/a/%2E%2E/b,gs://bucket/x/%61,false"
+  })
+  public void testRawStorageRootComparesLiteralKeysOfCleanupTask(
+      String taskLocation, String root, boolean denied) {
+    // A raw storage root is refused when its literal key is under a pending cleanup's key, but a
+    // cleanup whose literal key is under the root does not block it (only the root is allocated).
+    session.beginTransaction();
+    createCleanupTask(taskLocation);
+    session.getTransaction().commit();
+    NormalizedURL url = NormalizedURL.from(root);
+    if (denied) {
+      assertPendingCleanupDenied(() -> externalLocationUtils.getMapResourceIdsForPath(url, true));
+    } else {
+      assertThat(externalLocationUtils.getMapResourceIdsForPath(url, true)).isEmpty();
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
   public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
     NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");
@@ -1696,8 +2419,9 @@ public class ExternalLocationUtilsTest {
   }
 
   /**
-   * The alias scan skips stored S3 and GCS locations without a storage identity marker, so those
-   * must be their own identity. A new fold in storageIdentity fails here until its marker is added.
+   * For a plain path, the alias scan skips stored S3 and GCS locations that match no alias pattern,
+   * so those must be their own identity. A new fold in storageIdentity fails here until its pattern
+   * is added.
    */
   @ParameterizedTest
   @ValueSource(
@@ -1710,13 +2434,13 @@ public class ExternalLocationUtilsTest {
         "gs://bucket/root/gcs-table",
         "gs://bucket/root/a_b/c+d"
       })
-  public void markerFreeLocationIsItsOwnStorageIdentity(String location) {
+  public void locationWithoutAliasSpellingIsItsOwnStorageIdentity(String location) {
     NormalizedURL url = NormalizedURL.from(location);
-    assertThat(ExternalLocationUtils.STORAGE_IDENTITY_MARKERS).noneMatch(url.toString()::contains);
+    assertThat(hasAliasSpelling(url)).isFalse();
     assertThat(ExternalLocationUtils.storageIdentity(url)).isEqualTo(url);
   }
 
-  /** Each marker is needed: a location that contains it can have another identity. */
+  /** A location with an escape, a query or a fragment can have another identity, so it is read. */
   @ParameterizedTest
   @ValueSource(
       strings = {
@@ -1725,9 +2449,17 @@ public class ExternalLocationUtilsTest {
         "s3://bucket/root/orders#x",
         "gs://bucket/root/gcs%2Dtable"
       })
-  public void markedLocationCanDifferFromItsStorageIdentity(String location) {
+  public void locationWithAliasSpellingCanDifferFromItsStorageIdentity(String location) {
     NormalizedURL url = NormalizedURL.from(location);
+    assertThat(hasAliasSpelling(url)).isTrue();
     assertThat(ExternalLocationUtils.storageIdentity(url)).isNotEqualTo(url);
+  }
+
+  /** Matches the SQL LIKE patterns of the alias scan, which use {@code !} as the escape. */
+  private static boolean hasAliasSpelling(NormalizedURL url) {
+    return ExternalLocationUtils.ALIAS_SPELLING_PATTERNS.stream()
+        .map(like -> like.replace("!%", "\0").replace("%", "\\E.*\\Q").replace("\0", "%"))
+        .anyMatch(like -> url.toString().matches("\\Q" + like + "\\E"));
   }
 
   private static boolean fullScanPendingCleanupOverlap(List<String> pending, NormalizedURL path) {

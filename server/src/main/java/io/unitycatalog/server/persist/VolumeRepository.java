@@ -93,7 +93,9 @@ public class VolumeRepository {
                 !storageLocation.isCloudStorageRoot(),
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
-            ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
+            repositories
+                .getExternalLocationUtils()
+                .validateExternalStorageAvailable(session, storageLocation);
             repositories
                 .getStorageLocationValidator()
                 .validateLocation(

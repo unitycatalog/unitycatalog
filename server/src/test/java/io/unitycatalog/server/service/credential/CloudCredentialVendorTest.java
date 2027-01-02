@@ -535,18 +535,22 @@ public class CloudCredentialVendorTest {
    * {@link #S3_ENDPOINT} when the credential is S3-compatible, or no external location when empty.
    */
   private void locate(Optional<CredentialDAO> credential) {
-    doReturn(
-            credential.map(
-                dao ->
-                    new LocationCredential(
-                        ExternalLocationDAO.builder()
-                            .name("location")
-                            .endpoint(
-                                dao.getCredentialType() == CredentialType.S3_COMPATIBLE
-                                    ? S3_ENDPOINT
-                                    : null)
-                            .build(),
-                        dao)))
+    Optional<LocationCredential> found =
+        credential.map(
+            dao ->
+                new LocationCredential(
+                    ExternalLocationDAO.builder()
+                        .name("location")
+                        .endpoint(
+                            dao.getCredentialType() == CredentialType.S3_COMPATIBLE
+                                ? S3_ENDPOINT
+                                : null)
+                        .build(),
+                    dao));
+    // A client's lookup also checks that the path is not an alias of managed storage.
+    lenient().doReturn(found).when(externalLocationUtils).getClientCredentialForPath(any());
+    lenient()
+        .doReturn(found)
         .when(externalLocationUtils)
         .getExternalLocationCredentialForPath(any());
   }
@@ -574,7 +578,7 @@ public class CloudCredentialVendorTest {
                           .build(),
                       credentialDAO)))
           .when(externalLocationUtils)
-          .getExternalLocationCredentialForPath(any());
+          .getClientCredentialForPath(any());
       credentialsOperations =
           new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
       assertThat(
@@ -1029,7 +1033,7 @@ public class CloudCredentialVendorTest {
                 new LocationCredential(
                     ExternalLocationDAO.builder().name("location").build(), credentialDAO)))
         .when(externalLocationUtils)
-        .getExternalLocationCredentialForPath(any());
+        .getClientCredentialForPath(any());
 
     assertThatThrownBy(() -> vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY))
         .isInstanceOf(BaseException.class)

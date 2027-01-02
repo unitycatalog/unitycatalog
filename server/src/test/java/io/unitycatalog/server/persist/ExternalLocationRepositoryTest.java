@@ -143,7 +143,7 @@ class ExternalLocationRepositoryTest {
           .extracting(e -> ((BaseException) e).getErrorCode())
           .isEqualTo(ErrorCode.INVALID_ARGUMENT);
       assertThat(
-              new ExternalLocationUtils(testDatabase.sessionFactory())
+              new ExternalLocationUtils(testDatabase.sessionFactory(), List.of())
                   .getMapResourceIdsForPath(NormalizedURL.from("s3://bucket/a/b/table")))
           .containsExactlyEntriesOf(
               Map.of(SecurableType.EXTERNAL_LOCATION, UUID.fromString(parentId)));

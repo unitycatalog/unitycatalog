@@ -64,8 +64,8 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
   /**
    * {@inheritDoc}
    *
-   * @throws BaseException if the path is null or a cloud storage root, or credentials cannot be
-   *     generated
+   * @throws BaseException if the path is null or a cloud storage root, a client's path reaches
+   *     managed storage through a different spelling, or credentials cannot be generated
    */
   @Override
   public TemporaryCredentials vendCredential(
@@ -74,7 +74,10 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
         path,
         privileges,
         use,
-        () -> externalLocationUtils.getExternalLocationCredentialForPath(path));
+        () ->
+            CredentialUse.CLIENT.equals(use)
+                ? externalLocationUtils.getClientCredentialForPath(path)
+                : externalLocationUtils.getExternalLocationCredentialForPath(path));
   }
 
   @Override
