@@ -76,6 +76,64 @@ def convert_json_argument(
     return _convert_json_scalar(name, value, column_type, _convert_json_value)
 
 
+# The DATE and TIMESTAMP text that a SQL cast reads: fields may have one digit, and the month, the
+# day and the time may be left out. ISO 8601 parsing needs two digits and the whole date.
+_SQL_DATE_RE = re.compile(
+    r"(\d{4})(?:-(\d{1,2})(?:-(\d{1,2})(?:[ T](.*))?)?)?", re.ASCII | re.DOTALL
+)
+_SQL_TIME_RE = re.compile(
+    r"(\d{1,2})(?::(\d{1,2})(?::(\d{1,2})(?:\.(\d*))?)?)?"
+    r" *(?:(Z|UTC|GMT)|([+-])(\d{1,2})(?::?(\d{1,2}))?)?",
+    re.ASCII,
+)
+
+
+def _sql_datetime_to_iso(text: str, column_type: str) -> str:
+    """
+    Rewrites the text of a DATE, TIMESTAMP or TIMESTAMP_NTZ default in ISO 8601 form, or returns
+    it unchanged if it has another form. As in a SQL cast, a DATE ignores what follows the day,
+    and a TIMESTAMP_NTZ ignores the time zone.
+    """
+    date_match = _SQL_DATE_RE.fullmatch(text.strip())
+    if not date_match:
+        return text
+    year, month, day, rest = date_match.groups()
+    date = f"{year}-{int(month or 1):02}-{int(day or 1):02}"
+    if column_type == "DATE" or not rest:
+        return date
+    time_match = _SQL_TIME_RE.fullmatch(rest)
+    if not time_match:
+        return text
+    hour, minute, second, fraction, utc, sign, zone_hour, zone_minute = time_match.groups()
+    result = f"{date}T{int(hour):02}:{int(minute or 0):02}:{int(second or 0):02}"
+    if fraction:
+        result += f".{fraction[:6]:0<6}"
+    if column_type == "TIMESTAMP_NTZ":
+        return result
+    if utc:
+        return result + "+00:00"
+    if sign:
+        return result + f"{sign}{int(zone_hour):02}:{int(zone_minute or 0):02}"
+    return result
+
+
+def convert_sql_default(
+    name: str, value: Any, column_type: Union[str, Dict[str, Any], None]
+) -> Any:
+    """
+    Convert the parsed value of a parameter's literal default like `convert_json_argument`, except
+    that a string is read as SQL casts it to the parameter's type: a DATE or TIMESTAMP may have
+    one-digit fields, such as '2023-1-5', and a BINARY gets the UTF-8 bytes of the string.
+    """
+    if isinstance(value, str) and isinstance(column_type, str):
+        scalar_type = column_type.upper()
+        if scalar_type == "BINARY":
+            return value.encode("utf-8")
+        if scalar_type in ("DATE", "TIMESTAMP", "TIMESTAMP_NTZ"):
+            value = _sql_datetime_to_iso(value, scalar_type)
+    return convert_json_argument(name, value, column_type)
+
+
 def _convert_json_scalar(
     name: str, value: Any, column_type: Optional[str], convert: Callable[[Any, str], Any]
 ) -> Any:

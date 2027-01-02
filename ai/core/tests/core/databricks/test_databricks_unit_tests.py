@@ -2022,6 +2022,49 @@ def test_local_execution_fills_omitted_literal_defaults():
     assert (result.value, result.error) == ("hello lit 7", None)
 
 
+@pytest.mark.parametrize(
+    ("type_name", "default", "expected"),
+    [
+        (ColumnTypeName.DATE, "'2023-1-5'", datetime.date(2023, 1, 5)),
+        (ColumnTypeName.DATE, "'2023-1'", datetime.date(2023, 1, 1)),
+        (ColumnTypeName.DATE, "'2023-1-5 10:30:00'", datetime.date(2023, 1, 5)),
+        (ColumnTypeName.TIMESTAMP, "'2023-1-5'", datetime.datetime(2023, 1, 5)),
+        (
+            ColumnTypeName.TIMESTAMP,
+            "'2023-1-5 9:3:7.5 +1:00'",
+            datetime.datetime(
+                2023, 1, 5, 9, 3, 7, 500000, datetime.timezone(datetime.timedelta(hours=1))
+            ),
+        ),
+        (
+            ColumnTypeName.TIMESTAMP_NTZ,
+            "'2023-1-5T9:3:7Z'",
+            datetime.datetime(2023, 1, 5, 9, 3, 7),
+        ),
+        (ColumnTypeName.BINARY, "'abc'", b"abc"),
+    ],
+)
+def test_local_execution_reads_omitted_default_as_sql(type_name, default, expected):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = _function_with_default(
+        type_name, type_name.value.lower(), default, "import datetime\nreturn repr(x)"
+    )
+
+    result = client._execute_uc_functions_with_local(info, {"q": "hello"})
+
+    assert (result.value, result.error) == (repr(expected), None)
+
+
+@pytest.mark.parametrize("default", ["'2023-13-5'", "'5/1/2023'"])
+def test_local_execution_rejects_omitted_default_that_is_no_date(default):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+
+    with pytest.raises(ValueError, match="Parameter x should be of type DATE"):
+        client._execute_uc_functions_with_local(
+            _function_with_default(ColumnTypeName.DATE, "date", default), {"q": "hello"}
+        )
+
+
 def test_local_execution_fills_omitted_interval_default():
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
     info = _function_with_default(

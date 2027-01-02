@@ -40,7 +40,11 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     is_null_default,
     process_function_parameter_defaults,
 )
-from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
+from unitycatalog.ai.core.utils.json_argument_utils import (
+    _parameter_type,
+    convert_json_argument,
+    convert_sql_default,
+)
 from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
@@ -936,7 +940,7 @@ def _local_execution_arguments(
     gets the Python types it gets when Databricks runs it: a DATE or TIMESTAMP string becomes a
     `datetime.date` or `datetime.datetime`, a BINARY string, which the client reads as base64,
     becomes `bytes`, and a DECIMAL number becomes a `Decimal`, also inside ARRAY, MAP and STRUCT
-    arguments.
+    arguments. A default is SQL, not JSON, so `convert_sql_default` converts it.
     """
     params = (function_info.input_params and function_info.input_params.parameters) or []
     arguments = process_function_parameter_defaults(function_info, parameters)
@@ -952,7 +956,9 @@ def _local_execution_arguments(
             )
     param_types = {param.name: _parameter_type(param) for param in params}
     return {
-        name: convert_json_argument(name, value, param_types.get(name))
+        name: (convert_json_argument if name in parameters else convert_sql_default)(
+            name, value, param_types.get(name)
+        )
         for name, value in arguments.items()
     }
 
