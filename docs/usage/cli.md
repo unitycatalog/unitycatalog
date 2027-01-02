@@ -434,7 +434,7 @@ Here's an example:
 bin/uc schema create \
   --catalog my_catalog \
   --name my_schema \
-  --comment "My Schema"
+  --comment "My Schema" \
   --properties '{"key1": "value1", "key2": "value2"}'
 ```
 
@@ -694,7 +694,7 @@ You can update an existing volume using:
 ```sh
 bin/uc volume update \
   --full_name <catalog>.<schema>.<volume> \ # (1)
-  --new_name <new_name> \ # (2)
+  [--new_name <new_name>] \ # (2)
   [--comment <comment>] # (3)
 ```
 
@@ -904,13 +904,15 @@ You can update the comment or name of a registered models using:
 ```sh
 bin/uc registered_model update \
   --full_name <full_name> \ # (1)
-  --new_name <new_name> \ # (2)
+  [--new_name <new_name>] \ # (2)
   [--comment <comment>] # (3)
 ```
 
 1. `full_name`: The full name of the model, which is a concatenation of the catalog name, schema name, and model name separated by dots (e.g., `catalog_name.schema_name.model_name`).
 2. `new_name`: _\[Optional\]_ The new name of the registered model.
 3. `comment`: _\[Optional\]_ The description of the registered model.
+
+!!! note "At least one of the optional parameters must be specified."
 
 Read more in the [Models](models.md) documentation.
 
