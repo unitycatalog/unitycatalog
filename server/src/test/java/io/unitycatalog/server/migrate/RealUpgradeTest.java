@@ -13,6 +13,9 @@ import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.URI;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -23,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -256,5 +260,66 @@ public class RealUpgradeTest {
         });
     assertThat(SchemaSnapshot.of(db.dataSource()))
         .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  /**
+   * A server that cannot bind the port it is given exits, and is started again on another pair. The
+   * test holds the first pair's port with a listener that accepts nothing, as a process that took
+   * the port would, and runs a release and this commit's server, each of which prints the JDK's
+   * {@code BindException} then (this commit's server first prints Armeria's {@code
+   * ServerPortBindException}). The test does not show which text ended the attempt; {@link
+   * #bindFailureIsRecognisedFromEachTextAlone} does.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"v0.7.0", "HEAD"})
+  @EnabledIfEnvironmentVariable(named = "UC_TEST_UPGRADES", matches = "true")
+  void serverIsStartedAgainWhenItsPortIsTaken(
+      String release, @TempDir Path workDir, @TempDir Path storageRoot) throws IOException {
+    try (ServerSocket taken = holdFreePortPair()) {
+      AtomicBoolean firstPair = new AtomicBoolean(true);
+      List<String> served = new ArrayList<>();
+      OldServer.run(
+          release,
+          db,
+          workDir,
+          storageRoot,
+          () -> firstPair.getAndSet(false) ? taken.getLocalPort() : OldServer.freePortPair(),
+          api -> served.add(api.getBaseUri()));
+      assertThat(served).hasSize(1);
+      assertThat(URI.create(served.get(0)).getPort()).isNotEqualTo(taken.getLocalPort());
+    }
+  }
+
+  /**
+   * A child that cannot bind a port prints the JDK's {@code BindException}, or Armeria's {@code
+   * ServerPortBindException} alone: over Netty's native transport its cause is not a JDK exception.
+   * Each text is enough for the old server to be started again.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "Caused by: java.net.BindException: Address already in use",
+        "com.linecorp.armeria.server.ServerPortBindException: Failed to bind to http at"
+            + " 0.0.0.0/0.0.0.0:32965"
+      })
+  void bindFailureIsRecognisedFromEachTextAlone(String line) {
+    assertThat(OldServer.isBindFailure(line)).isTrue();
+  }
+
+  @Test
+  void otherOutputIsNotABindFailure() {
+    assertThat(OldServer.isBindFailure("java.io.IOException: Connection refused")).isFalse();
+  }
+
+  /** Listens on a port whose next port is free, and accepts no connection. */
+  private static ServerSocket holdFreePortPair() throws IOException {
+    while (true) {
+      ServerSocket first = new ServerSocket(0);
+      try (ServerSocket second = new ServerSocket(first.getLocalPort() + 1)) {
+        return first;
+      } catch (IOException | IllegalArgumentException e) {
+        first.close();
+      }
+    }
   }
 }

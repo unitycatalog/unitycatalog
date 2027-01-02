@@ -20,6 +20,7 @@ import com.linecorp.armeria.common.util.TimeoutMode;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServerPortBindException;
 import com.linecorp.armeria.server.ServiceConfig;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.Decorator;
@@ -42,6 +43,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +51,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -67,6 +70,8 @@ class EventLoopStallTest {
    * must still be waiting, stay fixed.
    */
   private static final long WAIT_SECONDS = 30;
+
+  private static final int MAX_START_ATTEMPTS = 3;
 
   /**
    * The request timeout of a held request, on the server and in the client: long enough for a
@@ -92,17 +97,20 @@ class EventLoopStallTest {
     // Two threads: the second stream needs one while the first is still held.
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(2).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(new Properties()),
-            blockingTaskExecutor);
-    builder.withSecurityDecorators(passThrough, blockingAuth);
-    builder.annotate("probe", new Probe(fastEntered));
-
-    Server server = builder.build();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(new Properties()),
+                      blockingTaskExecutor);
+              builder.withSecurityDecorators(passThrough, blockingAuth);
+              builder.annotate("probe", new Probe(fastEntered));
+              return builder.build();
+            });
     assertSecondStreamOverlaps(
         server, blockingTaskExecutor, entered, release, fastEntered, "the blocking decorator");
   }
@@ -117,16 +125,19 @@ class EventLoopStallTest {
     // useBlockingTaskExecutor can move the handler off the event loop.
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(2).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(new Properties()),
-            blockingTaskExecutor);
-    builder.annotate("probe", new BlockingProbe(entered, release, fastEntered));
-
-    Server server = builder.build();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(new Properties()),
+                      blockingTaskExecutor);
+              builder.annotate("probe", new BlockingProbe(entered, release, fastEntered));
+              return builder.build();
+            });
     assertSecondStreamOverlaps(
         server, blockingTaskExecutor, entered, release, fastEntered, "the blocking handler");
   }
@@ -139,18 +150,20 @@ class EventLoopStallTest {
     DecoratingHttpServiceFunction passThrough = (delegate, ctx, req) -> delegate.serve(ctx, req);
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(1).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(new Properties()),
-            blockingTaskExecutor);
-    builder.withSecurityDecorators(passThrough, passThrough);
-    builder.annotate("probe", new ThreadProbe());
-
-    Server server = builder.build();
-    server.start().join();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(new Properties()),
+                      blockingTaskExecutor);
+              builder.withSecurityDecorators(passThrough, passThrough);
+              builder.annotate("probe", new ThreadProbe());
+              return builder.build();
+            });
     try {
       WebClient client = WebClient.of("h2c://127.0.0.1:" + server.activeLocalPort());
       AggregatedHttpResponse response =
@@ -294,18 +307,20 @@ class EventLoopStallTest {
     CountDownLatch release = new CountDownLatch(1);
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(2).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(properties),
-            blockingTaskExecutor);
-    builder.annotate("probe", new BlockingProbe(entered, release, new CountDownLatch(1)));
-
-    Server server = builder.build();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(properties),
+                      blockingTaskExecutor);
+              builder.annotate("probe", new BlockingProbe(entered, release, new CountDownLatch(1)));
+              return builder.build();
+            });
     try {
-      server.start().join();
       int port = server.activeLocalPort();
       WebClient client =
           WebClient.builder("h2c://127.0.0.1:" + port)
@@ -359,18 +374,20 @@ class EventLoopStallTest {
     // One thread, held by the first request, so the second waits in the executor queue.
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(1).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(new Properties()),
-            blockingTaskExecutor);
-    builder.withSecurityDecorators(passThrough, blockingAuth);
-    builder.annotate("probe", new Probe(fastEntered));
-
-    Server server = builder.build();
-    server.start().join();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(new Properties()),
+                      blockingTaskExecutor);
+              builder.withSecurityDecorators(passThrough, blockingAuth);
+              builder.annotate("probe", new Probe(fastEntered));
+              return builder.build();
+            });
     try {
       // One client, so every request is a stream on the same connection and the server reads
       // their frames in order.
@@ -431,18 +448,20 @@ class EventLoopStallTest {
     // One thread, so each drain below runs after every task queued before it.
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(1).build();
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            findAvailablePort(),
-            "/api/",
-            "/control/",
-            new ServerProperties(new Properties()),
-            blockingTaskExecutor);
-    builder.withSecurityDecorators(passThrough, blockingAuth);
-    builder.annotate("probe", new Probe(handlerEntered));
-
-    Server server = builder.build();
-    server.start().join();
+    Server server =
+        startServer(
+            port -> {
+              ArmeriaServerBuilder builder =
+                  new ArmeriaServerBuilder(
+                      port,
+                      "/api/",
+                      "/control/",
+                      new ServerProperties(new Properties()),
+                      blockingTaskExecutor);
+              builder.withSecurityDecorators(passThrough, blockingAuth);
+              builder.annotate("probe", new Probe(handlerEntered));
+              return builder.build();
+            });
     try {
       WebClient client =
           WebClient.builder("h2c://127.0.0.1:" + server.activeLocalPort())
@@ -511,6 +530,26 @@ class EventLoopStallTest {
     }
   }
 
+  /**
+   * Builds a server on a port picked by {@link #findAvailablePort()} and starts it. The port is
+   * only free when picked, so another process can bind it before the server does; that start is
+   * retried with a fresh port. Any other failure is rethrown at once.
+   */
+  private static Server startServer(IntFunction<Server> serverOnPort) throws Exception {
+    for (int attempt = 1; ; attempt++) {
+      Server server = serverOnPort.apply(findAvailablePort());
+      try {
+        server.start().join();
+        return server;
+      } catch (CompletionException e) {
+        server.stop().join();
+        if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+          throw e;
+        }
+      }
+    }
+  }
+
   private static void assertSecondStreamOverlaps(
       Server server,
       BlockingTaskExecutor blockingTaskExecutor,
@@ -519,7 +558,6 @@ class EventLoopStallTest {
       CountDownLatch fastEntered,
       String blockedOn)
       throws Exception {
-    server.start().join();
     try {
       int port = server.activeLocalPort();
       // h2c prior knowledge, one connection: both calls are streams on the same channel, which is

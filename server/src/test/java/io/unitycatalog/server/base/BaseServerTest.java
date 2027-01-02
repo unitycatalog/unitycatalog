@@ -218,7 +218,7 @@ public abstract class BaseServerTest {
    * held open at once so the OS cannot return the same port twice, which a pair of sequential
    * {@code ServerSocket(0)} calls can, since each closes before the next opens.
    */
-  private static int[] findTwoAvailablePorts() throws IOException {
+  protected static int[] findTwoAvailablePorts() throws IOException {
     try (ServerSocket first = new ServerSocket(0);
         ServerSocket second = new ServerSocket(0)) {
       return new int[] {first.getLocalPort(), second.getLocalPort()};

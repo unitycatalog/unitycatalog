@@ -21,6 +21,7 @@ import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.observability.UcMetric;
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -28,6 +29,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -35,9 +39,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,6 +51,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
@@ -664,5 +673,47 @@ public class TestUtils {
          "summary": {"operation": "append"}, "manifest-list": "%s/metadata/snap-%d.avro"}\
         """
             .formatted(id, parent, sequenceNumber, id * 1000, tableLocation, id));
+  }
+
+  /**
+   * The text of a Log4j rolling log in the order it was written: every rolled {@code
+   * <baseName>-<period>-<index>.log.gz} file, oldest first, then the current {@code
+   * <baseName>.log}. The shipped configuration rolls {@code server.log} every hour, so a test that
+   * reads only the current file can miss a line the roll moved into an archive. Read only after the
+   * log's writer has stopped, since Log4j compresses a rolled file in the background. Files of
+   * other logs in the folder, such as the audit log, are ignored.
+   *
+   * @param logDir the folder that holds the log
+   * @param baseName the log's name without its extension, such as {@code server}
+   * @return the text of every file of the log
+   * @throws NoSuchFileException if the folder holds no file of the log at all
+   */
+  public static String readRollingLog(Path logDir, String baseName) throws IOException {
+    Pattern rolled = Pattern.compile(Pattern.quote(baseName) + "-(.+)-(\\d+)\\.log\\.gz");
+    record Archive(Path file, String period, int index) {}
+    List<Archive> archives = new ArrayList<>();
+    try (var files = Files.list(logDir)) {
+      for (Path file : (Iterable<Path>) files::iterator) {
+        Matcher match = rolled.matcher(file.getFileName().toString());
+        if (match.matches()) {
+          archives.add(new Archive(file, match.group(1), Integer.parseInt(match.group(2))));
+        }
+      }
+    }
+    archives.sort(Comparator.comparing(Archive::period).thenComparingInt(Archive::index));
+    Path current = logDir.resolve(baseName + ".log");
+    if (archives.isEmpty() && !Files.exists(current)) {
+      throw new NoSuchFileException(current.toString());
+    }
+    StringBuilder text = new StringBuilder();
+    for (Archive archive : archives) {
+      try (var in = new GZIPInputStream(Files.newInputStream(archive.file()))) {
+        text.append(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+      }
+    }
+    if (Files.exists(current)) {
+      text.append(Files.readString(current));
+    }
+    return text.toString();
   }
 }

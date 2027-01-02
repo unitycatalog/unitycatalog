@@ -5,12 +5,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServerPortBindException;
 import com.linecorp.armeria.server.healthcheck.HealthCheckService;
 import io.unitycatalog.server.base.ServerConfig;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,6 +27,8 @@ import org.junit.jupiter.api.Test;
  */
 public class HealthCheckEndpointsIntegrationTest {
 
+  private static final int MAX_START_ATTEMPTS = 3;
+
   private final AtomicBoolean dbReachable = new AtomicBoolean(false);
   private DbReadinessChecker checker;
   private Server server;
@@ -33,31 +37,43 @@ public class HealthCheckEndpointsIntegrationTest {
 
   @BeforeEach
   public void setUp() throws IOException {
-    int[] ports = findTwoFreePorts();
-    int apiPort = ports[0];
-    int observabilityPort = ports[1];
     checker = new DbReadinessChecker(dbReachable::get, Duration.ofSeconds(5));
-    server =
-        Server.builder()
-            .http(apiPort)
-            // Second port on the SAME server; the observability endpoints bind to its port-based
-            // virtual host below.
-            .http(observabilityPort)
-            // A drain window so a graceful stop() keeps the ports open long enough to observe the
-            // HealthCheckService 503 flip.
-            .gracefulShutdownTimeout(Duration.ofMillis(500), Duration.ofSeconds(3))
-            // Root banner on the default virtual host stands in for the API surface on the API
-            // port.
-            .service("/", (ctx, req) -> HttpResponse.of("Hello, Unity Catalog!"))
-            .virtualHost(observabilityPort)
-            .service("/livez", HealthCheckService.of())
-            .service(
-                "/readyz", HealthCheckService.builder().checkers(checker.healthChecker()).build())
-            .and()
-            .build();
-    server.start().join();
-    observabilityServerConfig = new ServerConfig("http://127.0.0.1:" + observabilityPort, "");
-    apiServerConfig = new ServerConfig("http://127.0.0.1:" + apiPort, "");
+    for (int attempt = 1; server == null; attempt++) {
+      int[] ports = findTwoFreePorts();
+      int apiPort = ports[0];
+      int observabilityPort = ports[1];
+      Server candidate =
+          Server.builder()
+              .http(apiPort)
+              // Second port on the SAME server; the observability endpoints bind to its port-based
+              // virtual host below.
+              .http(observabilityPort)
+              // A drain window so a graceful stop() keeps the ports open long enough to observe
+              // the HealthCheckService 503 flip.
+              .gracefulShutdownTimeout(Duration.ofMillis(500), Duration.ofSeconds(3))
+              // Root banner on the default virtual host stands in for the API surface on the API
+              // port.
+              .service("/", (ctx, req) -> HttpResponse.of("Hello, Unity Catalog!"))
+              .virtualHost(observabilityPort)
+              .service("/livez", HealthCheckService.of())
+              .service(
+                  "/readyz", HealthCheckService.builder().checkers(checker.healthChecker()).build())
+              .and()
+              .build();
+      try {
+        candidate.start().join();
+      } catch (CompletionException e) {
+        // The ports were free when picked; another process may bind one before the server does.
+        candidate.stop().join();
+        if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+          throw e;
+        }
+        continue;
+      }
+      server = candidate;
+      observabilityServerConfig = new ServerConfig("http://127.0.0.1:" + observabilityPort, "");
+      apiServerConfig = new ServerConfig("http://127.0.0.1:" + apiPort, "");
+    }
   }
 
   @AfterEach

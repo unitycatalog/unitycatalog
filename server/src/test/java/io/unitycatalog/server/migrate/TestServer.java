@@ -3,6 +3,7 @@ package io.unitycatalog.server.migrate;
 import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
 import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 
+import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.base.ServerConfig;
@@ -17,6 +18,7 @@ import java.io.UncheckedIOException;
 import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.util.Properties;
+import java.util.concurrent.CompletionException;
 
 /**
  * The current server, in this process, on a {@link TestDatabase}: built like {@code
@@ -24,6 +26,8 @@ import java.util.Properties;
  * throws what the server throws when it refuses the database's schema.
  */
 final class TestServer implements AutoCloseable {
+
+  private static final int MAX_START_ATTEMPTS = 3;
 
   private final UnityCatalogServer server;
   private final int port;
@@ -68,42 +72,55 @@ final class TestServer implements AutoCloseable {
         configurationFolder);
   }
 
-  /** Starts a server on {@code configurator}, with server.opensharing.enabled as given. */
+  /**
+   * Starts a server on {@code configurator}, with server.opensharing.enabled as given. The port is
+   * only free when picked, so a start that fails to bind it is retried on a fresh port, up to
+   * {@link #MAX_START_ATTEMPTS} times; any other failure is thrown at once. {@code configurator} is
+   * reused across attempts, since closing a server leaves an injected one open.
+   */
   static TestServer start(
       HibernateConfigurator configurator,
       boolean openSharingEnabled,
       Path storageRoot,
       Path configurationFolder) {
     try {
-      int port;
-      try (ServerSocket socket = new ServerSocket(0)) {
-        port = socket.getLocalPort();
-      }
-      Properties properties = new Properties();
-      properties.setProperty(Property.SERVER_ENV.getKey(), "test");
-      properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
-      properties.setProperty(Property.TABLE_STORAGE_ROOT.getKey(), storageRoot.toUri().toString());
-      properties.setProperty(Property.EXTERNAL_LOCAL_ROOTS.getKey(), storageRoot.toString());
-      properties.setProperty(
-          Property.OPENSHARING_ENABLED.getKey(), String.valueOf(openSharingEnabled));
-      if (openSharingEnabled) {
+      for (int attempt = 1; ; attempt++) {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+          port = socket.getLocalPort();
+        }
+        Properties properties = new Properties();
+        properties.setProperty(Property.SERVER_ENV.getKey(), "test");
+        properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
         properties.setProperty(
-            Property.OPENSHARING_PUBLIC_URL.getKey(), "http://localhost:" + port);
+            Property.TABLE_STORAGE_ROOT.getKey(), storageRoot.toUri().toString());
+        properties.setProperty(Property.EXTERNAL_LOCAL_ROOTS.getKey(), storageRoot.toString());
+        properties.setProperty(
+            Property.OPENSHARING_ENABLED.getKey(), String.valueOf(openSharingEnabled));
+        if (openSharingEnabled) {
+          properties.setProperty(
+              Property.OPENSHARING_PUBLIC_URL.getKey(), "http://localhost:" + port);
+        }
+        UnityCatalogServer server =
+            UnityCatalogServer.builder()
+                .port(port)
+                .serverProperties(new ServerProperties(properties))
+                .hibernateConfigurator(configurator)
+                .configurationFolder(configurationFolder)
+                .build();
+        try {
+          server.start();
+        } catch (Throwable t) {
+          server.close();
+          if (t instanceof CompletionException
+              && t.getCause() instanceof ServerPortBindException
+              && attempt < MAX_START_ATTEMPTS) {
+            continue;
+          }
+          throw t;
+        }
+        return new TestServer(server, port, configurationFolder);
       }
-      UnityCatalogServer server =
-          UnityCatalogServer.builder()
-              .port(port)
-              .serverProperties(new ServerProperties(properties))
-              .hibernateConfigurator(configurator)
-              .configurationFolder(configurationFolder)
-              .build();
-      try {
-        server.start();
-      } catch (Throwable t) {
-        server.close();
-        throw t;
-      }
-      return new TestServer(server, port, configurationFolder);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
