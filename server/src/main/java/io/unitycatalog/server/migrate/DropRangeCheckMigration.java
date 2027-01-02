@@ -35,9 +35,17 @@ abstract class DropRangeCheckMigration extends BaseJavaMigration {
        AND cc.constraint_name = tc.constraint_name
       WHERE tc.constraint_type = 'CHECK'
         AND tc.table_schema = %s
-        AND LOWER(tc.table_name) = ?
+        AND %s = ?
         AND cc.check_clause = ?
       """;
+
+  /**
+   * The table name of {@link #STANDARD_LOOKUP} in lower case on H2. H2's {@code LOWER()} follows
+   * the JVM's default locale: in Turkish or Azerbaijani it turns the I of UC_FUNCTIONS into a
+   * dotless i, and the lookup finds nothing. The steps' tables have ASCII names.
+   */
+  private static final String H2_TABLE_NAME =
+      "TRANSLATE(tc.table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 
   private static final String POSTGRES_LOOKUP =
       """
@@ -131,8 +139,8 @@ abstract class DropRangeCheckMigration extends BaseJavaMigration {
       Connection connection, DatabaseKind kind, String expectedClause) throws SQLException {
     String lookupSql =
         switch (kind) {
-          case H2 -> STANDARD_LOOKUP.formatted("CURRENT_SCHEMA");
-          case MYSQL -> STANDARD_LOOKUP.formatted("DATABASE()");
+          case H2 -> STANDARD_LOOKUP.formatted("CURRENT_SCHEMA", H2_TABLE_NAME);
+          case MYSQL -> STANDARD_LOOKUP.formatted("DATABASE()", "LOWER(tc.table_name)");
           case POSTGRESQL -> POSTGRES_LOOKUP;
         };
     List<String> names = new ArrayList<>();

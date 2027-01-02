@@ -148,10 +148,6 @@ public final class SchemaMigrator implements AutoCloseable {
   private static final int POOL_SIZE = 4;
 
   private final DataSource dataSource;
-
-  /** {@link #dataSource} for running and checking the steps. */
-  private final DataSource stepsDataSource;
-
   private final DatabaseKind kind;
   private final SchemaTrack track;
   private final String[] locations;
@@ -521,8 +517,6 @@ public final class SchemaMigrator implements AutoCloseable {
       HikariDataSource ownedPool) {
     requireCurrentSchema(dataSource, kind, track);
     this.dataSource = dataSource;
-    this.stepsDataSource =
-        kind == DatabaseKind.H2 ? LocaleIndependentLookups.on(dataSource) : dataSource;
     this.kind = kind;
     this.track = track;
     List<String> locations = new ArrayList<>();
@@ -609,7 +603,7 @@ public final class SchemaMigrator implements AutoCloseable {
   /** This build's Flyway configuration; tests add callbacks to it. */
   FluentConfiguration flyway() {
     return Flyway.configure()
-        .dataSource(stepsDataSource)
+        .dataSource(dataSource)
         .locations(locations)
         .javaMigrations(javaSteps.toArray(JavaMigration[]::new))
         .table(track.historyTable())
@@ -1330,8 +1324,7 @@ public final class SchemaMigrator implements AutoCloseable {
         if (migration instanceof DropRangeCheckMigration drop
             && step.equals(migration.getVersion().getVersion())
             && existingTables.contains(drop.table())) {
-          String droppedKey =
-              constraintKey(drop.table(), drop.verifySingleMatch(stepsDataSource, kind));
+          String droppedKey = constraintKey(drop.table(), drop.verifySingleMatch(dataSource, kind));
           available.remove(droppedKey);
           mysqlCheckConstraints.remove(droppedKey);
         }
