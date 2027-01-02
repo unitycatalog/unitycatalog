@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.interfaces.DecodedJWT;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.exception.BaseException;
@@ -29,7 +31,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -1085,6 +1092,69 @@ public class SchemaMigratorTest {
 
     assertThat(migrator.upgradeSchema()).isOne();
     assertThat(migrator.recordedVersion()).isEqualTo("1000");
+  }
+
+  /** The real launcher mints a SCIM token on a database the upgrade has brought to this release. */
+  @Test
+  void launcherMintsAScimTokenOnAnUpgradedDatabase(@TempDir Path root) throws Exception {
+    Path source = Path.of("bin", "uc-admin-token").toAbsolutePath();
+    if (!Files.isRegularFile(source)) {
+      source = Path.of("..", "bin", "uc-admin-token").toAbsolutePath().normalize();
+    }
+    Path script = root.resolve("bin/uc-admin-token");
+    Files.createDirectories(script.getParent());
+    Files.copy(source, script);
+    assertThat(script.toFile().setExecutable(true)).isTrue();
+    Path classpath = root.resolve("server/target/classpath");
+    Files.createDirectories(classpath.getParent());
+    Files.writeString(classpath, System.getProperty("java.class.path"));
+
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    KeyPair keyPair = generator.generateKeyPair();
+    Path conf = root.resolve("etc/conf");
+    Files.createDirectories(conf);
+    Files.write(conf.resolve("private_key.der"), keyPair.getPrivate().getEncoded());
+    Files.writeString(conf.resolve("server.properties"), "");
+    String url = "jdbc:h2:file:" + root.resolve("h2db");
+    Files.writeString(
+        conf.resolve("hibernate.properties"),
+        "hibernate.connection.driver_class=org.h2.Driver\nhibernate.connection.url="
+            + url
+            + "\nhibernate.hbm2ddl.auto=update\n");
+    org.h2.jdbcx.JdbcDataSource dataSource = new org.h2.jdbcx.JdbcDataSource();
+    dataSource.setURL(url);
+    new SchemaMigrator(dataSource).upgradeSchema();
+    try (Connection connection = dataSource.getConnection();
+        Statement statement = connection.createStatement()) {
+      statement.execute(
+          "INSERT INTO uc_users (id, name, email, external_id, state, created_at) VALUES"
+              + " ('00000001-0000-0000-0000-000000000000', 'Okta', 'okta-scim', NULL, 'ENABLED',"
+              + " CURRENT_TIMESTAMP)");
+    }
+
+    Process process =
+        new ProcessBuilder(
+                script.toString(),
+                "--scim-principal",
+                "okta-scim",
+                "--idp",
+                "okta",
+                "--lifetime",
+                "P1D")
+            .directory(root.toFile())
+            .redirectErrorStream(true)
+            .start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+    assertThat(process.waitFor()).as(output).isZero();
+    Algorithm algorithm =
+        Algorithm.RSA512((RSAPublicKey) keyPair.getPublic(), (RSAPrivateKey) keyPair.getPrivate());
+    DecodedJWT token = JWT.require(algorithm).build().verify(output.trim());
+    assertThat(token.getSubject()).isEqualTo("00000001-0000-0000-0000-000000000000");
+    assertThat(token.getClaim("type").asString()).isEqualTo("SCIM");
+    assertThat(token.getClaim("idp").asString()).isEqualTo("okta");
+    assertThat(token.getExpiresAtAsInstant()).isNotNull();
   }
 
   @Test

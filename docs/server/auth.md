@@ -625,8 +625,9 @@ bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
   can, except identity provider principals: it gets 403 when it updates, deactivates or deletes one, its own included.
   Only the admin manages those. Elsewhere it gets 403.
 - It also gets 403 when it changes the `externalId` or email of an existing user, since token exchange signs in by both.
-  An update that sends the stored values again, or omits them, is accepted. The email match is exact, so a change of
-  case is refused too.
+  An update that sends the stored values again, or omits them, is accepted. The email is compared in lower case, as
+  everywhere else, so resending it in another case is accepted. A nonempty `emails` list must mark the stored email
+  `primary: true`.
 - `bin/uc-admin-token` opens the server's database from `etc/conf/hibernate.properties`, as
   `bin/start-uc-server --upgrade-schema` does, and marks the user as the identity provider's principal. That user can no
   longer sign in, and can't be marked for another identity provider. It refuses the `admin` user.

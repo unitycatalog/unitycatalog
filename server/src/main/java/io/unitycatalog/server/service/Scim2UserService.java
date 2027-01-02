@@ -188,15 +188,12 @@ public class Scim2UserService implements ScimService {
   @AuthorizeResourceKey(METASTORE)
   public UserResource updateUser(@Param("id") String id, UserResource userResource) {
     User existing = userRepository.getUser(id);
-    checkNotIdpPrincipalForScimToken(existing);
     if (!id.equals(userResource.getId())) {
       throw new Scim2RuntimeException(new ResourceConflictException("User id mismatch."));
     }
     if (Boolean.FALSE.equals(userResource.getActive())) {
       checkNotMetastoreOwner(existing);
     }
-    checkExternalIdUnchangedForScimToken(existing, userResource.getExternalId());
-    checkEmailUnchangedForScimToken(existing, userResource);
 
     UpdateUser updateUser =
         UpdateUser.builder()
@@ -205,7 +202,17 @@ public class Scim2UserService implements ScimService {
             .externalId(userResource.getExternalId())
             .build();
 
-    return asUserResource(userRepository.updateUser(id, updateUser));
+    // The SCIM token checks run on the locked row, so a concurrent mark or relink can't slip
+    // between a check and the write.
+    return asUserResource(
+        userRepository.updateUser(
+            id,
+            updateUser,
+            locked -> {
+              checkNotIdpPrincipalForScimToken(locked);
+              checkExternalIdUnchangedForScimToken(locked, userResource.getExternalId());
+              checkEmailUnchangedForScimToken(locked, userResource);
+            }));
   }
 
   @Delete("/{id}")
@@ -213,11 +220,12 @@ public class Scim2UserService implements ScimService {
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteUser(@Param("id") String id) {
     User user = userRepository.getUser(id);
-    checkNotIdpPrincipalForScimToken(user);
     checkNotMetastoreOwner(user);
+    // The principal check runs on the locked row. The grants are cleared after the delete, so a
+    // delete that check refuses leaves them as they are; a retried delete clears them.
+    userRepository.deleteUser(user.getId(), this::checkNotIdpPrincipalForScimToken);
     authorizer.clearAuthorizationsForPrincipal(
         UUID.fromString(Objects.requireNonNull(user.getId())));
-    userRepository.deleteUser(user.getId());
     return HttpResponse.of(HttpStatus.OK);
   }
 
@@ -238,13 +246,12 @@ public class Scim2UserService implements ScimService {
   private HttpResponse handleUserUpdate(String id, PatchOperation operation) {
     try {
       User user = userRepository.getUser(id);
-      checkNotIdpPrincipalForScimToken(user);
       Boolean value = operation.getValues(Boolean.class).get(0);
       if (Boolean.FALSE.equals(value)) {
         checkNotMetastoreOwner(user);
       }
       UpdateUser updateUser = UpdateUser.builder().active(value).build();
-      userRepository.updateUser(id, updateUser);
+      userRepository.updateUser(id, updateUser, this::checkNotIdpPrincipalForScimToken);
       return HttpResponse.of(HttpStatus.OK);
     } catch (ScimException | JsonProcessingException e) {
       return handleExceptionDuringPatch(e);
@@ -298,9 +305,10 @@ public class Scim2UserService implements ScimService {
   }
 
   // Token exchange signs in a user by email, so a SCIM token that changes a user's email could
-  // take it over. The match is exact, so a case variant is refused, and so are emails with no
-  // primary value. A PUT that sends the stored email again as the primary email, or sends no
-  // emails, is accepted: Okta's PUT resends the email it set. PATCH changes only active.
+  // take it over. Emails are stored lower-case, so the primary email is compared in lower case: a
+  // case variant names the same user and is accepted. Emails with no primary value are refused. A
+  // PUT that sends the stored email again as the primary email, in any case, or sends no emails,
+  // is accepted: Okta's PUT resends the email it set. PATCH changes only active.
   // TODO(#2202): replace with the owner check (an IdP edits only rows it owns).
   private void checkEmailUnchangedForScimToken(User user, UserResource userResource) {
     if (!serverProperties.isAuthorizationEnabled()) {
@@ -316,7 +324,7 @@ public class Scim2UserService implements ScimService {
             .findFirst()
             .map(Email::getValue)
             .orElse(null);
-    if (!Objects.equals(primaryEmail, user.getEmail())) {
+    if (primaryEmail == null || !Names.lower(primaryEmail).equals(user.getEmail())) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "A SCIM token can't change the email of a user: " + user.getEmail());
