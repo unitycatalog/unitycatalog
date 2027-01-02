@@ -484,7 +484,7 @@ Here's an example:
 bin/uc schema create \
   --catalog my_catalog \
   --name my_schema \
-  --comment "My Schema"
+  --comment "My Schema" \
   --properties '{"key1": "value1", "key2": "value2"}'
 ```
 
@@ -749,7 +749,7 @@ You can update an existing volume using:
 ```sh
 bin/uc volume update \
   --full_name <catalog>.<schema>.<volume> \ # (1)
-  --new_name <new_name> \ # (2)
+  [--new_name <new_name>] \ # (2)
   [--comment <comment>] # (3)
 ```
 
@@ -959,15 +959,17 @@ You can update the comment or name of a registered models using:
 ```sh
 bin/uc registered_model update \
   --full_name <full_name> \ # (1)
-  --new_name <new_name> \ # (2)
+  [--new_name <new_name>] \ # (2)
   [--comment <comment>] # (3)
 ```
 
 1. `full_name`: The full name of the model, which is a concatenation of the catalog name, schema name, and model name separated by dots (e.g., `catalog_name.schema_name.model_name`).
-2. `new_name`: _\[Optional\]_ The new name of the volume.
-3. `comment`: _\[Optional\]_ The description of the function.
+2. `new_name`: _\[Optional\]_ The new name of the registered model.
+3. `comment`: _\[Optional\]_ The description of the registered model.
 
-Read more in the [Models](models.md) documentatino.
+!!! note "At least one of the optional parameters must be specified."
+
+Read more in the [Models](models.md) documentation.
 
 ## CLI Server Configuration
 
@@ -1006,15 +1008,15 @@ bin/uc user create [options]
 
 _Required Params:_
 
-    -- name: The name of the entity.
-    -- email : The email address for the user
+    --name The name of the entity.
+    --email The email address for the user
 
 _Optional Params:_
 
-    -- server: UC Server to connect to. Default is reference server.
-    -- auth_token: PAT token to authorize uc requests.
-    -- external_id: The identity provider's id for the user
-    -- output: To indicate CLI output format preference. Supported values are json and jsonPretty.
+    --server UC Server to connect to. Default is reference server.
+    --auth_token PAT token to authorize uc requests.
+    --external_id The identity provider's id for the user
+    --output To indicate CLI output format preference. Supported values are json and jsonPretty.
 
 ### Delete User
 

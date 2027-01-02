@@ -357,7 +357,7 @@ which will return the updated metadata of the registered model:
 Additionally, you can update the comment of a model version as well:
 
 ```sh title="Comment a model version"
-bin/uc model_version --full_name unity.default.iris2 --version 1 --comment "New model version comment"
+bin/uc model_version update --full_name unity.default.iris2 --version 1 --comment "New model version comment"
 ```
 
 which will return the updated model version metadata:
