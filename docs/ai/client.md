@@ -390,7 +390,7 @@ parsing the contents of your function definition and extracting the relevant inf
 
 #### Python to SQL Compatibility Matrix
 
-`create_python_function` converts each type hint to the SQL type below. Type hints that are not listed are not supported.
+These are the common Python to SQL type mappings for `create_python_function`. Some types depend on the client, or on whether the type hint is for a parameter or the return value.
 
 | Python type hint | SQL type |
 |------------------|----------|
@@ -403,11 +403,13 @@ parsing the contents of your function definition and extracting the relevant inf
 | `datetime.date` | `DATE` |
 | `datetime.datetime` | `TIMESTAMP` |
 | `datetime.timedelta` | `INTERVAL DAY TO SECOND` |
-| `unitycatalog.ai.core.types.Variant` | `VARIANT` |
+| `unitycatalog.ai.core.types.Variant` | `VARIANT` with `DatabricksFunctionClient`. `UnitycatalogFunctionClient` rejects top-level `Variant` parameters and returns. |
 | `list[T]`, `tuple[T]` or `tuple[T, ...]` | `ARRAY<T>` |
-| `dict[K, V]` | `MAP<K, V>` |
+| `dict[str, V]` | `MAP<STRING, V>` |
 
-`T`, `K` and `V` stand for any type in the table, so collections can be nested. The `typing` forms, such as `List[T]`, work the same way. `Optional[T]` has the same SQL type as `T`, but the key type of a `dict` cannot be `Optional`.
+`T` and `V` stand for any type in the table, so collections can be nested. The `typing` forms, such as `List[T]`, work the same way. `Optional[T]`, `Union[T, None]` and `T | None` have the same SQL type as `T`. A return type hint of `None` becomes `NULL`; `None` alone is not supported for a parameter.
+
+Use `str` for the keys of a `dict`, also inside other collections. A function with another key type, such as `dict[int, float]`, can be created, but the agent toolkits cannot build a tool for it, and `execute_function` of `DatabricksFunctionClient` cannot pass such an argument. A key type cannot be `Optional`.
 
 #### Example of a Valid Function
 
