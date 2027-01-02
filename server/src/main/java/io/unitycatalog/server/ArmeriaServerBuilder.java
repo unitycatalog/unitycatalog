@@ -523,7 +523,7 @@ public class ArmeriaServerBuilder {
     RequestConverterFunction requestConverter =
         switch (protocol) {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
-          case ICEBERG -> bodyConverter(icebergMapper);
+          case ICEBERG -> icebergBodyConverter();
           case DELTA -> bodyConverter(deltaMapper);
           // OpenSharing's exception handler answers a body it can't read with OpenSharing's own
           // error codes, without the body's text. UC's wrapper would hand it a UC error instead,
@@ -569,6 +569,29 @@ public class ArmeriaServerBuilder {
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
     return bodyConverter(
         mapper, new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper)));
+  }
+
+  /**
+   * The Iceberg body converter. Iceberg's parsers throw {@link UnsupportedOperationException} for
+   * an update action or requirement type they do not know, which the REST spec answers with a 400.
+   * It is caught only here, around parsing, so the same exception from a handler stays a server
+   * error.
+   */
+  private RequestConverterFunction icebergBodyConverter() {
+    RequestConverterFunction body =
+        new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(icebergMapper));
+    return bodyConverter(
+        icebergMapper,
+        (ctx, request, expectedType, expectedParameterizedType) -> {
+          try {
+            return body.convertRequest(ctx, request, expectedType, expectedParameterizedType);
+          } catch (UnsupportedOperationException e) {
+            throw new BaseException(
+                ErrorCode.INVALID_ARGUMENT,
+                "Unsupported value in the request body: " + e.getMessage(),
+                e);
+          }
+        });
   }
 
   /**
