@@ -1,7 +1,9 @@
 package io.unitycatalog.server.security;
 
 import com.auth0.jwt.JWT;
+import com.auth0.jwt.JWTCreator;
 import com.auth0.jwt.algorithms.Algorithm;
+import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,7 +44,27 @@ public class SecurityContext {
     deleteServiceTokenFile(securityConfiguration.getPrivateKeyFile());
   }
 
+  /**
+   * Creates an access token for the user with {@code userId} and {@code principalEmail}. The id
+   * ties the token to that user row: another user who takes the email later is refused, even in the
+   * same second, which the token's whole-second issue time cannot tell apart.
+   */
+  public String createAccessToken(String principalEmail, UUID userId, Duration ttl) {
+    return accessTokenBuilder(principalEmail, ttl)
+        .withClaim(JwtClaim.USER_ID.key(), userId.toString())
+        .sign(algorithm);
+  }
+
+  /**
+   * Creates an access token that names no user row, like those issued before tokens carried the
+   * user id. It is accepted for the user who has the email if the token was issued after that user
+   * was created or last changed email.
+   */
   public String createAccessToken(String principalEmail, Duration ttl) {
+    return accessTokenBuilder(principalEmail, ttl).sign(algorithm);
+  }
+
+  private JWTCreator.Builder accessTokenBuilder(String principalEmail, Duration ttl) {
     Instant expiresAt = Instant.now().plus(ttl);
     return JWT.create()
         .withSubject(serviceName)
@@ -51,8 +73,7 @@ public class SecurityContext {
         .withExpiresAt(Date.from(expiresAt))
         .withJWTId(UUID.randomUUID().toString())
         .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
-        .withClaim(JwtClaim.SUBJECT.key(), principalEmail)
-        .sign(algorithm);
+        .withClaim(JwtClaim.SUBJECT.key(), principalEmail);
   }
 
   public String createServiceToken() {
@@ -67,7 +88,7 @@ public class SecurityContext {
         .withIssuedAt(new Date())
         .withJWTId(UUID.randomUUID().toString())
         .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SERVICE.name())
-        .withClaim(JwtClaim.SUBJECT.key(), "admin")
+        .withClaim(JwtClaim.SUBJECT.key(), UnityAccessUtil.BOOTSTRAP_ADMIN_EMAIL)
         .sign(algorithm);
   }
 

@@ -23,7 +23,6 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
-import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -624,6 +623,14 @@ public class ModelRepository {
         modelVersionInfo.setStorageLocation(storageLocation.toString());
         ModelVersionInfoDAO modelVersionInfoDAO = ModelVersionInfoDAO.from(modelVersionInfo);
         modelVersionInfoDAO.setRegisteredModelId(modelId);
+        UUID creatorId = repositories.getUserRepository().findCreatorId(session, callerId);
+        if (creatorId == null && serverProperties.isAuthorizationEnabled()) {
+          // The user the request was admitted as has been deleted since. A version with no creator
+          // id would be matched to its creator by email, which a user created later with that
+          // email could take.
+          throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + callerId);
+        }
+        modelVersionInfoDAO.setCreatedById(creatorId);
         session.persist(modelVersionInfoDAO);
         FileOperations.createStorageLocationDir(storageLocation);
         // update the registered model
@@ -849,7 +856,13 @@ public class ModelRepository {
         // Check the creator here so the check and status update use the same stored version.
         if (serverProperties.isAuthorizationEnabled()
             && (callerId == null
-                || !callerId.equals(Names.lower(origModelVersionInfoDAO.getCreatedBy())))) {
+                || !repositories
+                    .getUserRepository()
+                    .isCreator(
+                        session,
+                        origModelVersionInfoDAO.getCreatedById(),
+                        origModelVersionInfoDAO.getCreatedBy(),
+                        callerId))) {
           throw new BaseException(
               ErrorCode.PERMISSION_DENIED, "Only model version creator can finalize model version");
         }

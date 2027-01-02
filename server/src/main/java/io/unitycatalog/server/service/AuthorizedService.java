@@ -90,6 +90,14 @@ public abstract class AuthorizedService {
     }
     // Reject invalid recipients before entering the reload-on-cleanup-failure path.
     userRepository.getUserByEmail(newOwner);
+    return transferWithReload(update);
+  }
+
+  /**
+   * Runs an owner transfer whose new owner the caller has already resolved, and reloads after a
+   * commit attempt, including an uncertain commit or failed session cleanup.
+   */
+  protected <T> T transferWithReload(Function<Runnable, T> update) {
     AtomicBoolean commitAttempted = new AtomicBoolean();
     Throwable updateError = null;
     try {

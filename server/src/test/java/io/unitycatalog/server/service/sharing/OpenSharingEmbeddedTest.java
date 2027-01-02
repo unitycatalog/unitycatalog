@@ -18,6 +18,8 @@ import com.linecorp.armeria.common.RequestHeadersBuilder;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
+import io.unitycatalog.server.persist.dao.UserDAO;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.IOException;
@@ -570,7 +572,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expectDenied(alice, HttpMethod.PATCH, path, COMMENT);
   }
 
-  private void transferTakesTheIdOfAnEnabledUser() throws IOException {
+  private void transferTakesTheIdOfAnEnabledUser() throws Exception {
     // CREATE SHARE on the metastore lets alice create a share.
     grant("metastore", "metastore", "CREATE SHARE");
     // Alice creates her share.
@@ -607,6 +609,37 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     assertThat(authorizerRecords(shareId)).containsExactly(bob + " OWNER");
     expect(200, bobToken, HttpMethod.PATCH, path, COMMENT);
     expectDenied(alice, HttpMethod.PATCH, path, COMMENT);
+
+    // While a transfer back to alice waits for the share's row, alice changes email and dave takes
+    // her old one. UC's OWNER record still goes to the user the id names, as OpenSharing's does.
+    String dave = createEnabledUserReturningId(email("dave"));
+    JsonNode returned =
+        runBlockedByHeldWrite(
+            session -> {
+              session
+                  .createNativeMutationQuery(
+                      "UPDATE os_shares SET comment = 'held' WHERE name = 'alice_share'")
+                  .executeUpdate();
+              TestDatabase.setColumn(
+                  session, UserDAO.class, UUID.fromString(aliceId), "email", email("alice2"));
+              TestDatabase.setColumn(
+                  session, UserDAO.class, UUID.fromString(dave), "email", email("alice"));
+            },
+            () -> expect(200, admin, HttpMethod.PATCH, path, transfer(aliceId)));
+    assertThat(returned.path("ownerId").asText()).isEqualTo(aliceId);
+    assertThat(authorizerRecords(shareId)).containsExactly(aliceId + " OWNER");
+
+    // A user without an email takes the share too, and alice loses it at once.
+    String erin = createEnabledUserReturningId(email("erin"));
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      TestDatabase.setColumn(session, UserDAO.class, UUID.fromString(erin), "email", null);
+      session.getTransaction().commit();
+    }
+    // Alice's email is alice2 by now, so her token is the one that names her.
+    expect(200, token(email("alice2")), HttpMethod.GET, path, null);
+    expect(200, admin, HttpMethod.PATCH, path, transfer(erin));
+    expectDenied(token(email("alice2")), HttpMethod.GET, path, null);
   }
 
   private void transferWaitsForTheOneBeforeItAndReplacesItsOwner(
@@ -706,7 +739,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
     // Deleting a user clears what UC's authorizer holds about them, so the share has no owner
     // there, while OpenSharing still names the deleted user.
-    assertThat(scim(HttpMethod.DELETE, "/" + dave, null).status().code()).isEqualTo(200);
+    assertThat(scim(HttpMethod.DELETE, "/" + dave, null).status().code()).isEqualTo(204);
     assertThat(authorizerRecords(shareId)).isEmpty();
     assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
         .isEqualTo(dave);
@@ -1110,11 +1143,11 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // The recipient can read the table while alice can.
     expect(200, token, HttpMethod.GET, orders, null);
 
-    // UC keeps a deleted user, disabled, and a disabled owner can't read the table either.
+    // A deleted owner can't read the table either.
     String aliceId =
         expect(200, alice, HttpMethod.GET, CONTROL + "/scim2/Me", null).path("id").asText();
     // Admin deletes alice.
-    expect(200, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
+    expect(204, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
     // The recipient then gets a 404 for the table.
     expect(404, token, HttpMethod.GET, orders, null);
   }

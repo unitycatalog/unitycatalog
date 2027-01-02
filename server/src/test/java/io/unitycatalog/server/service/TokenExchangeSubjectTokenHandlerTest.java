@@ -88,6 +88,15 @@ class TokenExchangeSubjectTokenHandlerTest {
   }
 
   @Test
+  void clientUserWithoutEmailFallsBackToSubject() {
+    DecodedJWT jwt = decode(tokenWithAzpAndAud(CLIENT_ID, "https://dev.dev.example.com"));
+    when(userRepository.getUserByExternalId(CLIENT_ID)).thenReturn(enabledUser(null));
+    when(userRepository.getUserByEmail("subject")).thenReturn(enabledUser(USER_EMAIL));
+
+    assertThat(handler.resolvePrincipalEmail(TokenType.ACCESS_TOKEN, jwt)).isEqualTo(USER_EMAIL);
+  }
+
+  @Test
   void emailClaimResolvingToBootstrapAdminIsRejected() {
     DecodedJWT jwt = decode(identityToken("admin", CLIENT_ID));
     when(userRepository.getUserByEmail("admin")).thenReturn(enabledUser("admin"));

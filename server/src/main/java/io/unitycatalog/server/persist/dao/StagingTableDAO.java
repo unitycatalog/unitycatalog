@@ -17,9 +17,11 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.DynamicUpdate;
 
 // Hibernate annotations
 @Entity
+@DynamicUpdate
 @Table(
     name = "uc_staging_tables",
     indexes = {
@@ -44,6 +46,10 @@ public class StagingTableDAO extends IdentifiableDAO {
 
   @Column(name = "created_by")
   private String createdBy;
+
+  /** The creator's user id; null for a staging table created before it was stored. */
+  @Column(name = "created_by_id")
+  private UUID createdById;
 
   @Column(name = "accessed_at", nullable = false)
   private Date accessedAt;

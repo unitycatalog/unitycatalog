@@ -8,13 +8,21 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static io.unitycatalog.server.utils.TestUtils.assertPermissionDenied;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.interfaces.DecodedJWT;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.api.ModelVersionsApi;
 import io.unitycatalog.client.api.RegisteredModelsApi;
@@ -35,11 +43,18 @@ import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdateModelVersion;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.control.model.Email;
+import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
+import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.AuthDecorator;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.JsonUtils;
@@ -284,9 +299,10 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
         session -> {
-          session
-              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
-              .setCreatedBy(null);
+          ModelVersionInfoDAO dao =
+              session.get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()));
+          dao.setCreatedBy(null);
+          dao.setCreatedById(null);
           return null;
         },
         "Failed to clear test model version creator",
@@ -314,9 +330,10 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),
         session -> {
-          session
-              .get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()))
-              .setCreatedBy("Principal-1@Localhost");
+          ModelVersionInfoDAO row =
+              session.get(ModelVersionInfoDAO.class, UUID.fromString(version.getId()));
+          row.setCreatedBy("Principal-1@Localhost");
+          row.setCreatedById(null);
           return null;
         },
         "Failed to set test model version creator",
@@ -520,6 +537,263 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
                     new FinalizeModelVersion().fullName(fullName).version(version.getVersion()))
                 .getStatus())
         .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  /**
+   * A user created again with the creator's email cannot finalize the creator's version, for each
+   * way a version records its creator.
+   */
+  @Test
+  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "publisher-" + record.suffix() + "@localhost";
+      String id = createPublisher(email);
+      ModelVersionInfo pending =
+          publisherVersions(email).createModelVersion(createVersionRequest());
+      if (record == CreatorRecord.WITH_ID) {
+        // A new version stores its creator's user id.
+        assertThat(
+                CreatorRecord.storedCreatorId(
+                    hibernateConfigurator.getSessionFactory(),
+                    ModelVersionInfoDAO.class,
+                    pending.getId()))
+            .isEqualTo(UUID.fromString(id));
+      }
+      record.apply(
+          hibernateConfigurator.getSessionFactory(), ModelVersionInfoDAO.class, pending.getId());
+      FinalizeModelVersion finalize =
+          new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(pending.getVersion());
+      usersApi.deleteUser(id);
+      createPublisher(email);
+
+      assertApiException(
+          () ->
+              publisherVersions(email)
+                  .finalizeModelVersion(MODEL_FULL_NAME, pending.getVersion(), finalize),
+          ErrorCode.PERMISSION_DENIED,
+          "Only model version creator can finalize model version");
+    }
+  }
+
+  /**
+   * A creator whose email was changed still finalizes their version under the new email, for each
+   * way a version records its creator.
+   */
+  @Test
+  public void renamedCreatorCanStillFinalizeTheirVersion() throws Exception {
+    for (CreatorRecord record : CreatorRecord.values()) {
+      String email = "publisher-" + record.suffix() + "@localhost";
+      String id = createPublisher(email);
+      ModelVersionInfo pending =
+          publisherVersions(email).createModelVersion(createVersionRequest());
+      record.apply(
+          hibernateConfigurator.getSessionFactory(), ModelVersionInfoDAO.class, pending.getId());
+      String newEmail = "renamed-publisher-" + record.suffix() + "@localhost";
+      usersApi.updateUser(
+          id, new UserResource().id(id).emails(List.of(new Email().value(newEmail).primary(true))));
+
+      assertThat(
+              publisherVersions(newEmail)
+                  .finalizeModelVersion(
+                      MODEL_FULL_NAME,
+                      pending.getVersion(),
+                      new FinalizeModelVersion()
+                          .fullName(MODEL_FULL_NAME)
+                          .version(pending.getVersion()))
+                  .getStatus())
+          .isEqualTo(ModelVersionStatus.READY);
+    }
+  }
+
+  @Test
+  public void versionWithoutCreatorIdIsFinalizedByTheCreatorEmail() throws Exception {
+    ModelVersionInfo pending = createPendingVersionAsPublisher();
+    // A version created before created_by_id existed has only the email.
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session
+                    .createNativeMutationQuery("UPDATE uc_model_versions SET created_by_id = NULL")
+                    .executeUpdate());
+
+    assertThat(
+            publisherVersions
+                .finalizeModelVersion(
+                    MODEL_FULL_NAME,
+                    pending.getVersion(),
+                    new FinalizeModelVersion()
+                        .fullName(MODEL_FULL_NAME)
+                        .version(pending.getVersion()))
+                .getStatus())
+        .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  /**
+   * A caller whose user row is gone by the time the version is written (deleted after the request
+   * was authorized) has no creator id to store. The version is refused, so a user created later
+   * with the same email is not taken for its creator.
+   */
+  @Test
+  public void versionIsNotStoredWithoutCreatorIdWhenCallerHasNoUserRow() throws Exception {
+    DecodedJWT jwt = JWT.decode(JWT.create().withSubject("ghost@localhost").sign(Algorithm.none()));
+    Repositories repositories =
+        new Repositories(
+            hibernateConfigurator.getSessionFactory(),
+            new ServerProperties(serverProperties),
+            cloudCredentialVendor);
+    ServiceRequestContext request = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"));
+    request.setAttr(AuthDecorator.DECODED_JWT_ATTR, jwt);
+
+    try (SafeCloseable ignored = request.push()) {
+      assertThatThrownBy(
+              () ->
+                  repositories
+                      .getModelRepository()
+                      .createModelVersion(
+                          new io.unitycatalog.server.model.CreateModelVersion()
+                              .catalogName(CATALOG_NAME)
+                              .schemaName(SCHEMA_NAME)
+                              .modelName(MODEL_NAME)
+                              .source("model-source")))
+          .isInstanceOf(BaseException.class)
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.NOT_FOUND);
+    }
+
+    Long stored =
+        hibernateConfigurator
+            .getSessionFactory()
+            .fromTransaction(
+                session ->
+                    session
+                        .createNativeQuery(
+                            "SELECT COUNT(*) FROM uc_model_versions WHERE created_by ="
+                                + " 'ghost@localhost'",
+                            Long.class)
+                        .getSingleResult());
+    assertThat(stored).isEqualTo(0L);
+  }
+
+  /**
+   * The creator is the user the request was admitted as. If that user's email moved to another user
+   * after admission, the version is still recorded for the admitted user, not for the email's new
+   * holder.
+   */
+  @Test
+  public void versionCreatorIsTheAdmittedUserWhenTheEmailMovedAfterAdmission() throws Exception {
+    Repositories repositories =
+        new Repositories(
+            hibernateConfigurator.getSessionFactory(),
+            new ServerProperties(serverProperties),
+            cloudCredentialVendor);
+    var admitted =
+        repositories
+            .getUserRepository()
+            .createUser(CreateUser.builder().name("Admitted").email("admitted@localhost").build());
+    ServiceRequestContext request = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"));
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject("admitted@localhost").sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, UUID.fromString(admitted.getId()));
+    repositories
+        .getUserRepository()
+        .updateUser(
+            admitted.getId(), UpdateUser.builder().email("admitted-renamed@localhost").build());
+    repositories
+        .getUserRepository()
+        .createUser(CreateUser.builder().name("Holder").email("admitted@localhost").build());
+
+    try (SafeCloseable ignored = request.push()) {
+      repositories
+          .getModelRepository()
+          .createModelVersion(
+              new io.unitycatalog.server.model.CreateModelVersion()
+                  .catalogName(CATALOG_NAME)
+                  .schemaName(SCHEMA_NAME)
+                  .modelName(MODEL_NAME)
+                  .source("model-source"));
+    }
+
+    UUID storedCreator =
+        hibernateConfigurator
+            .getSessionFactory()
+            .fromTransaction(
+                session ->
+                    session
+                        .createQuery(
+                            "SELECT createdById FROM ModelVersionInfoDAO WHERE createdBy ="
+                                + " 'admitted@localhost'",
+                            UUID.class)
+                        .getSingleResult());
+    assertThat(storedCreator).isEqualTo(UUID.fromString(admitted.getId()));
+  }
+
+  /** /scim2/Me answers for the user the request was admitted as, not the email's new holder. */
+  @Test
+  public void scimMeReturnsTheAdmittedUserWhenTheEmailMovedAfterAdmission() throws Exception {
+    Repositories repositories =
+        new Repositories(
+            hibernateConfigurator.getSessionFactory(),
+            new ServerProperties(serverProperties),
+            cloudCredentialVendor);
+    var admitted =
+        repositories
+            .getUserRepository()
+            .createUser(
+                CreateUser.builder().name("Admitted").email("me-admitted@localhost").build());
+    ServiceRequestContext request = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject("me-admitted@localhost").sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, UUID.fromString(admitted.getId()));
+    repositories
+        .getUserRepository()
+        .updateUser(admitted.getId(), UpdateUser.builder().email("me-renamed@localhost").build());
+    repositories
+        .getUserRepository()
+        .createUser(CreateUser.builder().name("Holder").email("me-admitted@localhost").build());
+
+    try (SafeCloseable ignored = request.push()) {
+      var me =
+          new io.unitycatalog.server.service.Scim2SelfService(null, repositories).getCurrentUser();
+      assertThat(me.getId()).isEqualTo(admitted.getId());
+    }
+  }
+
+  private ModelVersionInfo createPendingVersionAsPublisher() throws Exception {
+    grantPublisherRights();
+    return publisherVersions.createModelVersion(createVersionRequest());
+  }
+
+  private void grantPublisherRights() throws Exception {
+    grantPublisherRights(PRINCIPAL_2);
+  }
+
+  private void grantPublisherRights(String email) throws Exception {
+    grantPermissions(email, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(email, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    grantPermissions(
+        email, SecurableType.REGISTERED_MODEL, MODEL_FULL_NAME, Privileges.CREATE_MODEL_VERSION);
+  }
+
+  /** Creates a user that may publish versions of the test model and returns its id. */
+  private String createPublisher(String email) throws Exception {
+    String id = createTestUser(email, "Publisher").getId();
+    grantPublisherRights(email);
+    return id;
+  }
+
+  private ModelVersionsApi publisherVersions(String email) {
+    return new ModelVersionsApi(TestUtils.createApiClient(createTestUserServerConfig(email)));
+  }
+
+  private String userId(String email) throws Exception {
+    return usersApi.listUsers(null, null, null).getResources().stream()
+        .filter(u -> email.equals(u.getEmails().get(0).getValue()))
+        .findFirst()
+        .orElseThrow()
+        .getId();
   }
 
   private CreateModelVersion createVersionRequest() {

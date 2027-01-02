@@ -1,0 +1,1 @@
++ column uc_model_versions.created_by_id type=uuid size=2147483647 nullable=YES default=null

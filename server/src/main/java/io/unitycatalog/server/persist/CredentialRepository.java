@@ -10,6 +10,7 @@ import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -188,6 +189,14 @@ public class CredentialRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          // An email change locks the owner and then the rows it owns, so the new owner is
+          // locked before the credential.
+          UserDAO newOwner =
+              updateCredential.getOwner() == null
+                  ? null
+                  : repositories
+                      .getOwnershipRepository()
+                      .findOwner(session, updateCredential.getOwner());
           CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
           if (existingCredential == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
@@ -214,12 +223,11 @@ public class CredentialRepository {
                 name);
           }
 
-          if (updateCredential.getOwner() != null) {
+          if (newOwner != null) {
             existingCredential.setOwner(
                 repositories
                     .getOwnershipRepository()
-                    .updateOwner(
-                        session, existingCredential, updateCredential.getOwner(), beforeCommit));
+                    .updateOwner(session, existingCredential, newOwner, beforeCommit));
           }
 
           // Update fields if provided

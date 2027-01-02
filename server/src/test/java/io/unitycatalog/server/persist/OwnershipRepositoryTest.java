@@ -17,6 +17,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
@@ -30,34 +32,54 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.ColumnInfo;
+import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.model.CreateCatalog;
+import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.CreateTable;
+import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateCatalog;
+import io.unitycatalog.server.model.UpdateCredentialRequest;
+import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.model.UpdateFunction;
 import io.unitycatalog.server.model.UpdateRegisteredModel;
 import io.unitycatalog.server.model.UpdateSchema;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.model.UpdateVolumeRequestContent;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.AuthDecorator;
 import io.unitycatalog.server.service.CatalogService;
 import io.unitycatalog.server.service.TableService;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.sql.Connection;
 import java.time.Duration;
 import java.util.Date;
 import java.util.List;
@@ -439,6 +461,445 @@ public class OwnershipRepositoryTest {
     assertThat(CapturingAuditSink.RECORDS)
         .extracting(AuditRecord::getAction, AuditRecord::getPrincipalId, AuditRecord::getResourceId)
         .containsExactly(tuple(AuditRecord.Action.GRANT, firstId, created));
+  }
+
+  @Test
+  void stagingTableByAnAdmittedUserWhoseEmailMovedAfterAdmissionIsRefused() {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    sessionFactory.inTransaction(
+        session ->
+            session.persist(
+                SchemaInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("staging_schema")
+                    .catalogId(resourceId)
+                    .storageLocation("file:///tmp/ownership-staging")
+                    .createdAt(new Date())
+                    .build()));
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+    // The admitted user's email moves on, and a second user takes the old one.
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, firstId).setEmail("first-moved@localhost"));
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, secondId).setEmail(FIRST_OWNER));
+
+    assertThatThrownBy(
+            () ->
+                repositories
+                    .getStagingTableRepository()
+                    .createStagingTable(
+                        new CreateStagingTable()
+                            .catalogName(CATALOG)
+                            .schemaName("staging_schema")
+                            .name("staged"),
+                        StorageLimits.Extent.MANAGED_DELTA_TABLE))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+
+    List<StagingTableDAO> staged =
+        sessionFactory.fromTransaction(
+            session -> session.createQuery("FROM StagingTableDAO", StagingTableDAO.class).list());
+    assertThat(staged).isEmpty();
+  }
+
+  @Test
+  void createByAnAdmittedUserWhoWasDeletedIsNotFound() {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+    sessionFactory.inTransaction(session -> session.remove(session.get(UserDAO.class, firstId)));
+
+    assertThatThrownBy(
+            () -> repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("late")))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+  }
+
+  @Test
+  void createWaitsForAnEmailChangeOfTheAdmittedUserAndIsRefused() throws Exception {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(FIRST_OWNER).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, firstId);
+
+    // The email change is held uncommitted while the create runs, so the create's OWNER row would
+    // not exist when the change carries labels over.
+    Throwable refused =
+        catchThrowable(
+            () ->
+                database.runBlockedByHeldWrite(
+                    session ->
+                        TestDatabase.setColumn(
+                            session, UserDAO.class, firstId, "email", "first-moved@localhost"),
+                    request.makeContextAware(
+                        () ->
+                            repositories
+                                .getCatalogRepository()
+                                .addCatalog(new CreateCatalog().name("raced")))));
+
+    assertThat(refused)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+    List<CatalogInfoDAO> raced =
+        sessionFactory.fromTransaction(
+            session ->
+                session
+                    .createQuery("FROM CatalogInfoDAO WHERE name = 'raced'", CatalogInfoDAO.class)
+                    .list());
+    assertThat(raced).isEmpty();
+  }
+
+  @Test
+  void createRefusedWhenEmailMovedAfterTheSessionLoadedTheUser() {
+    admitAs(FIRST_OWNER, firstId);
+
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          // A create loads the admitted user first, as findCreatorId does.
+          repositories.getUserRepository().getUserById(session, firstId.toString());
+          sessionFactory.inTransaction(
+              other -> other.get(UserDAO.class, firstId).setEmail("first-moved@localhost"));
+
+          assertThatThrownBy(
+                  () ->
+                      repositories
+                          .getOwnershipRepository()
+                          .initializeOwner(session, UUID.randomUUID(), FIRST_OWNER))
+              .isInstanceOfSatisfying(
+                  BaseException.class,
+                  e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+          return null;
+        },
+        "create",
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  @Test
+  void createLockTimeoutOnTheAdmittedUserIsUnavailable() {
+    admitAs(FIRST_OWNER, firstId);
+    SessionFactory impatient =
+        database
+            .openHibernateConfigurator(database.hibernatePropertiesWithLockTimeout(50))
+            .getSessionFactory();
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(UserDAO.class, firstId, LockMode.PESSIMISTIC_WRITE);
+        assertThatExceptionOfType(BaseException.class)
+            .isThrownBy(
+                () ->
+                    TransactionManager.executeWithTransaction(
+                        impatient,
+                        session -> {
+                          repositories
+                              .getOwnershipRepository()
+                              .initializeOwner(session, UUID.randomUUID(), FIRST_OWNER);
+                          return null;
+                        },
+                        "create",
+                        /* readOnly= */ false,
+                        Optional.of(Connection.TRANSACTION_READ_COMMITTED)))
+            .extracting(BaseException::getErrorCode)
+            .isEqualTo(ErrorCode.UNAVAILABLE);
+      } finally {
+        transaction.rollback();
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"VIEW", "TABLE_RENAME", "CREDENTIAL", "EXTERNAL_LOCATION"})
+  void ownerUpdateDoesNotDeadlockWithTheOwnersEmailChange(String update) throws Exception {
+    UUID targetId = UUID.randomUUID();
+    String table =
+        switch (update) {
+          case "CREDENTIAL" -> "uc_credentials";
+          case "EXTERNAL_LOCATION" -> "uc_external_locations";
+          default -> "uc_tables";
+        };
+    sessionFactory.inTransaction(
+        session -> {
+          UUID schemaId = UUID.randomUUID();
+          session.persist(
+              SchemaInfoDAO.builder()
+                  .id(schemaId)
+                  .name("schema")
+                  .catalogId(resourceId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build());
+          TableInfoDAO tableDao =
+              TableInfoDAO.builder()
+                  .id(table.equals("uc_tables") ? targetId : UUID.randomUUID())
+                  .name("target")
+                  .schemaId(schemaId)
+                  .owner(FIRST_OWNER)
+                  .type(
+                      update.equals("VIEW")
+                          ? TableType.VIEW.getValue()
+                          : TableType.EXTERNAL.getValue())
+                  .viewDefinition("SELECT 1")
+                  .build();
+          session.persist(tableDao);
+          // A view keeps at least one column.
+          session.persist(
+              ColumnInfoDAO.builder()
+                  .id(UUID.randomUUID())
+                  .name("c")
+                  .table(tableDao)
+                  .typeText("int")
+                  .typeJson("{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true}")
+                  .typeName("INT")
+                  .nullable(true)
+                  .build());
+          UUID credentialId = update.equals("CREDENTIAL") ? targetId : UUID.randomUUID();
+          CredentialDAO credential =
+              CredentialDAO.builder()
+                  .id(credentialId)
+                  .name("target")
+                  .purpose(CredentialPurpose.STORAGE)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build();
+          credential.setAwsIamRole(
+              new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+          session.persist(credential);
+          session.persist(
+              ExternalLocationDAO.builder()
+                  .id(update.equals("EXTERNAL_LOCATION") ? targetId : UUID.randomUUID())
+                  .name("target")
+                  .url("s3://test-bucket/location")
+                  .credentialId(credentialId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build());
+        });
+    authorizer.grantAuthorization(firstId, targetId, Privileges.OWNER);
+    Session[] emailChange = new Session[1];
+    String owner =
+        database.runBlockedByHeldWrite(
+            // An email change of the owner locks the user row first...
+            session -> {
+              emailChange[0] = session;
+              TestDatabase.setColumn(session, UserDAO.class, firstId, "name", "moved");
+            },
+            // ...and then rewrites the owner label of each resource the user owns.
+            () ->
+                emailChange[0]
+                    .createNativeMutationQuery(
+                        "UPDATE " + table + " SET owner = :owner WHERE id = :id")
+                    .setParameter("owner", FIRST_OWNER)
+                    .setParameter("id", targetId)
+                    .executeUpdate(),
+            ServiceRequestContext.current()
+                .makeContextAware(
+                    () ->
+                        switch (update) {
+                          case "VIEW" ->
+                              repositories
+                                  .getTableRepository()
+                                  .updateTable(
+                                      CATALOG + ".schema.target",
+                                      new UpdateTable().owner(FIRST_OWNER).comment("updated"),
+                                      true,
+                                      () -> {})
+                                  .getOwner();
+                          case "TABLE_RENAME" ->
+                              repositories
+                                  .getTableRepository()
+                                  .updateTable(
+                                      CATALOG + ".schema.target",
+                                      new UpdateTable().owner(FIRST_OWNER).newName("renamed"),
+                                      true,
+                                      () -> {})
+                                  .getOwner();
+                          case "CREDENTIAL" ->
+                              repositories
+                                  .getCredentialRepository()
+                                  .updateCredential(
+                                      "target", new UpdateCredentialRequest().owner(FIRST_OWNER))
+                                  .getOwner();
+                          default ->
+                              repositories
+                                  .getExternalLocationRepository()
+                                  .updateExternalLocation(
+                                      "target", new UpdateExternalLocation().owner(FIRST_OWNER))
+                                  .getOwner();
+                        }));
+    assertThat(owner).isEqualTo(FIRST_OWNER);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"VIEW", "EXTERNAL_LOCATION"})
+  void createUnderAnOwnedRowDoesNotDeadlockWithTheOwnersEmailChange(String create)
+      throws Exception {
+    UUID parentId = UUID.randomUUID();
+    String parentTable = create.equals("VIEW") ? "uc_schemas" : "uc_credentials";
+    sessionFactory.inTransaction(
+        session -> {
+          if (create.equals("VIEW")) {
+            session.persist(
+                SchemaInfoDAO.builder()
+                    .id(parentId)
+                    .name("schema")
+                    .catalogId(resourceId)
+                    .owner(FIRST_OWNER)
+                    .createdAt(new Date())
+                    .build());
+          } else {
+            CredentialDAO credential =
+                CredentialDAO.builder()
+                    .id(parentId)
+                    .name("owned")
+                    .purpose(CredentialPurpose.STORAGE)
+                    .owner(FIRST_OWNER)
+                    .createdAt(new Date())
+                    .build();
+            credential.setAwsIamRole(
+                new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+            session.persist(credential);
+          }
+        });
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    admitAs(FIRST_OWNER, firstId);
+    CreateTable createView =
+        new CreateTable()
+            .catalogName(CATALOG)
+            .schemaName("schema")
+            .name("created")
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT 1")
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeText("int")
+                        .typeJson(
+                            "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
+                                + "\"metadata\":{}}")
+                        .typeName(ColumnTypeName.INT)
+                        .position(0)
+                        .nullable(true)));
+    Session[] emailChange = new Session[1];
+    String created =
+        database.runBlockedByHeldWrite(
+            // An email change of the owner locks the user row first...
+            session -> {
+              emailChange[0] = session;
+              TestDatabase.setColumn(session, UserDAO.class, firstId, "name", "moved");
+            },
+            // ...and then rewrites the owner label of each row the user owns.
+            () ->
+                emailChange[0]
+                    .createNativeMutationQuery(
+                        "UPDATE " + parentTable + " SET owner = :owner WHERE id = :id")
+                    .setParameter("owner", FIRST_OWNER)
+                    .setParameter("id", parentId)
+                    .executeUpdate(),
+            ServiceRequestContext.current()
+                .makeContextAware(
+                    () ->
+                        create.equals("VIEW")
+                            ? repositories.getTableRepository().createTable(createView).getName()
+                            : repositories
+                                .getExternalLocationRepository()
+                                .addExternalLocation(
+                                    new CreateExternalLocation()
+                                        .name("created")
+                                        .url("s3://test-bucket/created")
+                                        .credentialName("owned"))
+                                .getName()));
+    assertThat(created).isEqualTo("created");
+  }
+
+  @Test
+  void stagedManagedCreateDoesNotDeadlockWithTheOwnersEmailChange() throws Exception {
+    UUID schemaId = UUID.randomUUID();
+    UUID stagingId = UUID.randomUUID();
+    String location = "file:///tmp/ownership-staged/" + stagingId;
+    sessionFactory.inTransaction(
+        session -> {
+          session.persist(
+              SchemaInfoDAO.builder()
+                  .id(schemaId)
+                  .name("schema")
+                  .catalogId(resourceId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build());
+          // A staging row from before the creator id was stored.
+          StagingTableDAO staging = new StagingTableDAO();
+          staging.setDefaultFields();
+          staging.setId(stagingId);
+          staging.setSchemaId(schemaId);
+          staging.setName("created");
+          staging.setStagingLocation(location);
+          staging.setCreatedBy(FIRST_OWNER);
+          session.persist(staging);
+        });
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    admitAs(FIRST_OWNER, firstId);
+    CreateTable createTable =
+        new CreateTable()
+            .catalogName(CATALOG)
+            .schemaName("schema")
+            .name("created")
+            .tableType(TableType.MANAGED)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(location)
+            .properties(Map.of("io.unitycatalog.tableId", stagingId.toString()))
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeText("int")
+                        .typeJson(
+                            "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
+                                + "\"metadata\":{}}")
+                        .typeName(ColumnTypeName.INT)
+                        .position(0)
+                        .nullable(true)));
+    Session[] emailChange = new Session[1];
+    String created =
+        database.runBlockedByHeldWrite(
+            // An email change locks the user row and writes the creator id of its staging rows...
+            session -> {
+              emailChange[0] = session;
+              TestDatabase.setColumn(session, UserDAO.class, firstId, "name", "moved");
+              TestDatabase.setColumn(
+                  session, StagingTableDAO.class, stagingId, "createdById", firstId);
+            },
+            // ...and then rewrites the owner label of each schema the user owns.
+            () ->
+                emailChange[0]
+                    .createNativeMutationQuery(
+                        "UPDATE uc_schemas SET owner = :owner WHERE id = :id")
+                    .setParameter("owner", FIRST_OWNER)
+                    .setParameter("id", schemaId)
+                    .executeUpdate(),
+            ServiceRequestContext.current()
+                .makeContextAware(
+                    () -> repositories.getTableRepository().createTable(createTable).getName()));
+    assertThat(created).isEqualTo("created");
+  }
+
+  private void admitAs(String email, UUID principalId) {
+    ServiceRequestContext request = ServiceRequestContext.current();
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject(email).sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, principalId);
   }
 
   @ParameterizedTest
@@ -865,6 +1326,55 @@ public class OwnershipRepositoryTest {
     assertOwnership(SECOND_OWNER, secondId);
     assertThat(repositories.getCatalogRepository().getCatalog(CATALOG).getComment())
         .isEqualTo("concurrent metadata");
+  }
+
+  @Test
+  void transferCommittingAfterRecipientEmailChangeStoresTheNewEmail() throws Exception {
+    String renamed = "second-renamed@localhost";
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      CatalogInfoDAO catalog = held.get(CatalogInfoDAO.class, resourceId);
+      catalog.setOwner(
+          repositories.getOwnershipRepository().updateOwner(held, catalog, SECOND_OWNER));
+      held.flush();
+      Future<?> rename =
+          executor.submit(
+              () ->
+                  repositories
+                      .getUserRepository()
+                      .updateUser(
+                          secondId.toString(), UpdateUser.builder().email(renamed).build()));
+      database.awaitLockWaitOrDone(rename);
+      transaction.commit();
+      rename.get(30, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+    assertThat(repositories.getCatalogRepository().getCatalog(CATALOG).getOwner())
+        .isEqualTo(renamed);
+  }
+
+  @Test
+  void transferToTheCallersOwnEmailAfterItMovedToAnotherUserIsRefused() {
+    admitAs(FIRST_OWNER, firstId);
+    // The admitted user's email moves on, and a second user takes the old one.
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, firstId).setEmail("first-moved@localhost"));
+    sessionFactory.inTransaction(
+        session -> session.get(UserDAO.class, secondId).setEmail(FIRST_OWNER));
+
+    assertThatThrownBy(
+            () ->
+                repositories
+                    .getCatalogRepository()
+                    .updateCatalog(CATALOG, new UpdateCatalog().owner(FIRST_OWNER)))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAUTHENTICATED));
+    authorizer.reloadAuthorizations();
+    assertThat(authorizer.authorize(secondId, SecurableType.CATALOG, resourceId, Privileges.OWNER))
+        .isFalse();
   }
 
   private void assertOwnership(String email, UUID principal) {

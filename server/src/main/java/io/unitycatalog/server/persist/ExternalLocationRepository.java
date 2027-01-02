@@ -11,6 +11,7 @@ import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -207,6 +208,9 @@ public class ExternalLocationRepository {
         sessionFactory,
         session -> {
           lockExternalLocationUrls(session);
+          // An email change locks the creator and then the rows it owns, so the creator is
+          // locked before the credential.
+          repositories.getOwnershipRepository().lockCreator(session, callerId);
           if (getExternalLocationDAO(session, createExternalLocation.getName()) != null) {
             throw new BaseException(
                 ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,
@@ -365,6 +369,14 @@ public class ExternalLocationRepository {
           if (updateExternalLocation.getUrl() != null) {
             lockExternalLocationUrls(session);
           }
+          // An email change locks the owner and then the rows it owns, so the new owner is
+          // locked before the location and its credential, and after the metastore, as on create.
+          UserDAO newOwner =
+              updateExternalLocation.getOwner() == null
+                  ? null
+                  : repositories
+                      .getOwnershipRepository()
+                      .findOwner(session, updateExternalLocation.getOwner());
           // The location, then its credential, are locked on their first read in this session.
           ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
@@ -382,15 +394,11 @@ public class ExternalLocationRepository {
               name);
           String endpoint = normalizeEndpoint(updateExternalLocation.getEndpoint());
 
-          if (updateExternalLocation.getOwner() != null) {
+          if (newOwner != null) {
             existingLocation.setOwner(
                 repositories
                     .getOwnershipRepository()
-                    .updateOwner(
-                        session,
-                        existingLocation,
-                        updateExternalLocation.getOwner(),
-                        beforeCommit));
+                    .updateOwner(session, existingLocation, newOwner, beforeCommit));
           }
 
           // Update fields if provided

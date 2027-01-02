@@ -60,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -445,17 +446,20 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
     return tablesApi.getTable(tableFullName, true, false, /* includeBrowse= */ false);
   }
 
-  @SneakyThrows
   protected void assertOwnerGrants(String resourceId, String ownerId) {
     // The grant API omits OWNER. Read the server's cache without triggering a policy refresh.
-    Field authorizerField = UnityCatalogServer.class.getDeclaredField("authorizer");
-    authorizerField.setAccessible(true);
-    UnityCatalogAuthorizer authorizer =
-        (UnityCatalogAuthorizer) authorizerField.get(unityCatalogServer);
-    assertThat(authorizer.listAuthorizations(UUID.fromString(resourceId)).entrySet())
+    assertThat(serverAuthorizer().listAuthorizations(UUID.fromString(resourceId)).entrySet())
         .filteredOn(entry -> entry.getValue().contains(Privileges.OWNER))
         .extracting(Map.Entry::getKey)
         .containsExactly(UUID.fromString(ownerId));
+  }
+
+  /** The running server's authorizer. */
+  @SneakyThrows
+  protected UnityCatalogAuthorizer serverAuthorizer() {
+    Field authorizerField = UnityCatalogServer.class.getDeclaredField("authorizer");
+    authorizerField.setAccessible(true);
+    return (UnityCatalogAuthorizer) authorizerField.get(unityCatalogServer);
   }
 
   /** Common setup: Create standard test users (principal-1, principal-2, regular-1, regular-2). */
@@ -589,6 +593,56 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
                 .uniqueResult();
       }
       return total;
+    }
+  }
+
+  /**
+   * How a row records its creator: with the creator's user id, or as a row from before ids were
+   * stored (steps V39 and V40), which has only the email, as sent or upper-case.
+   */
+  enum CreatorRecord {
+    WITH_ID(null),
+    EMAIL_ONLY("createdBy"),
+    UPPER_CASE_EMAIL_ONLY("UPPER(createdBy)");
+
+    private final String createdBy;
+
+    CreatorRecord(String createdBy) {
+      this.createdBy = createdBy;
+    }
+
+    /** The creator id that the row {@code rowId} of the entity {@code dao} stores. */
+    static UUID storedCreatorId(SessionFactory sessionFactory, Class<?> dao, String rowId) {
+      return sessionFactory.fromTransaction(
+          session ->
+              session
+                  .createQuery(
+                      "SELECT createdById FROM " + dao.getSimpleName() + " WHERE id = :id",
+                      UUID.class)
+                  .setParameter("id", UUID.fromString(rowId))
+                  .uniqueResult());
+    }
+
+    /** Makes the row {@code rowId} of the entity {@code dao} record its creator this way. */
+    void apply(SessionFactory sessionFactory, Class<?> dao, String rowId) {
+      if (createdBy != null) {
+        sessionFactory.inTransaction(
+            session ->
+                session
+                    .createMutationQuery(
+                        "UPDATE "
+                            + dao.getSimpleName()
+                            + " SET createdById = NULL, createdBy = "
+                            + createdBy
+                            + " WHERE id = :id")
+                    .setParameter("id", UUID.fromString(rowId))
+                    .executeUpdate());
+      }
+    }
+
+    /** A lower-case name for the objects of this variant, which are distinct in one server. */
+    String suffix() {
+      return name().toLowerCase(Locale.ROOT);
     }
   }
 }

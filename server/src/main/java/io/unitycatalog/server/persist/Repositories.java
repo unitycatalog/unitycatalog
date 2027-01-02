@@ -150,7 +150,8 @@ public class Repositories {
     this.stagingTableRepository =
         new StagingTableRepository(this, sessionFactory, serverProperties);
     this.volumeRepository = new VolumeRepository(this, sessionFactory);
-    this.userRepository = new UserRepository(this, sessionFactory);
+    this.userRepository =
+        new UserRepository(this, sessionFactory, serverProperties.isAuthorizationEnabled());
     this.ownershipRepository =
         new OwnershipRepository(userRepository, serverProperties.isAuthorizationEnabled(), auditor);
     this.metastoreRepository = new MetastoreRepository(this, sessionFactory);

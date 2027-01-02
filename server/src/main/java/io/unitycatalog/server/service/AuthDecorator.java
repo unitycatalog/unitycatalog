@@ -24,6 +24,8 @@ import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
@@ -59,6 +61,13 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
   public static final AttributeKey<DecodedJWT> DECODED_JWT_ATTR =
       AttributeKey.valueOf(DecodedJWT.class, "DECODED_JWT_ATTR");
+
+  /**
+   * The id of the user row that admitted the request. Authorization uses it instead of looking the
+   * token's email up again, which another user could have taken in between.
+   */
+  public static final AttributeKey<UUID> PRINCIPAL_ID_ATTR =
+      AttributeKey.valueOf(UUID.class, "PRINCIPAL_ID_ATTR");
 
   private final JwksOperations jwksOperations;
 
@@ -112,11 +121,46 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
     }
 
+    if (isTokenForAnotherUser(decodedJWT, userDAO)) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token was issued before user was created or changed email: " + subject);
+    }
+
     LOGGER.debug("Access allowed for subject: {}", subject);
 
     ctx.setAttr(DECODED_JWT_ATTR, verifiedJWT);
+    ctx.setAttr(PRINCIPAL_ID_ATTR, userDAO.getId());
 
     return delegate.serve(ctx, req);
+  }
+
+  /**
+   * Whether {@code jwt} is an access token issued for someone other than {@code user}, the user its
+   * subject names now. An access token's subject is an email, which another user may have taken
+   * since it was issued.
+   *
+   * <p>A token with a user id is for that user alone, and only if it was not issued before the
+   * user's last email change: the email may have changed away and back since, and the token then
+   * names an email it did not name when it was issued. A token without an id, issued before tokens
+   * carried it, is for this user only if it was issued after the user was created or last changed
+   * email (see {@link UserDAO#tokenNotBeforeEpochSecond}). Issue times are in whole seconds, so a
+   * token issued in the same second as the creation or the change is not told apart. A service
+   * token is the bootstrap admin's, minted before the admin row exists, so it is never refused
+   * here.
+   */
+  static boolean isTokenForAnotherUser(DecodedJWT jwt, UserDAO user) {
+    if (!JwtTokenType.ACCESS.name().equals(jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString())) {
+      return false;
+    }
+    String userId = jwt.getClaim(JwtClaim.USER_ID.key()).asString();
+    long issuedAtEpochSecond = jwt.getIssuedAt().toInstant().getEpochSecond();
+    if (userId != null) {
+      Long emailChanged = user.getEmailChangedEpochSecond();
+      return !userId.equals(user.getId().toString())
+          || (emailChanged != null && issuedAtEpochSecond < emailChanged);
+    }
+    return issuedAtEpochSecond < user.tokenNotBeforeEpochSecond();
   }
 
   /**
