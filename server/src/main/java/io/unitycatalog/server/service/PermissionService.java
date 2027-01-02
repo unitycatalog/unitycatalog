@@ -52,8 +52,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class PermissionService implements UnityCatalogRestService {
+  private static final Logger LOGGER = LoggerFactory.getLogger(PermissionService.class);
 
   private final UnityCatalogAuthorizer authorizer;
   private final boolean strictPrivilegeChecks;
@@ -288,20 +292,7 @@ public class PermissionService implements UnityCatalogRestService {
     List<PrivilegeAssignment> privilegeAssignments =
         authorizations.entrySet().stream()
             .filter(entry -> principalFilterId.map(entry.getKey()::equals).orElse(true))
-            .map(
-                entry -> {
-                  List<Privilege> privileges =
-                      entry.getValue().stream()
-                          .<Privilege>map(Privileges::toPrivilege)
-                          // mapping to Privilege may result in nulls since Privilege is a subset of
-                          // Privileges, so filter them out.
-                          .filter(Objects::nonNull)
-                          .toList();
-                  return new PrivilegeAssignment()
-                      .principal(userRepository.getUser(entry.getKey().toString()).getEmail())
-                      .privileges(privileges);
-                })
-            .filter(assignment -> !assignment.getPrivileges().isEmpty())
+            .flatMap(entry -> assignment(entry.getKey(), entry.getValue()))
             .collect(Collectors.toList());
 
     return HttpResponse.ofJson(new PermissionsList().privilegeAssignments(privilegeAssignments));
@@ -464,23 +455,41 @@ public class PermissionService implements UnityCatalogRestService {
     List<PrivilegeAssignment> privilegeAssignments =
         authorizations.entrySet().stream()
             .filter(entry -> principalIds.contains(entry.getKey()))
-            .map(
-                entry -> {
-                  List<Privilege> privileges =
-                      entry.getValue().stream()
-                          .<Privilege>map(Privileges::toPrivilege)
-                          // mapping to Privilege may result in nulls since Privilege is a subset of
-                          // Privileges, so filter them out.
-                          .filter(Objects::nonNull)
-                          .toList();
-                  return new PrivilegeAssignment()
-                      .principal(userRepository.getUser(entry.getKey().toString()).getEmail())
-                      .privileges(privileges);
-                })
-            .filter(assignment -> !assignment.getPrivileges().isEmpty())
+            .flatMap(entry -> assignment(entry.getKey(), entry.getValue()))
             .collect(Collectors.toList());
 
     return HttpResponse.ofJson(new PermissionsList().privilegeAssignments(privilegeAssignments));
+  }
+
+  /**
+   * The assignment of {@code privileges} to {@code principal}, or none when none of them is a
+   * listed privilege or no user has the id. A grant names a deleted user's id when it resolved the
+   * user before the delete and was written after the delete cleared the user's grants. It gives
+   * access to no one, since a user created again gets a new id, so it is left out with a warning
+   * instead of failing the listing.
+   */
+  private Stream<PrivilegeAssignment> assignment(UUID principal, List<Privileges> privileges) {
+    List<Privilege> listed =
+        privileges.stream()
+            .<Privilege>map(Privileges::toPrivilege)
+            // mapping to Privilege may result in nulls since Privilege is a subset of
+            // Privileges, so filter them out.
+            .filter(Objects::nonNull)
+            .toList();
+    if (listed.isEmpty()) {
+      return Stream.empty();
+    }
+    String email;
+    try {
+      email = userRepository.getUser(principal.toString()).getEmail();
+    } catch (BaseException e) {
+      if (e.getErrorCode() != ErrorCode.NOT_FOUND) {
+        throw e;
+      }
+      LOGGER.warn("Leaving out the grants of principal {}, which names no user", principal);
+      return Stream.empty();
+    }
+    return Stream.of(new PrivilegeAssignment().principal(email).privileges(listed));
   }
 
   /**

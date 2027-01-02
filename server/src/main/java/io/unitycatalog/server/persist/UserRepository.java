@@ -299,7 +299,13 @@ public class UserRepository {
           }
           if (email != null && !email.equals(userDAO.getEmail())) {
             pinCreatorIds(session, userDAO);
-            carryOverEmail(session, userDAO, email);
+            // A row lock not acquired in time is UNAVAILABLE, as the user row lock is.
+            RepositoryUtils.unavailableOnLockFailure(
+                "the rows that name user " + id,
+                () -> {
+                  carryOverEmail(session, userDAO, email);
+                  return null;
+                });
           }
           if (updateUser.getName() != null) {
             userDAO.setName(updateUser.getName());
@@ -344,7 +350,9 @@ public class UserRepository {
    * before the user's email changes or the user is deleted. Such a row matches its creator by
    * email, which another user may take next. Only rows whose creator still matters are read:
    * staging tables, and model versions still pending, which only their creator may commit or
-   * finalize. The emails are compared lower-case in Java, as {@link #isCreator} compares them.
+   * finalize. The emails are compared lower-case in Java, as {@link #isCreator} compares them. The
+   * ids are written here, so a row that another transaction holds locked past the lock timeout
+   * fails the request with UNAVAILABLE.
    */
   private static void pinCreatorIds(Session session, UserDAO user) {
     String email = user.getEmail();
@@ -370,6 +378,13 @@ public class UserRepository {
         .stream()
         .filter(row -> email.equals(Names.lower(row.getCreatedBy())))
         .forEach(row -> row.setCreatedById(user.getId()));
+    // A row lock not acquired in time is UNAVAILABLE, as the user row lock is.
+    RepositoryUtils.unavailableOnLockFailure(
+        "the rows that name user " + user.getId(),
+        () -> {
+          session.flush();
+          return null;
+        });
   }
 
   /**
@@ -385,12 +400,11 @@ public class UserRepository {
    * </ul>
    *
    * Other labels, such as {@code updated_by}, name no id and stay. A label moves only if it equals
-   * the old email exactly: emails are stored lower-case, as the server records callers. The pinned
-   * creator ids are written first, because a later flush of those rows would write back their old
-   * {@code created_by}.
+   * the old email exactly: emails are stored lower-case, as the server records callers. {@link
+   * #pinCreatorIds} writes the pinned creator ids before this runs, because a later flush of those
+   * rows would write back their old {@code created_by}.
    */
   private void carryOverEmail(Session session, UserDAO user, String newEmail) {
-    session.flush();
     if (authorizationEnabled) {
       List<UUID> owned =
           session

@@ -18,6 +18,8 @@ import io.unitycatalog.server.exception.Scim2RuntimeException;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.utils.IdentityUtils;
+import java.util.UUID;
 
 public class Scim2SelfService implements ScimService {
   private final UserRepository userRepository;
@@ -37,7 +39,11 @@ public class Scim2SelfService implements ScimService {
     // TODO: will make this a util method in the access control PR
     ServiceRequestContext ctx = ServiceRequestContext.current();
     DecodedJWT decodedJWT = ctx.attr(AuthDecorator.DECODED_JWT_ATTR);
-    if (decodedJWT != null) {
+    UUID admittedAs = IdentityUtils.findAdmittedPrincipalId();
+    if (admittedAs != null) {
+      // The email may have moved to another user since the request was admitted.
+      return asUserResource(userRepository.getUser(admittedAs.toString()));
+    } else if (decodedJWT != null) {
       Claim sub = decodedJWT.getClaim(JwtClaim.SUBJECT.key());
       return asUserResource(userRepository.getUserByEmail(sub.asString()));
     } else {

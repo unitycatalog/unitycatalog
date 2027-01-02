@@ -35,6 +35,7 @@ import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
@@ -1158,6 +1159,8 @@ public class TableRepository {
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);
+    // Only staged managed creates already have a persisted owner grant.
+    boolean grantsOwner = tableType != TableType.MANAGED || registrationStorage.isPresent();
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -1168,6 +1171,10 @@ public class TableRepository {
           if (registrationStorage.isPresent()) {
             CooperativeDeadline.checkRequestCancelled();
           }
+          // An email change locks the creator and then the rows it owns, including a staging row
+          // a staged managed create commits, so every create locks the creator before the catalog
+          // and schema.
+          repositories.getOwnershipRepository().lockCreator(session, callerId);
           String catalogName = createTable.getCatalogName();
           String schemaName = createTable.getSchemaName();
           UUID schemaId =
@@ -1301,8 +1308,7 @@ public class TableRepository {
             CooperativeDeadline.checkRequestCancelled();
           }
           session.persist(tableInfoDAO);
-          if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
-            // Only staged managed creates already have a persisted owner grant.
+          if (grantsOwner) {
             repositories
                 .getOwnershipRepository()
                 .initializeOwner(session, tableUUID, callerId, schemaId);
@@ -1616,6 +1622,14 @@ public class TableRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          // An email change locks the owner and then the rows it owns, so the new owner is
+          // locked before the schema and the table.
+          UserDAO newOwner =
+              updateTable.getOwner() == null
+                  ? null
+                  : repositories
+                      .getOwnershipRepository()
+                      .findOwner(session, updateTable.getOwner());
           SchemaRepository schemas = repositories.getSchemaRepository();
           UUID schemaId =
               isRename
@@ -1646,11 +1660,11 @@ public class TableRepository {
                             ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName));
             requireViewForUpdate(dao, fullName, updateTable);
           }
-          if (updateTable.getOwner() != null) {
+          if (newOwner != null) {
             String owner =
                 repositories
                     .getOwnershipRepository()
-                    .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
+                    .updateOwner(session, dao, newOwner, beforeCommit);
             if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
               throw new BaseException(
                   ErrorCode.PERMISSION_DENIED,

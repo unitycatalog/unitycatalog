@@ -446,17 +446,20 @@ public abstract class SdkAccessControlBaseCRUDTest extends BaseAccessControlCRUD
     return tablesApi.getTable(tableFullName, true, false, /* includeBrowse= */ false);
   }
 
-  @SneakyThrows
   protected void assertOwnerGrants(String resourceId, String ownerId) {
     // The grant API omits OWNER. Read the server's cache without triggering a policy refresh.
-    Field authorizerField = UnityCatalogServer.class.getDeclaredField("authorizer");
-    authorizerField.setAccessible(true);
-    UnityCatalogAuthorizer authorizer =
-        (UnityCatalogAuthorizer) authorizerField.get(unityCatalogServer);
-    assertThat(authorizer.listAuthorizations(UUID.fromString(resourceId)).entrySet())
+    assertThat(serverAuthorizer().listAuthorizations(UUID.fromString(resourceId)).entrySet())
         .filteredOn(entry -> entry.getValue().contains(Privileges.OWNER))
         .extracting(Map.Entry::getKey)
         .containsExactly(UUID.fromString(ownerId));
+  }
+
+  /** The running server's authorizer. */
+  @SneakyThrows
+  protected UnityCatalogAuthorizer serverAuthorizer() {
+    Field authorizerField = UnityCatalogServer.class.getDeclaredField("authorizer");
+    authorizerField.setAccessible(true);
+    return (UnityCatalogAuthorizer) authorizerField.get(unityCatalogServer);
   }
 
   /** Common setup: Create standard test users (principal-1, principal-2, regular-1, regular-2). */

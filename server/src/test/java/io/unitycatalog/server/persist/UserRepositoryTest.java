@@ -58,6 +58,7 @@ import org.hibernate.cfg.AvailableSettings;
 import org.hibernate.exception.ConstraintViolationException;
 import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
@@ -164,6 +165,37 @@ class UserRepositoryTest {
     assertThat(catalogEmails("other")).containsOnly("other@example.com");
     assertThat(stagingTableCreator("theirs-stage")).isEqualTo("moved@example.com");
     assertThat(stagingTableCreator("other-stage")).isEqualTo("carried@example.com");
+  }
+
+  /** Without authorization there is no grant table, and an email change must still succeed. */
+  @Nested
+  class WithoutAuthorization {
+    @TempDatabase private TestDatabase freshDatabase;
+
+    @Test
+    void emailChangeSucceedsWithoutTheGrantTable() {
+      SessionFactory factory = freshDatabase.sessionFactory();
+      UserRepository repository = new UserRepository(null, factory, false);
+      var user =
+          repository.createUser(
+              CreateUser.builder().name("NoAuth").email("noauth@example.com").build());
+      factory.inTransaction(
+          session -> session.persist(catalog("noauth-cat", "noauth@example.com")));
+
+      repository.updateUser(
+          user.getId(), UpdateUser.builder().email("noauth-moved@example.com").build());
+
+      assertThat(repository.getUser(user.getId()).getEmail()).isEqualTo("noauth-moved@example.com");
+      String owner =
+          factory.fromTransaction(
+              session ->
+                  session
+                      .createQuery("FROM CatalogInfoDAO WHERE name = :n", CatalogInfoDAO.class)
+                      .setParameter("n", "noauth-cat")
+                      .uniqueResult()
+                      .getOwner());
+      assertThat(owner).isEqualTo("noauth@example.com");
+    }
   }
 
   @Test
@@ -616,7 +648,10 @@ class UserRepositoryTest {
     assertThat(updates.get()).isZero();
   }
 
-  /** An update that cannot get the user row lock in time is UNAVAILABLE and writes nothing. */
+  /**
+   * An update that cannot get the user row lock, or an email change that cannot get the lock on a
+   * row it carries the email over to, in time is UNAVAILABLE and writes nothing.
+   */
   @Test
   void updateUserLockTimeoutIsUnavailable() {
     var user =
@@ -646,6 +681,79 @@ class UserRepositoryTest {
     }
 
     assertThat(userRepository.getUser(user.getId()).getName()).isEqualTo("Before");
+
+    // An email change that cannot get the lock on an object the user owns, to carry the owner
+    // label over, is UNAVAILABLE too.
+    UUID catalogId = UUID.randomUUID();
+    sessionFactory.inTransaction(
+        session -> {
+          CatalogInfoDAO catalog = catalog("lock-timeout", "lock-timeout@example.com");
+          catalog.setId(catalogId);
+          session.persist(catalog);
+          JCasbinAuthorizer.addOwner(session, catalogId, UUID.fromString(user.getId()));
+        });
+    UserRepository impatientOwnerRepository =
+        new UserRepository(
+            null,
+            testDatabase.openHibernateConfigurator(impatient).getSessionFactory(),
+            /* authorizationEnabled= */ true);
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(CatalogInfoDAO.class, catalogId, LockMode.PESSIMISTIC_WRITE);
+        assertThatThrownBy(
+                () ->
+                    impatientOwnerRepository.updateUser(
+                        user.getId(), UpdateUser.builder().email("moved-late@example.com").build()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      } finally {
+        transaction.rollback();
+      }
+    }
+
+    assertThat(userRepository.getUser(user.getId()).getEmail())
+        .isEqualTo("lock-timeout@example.com");
+  }
+
+  /** A delete that cannot lock a legacy staging row it pins to the user in time is UNAVAILABLE. */
+  @Test
+  void deleteUserPinLockTimeoutIsUnavailable() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Gone").email("pin-timeout@example.com").build());
+    UUID stagingId = UUID.randomUUID();
+    sessionFactory.inTransaction(
+        session -> {
+          StagingTableDAO staging = new StagingTableDAO();
+          staging.setDefaultFields();
+          staging.setId(stagingId);
+          staging.setName("pin-timeout");
+          staging.setStagingLocation("file:///tmp/pin-timeout");
+          staging.setCreatedBy("pin-timeout@example.com");
+          session.persist(staging);
+        });
+    UserRepository impatientRepository =
+        new UserRepository(
+            null,
+            testDatabase
+                .openHibernateConfigurator(testDatabase.hibernatePropertiesWithLockTimeout(50))
+                .getSessionFactory(),
+            /* authorizationEnabled= */ false);
+
+    try (Session held = sessionFactory.openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.get(StagingTableDAO.class, stagingId, LockMode.PESSIMISTIC_WRITE);
+        assertThatThrownBy(() -> impatientRepository.deleteUser(user.getId()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      } finally {
+        transaction.rollback();
+      }
+    }
   }
 
   @Test

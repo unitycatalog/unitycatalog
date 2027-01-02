@@ -43,6 +43,7 @@ import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.OwnershipRepository;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.AuthorizedService;
 import io.unitycatalog.server.service.RegisteredService;
@@ -413,13 +414,15 @@ public final class OpenSharingProviderService extends AuthorizedService
    * one transaction, then reloads the authorizer, as UC's own owner changes do. OpenSharing locks
    * the object's row for the transfer and reads the object again under the lock, so transfers of
    * one object take turns, and each replaces whichever owner the one before it left, on both sides.
+   * The new owner is read by id under a shared lock before the object is locked, so UC's OWNER
+   * record goes to the user OpenSharing records even if that user's email moves meanwhile.
    *
    * @param transfer OpenSharing's update, with the new owner's id
    * @param id the id of the object {@code transfer} returns
    */
   private <T> T transferOwnership(User newOwner, Supplier<T> transfer, Function<T, String> id) {
-    return updateWithOwnerReload(
-        newOwner.getEmail(),
+    // The new owner was resolved by id and may have no email, so the reload must not depend on it.
+    return transferWithReload(
         commitAttempted ->
             // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants takes no
             // gap locks on MySQL.
@@ -427,12 +430,11 @@ public final class OpenSharingProviderService extends AuthorizedService
                 false,
                 Connection.TRANSACTION_READ_COMMITTED,
                 em -> {
+                  Session session = em.unwrap(Session.class);
+                  UserDAO owner = ownership.findOwner(session, UUID.fromString(newOwner.getId()));
                   T transferred = transfer.get();
                   ownership.updateOwner(
-                      em.unwrap(Session.class),
-                      UUID.fromString(id.apply(transferred)),
-                      newOwner.getEmail(),
-                      commitAttempted);
+                      session, UUID.fromString(id.apply(transferred)), owner, commitAttempted);
                   return transferred;
                 }));
   }

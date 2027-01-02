@@ -72,8 +72,9 @@ public final class UniqueKeys {
    * The columns that name a user by email, which a rename of {@code uc_users.email} carries over,
    * so the renamed user's objects stay theirs and the user who keeps the address gains none. All of
    * them exist from the baseline on, and the fixer runs only on a known schema. A user's email
-   * change through SCIM carries over only the {@code owner} column of the objects the user owns,
-   * since it can tell those by id.
+   * change through SCIM carries over only the labels it can tie to the user by id: the {@code
+   * owner} column of the objects the user holds the OWNER grant on, and the {@code created_by}
+   * column of the model versions and staging tables whose creator id is the user.
    */
   public static final List<Reference> EMAIL_REFERENCES =
       Stream.concat(

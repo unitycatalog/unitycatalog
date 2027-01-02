@@ -729,6 +729,38 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
     assertThat(storedCreator).isEqualTo(UUID.fromString(admitted.getId()));
   }
 
+  /** /scim2/Me answers for the user the request was admitted as, not the email's new holder. */
+  @Test
+  public void scimMeReturnsTheAdmittedUserWhenTheEmailMovedAfterAdmission() throws Exception {
+    Repositories repositories =
+        new Repositories(
+            hibernateConfigurator.getSessionFactory(),
+            new ServerProperties(serverProperties),
+            cloudCredentialVendor);
+    var admitted =
+        repositories
+            .getUserRepository()
+            .createUser(
+                CreateUser.builder().name("Admitted").email("me-admitted@localhost").build());
+    ServiceRequestContext request = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    request.setAttr(
+        AuthDecorator.DECODED_JWT_ATTR,
+        JWT.decode(JWT.create().withSubject("me-admitted@localhost").sign(Algorithm.none())));
+    request.setAttr(AuthDecorator.PRINCIPAL_ID_ATTR, UUID.fromString(admitted.getId()));
+    repositories
+        .getUserRepository()
+        .updateUser(admitted.getId(), UpdateUser.builder().email("me-renamed@localhost").build());
+    repositories
+        .getUserRepository()
+        .createUser(CreateUser.builder().name("Holder").email("me-admitted@localhost").build());
+
+    try (SafeCloseable ignored = request.push()) {
+      var me =
+          new io.unitycatalog.server.service.Scim2SelfService(null, repositories).getCurrentUser();
+      assertThat(me.getId()).isEqualTo(admitted.getId());
+    }
+  }
+
   private ModelVersionInfo createPendingVersionAsPublisher() throws Exception {
     grantPublisherRights();
     return publisherVersions.createModelVersion(createVersionRequest());

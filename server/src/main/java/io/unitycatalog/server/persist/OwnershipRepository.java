@@ -53,6 +53,17 @@ public class OwnershipRepository {
   }
 
   /**
+   * Takes the shared lock on the creator's user row that {@link #initializeOwner} takes. A create
+   * that locks a row its creator may own, such as the parent schema or the storage credential,
+   * calls this first, since an email change locks the user and then the rows the user owns.
+   */
+  public void lockCreator(Session session, String owner) {
+    if (authorizationEnabled) {
+      findCreator(session, owner);
+    }
+  }
+
+  /**
    * The user to give OWNER to. For a request admitted as a user, that user's row is read under a
    * shared lock, so an email change waits for this create to commit and then carries the object's
    * owner label over with the grant. The create is refused when the user's email is no longer the
@@ -65,6 +76,14 @@ public class OwnershipRepository {
     if (admittedAs == null) {
       return findOwner(session, callerEmail).getId();
     }
+    return findAdmittedUser(session, admittedAs, callerEmail).getId();
+  }
+
+  /**
+   * The user the request was admitted as, read under a shared lock, refused when its email is no
+   * longer the caller's.
+   */
+  private UserDAO findAdmittedUser(Session session, UUID admittedAs, String callerEmail) {
     UserDAO user = userRepository.getUserByIdForShare(session, admittedAs);
     if (user == null) {
       throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + callerEmail);
@@ -74,15 +93,31 @@ public class OwnershipRepository {
           ErrorCode.UNAUTHENTICATED,
           "Access token was issued before user changed email: " + callerEmail);
     }
-    return admittedAs;
+    return user;
   }
 
-  private UserDAO findOwner(Session session, String owner) {
+  /**
+   * The user to give OWNER to, read under a shared lock, so an email change of that user waits for
+   * this transaction and then carries the new owner label over with the grant. The user found by
+   * the email must still have it under the lock. A transfer to the caller's own email goes to the
+   * user the request was admitted as, as a create does, so it never reaches a user who took the
+   * email after admission. An update that locks its resource's row before it sets the owner calls
+   * this first, since an email change locks the user and then the rows the user owns.
+   */
+  public UserDAO findOwner(Session session, String owner) {
     if (owner == null || owner.isBlank()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "New owner must be specified.");
     }
+    UUID admittedAs = IdentityUtils.findAdmittedPrincipalId();
+    if (admittedAs != null
+        && Names.lower(owner).equals(IdentityUtils.findPrincipalEmailAddress())) {
+      return findAdmittedUser(session, admittedAs, owner);
+    }
     UserDAO user = userRepository.getUserByEmail(session, owner);
-    if (user == null) {
+    if (user != null) {
+      user = userRepository.getUserByIdForShare(session, user.getId());
+    }
+    if (user == null || !Objects.equals(user.getEmail(), Names.lower(owner))) {
       throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + owner);
     }
     return user;
@@ -114,7 +149,12 @@ public class OwnershipRepository {
   /** Calls {@code beforeCommit} when the transaction reaches commit, after metadata validation. */
   public String updateOwner(
       Session session, IdentifiableDAO resource, String owner, Runnable beforeCommit) {
-    UserDAO user = findOwner(session, owner);
+    return updateOwner(session, resource, findOwner(session, owner), beforeCommit);
+  }
+
+  /** Gives the resource to {@code user}, which this transaction read with {@link #findOwner}. */
+  public String updateOwner(
+      Session session, IdentifiableDAO resource, UserDAO user, Runnable beforeCommit) {
     RepositoryUtils.lockByKey(
         session,
         resource.getClass(),
@@ -133,11 +173,25 @@ public class OwnershipRepository {
    *
    * @param session the resource's write transaction
    * @param resource the id of the resource the transaction has locked
-   * @param owner the requested username
+   * @param user the new owner, which this transaction read with {@link #findOwner(Session, UUID)}
    * @param beforeCommit called when the transaction reaches commit
    */
-  public void updateOwner(Session session, UUID resource, String owner, Runnable beforeCommit) {
-    replaceOwner(session, resource, findOwner(session, owner), beforeCommit);
+  public void updateOwner(Session session, UUID resource, UserDAO user, Runnable beforeCommit) {
+    replaceOwner(session, resource, user, beforeCommit);
+  }
+
+  /**
+   * The user with id {@code ownerId}, read under a shared lock, for a transfer that names the new
+   * owner by id, so the grant goes to that user even if its email moves to another user meanwhile.
+   * A transfer calls this before it locks the resource, since an email change locks the user and
+   * then the rows the user owns.
+   */
+  public UserDAO findOwner(Session session, UUID ownerId) {
+    UserDAO user = userRepository.getUserByIdForShare(session, ownerId);
+    if (user == null) {
+      throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + ownerId);
+    }
+    return user;
   }
 
   private void replaceOwner(Session session, UUID resource, UserDAO user, Runnable beforeCommit) {

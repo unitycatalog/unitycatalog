@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.unitycatalog.client.api.CatalogsApi;
+import io.unitycatalog.client.model.PrivilegeAssignment;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.control.ApiException;
 import io.unitycatalog.control.api.UsersApi;
@@ -26,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.UUID;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -215,6 +218,20 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(usersApi.listUsers(null, null, null).getResources())
         .extracting(UserResource::getId)
         .doesNotContain(otherUser.getId());
+
+    // A grant that read the user before the delete and lands after the delete cleared the user's
+    // grants names an id with no user. The catalog's grants still list, without that id.
+    String catalogId =
+        new CatalogsApi(adminApiClient).getCatalog(TestUtils.CATALOG_NAME, false).getId();
+    serverAuthorizer()
+        .grantAuthorization(
+            UUID.fromString(otherUser.getId()), UUID.fromString(catalogId), Privileges.USE_CATALOG);
+    assertThat(
+            grantsApi
+                .get(SecurableType.CATALOG, TestUtils.CATALOG_NAME, null)
+                .getPrivilegeAssignments())
+        .extracting(PrivilegeAssignment::getPrincipal)
+        .doesNotContain(OTHER_USER);
 
     // The email can be created again, as a new user without the old grants.
     UserResource recreated = createTestUser(OTHER_USER, "Other User Again");
