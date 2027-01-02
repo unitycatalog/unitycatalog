@@ -20,6 +20,7 @@ import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServerPortBindException;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.JacksonRequestConverterFunction;
@@ -34,6 +35,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.net.ServerSocket;
 import java.util.Properties;
+import java.util.concurrent.CompletionException;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.AfterAll;
@@ -43,6 +45,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class ArmeriaServerBuilderTest {
+
+  private static final int MAX_START_ATTEMPTS = 3;
 
   private static BlockingTaskExecutor blockingTaskExecutor;
 
@@ -146,19 +150,30 @@ public class ArmeriaServerBuilderTest {
     when(repositories.getKeyMapper()).thenReturn(mock());
     when(repositories.getUserRepository()).thenReturn(mock());
     DecoratingHttpServiceFunction authenticated = (delegate, ctx, req) -> delegate.serve(ctx, req);
-    int port;
-    try (ServerSocket socket = new ServerSocket(0)) {
-      port = socket.getLocalPort();
+    Server server = null;
+    for (int attempt = 1; server == null; attempt++) {
+      int port;
+      try (ServerSocket socket = new ServerSocket(0)) {
+        port = socket.getLocalPort();
+      }
+      ArmeriaServerBuilder builder =
+          new ArmeriaServerBuilder(
+              port, "/api/", "/control/", serverProperties, blockingTaskExecutor);
+      builder.withSecurityDecorators(
+          new UnityAccessDecorator(mock(), repositories, serverProperties), authenticated);
+      builder.annotate("probe", new AuthorizedProbe());
+      Server candidate = builder.build();
+      try {
+        candidate.start().join();
+        server = candidate;
+      } catch (CompletionException e) {
+        // The port was free when picked; another process may bind it before the server does.
+        candidate.stop().join();
+        if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+          throw e;
+        }
+      }
     }
-    ArmeriaServerBuilder builder =
-        new ArmeriaServerBuilder(
-            port, "/api/", "/control/", serverProperties, blockingTaskExecutor);
-    builder.withSecurityDecorators(
-        new UnityAccessDecorator(mock(), repositories, serverProperties), authenticated);
-    builder.annotate("probe", new AuthorizedProbe());
-
-    Server server = builder.build();
-    server.start().join();
     try {
       WebClient client = WebClient.of("http://127.0.0.1:" + server.activeLocalPort());
       assertThat(client.get("/api/probe/allowed").aggregate().join().status())

@@ -1,6 +1,7 @@
 package io.unitycatalog.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
 import com.linecorp.armeria.client.WebClient;
@@ -15,9 +16,13 @@ import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -34,6 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -97,8 +103,9 @@ class UnityCatalogServerSigtermTest {
           .isEqualTo(HttpStatus.OK);
       child.assertExitsFromSigterm();
 
-      // The log rolls hourly: an hour turning between the lines moves the first to a .log.gz.
-      String log = Files.readString(serverLog());
+      // The log rolls hourly: an hour turning between the lines moves the first to a .log.gz, so
+      // read the rolled files too. The child has exited, so Log4j has finished compressing them.
+      String log = TestUtils.readRollingLog(logDir(), "server");
       int drained = log.indexOf(DRAIN_LOG_MARKER);
       assertThat(drained).as("drain marker; server log: %s", log).isNotNegative();
       assertThat(log.indexOf(STOPPED_LOG_LINE, drained))
@@ -112,8 +119,9 @@ class UnityCatalogServerSigtermTest {
   void sigtermStopsServerStartedByMain() throws Exception {
     writeConfiguration();
     for (int attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
-      // A start that fails to bind its port logs the stop line too.
-      Files.deleteIfExists(serverLog());
+      // A start that fails to bind its port logs the stop line too, and a roll may have moved
+      // it into a .log.gz.
+      deleteServerLogs();
       int port = findAvailablePort();
       try (Child child = startChild(MainServer.class, "-p", String.valueOf(port))) {
         if (child.awaitLineOrEof(READY_LINE).isEmpty()) {
@@ -127,15 +135,96 @@ class UnityCatalogServerSigtermTest {
         child.sendSigterm();
 
         child.assertExitsFromSigterm();
-        assertThat(Files.readString(serverLog())).contains(STOPPED_LOG_LINE);
+        assertThat(TestUtils.readRollingLog(logDir(), "server")).contains(STOPPED_LOG_LINE);
         return;
       }
     }
     fail("No port could be bound in %d attempts", MAX_START_ATTEMPTS);
   }
 
-  private Path serverLog() {
-    return tempDir.resolve("etc/logs/server.log");
+  /** Writes {@code text} as the gzip file {@code name} in {@code tempDir}. */
+  private void writeGzip(String name, String text) throws IOException {
+    try (var out = new GZIPOutputStream(Files.newOutputStream(tempDir.resolve(name)))) {
+      out.write(text.getBytes(StandardCharsets.UTF_8));
+    }
+  }
+
+  @Test
+  void readRollingLogReadsRolledFilesOldestFirstThenTheCurrentFile() throws Exception {
+    writeGzip("server-2027-01-01-00-2.log.gz", "b\n");
+    writeGzip("server-2027-01-01-00-1.log.gz", "a\n");
+    Files.writeString(tempDir.resolve("server.log"), "c\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("a\nb\nc\n");
+  }
+
+  @Test
+  void readRollingLogOrdersIndexesNumerically() throws Exception {
+    writeGzip("server-2027-01-01-00-10.log.gz", "j\n");
+    writeGzip("server-2027-01-01-00-2.log.gz", "b\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("b\nj\n");
+  }
+
+  @Test
+  void readRollingLogOrdersByPeriodBeforeIndex() throws Exception {
+    writeGzip("server-2027-01-01-01-1.log.gz", "y\n");
+    writeGzip("server-2027-01-01-00-10.log.gz", "x\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("x\ny\n");
+  }
+
+  @Test
+  void readRollingLogIgnoresOtherLogs() throws Exception {
+    Files.writeString(tempDir.resolve("server.log"), "c\n");
+    Files.writeString(tempDir.resolve("audit.log"), "q\n");
+    writeGzip("audit-2027-01-01-00-1.log.gz", "r\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("c\n");
+  }
+
+  @Test
+  void readRollingLogIgnoresAnUncompressedRolledFile() throws Exception {
+    Files.writeString(tempDir.resolve("server.log"), "c\n");
+    Files.writeString(tempDir.resolve("server-2027-01-01-00-1.log"), "u\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("c\n");
+  }
+
+  @Test
+  void readRollingLogReadsTheCurrentFileAlone() throws Exception {
+    Files.writeString(tempDir.resolve("server.log"), "c\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("c\n");
+  }
+
+  @Test
+  void readRollingLogReadsRolledFilesAlone() throws Exception {
+    writeGzip("server-2027-01-01-00-1.log.gz", "a\n");
+
+    assertThat(TestUtils.readRollingLog(tempDir, "server")).isEqualTo("a\n");
+  }
+
+  @Test
+  void readRollingLogFailsWhenTheLogHasNoFile() {
+    assertThatThrownBy(() -> TestUtils.readRollingLog(tempDir, "server"))
+        .isInstanceOf(NoSuchFileException.class);
+  }
+
+  private Path logDir() {
+    return tempDir.resolve("etc/logs");
+  }
+
+  /** Removes {@code server.log} and every rolled {@code server-*.log.gz} of the child's logs. */
+  private void deleteServerLogs() throws IOException {
+    Files.deleteIfExists(logDir().resolve("server.log"));
+    if (Files.isDirectory(logDir())) {
+      try (DirectoryStream<Path> rolled = Files.newDirectoryStream(logDir(), "server-*.log.gz")) {
+        for (Path file : rolled) {
+          Files.delete(file);
+        }
+      }
+    }
   }
 
   private static int findAvailablePort() throws IOException {

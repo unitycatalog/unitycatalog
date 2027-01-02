@@ -27,6 +27,7 @@ import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.base.BaseServerTest;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -70,6 +71,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class UnityCatalogServerTest extends BaseServerTest {
+
+  private static final int MAX_START_ATTEMPTS = 3;
 
   @Test
   public void opaCannotRunWithAuthorizationDisabled() {
@@ -498,21 +501,21 @@ public class UnityCatalogServerTest extends BaseServerTest {
       // Verify request_id correlates with a 5xx error log, observability endpoints stay silent,
       // and 401 rejections are logged when authorization is enabled.
       unityCatalogServer.stop();
-      int apiPort = URI.create(serverConfig.getServerUrl()).getPort();
-      int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
       Properties properties = new Properties();
       properties.putAll(serverProperties);
       properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
       appender.clear();
       try (UnityCatalogServer authServer =
-          UnityCatalogServer.builder()
-              .port(apiPort)
-              .observabilityPort(observabilityPort)
-              .serverProperties(new ServerProperties(properties))
-              .hibernateConfigurator(hibernateConfigurator)
-              .configurationFolder(configurationFolder)
-              .build()) {
-        authServer.start();
+          startOnFreePorts(
+              (apiPort, observabilityPort) ->
+                  UnityCatalogServer.builder()
+                      .port(apiPort)
+                      .observabilityPort(observabilityPort)
+                      .serverProperties(new ServerProperties(properties))
+                      .hibernateConfigurator(hibernateConfigurator)
+                      .configurationFolder(configurationFolder)
+                      .build(),
+              UnityCatalogServer::start)) {
         assertThat(sendRawGet(observabilityServerConfig, "/livez").statusCode()).isEqualTo(200);
         assertThat(appender.events()).isEmpty();
 
@@ -532,12 +535,18 @@ public class UnityCatalogServerTest extends BaseServerTest {
       appender.clear();
       BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
       try (Server server =
-          new ArmeriaServerBuilder(
-                  apiPort, "/api/", "/control/", new ServerProperties(serverProperties), executor)
-              .annotate("failing", new FailingService())
-              .withRequestLogging()
-              .build()) {
-        server.start().join();
+          startOnFreePorts(
+              (apiPort, observabilityPort) ->
+                  new ArmeriaServerBuilder(
+                          apiPort,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("failing", new FailingService())
+                      .withRequestLogging()
+                      .build(),
+              candidate -> candidate.start().join())) {
         var errorResponse = sendRawGet(serverConfig, "/api/failing?debug=true");
         assertThat(errorResponse.statusCode()).isEqualTo(500);
         List<CapturedEvent> errorEvents = List.copyOf(appender.events());
@@ -562,10 +571,8 @@ public class UnityCatalogServerTest extends BaseServerTest {
 
   @Test
   public void responseAuthorizationRejectionIsRecorded() throws Exception {
-    // Reuse the fixture's database and ports with a handler that deliberately omits filtering.
+    // Reuse the fixture's database with a handler that deliberately omits filtering.
     unityCatalogServer.stop();
-    int apiPort = URI.create(serverConfig.getServerUrl()).getPort();
-    int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
     ServerProperties properties = new ServerProperties(serverProperties);
     Repositories repositories =
         new Repositories(hibernateConfigurator.getSessionFactory(), properties);
@@ -573,22 +580,29 @@ public class UnityCatalogServerTest extends BaseServerTest {
     UnfilteredResponseService service = new UnfilteredResponseService();
     BlockingTaskExecutor blockingTaskExecutor =
         BlockingTaskExecutor.builder().numThreads(1).build();
+    // One registry per start attempt, so a server that failed to bind leaves nothing in the next.
+    List<MetricsRegistries.PrometheusMetrics> registries = new CopyOnWriteArrayList<>();
     try {
-      try (MetricsRegistries.PrometheusMetrics metrics = MetricsRegistries.createPrometheus();
-          Server server =
-              new ArmeriaServerBuilder(
-                      apiPort, "/api/", "/control/", properties, blockingTaskExecutor)
-                  .observabilityPort(observabilityPort)
-                  .observabilityService(
-                      "/metrics",
-                      PrometheusExpositionService.of(metrics.registry().getPrometheusRegistry()))
-                  .annotate("unfiltered", service)
-                  .withSecurityDecorators(
-                      new UnityAccessDecorator(new AllowingAuthorizer(), repositories, properties),
-                      (delegate, ctx, req) -> delegate.serve(ctx, req))
-                  .meterRegistry(metrics.registry())
-                  .build()) {
-        server.start().join();
+      try (Server server =
+          startOnFreePorts(
+              (apiPort, observabilityPort) -> {
+                MetricsRegistries.PrometheusMetrics metrics = MetricsRegistries.createPrometheus();
+                registries.add(metrics);
+                return new ArmeriaServerBuilder(
+                        apiPort, "/api/", "/control/", properties, blockingTaskExecutor)
+                    .observabilityPort(observabilityPort)
+                    .observabilityService(
+                        "/metrics",
+                        PrometheusExpositionService.of(metrics.registry().getPrometheusRegistry()))
+                    .annotate("unfiltered", service)
+                    .withSecurityDecorators(
+                        new UnityAccessDecorator(
+                            new AllowingAuthorizer(), repositories, properties),
+                        (delegate, ctx, req) -> delegate.serve(ctx, req))
+                    .meterRegistry(metrics.registry())
+                    .build();
+              },
+              candidate -> candidate.start().join())) {
         var response = sendRawGet(serverConfig, "/api/unfiltered");
         assertThat(response.statusCode()).isEqualTo(403);
         TestUtils.assertHttpApiException(
@@ -632,7 +646,48 @@ public class UnityCatalogServerTest extends BaseServerTest {
         assertThat(service.deferredCalls.get()).isEqualTo(2);
       }
     } finally {
+      registries.forEach(MetricsRegistries.PrometheusMetrics::close);
       blockingTaskExecutor.shutdown();
+    }
+  }
+
+  /** Builds a server that listens on the given API and observability ports. */
+  private interface ServerOnPorts<S> {
+    S build(int apiPort, int observabilityPort) throws Exception;
+  }
+
+  /**
+   * Starts a built server; a port that is already taken fails with a {@link CompletionException}.
+   */
+  private interface ServerStarter<S> {
+    void start(S server) throws Exception;
+  }
+
+  /**
+   * Builds a server on two fresh ports and starts it, as the fixture does, for a test that stops
+   * the fixture's server and runs another on the same database. The ports are only free when
+   * picked, so another process can bind one before the server does; that start is retried with
+   * fresh ports. Any other failure is rethrown at once. After a start succeeds, {@code
+   * serverConfig} and {@code observabilityServerConfig} point at the ports of the server that
+   * started.
+   */
+  private <S extends AutoCloseable> S startOnFreePorts(
+      ServerOnPorts<S> serverOnPorts, ServerStarter<S> starter) throws Exception {
+    for (int attempt = 1; ; attempt++) {
+      int[] ports = findTwoAvailablePorts();
+      S server = serverOnPorts.build(ports[0], ports[1]);
+      try {
+        starter.start(server);
+      } catch (CompletionException e) {
+        server.close();
+        if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+          throw e;
+        }
+        continue;
+      }
+      serverConfig.setServerUrl("http://localhost:" + ports[0]);
+      observabilityServerConfig = new ServerConfig("http://localhost:" + ports[1], "");
+      return server;
     }
   }
 

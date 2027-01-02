@@ -348,13 +348,14 @@ public class StoredAzureServicePrincipalVendingTest extends BaseCRUDTest {
     try {
       Configurator.reconfigure(config.toUri());
       checkEntraAndStorageFailures();
-      assertThat(Files.readString(logDir.resolve("server.log")))
-          .doesNotContain(PROVIDER_DETAIL, CLIENT_SECRET, DIRECTORY_ID, APPLICATION_ID)
-          .contains(
-              "Azure user delegation key request failed", "FAILED_PRECONDITION", "UNAVAILABLE");
     } finally {
+      // Stops the copied configuration, so Log4j has finished compressing any rolled file.
       loggerContext.setConfiguration(previousConfig);
     }
+    // The log rolls hourly: read the rolled files too, so a line moved by a roll is still checked.
+    assertThat(TestUtils.readRollingLog(logDir, "server"))
+        .doesNotContain(PROVIDER_DETAIL, CLIENT_SECRET, DIRECTORY_ID, APPLICATION_ID)
+        .contains("Azure user delegation key request failed", "FAILED_PRECONDITION", "UNAVAILABLE");
   }
 
   private void checkEntraAndStorageFailures() throws ApiException {

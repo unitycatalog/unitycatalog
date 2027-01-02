@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.MediaType;
+import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
@@ -16,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +45,8 @@ class UnityCatalogServerShutdownTest {
    */
   private static final Duration ARMERIA_STOP_TAIL = Duration.ofSeconds(2);
 
+  private static final int MAX_START_ATTEMPTS = 3;
+
   @TempDir Path tempDir;
 
   @Test
@@ -61,25 +65,40 @@ class UnityCatalogServerShutdownTest {
     Logger serverLogger = null;
     Level previousLevel = null;
     try {
-      int port = findAvailablePort();
-      UnityCatalogServer server =
-          UnityCatalogServer.builder()
-              .port(port)
-              .serverProperties(serverProperties)
-              .hibernateConfigurator(hibernateConfigurator)
-              .configurationFolder(tempDir.resolve("conf"))
-              .credentialOperations(
-                  new WedgedCredentialVendor(serverProperties, entered, release, interrupted))
-              .build();
-      // Attach after build(): loading UnityCatalogServer (re)initializes log4j. The test JVM may
-      // not find etc/conf/server.log4j2.properties and fall back to ERROR, so enable WARN here.
-      serverLogger = (Logger) LogManager.getLogger(UnityCatalogServer.class);
-      previousLevel = serverLogger.getLevel();
-      Configurator.setLevel(serverLogger.getName(), Level.WARN);
-      appender.start();
-      serverLogger.addAppender(appender);
-
-      server.start();
+      int port = 0;
+      UnityCatalogServer server = null;
+      for (int attempt = 1; server == null; attempt++) {
+        port = findAvailablePort();
+        UnityCatalogServer candidate =
+            UnityCatalogServer.builder()
+                .port(port)
+                .serverProperties(serverProperties)
+                .hibernateConfigurator(hibernateConfigurator)
+                .configurationFolder(tempDir.resolve("conf"))
+                .credentialOperations(
+                    new WedgedCredentialVendor(serverProperties, entered, release, interrupted))
+                .build();
+        if (serverLogger == null) {
+          // Attach after build(): loading UnityCatalogServer (re)initializes log4j. The test JVM
+          // may not find etc/conf/server.log4j2.properties and fall back to ERROR, so enable WARN
+          // here.
+          serverLogger = (Logger) LogManager.getLogger(UnityCatalogServer.class);
+          previousLevel = serverLogger.getLevel();
+          Configurator.setLevel(serverLogger.getName(), Level.WARN);
+          appender.start();
+          serverLogger.addAppender(appender);
+        }
+        try {
+          candidate.start();
+          server = candidate;
+        } catch (CompletionException e) {
+          // The port was free when picked; another process may bind it before the server does.
+          candidate.close();
+          if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+            throw e;
+          }
+        }
+      }
       WebClient.of("http://127.0.0.1:" + port)
           .execute(
               HttpRequest.builder()
