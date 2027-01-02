@@ -4,16 +4,19 @@ import datetime
 import decimal
 import io
 import json
+import locale
 import logging
 import math
 import os
 import pickle
 import pickletools
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator, Optional
 
 import cloudpickle
 
@@ -869,6 +872,103 @@ def _write_temp_script(text: str, temp_paths: list[str]) -> str:
     return f.name
 
 
+# How long to wait for the end of the runner's output once the runner has exited.
+_OUTPUT_END_TIMEOUT_SECONDS = 1
+
+
+class _OutputReader:
+    """
+    Reads one output pipe of the runner on a thread of its own.
+
+    A process that the function leaves running inherits the pipe and can keep it open for as long as
+    it runs, so the output is taken with `take_text` once the runner has exited, not at the end of the
+    pipe. After that the thread reads and discards what such a process still writes, so the process
+    keeps running, and its output fills neither the pipe, nor a file, nor this process's memory.
+    """
+
+    def __init__(self, pipe: BinaryIO):
+        self._pipe = pipe
+        self._lock = threading.Lock()
+        self._chunks: Optional[list[bytes]] = []
+        self._thread = threading.Thread(target=self._read, name="unitycatalog-output", daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        with self._pipe:
+            while chunk := self._pipe.read(65536):
+                with self._lock:
+                    if self._chunks is not None:
+                        self._chunks.append(chunk)
+
+    def wait_for_end(self, timeout: float) -> None:
+        self._thread.join(timeout)
+
+    def take_text(self) -> str:
+        """Returns the output so far, decoded the way `subprocess` decodes text output."""
+        with self._lock:
+            chunks, self._chunks = self._chunks or [], None
+        text = b"".join(chunks).decode(locale.getpreferredencoding(False), errors="replace")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _run_runner(
+    args: list[str], env: dict[str, str], timeout: float
+) -> tuple[int | None, str, str]:
+    """
+    Runs the runner script and returns its exit code, or None when it timed out, and the text it
+    wrote to stdout and stderr.
+
+    This waits for the runner, not for the end of its output. A process that the function starts,
+    such as a command run with `subprocess` or a program left running in the background, inherits
+    the output of the runner, and waiting for its end would wait until that process exits too: past
+    the timeout, or until the timeout for a function that had already returned. On a timeout the
+    runner is killed, on POSIX systems with the processes it started, since it runs in its own
+    session.
+    """
+    readers: list[_OutputReader] = []
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env=env,
+        start_new_session=os.name == "posix",
+    )
+    try:
+        for pipe in (proc.stdout, proc.stderr):
+            readers.append(_OutputReader(pipe))
+        returncode = proc.wait(timeout=timeout)
+        # What the runner wrote last can still be in the pipes.
+        deadline = time.monotonic() + _OUTPUT_END_TIMEOUT_SECONDS
+        for reader in readers:
+            reader.wait_for_end(max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_runner(proc)
+        returncode = None
+    except BaseException:
+        _kill_runner(proc)
+        raise
+    finally:
+        # Also after a failure, so that the readers discard what is still written.
+        output = [reader.take_text() for reader in readers]
+    if returncode is None:
+        return None, "", ""
+    stdout, stderr = output
+    return returncode, stdout, stderr
+
+
+def _kill_runner(proc: subprocess.Popen) -> None:
+    """Kills the runner, and on POSIX systems the other processes of its session, and reaps it."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    else:
+        proc.kill()
+    proc.wait()
+
+
 def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> tuple[bool, Any]:
     """
     Executes a Python source in a sandboxed subprocess.
@@ -925,17 +1025,12 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             ),
             temp_paths,
         )
-        proc = subprocess.run(
-            [sys.executable, script_path, params_path, result_path],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            env=env,
+        returncode, stdout, stderr = _run_runner(
+            [sys.executable, script_path, params_path, result_path], env, timeout
         )
+        if returncode is None:
+            return False, TIMEOUT_ERROR_MESSAGE
         result_data, read_error = _read_result(result_path, memory_limit, cpu_time_limit)
-    except subprocess.TimeoutExpired:
-        return False, TIMEOUT_ERROR_MESSAGE
     finally:
         for path in temp_paths:
             try:
@@ -944,15 +1039,15 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
                 _logger.warning("Failed to remove temporary file %s: %s", path, e)
 
     # NB: This is helpful for debugging
-    if proc.stdout:
-        _logger.debug("Subprocess stdout: %s", proc.stdout)
-    if proc.stderr:
-        _logger.error("Subprocess stderr: %s", proc.stderr)
+    if stdout:
+        _logger.debug("Subprocess stdout: %s", stdout)
+    if stderr:
+        _logger.error("Subprocess stderr: %s", stderr)
 
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")
         return False, result_data.get("error")
     return False, no_result_error_message(
-        proc.returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(proc.stderr)
+        returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(stderr)
     )
