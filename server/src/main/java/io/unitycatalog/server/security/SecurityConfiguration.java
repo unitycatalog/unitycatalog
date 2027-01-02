@@ -478,8 +478,13 @@ public class SecurityConfiguration {
    * RSA PRIVATE KEY}, as written by the Helm chart and some {@code openssl genrsa} versions) is
    * wrapped in PKCS #8.
    */
-  private static byte[] readKeyFile(Path file, String kind) throws IOException {
-    byte[] content = Files.readAllBytes(file);
+  private static byte[] readKeyFile(Path file, String kind) {
+    byte[] content;
+    try {
+      content = Files.readAllBytes(file);
+    } catch (IOException e) {
+      throw new IllegalStateException("Cannot read the key file " + file.toAbsolutePath(), e);
+    }
     Matcher pem = PEM_BLOCK.matcher(new String(content, StandardCharsets.US_ASCII));
     boolean foundPem = false;
     while (pem.find()) {

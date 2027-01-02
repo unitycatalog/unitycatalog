@@ -20,6 +20,9 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * End-to-end check that the Java client's OAuth token provider can authenticate against a UC server
@@ -63,9 +66,11 @@ public class OAuthTokenExchangeClientTest extends BaseAuthCRUDTest {
         .isNullOrEmpty();
   }
 
-  @Test
-  public void testIdentityProviderTokenIsRejectedWithoutExchange() {
-    TokenProvider provider = TokenProvider.create(oauthConfigs(/* exchangeForUcToken= */ false));
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(booleans = false)
+  public void testIdentityProviderTokenIsRejectedWithoutExchange(Boolean exchangeForUcToken) {
+    TokenProvider provider = TokenProvider.create(oauthConfigs(exchangeForUcToken));
 
     assertThatThrownBy(
             () -> catalogsApi(provider).listCatalogs(null, null, /* includeBrowse= */ false))
@@ -73,14 +78,17 @@ public class OAuthTokenExchangeClientTest extends BaseAuthCRUDTest {
         .hasMessageContaining("403");
   }
 
-  private Map<String, String> oauthConfigs(boolean exchangeForUcToken) {
+  /** Builds the provider configs; a null {@code exchangeForUcToken} leaves the key unset. */
+  private Map<String, String> oauthConfigs(Boolean exchangeForUcToken) {
     Map<String, String> configs = new HashMap<>();
     configs.put("type", "oauth");
     configs.put("catalogUri", serverConfig.getServerUrl());
     configs.put("oauth.uri", idpTokenUri);
     configs.put("oauth.clientId", OAUTH_CLIENT_ID);
     configs.put("oauth.clientSecret", "client-secret");
-    configs.put("oauth.exchangeForUcToken", String.valueOf(exchangeForUcToken));
+    if (exchangeForUcToken != null) {
+      configs.put("oauth.exchangeForUcToken", String.valueOf(exchangeForUcToken));
+    }
     return configs;
   }
 

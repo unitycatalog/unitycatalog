@@ -76,7 +76,10 @@ public class AuthService implements RegisteredService {
       Repositories repositories) {
     this.securityContext = securityContext;
     this.jwksOperations =
-        new JwksOperations(securityContext, serverProperties.getAllowedJwksUris());
+        new JwksOperations(
+            securityContext,
+            serverProperties.getAllowedJwksUris(),
+            serverProperties.getJwksCacheSize());
     this.serverProperties = serverProperties;
     this.tokenExchangeSubjectTokenHandler =
         new TokenExchangeSubjectTokenHandler(repositories.getUserRepository());
@@ -129,6 +132,12 @@ public class AuthService implements RegisteredService {
       @Param("ext") Optional<TokenEndpointExtensionType> ext,
       @RequestConverter(ToOAuthTokenExchangeFormConverter.class) OAuthTokenExchangeForm form,
       HttpRequest request) {
+    // Clients send the identity provider's access token directly instead.
+    if (serverProperties.isExternalAuthentication()
+        && !serverProperties.isAcceptingInternalTokens()) {
+      throw new OAuthInvalidRequestException(
+          ErrorCode.UNIMPLEMENTED, "Token exchange is disabled in external mode");
+    }
     // Not the whole form: it includes the subject token.
     LOGGER.debug(
         "Got token exchange: grant_type={}, requested_token_type={}, subject_token_type={}",
@@ -197,8 +206,9 @@ public class AuthService implements RegisteredService {
       // This endpoint is not behind the auth decorator, so check revocation here. Otherwise, when
       // the issuer allowlist includes the internal issuer, a logged-out access token could be
       // exchanged for a fresh one. Only this server's tokens carry the UUID jti it records; an
-      // external token's jti is not checked.
+      // external token's jti is not checked. The same goes for the type and expiry rule.
       if (INTERNAL.equals(issuer)) {
+        AuthDecorator.validateTypeAndExpiry(decodedJWT);
         if (tokenRevocationRepository.isRevoked(AuthDecorator.parseJti(decodedJWT))) {
           throw new OAuthInvalidRequestException(
               ErrorCode.UNAUTHENTICATED, "Token has been revoked");
@@ -271,6 +281,8 @@ public class AuthService implements RegisteredService {
     // already verified this token and stored the decoded form on the request context. Only ACCESS
     // tokens represent a login session; the server's SERVICE token (the admin bootstrap credential
     // in token.txt) is not a session and is shared across callers, so logout leaves it untouched.
+    // An identity provider's token in external mode carries no such type, so it is not revoked:
+    // it works until it expires or SCIM disables its user, and the call still answers 200.
     DecodedJWT decodedJWT = ctx.attr(AuthDecorator.DECODED_JWT_ATTR);
     if (decodedJWT != null
         && JwtTokenType.ACCESS
