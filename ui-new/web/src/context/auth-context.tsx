@@ -10,9 +10,11 @@ import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { APP_CONFIG_QUERY_KEY, useAppConfig } from "@/lib/appConfig";
 import { clearToken, setToken, useToken } from "@/lib/session";
+import { markOktaToken, type OktaTokens } from "@/lib/okta";
 import {
   CURRENT_USER_QUERY_KEY,
   fetchCurrentUser,
+  TokenExchangeError,
   useGetCurrentUser,
   useLoginWithToken,
   useLogoutCurrentUser,
@@ -35,6 +37,11 @@ interface AuthContextValue {
   // Paste-a-token bypass: store a UC access JWT and use it as a bearer on every
   // call. Validates it against the current-user endpoint before signing in.
   signInWithAccessToken: (accessToken: string) => Promise<void>;
+  // Finishes "Sign in with Okta" with the tokens from the code exchange: the ID
+  // token goes through the UC token exchange as for Google; if the server has
+  // turned the exchange off (external mode), the Okta access token is kept as
+  // the bearer instead.
+  signInWithOkta: (tokens: OktaTokens) => Promise<void>;
   // Ends the UC session, then clears the local one even if UC could not end it.
   // Rejects in that case, so the caller can tell the user they may still be
   // signed in.
@@ -158,6 +165,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [clearIdentityQueries, enqueue, queryClient],
   );
 
+  const signInWithOkta = useCallback(
+    async ({ accessToken, idToken }: OktaTokens) => {
+      try {
+        await loginWithToken(idToken);
+        markOktaToken(false);
+      } catch (error) {
+        if (!(error instanceof TokenExchangeError && error.isDisabledByServer())) {
+          throw error;
+        }
+        await signInWithAccessToken(accessToken);
+        markOktaToken(true);
+      }
+    },
+    [loginWithToken, signInWithAccessToken],
+  );
+
   // Runs even when a newer call supersedes it, to end whatever session the
   // changes queued before it left behind.
   const logout = useCallback(() => {
@@ -169,6 +192,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await logoutMutation.mutateAsync();
       } finally {
         clearToken();
+        markOktaToken(false);
         clearIdentityQueries();
       }
     });
@@ -186,6 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authenticating,
       loginWithToken,
       signInWithAccessToken,
+      signInWithOkta,
       logout,
     }),
     [
@@ -198,6 +223,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authenticating,
       loginWithToken,
       signInWithAccessToken,
+      signInWithOkta,
       logout,
     ],
   );

@@ -1,0 +1,1 @@
++ column uc_group_members.idp_added type=bit size=1 nullable=NO default=b'0'

@@ -17,6 +17,7 @@ import { makeQueryClient, Providers } from "@/test/providers";
 import { AuthProvider, useAuth } from "@/context/auth-context";
 import { getToken, setToken } from "@/lib/session";
 import { CURRENT_USER_QUERY_KEY } from "@/hooks/user";
+import { isOktaToken, markOktaToken } from "@/lib/okta";
 
 const call = proxyClient.call as unknown as Mock;
 
@@ -664,6 +665,149 @@ describe("AuthProvider", () => {
     expect(getToken()).toBe("jwt-xyz");
     expect(client.getQueryData(CURRENT_USER_QUERY_KEY)).toMatchObject({
       displayName: "Ada",
+    });
+  });
+
+  describe("signInWithOkta", () => {
+    const tokens = { accessToken: "okta-at", idToken: "okta-id" };
+
+    // /scim2/Me needs a bearer token or the session cookie the exchange sets.
+    function stubUc(exchange: { httpStatus: number; body: string }) {
+      stubConfig({ authEnabled: true });
+      let cookie = false;
+      call.mockImplementation(async (input: { path: string; token: string }) => {
+        if (input.path.endsWith("/auth/tokens")) {
+          cookie = exchange.httpStatus === 200;
+          return { ...exchange, ok: exchange.httpStatus < 300 };
+        }
+        if (!input.path.endsWith("/scim2/Me")) return OK;
+        return input.token || cookie ? ADA : UNAUTHORIZED;
+      });
+    }
+
+    it("internal mode: exchanges the ID token for the UC session cookie and keeps no bearer token", async () => {
+      stubUc({ httpStatus: 200, body: "{}" });
+      const client = makeQueryClient();
+      const { result } = renderHook(() => useAuth(), {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <Providers client={client}>
+            <AuthProvider>{children}</AuthProvider>
+          </Providers>
+        ),
+      });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await act(async () => {
+        await result.current.signInWithOkta(tokens);
+      });
+
+      const exchange = call.mock.calls
+        .map((c) => c[0])
+        .find((c) => c.path.endsWith("/auth/tokens"));
+      expect(exchange.query).toEqual([{ key: "ext", value: "cookie" }]);
+      expect(new URLSearchParams(exchange.jsonBody).get("subject_token")).toBe(
+        "okta-id",
+      );
+      expect(getToken()).toBe("");
+      expect(isOktaToken()).toBe(false);
+      expect(client.getQueryData(CURRENT_USER_QUERY_KEY)).toEqual({
+        displayName: "Ada",
+      });
+    });
+
+    it("external mode: a 501 UNIMPLEMENTED from the exchange keeps the Okta access token as the bearer", async () => {
+      stubUc({
+        httpStatus: 501,
+        body: JSON.stringify({
+          error_code: "UNIMPLEMENTED",
+          message: "Token exchange is disabled in external mode",
+        }),
+      });
+      const { result } = renderHook(() => useAuth(), { wrapper });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await act(async () => {
+        await result.current.signInWithOkta(tokens);
+      });
+
+      expect(getToken()).toBe("okta-at");
+      expect(isOktaToken()).toBe(true);
+      await waitFor(() =>
+        expect(result.current.currentUser?.displayName).toBe("Ada"),
+      );
+    });
+
+    it.each([
+      [
+        "a 501 with another error_code",
+        501,
+        { error_code: "INTERNAL", message: "x" },
+      ],
+      [
+        "a 403 from the exchange",
+        403,
+        { error_code: "PERMISSION_DENIED", message: "User not allowed" },
+      ],
+      ["a 501 with a body that is not JSON", 501, "<html>Not Implemented</html>"],
+    ])("fails and keeps no token on %s", async (_name, httpStatus, body) => {
+      stubUc({
+        httpStatus,
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      });
+      const { result } = renderHook(() => useAuth(), { wrapper });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await expect(result.current.signInWithOkta(tokens)).rejects.toThrow(
+        `Login failed (HTTP ${httpStatus})`,
+      );
+      expect(getToken()).toBe("");
+      expect(isOktaToken()).toBe(false);
+    });
+
+    it("internal mode: drops a stale bearer token so it cannot outrank the new session cookie", async () => {
+      stubConfig({ authEnabled: true });
+      let cookie = false;
+      call.mockImplementation(async (input: { path: string; token: string }) => {
+        if (input.path.endsWith("/auth/tokens")) {
+          cookie = true;
+          return OK;
+        }
+        if (!input.path.endsWith("/scim2/Me")) return OK;
+        // Like AuthDecorator: a bearer token is checked before the cookie.
+        if (input.token) return UNAUTHORIZED;
+        return cookie ? ADA : UNAUTHORIZED;
+      });
+      setToken("stale-pasted");
+      markOktaToken(true);
+      const { result } = renderHook(() => useAuth(), { wrapper });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await act(async () => {
+        await result.current.signInWithOkta(tokens);
+      });
+
+      expect(getToken()).toBe("");
+      expect(isOktaToken()).toBe(false);
+      await waitFor(() =>
+        expect(result.current.currentUser?.displayName).toBe("Ada"),
+      );
+    });
+
+    it("logout forgets that the token came from Okta", async () => {
+      stubUc({
+        httpStatus: 501,
+        body: JSON.stringify({ error_code: "UNIMPLEMENTED" }),
+      });
+      const { result } = renderHook(() => useAuth(), { wrapper });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      await act(async () => {
+        await result.current.signInWithOkta(tokens);
+      });
+      await act(async () => {
+        await result.current.logout();
+      });
+      expect(getToken()).toBe("");
+      expect(isOktaToken()).toBe(false);
     });
   });
 

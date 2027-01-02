@@ -218,6 +218,22 @@ class SecurityConfigurationTest {
     }
   }
 
+  // AdminTokenCommand.main prints one line for an IllegalStateException, and a stack trace for the
+  // checked exception of a failed read.
+  @Test
+  void reportsAnUnreadableKeyFileAsAnIllegalState() throws Exception {
+    Path privateKey = keyDirectory.resolve("signing.der");
+    Files.write(privateKey, newKeyPair().getPrivate().getEncoded());
+    Files.setPosixFilePermissions(privateKey, PosixFilePermissions.fromString("---------"));
+    assumeTrue(!Files.isReadable(privateKey), "the file is readable, as it is to root");
+    PrintStream discard = new PrintStream(OutputStream.nullOutputStream());
+
+    assertThatThrownBy(
+            () -> AdminTokenCommand.run(settings(privateKey), configurationFolder, discard))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(privateKey.toString());
+  }
+
   @Test
   void loadsAnExistingKeyWithoutGeneratingOne() throws Exception {
     ServerProperties noSettings = new ServerProperties(new Properties());

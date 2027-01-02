@@ -1,0 +1,1 @@
++ column uc_users.owner type=varchar size=255 nullable=NO default=admin
