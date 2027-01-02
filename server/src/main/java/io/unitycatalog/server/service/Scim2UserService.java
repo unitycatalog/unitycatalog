@@ -209,7 +209,9 @@ public class Scim2UserService implements ScimService {
             .externalId(userResource.getExternalId())
             .build();
 
-    return asUserResource(userRepository.updateUser(id, updateUser));
+    // The checks run again on the locked row, so a concurrent mark can't slip between a check
+    // and the write.
+    return asUserResource(userRepository.updateUser(id, updateUser, this::checkChangeable));
   }
 
   @Delete("/{id}")
@@ -218,9 +220,11 @@ public class Scim2UserService implements ScimService {
   public HttpResponse deleteUser(@Param("id") String id) {
     User user = changeableUser(id);
     checkNotMetastoreOwner(user);
+    // The checks run again on the locked row. The grants are cleared after the delete, so a
+    // delete those checks refuse leaves them as they are; a retried delete clears them.
+    userRepository.deleteUser(user.getId(), this::checkChangeable);
     authorizer.clearAuthorizationsForPrincipal(
         UUID.fromString(Objects.requireNonNull(user.getId())));
-    userRepository.deleteUser(user.getId());
     return HttpResponse.of(HttpStatus.OK);
   }
 
@@ -246,7 +250,7 @@ public class Scim2UserService implements ScimService {
         checkNotMetastoreOwner(user);
       }
       UpdateUser updateUser = UpdateUser.builder().active(value).build();
-      userRepository.updateUser(id, updateUser);
+      userRepository.updateUser(id, updateUser, this::checkChangeable);
       return HttpResponse.of(HttpStatus.OK);
     } catch (ScimException | JsonProcessingException e) {
       return handleExceptionDuringPatch(e);
@@ -269,15 +273,23 @@ public class Scim2UserService implements ScimService {
 
   /** The user, if the caller owns it and may change it. */
   private User changeableUser(String id) {
-    String caller = IdentityUtils.callerOwner();
-    User user = visibleUser(id, caller);
+    User user = visibleUser(id, IdentityUtils.callerOwner());
+    checkChangeable(user);
+    return user;
+  }
+
+  /**
+   * Refuses a change of {@code user} that the caller may not make. The update and delete run it
+   * again on the locked row, so it still holds when the write commits.
+   */
+  private void checkChangeable(User user) {
     checkNotIdpPrincipalForScimToken(user);
+    String caller = IdentityUtils.callerOwner();
     if (!caller.equals(user.getOwner())) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "User " + user.getEmail() + " is managed by identity provider " + user.getOwner());
     }
-    return user;
   }
 
   // With authorization disabled, every authorize() call returns true, so the owner check only
