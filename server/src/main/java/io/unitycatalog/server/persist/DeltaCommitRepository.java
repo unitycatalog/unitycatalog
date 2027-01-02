@@ -19,7 +19,6 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
-import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -554,13 +553,10 @@ public class DeltaCommitRepository {
    * Handles an onboarding commit, which is the very first commit sent to Unity Catalog for a table.
    *
    * <p>An onboarding commit must include commit information (version, timestamp, file details) but
-   * does not perform backfilling since there are no prior Unity Catalog-managed versions. This may
-   * be the first commit since table creation, or the table may have had previous filesystem-only
-   * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
-   *
-   * <p>A table created through {@code createTable} has a committed staging table with its id and
-   * was registered at version 0, so its first commit must be version 1. Only a table without one
-   * may have filesystem-only commits before this one.
+   * does not perform backfilling since there are no prior Unity Catalog-managed versions. A managed
+   * Delta table carries the {@code catalogManaged} feature, so engines commit through the catalog
+   * from version 0 on, and its first catalog commit must be version 1. After this commit, Unity
+   * Catalog is the commit coordinator for the table.
    *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
@@ -568,8 +564,8 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, or the table was created at version 0 and the
-   *     commit is not version 1
+   * @throws BaseException if the commit info is null, the commit's {@code metadata.schema} has no
+   *     columns, or the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -582,7 +578,8 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
-    if (commitInfo.getVersion() != 1L && session.get(StagingTableDAO.class, tableId) != null) {
+    validateMetadataSchemaForNewCommit(commit.getMetadata());
+    if (commitInfo.getVersion() != 1L) {
       throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
     }
     saveCommit(session, tableId, commitInfo);
@@ -716,6 +713,7 @@ public class DeltaCommitRepository {
    *
    * <ul>
    *   <li>The new version is greater than the current version
+   *   <li>If metadata includes a schema, it has at least one column
    *   <li>The new version is exactly the next version (no gaps)
    *   <li>The backfilled version (if provided) is valid
    *   <li>Adding the new commit won't exceed the maximum commits per table limit
@@ -761,6 +759,7 @@ public class DeltaCommitRepository {
           backfilledThrough,
           lastCommitDAO);
     }
+    validateMetadataSchemaForNewCommit(commit.getMetadata());
     if (newCommitVersion > lastCommitVersion + 1) {
       throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
@@ -1356,10 +1355,16 @@ public class DeltaCommitRepository {
       Session session, UUID tableId, TableInfoDAO tableInfoDAO, DeltaMetadata metadata) {
     if (metadata.getProperties() != null) {
       // Update properties. They aren't part of TableInfoDAO so they'll do a separate update.
-      PropertyRepository.findProperties(session, tableId, Constants.TABLE).forEach(session::remove);
+      // A property carried forward unchanged is not checked again, so a table whose properties
+      // were stored before the checks existed can still be committed to.
+      List<PropertyDAO> stored =
+          PropertyRepository.findProperties(session, tableId, Constants.TABLE);
+      List<PropertyDAO> replacement =
+          PropertyDAO.from(
+              metadata.getProperties().getProperties(), stored, tableId, Constants.TABLE);
+      stored.forEach(session::remove);
       session.flush();
-      PropertyDAO.from(metadata.getProperties().getProperties(), tableId, Constants.TABLE)
-          .forEach(session::persist);
+      replacement.forEach(session::persist);
       DeltaUniformUtils.clearUnlessIcebergEnabled(
           tableInfoDAO, metadata.getProperties().getProperties());
     }
@@ -1392,10 +1397,15 @@ public class DeltaCommitRepository {
    *   <li>Table ID and URI must be non-null and non-empty
    *   <li>If commit info is present: validates version, timestamp, file name, file size, and file
    *       modification timestamp are positive/non-empty
-   *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
+   *   <li>If metadata is present: ensures at least one of description, non-empty properties, or
+   *       non-empty schema is set (a schema-only empty {@code metadata.schema} fails here with
+   *       {@code INVALID_ARGUMENT})
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
-   *   <li>If a schema is present: every column passes {@link ColumnUtils#validateRequiredFields}
+   *   <li>If a non-empty schema is present: every column passes {@link
+   *       ColumnUtils#validateRequiredFields}; an empty {@code metadata.schema} alongside a
+   *       description or properties is rejected for new commits after taken-version settlement via
+   *       {@link #validateMetadataSchemaForNewCommit}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1423,24 +1433,25 @@ public class DeltaCommitRepository {
             Optional.ofNullable(metadata.getProperties())
                 .map(DeltaCommitMetadataProperties::getProperties);
         boolean hasProperties = propertiesOpt.map(p -> !p.isEmpty()).orElse(false);
+        ColumnInfos schema = metadata.getSchema();
         boolean hasSchema =
-            Optional.ofNullable(metadata.getSchema())
-                .map(ColumnInfos::getColumns)
-                .map(c -> !c.isEmpty())
-                .orElse(false);
+            schema != null && schema.getColumns() != null && !schema.getColumns().isEmpty();
 
         if (metadata.getDescription() == null && !hasProperties && !hasSchema) {
           // metadata should only be set when there is an actual change in metadata.
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT,
-              "At least one of description, properties, or schema must be set in commit.metadata");
+              schema != null
+                  ? "metadata.schema must contain at least one column"
+                  : "At least one of description, properties, or schema must be set in"
+                      + " commit.metadata");
         }
         if (metadata.getProperties() != null) {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
         }
         if (hasSchema) {
-          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          List<ColumnInfo> columns = schema.getColumns();
           for (int i = 0; i < columns.size(); i++) {
             try {
               ColumnUtils.validateRequiredFields(columns.get(i));
@@ -1465,6 +1476,20 @@ public class DeltaCommitRepository {
       if (commit.getUniform() != null) {
         throw new BaseException(ErrorCode.INVALID_ARGUMENT, UNIFORM_WITHOUT_COMMIT_MESSAGE);
       }
+    }
+  }
+
+  /**
+   * Rejects a new commit whose {@code metadata.schema} has no columns. Any schema replaces the
+   * stored columns, so one without columns would delete them all. Runs after taken versions are
+   * settled, preserving existing replay and conflict handling.
+   */
+  private static void validateMetadataSchemaForNewCommit(DeltaMetadata metadata) {
+    if (metadata != null && metadata.getSchema() != null) {
+      List<ColumnInfo> columns = metadata.getSchema().getColumns();
+      ValidationUtils.checkArgument(
+          columns != null && !columns.isEmpty(),
+          "metadata.schema must contain at least one column");
     }
   }
 

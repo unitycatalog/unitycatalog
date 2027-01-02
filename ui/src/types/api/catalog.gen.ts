@@ -654,8 +654,11 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key` and
+     *     `azure_service_principal`; otherwise the request fails with `INVALID_ARGUMENT`.
+     *
+     *     An `azure_service_principal` credential holds a Microsoft Entra ID service principal. Its
+     *     `client_secret` is write-only and never returned.
      *
      *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
      *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
@@ -734,21 +737,25 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
-     *     `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
-     *     merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
-     *     out `role_arn` removes it. Either one can change the credential's type only while no
-     *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
-     *     without either, such as of the name or comment, keep the stored credential.
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
+     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
+     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
+     *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
      *
-     *     A `gcp_service_account_key` credential cannot change its type or private key through this
-     *     endpoint. Its name and comment can still be updated.
+     *     A credential cannot change to or from `gcp_service_account_key`. An
+     *     `azure_service_principal` credential cannot change its type or client secret through this
+     *     endpoint (its name, comment, and owner can still be updated). Other type changes are
+     *     allowed only while no external location uses the credential. A disallowed type change
+     *     fails with `INVALID_ARGUMENT`.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
      *     including for tables and volumes other principals own. The server itself connects to that
-     *     endpoint.
+     *     endpoint. Replacing the GCP key changes the identity used for every path under the
+     *     credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -773,8 +780,11 @@ export interface paths {
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. Otherwise the
+     *     request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -827,8 +837,11 @@ export interface paths {
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. An update
+     *     without `endpoint` keeps the stored one. A location keeps its storage
      *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
@@ -880,7 +893,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
-    /** @description A map of key-value properties attached to the securable. */
+    /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
     SecurablePropertiesMap: {
       [key: string]: string;
     };
@@ -899,7 +912,11 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1054,7 +1071,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1151,6 +1172,11 @@ export interface components {
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
        */
       storage_root?: string;
     };
@@ -1216,7 +1242,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1295,10 +1328,7 @@ export interface components {
       new_name?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
-      /** @description A map of key-value properties attached to the securable. */
-      properties?: {
-        [key: string]: string;
-      };
+      properties?: components['schemas']['SecurablePropertiesMap'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns?: components['schemas']['ColumnInfo'][];
       /** @description Definition text for the view. */
@@ -1645,7 +1675,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1751,6 +1784,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1783,6 +1817,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1792,6 +1827,7 @@ export interface components {
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1860,13 +1896,17 @@ export interface components {
      */
     S3CompatibleStsEndpoint: string;
     /**
-     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
-     *     storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
-     *     Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
-     *     `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
-     *     storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
-     *     requested path and privilege. AssumeRole is signed with the region the server detects for
-     *     the requested path's bucket.
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+     *     Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+     *     `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+     *     such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+     *     AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+     *     `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+     *     resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+     *     `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+     *     Catalog vends the resulting short-lived credentials scoped to the requested path and
+     *     privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+     *     AssumeRole is signed with the region the server detects for the requested path's bucket.
      */
     S3CompatibleRoleArn: string;
     /**
@@ -1933,8 +1973,8 @@ export interface components {
      * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
      *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
      *     locations must be `gs://` paths. The server stores `private_key` encrypted with
-     *     `server.credential-encryption-key`, so it cannot create one without that key. It checks the
-     *     fields and that the private key parses, not that Google accepts the key.
+     *     `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+     *     checks the fields and that the private key parses, not that Google accepts the key.
      */
     GcpServiceAccountKeyRequest: {
       email: components['schemas']['GcpServiceAccountEmail'];
@@ -1946,6 +1986,25 @@ export interface components {
     GcpServiceAccountKeyResponse: {
       email: components['schemas']['GcpServiceAccountEmail'];
       private_key_id: components['schemas']['GcpPrivateKeyId'];
+    };
+    /** @description The Microsoft Entra ID directory (tenant) ID of the service principal. */
+    AzureServicePrincipalDirectoryId: string;
+    /** @description The Microsoft Entra ID application (client) ID of the service principal. */
+    AzureServicePrincipalApplicationId: string;
+    /** @description A Microsoft Entra ID service principal with access to Azure Data Lake Storage Gen2. */
+    AzureServicePrincipalRequest: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
+      /**
+       * Format: password
+       * @description The client secret of the service principal. Write-only; never returned.
+       */
+      client_secret: string;
+    };
+    /** @description The service principal of an `azure_service_principal` credential, without its write-only `client_secret`. */
+    AzureServicePrincipalResponse: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
     };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
@@ -1995,7 +2054,11 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -2005,7 +2068,11 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
@@ -2077,7 +2144,10 @@ export interface components {
     };
     /** @description The schema of the table. */
     ColumnInfos: {
-      /** @description The array of column descriptions. */
+      /**
+       * @description The columns that replace all existing columns of the table. A schema in a new commit must
+       *     have at least one column. Omit `metadata.schema` to leave the columns unchanged.
+       */
       columns?: components['schemas']['ColumnInfo'][];
     };
     /** @description Represents a Delta commit version. */
@@ -2138,14 +2208,15 @@ export interface components {
       converted_delta_version: number;
       /**
        * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
        */
       converted_delta_timestamp: string;
       /**
        * Format: int64
        * @description Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-       *     produce the latest Iceberg metadata at the metadata_location.
+       *     produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+       *     table's current converted Delta version, or the commit is rejected with 409 Conflict.
        *     Example: 1042
        */
       base_converted_delta_version?: number;
@@ -3834,7 +3905,11 @@ export interface operations {
         };
         content?: never;
       };
-      /** @description Conflict. Indicates that a different commit with the same version already exists. */
+      /**
+       * @description Conflict. Either a different commit with the same version already exists, or the uniform
+       *     base_converted_delta_version does not match the table's current converted Delta version.
+       *     For a base mismatch, reload the table and convert again from its current Iceberg metadata.
+       */
       409: {
         headers: {
           [name: string]: unknown;

@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.credential.azure.ADLSLocationUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -84,8 +85,10 @@ public class ExternalLocationRepository {
    * Checks that a location can be reached with its credential: an {@code s3_compatible_access_key}
    * credential reaches S3-compatible storage, so its locations must be {@code s3://} paths with the
    * storage's endpoint; a {@code gcp_service_account_key} credential reaches Google Cloud Storage,
-   * so its locations must be {@code gs://} paths; and non-S3-compatible credentials' locations have
-   * neither an endpoint nor a path-style setting.
+   * so its locations must be {@code gs://} paths; an {@code azure_service_principal} credential
+   * reaches Azure Data Lake Storage Gen2, so its locations must be {@code abfss://} paths on a
+   * valid Azure DFS host; and non-S3-compatible credentials' locations have neither an endpoint nor
+   * a path-style setting.
    *
    * @param url the location URL
    * @param endpoint the location's endpoint, or null if it has none
@@ -120,12 +123,21 @@ public class ExternalLocationRepository {
                 + " locations must be gs:// paths: %s",
             credentialDAO.getName(),
             url);
+      } else if (credentialDAO.getCredentialType() == CredentialType.AZURE_SERVICE_PRINCIPAL) {
+        ValidationUtils.checkArgument(
+            ADLSLocationUtils.isAbfssDatalakePath(url),
+            "Storage credential '%s' is an azure_service_principal credential, so its external"
+                + " locations must be abfss://<container>@<account>.dfs.core.windows.net/<path> or"
+                + " abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path> with a"
+                + " lowercase host and no port, query, or fragment.",
+            credentialDAO.getName());
       }
       return;
     }
-    // Only s3_compatible_access_key and gcp_service_account_key credentials limit their locations'
-    // URLs, so a location an earlier release stored with a URL that no longer parses can still
-    // change otherwise; such a URL is not an s3:// or gs:// path.
+    // Only s3_compatible_access_key, gcp_service_account_key, and azure_service_principal
+    // credentials limit their locations' URLs, so a location an earlier release stored with a URL
+    // that no longer parses can still change otherwise; such a URL is not an s3://, gs://, or
+    // abfss:// path.
     ValidationUtils.checkArgument(
         NormalizedURL.isS3Path(url),
         "Storage credential '%s' is an s3_compatible_access_key credential, so its external"
@@ -178,8 +190,8 @@ public class ExternalLocationRepository {
    * @return The created external location
    * @throws BaseException with EXTERNAL_LOCATION_ALREADY_EXISTS if the name is taken
    * @throws BaseException with NOT_FOUND if the credential doesn't exist
-   * @throws BaseException with INVALID_ARGUMENT if the name, URL or settings are invalid, or the
-   *     URL overlaps another external location or managed storage
+   * @throws BaseException with INVALID_ARGUMENT if the name, URL, credential name or settings are
+   *     invalid, or the URL overlaps another external location or managed storage
    * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
    *     database's lock timeout
    * @throws BaseException with INTERNAL if the server has not initialized the metastore
@@ -187,6 +199,8 @@ public class ExternalLocationRepository {
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
     ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
+    ValidationUtils.checkArgument(
+        createExternalLocation.getCredentialName() != null, "credential_name is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -340,6 +354,9 @@ public class ExternalLocationRepository {
 
   public ExternalLocationInfo updateExternalLocation(
       String name, UpdateExternalLocation updateExternalLocation, Runnable beforeCommit) {
+    if (updateExternalLocation.getNewName() != null) {
+      ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
+    }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -378,7 +395,6 @@ public class ExternalLocationRepository {
 
           // Update fields if provided
           if (ValidationUtils.isRename(name, updateExternalLocation.getNewName())) {
-            ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
             if (getExternalLocationDAO(session, updateExternalLocation.getNewName()) != null) {
               throw new BaseException(
                   ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,

@@ -85,10 +85,11 @@ bin/uc credential create \
 1. `name`: The name of the Credential.
 2. `s3_access_key_id`: The access key id of the storage user.
 3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
-4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
-   short-lived sessions scoped to the requested path. Recommended whenever the storage supports STS; storage that
-   ignores the role, such as MinIO, still needs an ARN-shaped value. Without it, clients get only the endpoint
-   unless the server sets `server.s3-compatible-storage.static-key-vending` to `static-key`.
+4. `s3_role_arn`: _\[Optional\]_ The ARN (or `prn:` role for storage such as Everpure FlashBlade) of the role to
+   assume with STS, which makes the server vend short-lived sessions scoped to the requested path. Recommended
+   whenever the storage supports STS; storage that ignores the role, such as MinIO, still needs an `arn:`
+   value. Without it, clients get only the endpoint unless the server sets
+   `server.s3-compatible-storage.static-key-vending` to `static-key`.
 5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
    `s3_role_arn`. Defaults to the endpoint of the external location.
 
@@ -113,13 +114,63 @@ The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
-locations the stored key takes precedence over the `gcs.*` server settings. To replace a key, create
-a new credential and update each affected external location's `credential_name` to use it.
+locations the stored key takes precedence over the `gcs.*` server settings. To replace the key,
+pass the complete new JSON key file to `credential update`:
+
+```sh
+bin/uc credential update --name my_credential --gcp_service_account_key_file /path/to/new-key.json
+```
+
+The credential keeps its ID, owner, grants and external locations. You cannot change its type.
+Replacing the key also needs `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`, as creating one does. The server
+checks the key file's fields and that the private key parses, but not that Google accepts the key.
 
 When a client asks for access to a path under such a location, the server signs in with the stored
 key and returns a short-lived access token limited to that path. The service account needs
 `roles/storage.objectViewer` on the bucket to read, and `roles/storage.objectAdmin` to read and
 write.
+
+Here's how to store an Azure service principal as a Credential:
+
+```sh
+bin/uc credential create \
+  --name <name> \
+  --azure_directory_id <directory_id> \
+  --azure_application_id <application_id> \
+  --azure_client_secret <client_secret>
+```
+
+- `name`: The name of the Credential.
+- `azure_directory_id`: The Microsoft Entra ID directory (tenant) ID of the service principal.
+- `azure_application_id`: The Microsoft Entra ID application (client) ID of the service principal.
+- `azure_client_secret`: The client secret of the service principal. Responses never return it.
+
+The server stores the `client_secret` encrypted, so it needs the key set in the
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
+output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
+instance. To change it, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key).
+The `client_secret` is never returned: `get` and `list` show only the `directory_id` and
+`application_id`.
+
+An external location that uses an Azure service principal credential must be an
+`abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+`abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` path with a lowercase host and no
+port, query, or fragment. For these locations the stored service principal takes precedence over the
+`adls.*` server settings. To replace a client secret, create a new credential and update each
+affected external location's `credential_name` to use it.
+
+When a client asks for access to a path under such a location, the server signs in with the stored
+service principal and returns a User Delegation SAS token limited to that path and valid for up to
+50 minutes. Creating a table, volume, model, or storage root under such a location, or requesting
+credentials for a path under it, requires an `abfss://` path; an `abfs://` path fails with
+`INVALID_ARGUMENT`. Assign `Storage Blob Data Reader` for reads or `Storage Blob Data Contributor`
+for reads and writes. If that role is scoped only to a container, also assign `Storage Blob
+Delegator` at the storage-account scope or above.
+
+Before creating an external location or changing its `credential_name` to an Azure service principal, check the stored URLs of tables, volumes, model versions, and storage roots it will cover. Existing `abfs://` URLs are not rewritten, and their temporary credential requests fail with `INVALID_ARGUMENT` even when the client requests access by object ID. Keep the existing setup until the affected objects can be re-registered or recreated with `abfss://` URLs.
+
+To undo a binding change, restore the prior credential with an account authorized to update the location and use that credential. If you created a new location, deleting it may require `force=true` while objects still use it. Deleting the location removes its grants: static `adls.*` settings can supply credentials for uncovered storage, but callers still need the Unity Catalog privileges required by their request.
 
 ### List Credentials
 
@@ -543,6 +594,11 @@ bin/uc table create \
    the REST API too. To fix an existing table that uses a bare key as a reader option, delete it with
    `bin/uc table delete` and create it again with the same storage location and the `option.`-prefixed key. Deleting
    an external table does not delete its data files.
+   For a new external `DELTA` table, the CLI also writes the properties to the table's Delta log, where engines read
+   them. A `delta.*` key must be one Delta Kernel supports, and a `delta.feature.<name>` key set to `supported` enables
+   that table feature. `io.unitycatalog.tableId` and `delta.feature.catalogManaged` mark a catalog-managed table and
+   cannot be set on an external table. A key that is refused makes the command fail without creating the table. A
+   Delta table already at the storage location is only registered, and its Delta log is left unchanged.
 
 Here's an example to create an external DELTA table with columns `id` and `name` in the schema `my_schema` of catalog `my_catalog` with storage location `/path/to/storage`:
 

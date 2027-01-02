@@ -6,8 +6,10 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.common.annotations.VisibleForTesting;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.utils.NormalizedURL;
 import java.net.URI;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -28,7 +30,8 @@ import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
- * Regions of buckets, read from an anonymous HeadBucket. AWS S3 and S3-compatible storage such as
+ * Regions of buckets: for an AWS bucket, the one configured for it with {@code s3.region.N},
+ * otherwise the one read from an anonymous HeadBucket. AWS S3 and S3-compatible storage such as
  * MinIO return the region in the {@code x-amz-bucket-region} header, even on access-denied (403)
  * responses, so no keys or bucket permissions are needed.
  *
@@ -64,6 +67,9 @@ public class S3BucketRegions {
   public static final String DEFAULT_S3_COMPATIBLE_REGION = Region.US_EAST_1.id();
 
   private final Supplier<S3ClientBuilder> s3ClientBuilderSupplier;
+  // The region configured for an AWS bucket. It wins over the one the bucket reports, so a bucket
+  // with one is never asked.
+  private final Map<NormalizedURL, String> configuredAwsRegions;
   // Endpoints come from the external location API and buckets from request paths, so the caches
   // are bounded. A reported region is asked again after REPORTED_REGION_TTL, so that a region fixed
   // at
@@ -91,15 +97,35 @@ public class S3BucketRegions {
   /** A region the storage reported, and when, in epoch milliseconds, to ask it again. */
   private record Reported(String region, long recheckAtMs) {}
 
+  /** Regions as buckets report them, with none configured. */
   public S3BucketRegions() {
-    this(S3Client::builder);
+    this(Map.of());
+  }
+
+  /**
+   * @param s3Configurations the server's S3 configuration per bucket, whose regions win over the
+   *     ones AWS buckets report
+   */
+  public S3BucketRegions(Map<NormalizedURL, S3StorageConfig> s3Configurations) {
+    this(s3Configurations, S3Client::builder);
   }
 
   /**
    * @param s3ClientBuilderSupplier supplies the builder for the anonymous discovery client
    */
   public S3BucketRegions(Supplier<S3ClientBuilder> s3ClientBuilderSupplier) {
-    this(s3ClientBuilderSupplier, System::currentTimeMillis);
+    this(Map.of(), s3ClientBuilderSupplier);
+  }
+
+  /**
+   * @param s3Configurations the server's S3 configuration per bucket, whose regions win over the
+   *     ones AWS buckets report
+   * @param s3ClientBuilderSupplier supplies the builder for the anonymous discovery client
+   */
+  public S3BucketRegions(
+      Map<NormalizedURL, S3StorageConfig> s3Configurations,
+      Supplier<S3ClientBuilder> s3ClientBuilderSupplier) {
+    this(s3Configurations, s3ClientBuilderSupplier, System::currentTimeMillis);
   }
 
   /**
@@ -108,6 +134,23 @@ public class S3BucketRegions {
    */
   S3BucketRegions(
       Supplier<S3ClientBuilder> s3ClientBuilderSupplier, LongSupplier currentTimeMillis) {
+    this(Map.of(), s3ClientBuilderSupplier, currentTimeMillis);
+  }
+
+  private S3BucketRegions(
+      Map<NormalizedURL, S3StorageConfig> s3Configurations,
+      Supplier<S3ClientBuilder> s3ClientBuilderSupplier,
+      LongSupplier currentTimeMillis) {
+    Map<NormalizedURL, String> configured = new HashMap<>();
+    s3Configurations.forEach(
+        (bucket, config) -> {
+          // ServerProperties keys a configuration that has no s3.bucketPath by null. It names no
+          // bucket, so it configures no bucket's region.
+          if (bucket != null && config.getRegion() != null) {
+            configured.put(bucket, config.getRegion());
+          }
+        });
+    this.configuredAwsRegions = Map.copyOf(configured);
     this.s3ClientBuilderSupplier = s3ClientBuilderSupplier;
     this.currentTimeMillis = currentTimeMillis;
     Ticker ticker = () -> TimeUnit.MILLISECONDS.toNanos(currentTimeMillis.getAsLong());
@@ -177,18 +220,23 @@ public class S3BucketRegions {
   }
 
   /**
-   * The region of an AWS S3 bucket. A region it reports is cached per bucket, and asked again after
-   * {@link #REPORTED_REGION_TTL}; while a recheck fails, the reported region stays in use, and the
-   * bucket is asked again after {@link #FAILURE_RETRY_DELAY}. A bucket without a known region has
-   * no default, so its lookup fails, and it is asked again on the next request. One lookup runs per
-   * bucket at a time.
+   * The region of an AWS S3 bucket: the one configured for it, otherwise the one it reports, so a
+   * configured bucket is never asked. A region it reports is cached per bucket, and asked again
+   * after {@link #REPORTED_REGION_TTL}; while a recheck fails, the reported region stays in use,
+   * and the bucket is asked again after {@link #FAILURE_RETRY_DELAY}. A bucket without a known
+   * region has no default, so its lookup fails, and it is asked again on the next request. One
+   * lookup runs per bucket at a time.
    *
    * @param bucket the bucket name
-   * @return the reported region
+   * @return the configured region, otherwise the reported one
    * @throws BaseException {@code FAILED_PRECONDITION} if the region cannot be determined (such as
    *     for no such bucket), or {@code INTERNAL} if the lookup failed transiently (retriable)
    */
   public String getAwsRegion(String bucket) {
+    String configured = configuredAwsRegions.get(NormalizedURL.from("s3://" + bucket));
+    if (configured != null) {
+      return configured;
+    }
     return getRegion(
         new StorageBucket(/* s3Endpoint= */ null, bucket, /* isPathStyleAccess= */ false));
   }

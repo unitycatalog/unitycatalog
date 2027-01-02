@@ -30,6 +30,7 @@ import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -148,16 +149,21 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /**
-   * The spec marks {@code url} required, but the generated model accepts null, so a body with a
-   * null or missing url must be rejected as the caller's fault, naming the field.
+   * The generated model accepts null for required fields. Missing or null values are the caller's
+   * fault, so return 400 (not 404 or 500) and name the field.
    */
   @Test
-  public void testCreateExternalLocationNullUrlRaw() {
+  public void testCreateExternalLocationMissingFieldsRaw() {
     WebClient client = WebClient.builder(serverConfig.getServerUrl()).build();
-    for (String body :
+    for (var request :
         List.of(
-            "{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}",
-            "{\"name\":\"e\",\"credential_name\":\"x\"}")) {
+            Map.entry("{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}", "url"),
+            Map.entry("{\"name\":\"e\",\"credential_name\":\"x\"}", "url"),
+            Map.entry("{\"name\":\"e\",\"url\":\"s3://test-bucket/path\"}", "credential_name"),
+            Map.entry(
+                "{\"name\":\"e\",\"url\":\"s3://test-bucket/path\",\"credential_name\":null}",
+                "credential_name"))) {
+      String body = request.getKey();
       AggregatedHttpResponse response =
           client
               .prepare()
@@ -171,7 +177,7 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
           .isEqualTo(HttpStatus.BAD_REQUEST);
       assertThat(response.contentUtf8())
           .contains(ErrorCode.INVALID_ARGUMENT.name())
-          .contains("url");
+          .contains(request.getValue());
     }
   }
 

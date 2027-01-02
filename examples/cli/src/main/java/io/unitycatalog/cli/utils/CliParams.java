@@ -108,14 +108,27 @@ public enum CliParams {
       "s3_sts_endpoint"),
   S3_ROLE_ARN(
       "s3_role_arn",
-      "The ARN of the role to assume, for example arn:aws:iam:::role/uc-tables; storage that"
-          + " ignores the role, such as MinIO, still needs an ARN-shaped value",
+      "The ARN or PRN of the role to assume, for example arn:aws:iam:::role/uc-tables or"
+          + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables; storage that ignores the"
+          + " role, such as MinIO, still needs an arn: value",
       "s3_role_arn"),
   GCP_SERVICE_ACCOUNT_KEY_FILE(
       "gcp_service_account_key_file",
       "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
           + " credential",
       "gcp_service_account_key_file"),
+  AZURE_DIRECTORY_ID(
+      "azure_directory_id",
+      "The Microsoft Entra ID directory (tenant) ID of an azure_service_principal credential",
+      "azure_directory_id"),
+  AZURE_APPLICATION_ID(
+      "azure_application_id",
+      "The Microsoft Entra ID application (client) ID of an azure_service_principal credential",
+      "azure_application_id"),
+  AZURE_CLIENT_SECRET(
+      "azure_client_secret",
+      "The client secret of an azure_service_principal credential",
+      "azure_client_secret"),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",

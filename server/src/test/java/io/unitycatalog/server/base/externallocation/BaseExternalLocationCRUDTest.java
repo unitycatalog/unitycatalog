@@ -1519,5 +1519,14 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
     assertThat(updated.getId()).isEqualTo(created.getId());
     assertThat(updated.getName()).isEqualTo(EXTERNAL_LOCATION_NAME);
     assertThat(updated.getComment()).isEqualTo(TestUtils.COMMENT);
+
+    // The new name is validated even when it equals the name in the request path.
+    assertApiException(
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                "bad name", new UpdateExternalLocation().newName("bad name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }

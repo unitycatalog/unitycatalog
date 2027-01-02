@@ -8,6 +8,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
@@ -19,6 +20,7 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.security.KeyPairGenerator;
 import java.util.Base64;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -103,6 +105,58 @@ public class CredentialDAOTest {
     assertThat(json).doesNotContain("private_key\":").doesNotContain("BEGIN");
     assertThat(dao.toCredentialInfo(Optional.empty()).getGcpServiceAccountKey().getPrivateKeyId())
         .isEqualTo("key-id-1");
+  }
+
+  @Test
+  public void testAzureClientSecretIsStoredEncryptedAndNotInResponse() throws Exception {
+    String clientSecret = "super-secret-azure-value";
+    CredentialDAO dao =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("azure-sp")
+                .purpose(CredentialPurpose.STORAGE)
+                .azureServicePrincipal(
+                    new AzureServicePrincipalRequest()
+                        .directoryId("00000000-0000-0000-0000-000000000001")
+                        .applicationId("00000000-0000-0000-0000-000000000002")
+                        .clientSecret(clientSecret)),
+            "caller",
+            SECRET_STORE);
+
+    assertThat(dao.getAzureClientSecret(SECRET_STORE)).isEqualTo(clientSecret);
+    assertThat(dao.getCredentialType())
+        .isEqualTo(CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL);
+    assertThat(storedJson(dao)).doesNotContain(clientSecret).contains("\"client_secret\":\"v1:");
+    EncryptedCredentialSecretStore otherKey =
+        new EncryptedCredentialSecretStore(
+            Optional.of(Base64.getEncoder().encodeToString(new byte[32])));
+    assertThatThrownBy(() -> dao.getAzureClientSecret(otherKey)).isInstanceOf(BaseException.class);
+    String json = new ObjectMapper().writeValueAsString(dao.toCredentialInfo(Optional.empty()));
+    assertThat(json).doesNotContain("client_secret").doesNotContain(clientSecret);
+    assertThat(dao.toCredentialInfo(Optional.empty()).getAzureServicePrincipal().getDirectoryId())
+        .isEqualTo("00000000-0000-0000-0000-000000000001");
+    assertThat(dao.toCredentialInfo(Optional.empty()).getAzureServicePrincipal().getApplicationId())
+        .isEqualTo("00000000-0000-0000-0000-000000000002");
+  }
+
+  @Test
+  public void testAzureServicePrincipalNeedsTheServerKey() {
+    assertThatThrownBy(
+            () ->
+                CredentialDAO.from(
+                    new CreateCredentialRequest()
+                        .name("azure-sp")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .azureServicePrincipal(
+                            new AzureServicePrincipalRequest()
+                                .directoryId("00000000-0000-0000-0000-000000000001")
+                                .applicationId("00000000-0000-0000-0000-000000000002")
+                                .clientSecret("secret")),
+                    "caller",
+                    new EncryptedCredentialSecretStore(Optional.empty())))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION));
   }
 
   @Test
@@ -267,6 +321,45 @@ public class CredentialDAOTest {
   }
 
   @Test
+  public void testS3CompatiblePrnRoleValidation() {
+    String validPrn = "prn::iam:array-id/local:obj-account-id/42:role/vend";
+    S3CompatibleAccessKeyRequest prnRequest =
+        new S3CompatibleAccessKeyRequest()
+            .accessKeyId("key-id-1")
+            .secretAccessKey("key-value-1")
+            .stsEndpoint("https://sts.example.com")
+            .roleArn(validPrn);
+    assertThat(s3CompatibleDao(prnRequest).getS3CompatibleAccessKeyResponse())
+        .isEqualTo(
+            new S3CompatibleAccessKeyResponse()
+                .accessKeyId("key-id-1")
+                .stsEndpoint("https://sts.example.com")
+                .roleArn(validPrn));
+
+    for (String invalid :
+        List.of(
+            "prn:",
+            "prn:foo",
+            "prn::iam:array-id/local:role/vend",
+            "prn:::array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:obj-account-id/42:",
+            "prn::iam:*:*:role/vend",
+            "prn:*:iam:array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/?:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:${aws:username}:role/vend")) {
+      assertThatThrownBy(
+              () ->
+                  s3CompatibleDao(
+                      new S3CompatibleAccessKeyRequest()
+                          .accessKeyId("key-id-1")
+                          .secretAccessKey("key-value-1")
+                          .roleArn(invalid)))
+          .as(invalid)
+          .satisfies(DAO_REFUSAL);
+    }
+  }
+
+  @Test
   public void testCredentialStoredBeforeS3CompatibleStillReads() {
     // The blob shape persisted by servers predating s3_compatible_access_key.
     CredentialDAO dao =
@@ -285,7 +378,7 @@ public class CredentialDAOTest {
   }
 
   @Test
-  public void testExternalIdIsKeptWhileTheRoleStaysTheSame() {
+  public void testExternalIdIsKeptForTheSameRoleAndGeneratedOtherwise() {
     CredentialDAO dao =
         CredentialDAO.from(
             new CreateCredentialRequest()
@@ -306,14 +399,18 @@ public class CredentialDAOTest {
     assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(otherRoleArn);
     assertThat(dao.getAwsIamRoleResponse().getExternalId()).isNotBlank().isNotEqualTo(externalId);
 
-    // A credential of another type that becomes an aws_iam_role gets its own external ID.
-    CredentialDAO converted =
-        s3CompatibleDao(
-            new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("secret"));
-    converted.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
-    assertThat(converted.getAwsIamRoleResponse().getExternalId())
+    // A role that becomes another type of credential and then the same role again gets a new
+    // external ID: the stored credential no longer holds the old one.
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    String beforeConversion = dao.getAwsIamRoleResponse().getExternalId();
+    dao.setS3CompatibleAccessKey(
+        new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("secret"),
+        SECRET_STORE);
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    assertThat(dao.getAwsIamRoleResponse().getExternalId())
         .isNotBlank()
-        .isNotEqualTo(externalId);
+        .isNotEqualTo(beforeConversion);
 
     // A role stored without an external ID gets one when the same role is set again.
     CredentialDAO withoutExternalId =
@@ -328,5 +425,46 @@ public class CredentialDAOTest {
     withoutExternalId.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
     assertThat(withoutExternalId.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
     assertThat(withoutExternalId.getAwsIamRoleResponse().getExternalId()).isNotBlank();
+  }
+
+  @Test
+  public void testUpdateOfAnUnreadableStoredRoleFails() throws Exception {
+    // Replacing it would drop the external ID that the role's trust policy may name.
+    CredentialDAO dao =
+        CredentialDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws")
+            .purpose(CredentialPurpose.STORAGE)
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("not json")
+            .createdAt(new Date())
+            .build();
+
+    assertThatThrownBy(() -> dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
+    // The stored value is left as it was.
+    assertThat(storedJson(dao)).isEqualTo("not json");
+    assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
+  }
+
+  @Test
+  public void testAzureServicePrincipalRequestRedactsClientSecretInToString() throws Exception {
+    AzureServicePrincipalRequest sp =
+        new AzureServicePrincipalRequest()
+            .directoryId("00000000-0000-0000-0000-000000000001")
+            .applicationId("00000000-0000-0000-0000-000000000002")
+            .clientSecret("top-secret-azure-value");
+    CreateCredentialRequest req =
+        new CreateCredentialRequest()
+            .name("azure-sp")
+            .purpose(CredentialPurpose.STORAGE)
+            .azureServicePrincipal(sp);
+
+    assertThat(sp.toString()).doesNotContain("top-secret-azure-value");
+    assertThat(req.toString()).doesNotContain("top-secret-azure-value");
+    assertThat(new ObjectMapper().writeValueAsString(req)).contains("top-secret-azure-value");
   }
 }

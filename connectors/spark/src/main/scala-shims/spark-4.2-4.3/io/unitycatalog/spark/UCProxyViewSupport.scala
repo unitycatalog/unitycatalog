@@ -3,7 +3,10 @@ package io.unitycatalog.spark
 import java.util
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import io.unitycatalog.client.ApiException
 import io.unitycatalog.client.model.{
   ColumnInfo,
@@ -26,6 +29,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   ViewAlreadyExistsException
 }
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   Column,
   Dependency,
@@ -39,7 +43,8 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types._
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -61,32 +66,48 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Metadata-only table listing for `SHOW TABLES`.
+   * Metadata-only table summaries, without view-like rows.
    *
-   * Spark 4.2 routes `SHOW TABLES` through `RelationCatalog.listRelationSummaries`, whose default
-   * unions this method's result with `listViews` (so views appear alongside tables, matching v1
-   * `SHOW TABLES` semantics). The default `TableCatalog.listTableSummaries` calls `loadTable` on
-   * every table just to read its type, and `UCProxy.loadTable` -> `loadV1Table` unconditionally
-   * vends storage credentials -- so a single non-externalizable (e.g. `TABLE_STANDARD`/managed)
-   * table would fail the whole listing with a 400 `EXTERNAL_ACCESS_NOT_ALLOWED_FOR_TABLE`.
+   * The default `TableCatalog.listTableSummaries` calls `loadTable` on every table just to read its
+   * type, and `UCProxy.loadTable` -> `loadV1Table` unconditionally vends storage credentials -- so
+   * a single non-externalizable (e.g. `TABLE_STANDARD`/managed) table would fail the whole listing
+   * with a 400 `EXTERNAL_ACCESS_NOT_ALLOWED_FOR_TABLE`.
    *
    * Override it to build each `TableSummary` straight from the single `listTables` RPC row (the
    * same rows `listTables` already reads for filtering), using the row's `getTableType()` and no
-   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here (they are
-   * contributed by `listViews`), exactly mirroring `UCProxy.listTables`. Loading such a table for a
-   * real read (e.g. `SELECT`) still correctly fails, since that genuinely needs credentials.
+   * `loadTable` -- so listing never vends credentials. View-like rows are excluded here
+   * (`listViews` and `listRelationSummaries` return them), exactly mirroring `UCProxy.listTables`.
+   * Loading such a table for a real read (e.g. `SELECT`) still correctly fails, since that
+   * genuinely needs credentials.
    */
   override def listTableSummaries(namespace: Array[String]): Array[TableSummary] = {
     UCSingleCatalog.checkSingleLevelNamespace(namespace)
     listUCTableLikes(namespace)
       .filterNot(t => UCViewTypes.isViewLikeTableType(t.getTableType))
-      .map { table =>
-        TableSummary.of(
-          Identifier.of(namespace, table.getName),
-          UCViewTypes.ucTableTypeToSparkTableSummaryType(table.getTableType))
-      }
+      .map(tableSummary(namespace, _))
       .toArray
   }
+
+  /**
+   * Tables, then views, for `SHOW TABLES`. Same result as Spark's default, which calls
+   * [[listTableSummaries]] and [[listViews]] and so would list the whole schema twice. Built only
+   * from the `listTables` rows, so it never loads a table or vends credentials. Every view-like row
+   * is a `VIEW_TABLE_TYPE`.
+   */
+  override def listRelationSummaries(namespace: Array[String]): Array[TableSummary] = {
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
+    val (views, tables) = listUCTableLikes(namespace)
+      .partition(t => UCViewTypes.isViewLikeTableType(t.getTableType))
+    val viewSummaries = views.map { view =>
+      TableSummary.of(Identifier.of(namespace, view.getName), TableSummary.VIEW_TABLE_TYPE)
+    }
+    (tables.map(tableSummary(namespace, _)) ++ viewSummaries).toArray
+  }
+
+  private def tableSummary(namespace: Array[String], table: UCTableInfo): TableSummary =
+    TableSummary.of(
+      Identifier.of(namespace, table.getName),
+      UCViewTypes.ucTableTypeToSparkTableSummaryType(table.getTableType))
 
   // View-like rows are served through the RelationCatalog/ViewCatalog surface, so reject them from
   // the table surface. Carry the fetched row in the exception so `UCSingleCatalog.loadRelation`'s
@@ -387,7 +408,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
-    builder.build()
+    if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType)))
+      new CharVarcharView(builder) else builder.build()
   }
 
   /**
@@ -454,13 +476,42 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     DependencyList.of(sparkDeps)
   }
 
-  /** Compares the parts of the columns a view statement sets, ignoring server-filled fields. */
+  /**
+   * Compares view columns, ignoring server-filled fields and redundant CHAR/VARCHAR markers.
+   * Rejects an unresolved marker for a stored CHAR/VARCHAR column when replacing a view whose
+   * definition is unchanged.
+   */
   private def columnsDiffer(
       requested: util.List[ColumnInfo],
       stored: util.List[ColumnInfo]): Boolean = {
     def schema(columns: util.List[ColumnInfo]) =
       Option(columns).map(_.asScala.toSeq).getOrElse(Seq.empty).map { c =>
-        (c.getName, c.getTypeText, c.getTypeJson, c.getNullable, c.getComment)
+        def parse(json: String): Option[Column] =
+          try Some(UCColumnConversions.parseColumnJson(json))
+          catch { case NonFatal(e) => logDebug("Cannot parse column type_json", e); None }
+        val json = c.getTypeJson
+        val marked = Option(json).filter(_.contains(CharVarcharMarker)).flatMap(parse)
+          .filter(col => !CharVarcharUtils.hasCharVarchar(col.dataType) &&
+            Option(col.metadataInJSON).exists(metadataMapper.readTree(_).has(CharVarcharMarker)))
+        // Compare equivalent declarations on both sides without rewriting STRING plus marker.
+        val restored = marked.flatMap { col =>
+          val raw = restoreCharVarcharColumn(col)
+          Option.when(raw.dataType != col.dataType)(raw)
+        }
+        if ((columns eq requested) && marked.isDefined && restored.isEmpty &&
+            Option(stored).exists(_.asScala.exists { previous =>
+              previous.getName == c.getName && Option(previous.getTypeJson).flatMap(parse)
+                .exists(col => CharVarcharUtils.hasCharVarchar(col.dataType))
+            })) {
+          throw new IllegalArgumentException(
+            s"Cannot restore the declared CHAR/VARCHAR type of view column ${c.getName}")
+        }
+        val (typeText, typeJson) = restored.map { col =>
+          val withComment = Column.create(col.name, col.dataType, col.nullable,
+            Option(c.getComment).getOrElse(col.comment), col.metadataInJSON)
+          (col.dataType.catalogString, UCColumnConversions.buildColumnJson(withComment))
+        }.getOrElse((c.getTypeText, withoutMarker(json)))
+        (c.getName, typeText, typeJson, c.getNullable, c.getComment)
       }
     schema(requested) != schema(stored)
   }
@@ -481,7 +532,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    view.columns().toSeq.zipWithIndex.map { case (col, i) =>
+    // Keep a loaded CharVarcharView's stored columns directly (preserves unparseable metadata
+    // and stored markers). For a View rebuilt from `loaded.columns()`, restore CHAR/VARCHAR.
+    val columns = view match {
+      case loaded: CharVarcharView => loaded.declaredColumns
+      case _ => view.columns().map(restoreCharVarcharColumn)
+    }
+    columns.toSeq.zipWithIndex.map { case (col, i) =>
       val column = new ColumnInfo()
       column.setName(col.name)
       column.setNullable(col.nullable)
@@ -492,5 +549,112 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       Option(col.comment).foreach(column.setComment(_))
       column
     }
+  }
+
+  // Spark does not expose CHAR_VARCHAR_TYPE_STRING_METADATA_KEY outside org.apache.spark.sql.
+  private val CharVarcharMarker = CharVarcharView.Marker
+  private val metadataMapper = CharVarcharView.MetadataMapper
+
+  private def withoutMarker(typeJson: String): String =
+    if (typeJson == null || !typeJson.contains(CharVarcharMarker)) typeJson
+    else try metadataMapper.readTree(typeJson) match {
+      case obj: ObjectNode => obj.get("metadata") match {
+        case meta: ObjectNode if meta.has(CharVarcharMarker) &&
+            CharVarcharUtils.hasCharVarchar(DataType.fromJson(obj.get("type").toString)) =>
+          meta.remove(CharVarcharMarker)
+          obj.toString
+        case _ => typeJson
+      }
+      case _ => typeJson
+    } catch { case NonFatal(e) => logDebug("Cannot parse column type_json", e); typeJson }
+
+  private def restoreCharVarcharColumn(col: Column): Column = {
+    val metaJson = col.metadataInJSON
+    if (CharVarcharUtils.hasCharVarchar(col.dataType) || metaJson == null ||
+        !metaJson.contains(CharVarcharMarker)) return col
+    try metadataMapper.readTree(metaJson) match {
+      case meta: ObjectNode =>
+        Option(meta.get(CharVarcharMarker)).filter(_.isTextual).flatMap { marker =>
+          restoreCharVarcharType(col.dataType, CharVarcharView.parseMarkerType(marker.asText()))
+        }.filter(_ != col.dataType).map { restored =>
+          meta.remove(CharVarcharMarker)
+          Column.create(col.name, restored, col.nullable, col.comment, meta.toString)
+        }.getOrElse(col)
+      case _ => col
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Cannot restore CHAR/VARCHAR of ${col.name}; storing ${col.dataType.sql}", e)
+        col
+    }
+  }
+
+  // Merge CHAR/VARCHAR leaves only when the full shape and collations match, preserving nested
+  // field nullability, metadata, and array/map nullability flags.
+  private def restoreCharVarcharType(current: DataType, raw: DataType): Option[DataType] =
+    (current, raw) match {
+      case (c: StringType, r: CharType) if c == r.toStringType => Some(r)
+      case (c: StringType, r: VarcharType) if c == r.toStringType => Some(r)
+      case (ArrayType(ce, containsNull), ArrayType(re, _)) =>
+        restoreCharVarcharType(ce, re).map(ArrayType(_, containsNull))
+      case (MapType(ck, cv, valueContainsNull), MapType(rk, rv, _)) =>
+        for (k <- restoreCharVarcharType(ck, rk); v <- restoreCharVarcharType(cv, rv))
+          yield MapType(k, v, valueContainsNull)
+      case (StructType(cf), StructType(rf))
+          if cf.length == rf.length && cf.zip(rf).forall(p => p._1.name == p._2.name) =>
+        val fields = cf.zip(rf).map { case (c, r) =>
+          restoreCharVarcharType(c.dataType, r.dataType).map(dt => c.copy(dataType = dt))
+        }
+        if (fields.forall(_.isDefined)) Some(StructType(fields.map(_.get))) else None
+      case (c, r) if c == r => Some(c)
+      case _ => None
+    }
+}
+
+/** Loaded view for CHAR/VARCHAR: Spark cannot encode them in `columns()`, so default
+ * `columns()` maps them to STRING + marker (as Spark's session catalog does); with
+ * `preserveCharVarcharTypeInfo=true` it returns stored columns unchanged. */
+private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
+  import CharVarcharView._
+
+  def declaredColumns: Array[Column] = super.columns()
+
+  override def columns(): Array[Column] =
+    if (SQLConf.get.preserveCharVarcharTypeInfo) declaredColumns
+    else declaredColumns.map {
+      case c if CharVarcharUtils.hasCharVarchar(c.dataType) =>
+        val metadata = Option(c.metadataInJSON)
+          .map(MetadataMapper.readTree(_).asInstanceOf[ObjectNode])
+          .getOrElse(MetadataMapper.createObjectNode())
+        metadata.put(Marker, markerType(c.dataType))
+        Column.create(c.name, CharVarcharUtils.replaceCharVarcharWithString(c.dataType),
+          c.nullable, c.comment, metadata.toString)
+      case c => c
+    }
+}
+
+private[spark] object CharVarcharView {
+  val Marker = "__CHAR_VARCHAR_TYPE_STRING"
+  val MetadataMapper = new ObjectMapper()
+
+  private val markerConf = {
+    val conf = new SQLConf()
+    conf.setConfString("spark.sql.timestampType", "TIMESTAMP_LTZ")
+    conf
+  }
+
+  // A marker comes from catalog type text, where `timestamp` always means LTZ.
+  def parseMarkerType(marker: String): DataType =
+    SQLConf.withExistingConf(markerConf)(DataType.fromDDL(marker))
+
+  // Spark's catalogString leaves struct field names unquoted, which can make the marker unreadable.
+  private def markerType(dt: DataType): String = dt match {
+    case ArrayType(element, _) => s"array<${markerType(element)}>"
+    case MapType(key, value, _) => s"map<${markerType(key)},${markerType(value)}>"
+    case s: StructType =>
+      s.fields.map { field =>
+        val name = org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIfNeeded(field.name)
+        s"$name:${markerType(field.dataType)}"
+      }.mkString("struct<", ",", ">")
+    case _ => dt.catalogString
   }
 }

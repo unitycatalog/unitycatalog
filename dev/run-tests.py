@@ -6,6 +6,7 @@ Usage:
     dev/run-tests.py                                  # same tests as `build/sbt test`
     dev/run-tests.py server/test cli/test             # specific sbt commands
     dev/run-tests.py "server/testOnly *Catalog*"
+    dev/run-tests.py testAllDatabases                 # on H2, PostgreSQL and MySQL at once
     dev/run-tests.py -p 8                             # at most 8 concurrent test JVMs
     dev/run-tests.py --jvm-heap 4g                    # max heap of each test JVM
     dev/run-tests.py -v                               # stream the full sbt output
@@ -58,7 +59,7 @@ CGROUP_MEMORY = {
 # sbt's own result lines; forked JVM stderr is also logged as [error], so match narrowly.
 STREAMED = re.compile(
     r"^\[success\]|^\[error\] (Test .* failed|Failed|Error|\(\S+ / |Total|Compilation failed"
-    r"|/\S+\.(java|scala):\d+)")
+    r"|/.+\.(java|scala):\d+)")
 
 
 def positive_int(value):
@@ -209,7 +210,9 @@ def run_sbt(args, log_path):
         TEST_DURATIONS_FILE=DURATIONS_FILE)
     # build/sbt passes its own -Xms1000m first, so set -Xms too: a smaller -Xmx alone fails.
     heap = [f"-J-Xms{args.sbt_heap}", f"-J-Xmx{args.sbt_heap}"]
-    cmd = [os.path.join(ROOT, "build", "sbt")] + heap + args.commands
+    # No colors: with CI=true sbt writes ANSI codes even into a pipe, which break every match
+    # on a line starting with "[error]".
+    cmd = [os.path.join(ROOT, "build", "sbt"), "-no-colors"] + heap + args.commands
     print(f"Running {' '.join(cmd[1:])} with {args.parallelism} test JVMs")
     print(f"Full log: {log_path}")
 
@@ -314,11 +317,17 @@ def describe_failure(case, suite_name):
 
 
 def collect_reports(since):
-    """Returns (suite, seconds, tests, failures) for each JUnit XML report written since `since`."""
+    """Returns (suite, seconds, tests, failures) for each JUnit XML report written since `since`.
+
+    A suite run on a database configuration is named `[<config>] <suite>`, so each database keeps
+    its own duration.
+    """
     results = []
     # Modules live one or two levels deep (server/, connectors/spark/).
-    paths = glob.glob(os.path.join(ROOT, "*", "target", "test-reports", "*.xml")) + glob.glob(
-        os.path.join(ROOT, "*", "*", "target", "test-reports", "*.xml"))
+    # target/test-reports holds Test's reports, target/<database>-test-reports the per-database
+    # configurations' (see testAllDatabases in build.sbt).
+    paths = glob.glob(os.path.join(ROOT, "*", "target", "*test-reports", "*.xml")) + glob.glob(
+        os.path.join(ROOT, "*", "*", "target", "*test-reports", "*.xml"))
     for path in paths:
         if os.path.getmtime(path) < since:
             continue
@@ -326,13 +335,16 @@ def collect_reports(since):
             suite = ElementTree.parse(path).getroot()
         except ElementTree.ParseError:
             continue
+        reports = os.path.basename(os.path.dirname(path))
+        label = suite.get("name")
+        if reports != "test-reports":
+            label = f"[{reports[:-len('-test-reports')]}] {label}"
         failed = [
-            describe_failure(case, suite.get("name"))
+            describe_failure(case, label)
             for case in suite.iter("testcase")
             if case.find("failure") is not None or case.find("error") is not None
         ]
-        results.append(
-            (suite.get("name"), float(suite.get("time", 0)), int(suite.get("tests", 0)), failed))
+        results.append((label, float(suite.get("time", 0)), int(suite.get("tests", 0)), failed))
     return results
 
 
@@ -370,7 +382,7 @@ def print_summary(results, start, returncode, log_path, dead_jvms=()):
         print("Failed tests:")
         for failure in failed:
             print(f"  {failure}")
-        print(f"Full output and stack traces: {log_path}, and each module's target/test-reports/")
+        print(f"Full output and stack traces: {log_path}, and each module's target/*test-reports/")
     if dead_jvms:
         print(f"{len(dead_jvms)} test JVM(s) exited early (exit code {', '.join(dead_jvms)}), so "
               "their remaining suites did not run and are missing above. Exit code 137 usually "
