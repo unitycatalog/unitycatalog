@@ -41,6 +41,10 @@ public final class UCColumnConversions {
   private static final String FIELD_NULLABLE = "nullable";
   private static final String FIELD_METADATA = "metadata";
   private static final String FIELD_COMMENT = "comment";
+  // Spark's StructField JSON writes a string type as "string" and records a non-default collation
+  // of the field's own types (the field itself, array elements, map keys and values) in this
+  // metadata key, keyed by path.
+  private static final String FIELD_COLLATIONS = "__COLLATIONS";
 
   // Delta owns these per-column physical-layout keys through its log. They are not user schema
   // metadata, so loading must not hand them to Spark, which would copy them into tables created
@@ -52,17 +56,13 @@ public final class UCColumnConversions {
    * Catalog stores in {@code ColumnInfo.type_json}: {@code {name, type, nullable, metadata}}.
    * Matches the shape produced by {@code StructField.toJson}. The field's {@code metadata} (which
    * on a {@code StructField} already carries the column comment under the {@code "comment"} key) is
-   * emitted verbatim.
+   * emitted verbatim, plus the {@code __COLLATIONS} key Spark adds for collated string types.
    */
   public static String toStructFieldJson(StructField field) {
-    ObjectNode node = MAPPER.createObjectNode();
-    node.put(FIELD_NAME, field.name());
-    // dataType().json() / metadata().json() are already JSON documents; embed them as parsed nodes
-    // so they are not re-escaped as strings.
-    node.set(FIELD_TYPE, readTree(field.dataType().json()));
-    node.put(FIELD_NULLABLE, field.nullable());
-    node.set(FIELD_METADATA, readTree(field.metadata().json()));
-    return writeValueAsString(node);
+    // Spark writes a field's collations only as part of the field, not in dataType().json(), so
+    // serialize the field inside a one-field struct and take it back out.
+    JsonNode struct = readTree(new StructType(new StructField[] {field}).json());
+    return writeValueAsString(struct.get("fields").get(0));
   }
 
   /**
@@ -71,6 +71,11 @@ public final class UCColumnConversions {
    * StructField} (whose {@code metadata} already contains any comment), a V2 {@code Column} exposes
    * its comment via the dedicated {@code Column.comment()} accessor, so the comment is merged back
    * under the {@code "comment"} metadata key here to keep the wire shape identical.
+   *
+   * <p>A collated string keeps the {@code "string collate <name>"} type name here, unlike in {@link
+   * #toStructFieldJson}: stored view columns have this form and earlier connectors read only it.
+   * The other metadata is copied as is, since a view created through REST can hold values that
+   * Spark's {@link Metadata} cannot.
    */
   public static String buildColumnJson(Column col) {
     // metadataInJSON() is nullable for fields without analyzer-attached metadata.
@@ -139,7 +144,8 @@ public final class UCColumnConversions {
    * type_json}. It carries what {@code type_text} cannot, such as the {@code CURRENT_DEFAULT} and
    * {@code EXISTS_DEFAULT} keys of a column {@code DEFAULT}. Returns empty metadata when {@code
    * type_json} or its {@code metadata} object is absent. Delta's {@code delta.columnMapping.*} keys
-   * are dropped: they describe the physical layout recorded in the Delta log.
+   * are dropped: they describe the physical layout recorded in the Delta log. So is {@code
+   * __COLLATIONS}: the column type already carries its collations.
    *
    * <p>The column type always comes from {@code type_text}, so this metadata is best effort. If
    * {@code type_json} is malformed, or its {@code metadata} holds values Spark cannot represent
@@ -163,6 +169,7 @@ public final class UCColumnConversions {
       userMetadata
           .properties()
           .removeIf(entry -> entry.getKey().startsWith(DELTA_COLUMN_MAPPING_PREFIX));
+      userMetadata.remove(FIELD_COLLATIONS);
       return Metadata.fromJson(writeValueAsString(userMetadata));
     } catch (IllegalArgumentException | ClassCastException | SparkRuntimeException e) {
       // readTree wraps Jackson errors in IllegalArgumentException; Metadata.fromJson throws

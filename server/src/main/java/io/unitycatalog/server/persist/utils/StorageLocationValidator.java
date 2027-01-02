@@ -303,24 +303,38 @@ public class StorageLocationValidator {
 
   /**
    * The storage credential a vend for the location would use. The covering credential is only
-   * looked up for the schemes whose limits depend on it. It is unresolvable when the covering
-   * external location's credential was force-deleted.
+   * looked up for the schemes whose limits depend on it, and for {@code abfs://} paths so an {@code
+   * azure_service_principal} location refuses {@code abfs://} at create time instead of failing
+   * every later vend. It is unresolvable when the covering external location's credential was
+   * force-deleted.
    */
   private VendCredential vendCredential(
       NormalizedURL location, Supplier<CoveringCredential> coveringCredential) {
-    if (!limitsDependOnCredential(location)) {
+    UriScheme scheme = UriScheme.fromURI(parseNamingBucket(location));
+    boolean limitsDependOnCredential = cloudCredentialVendor.limitsDependOnCredential(scheme);
+    if (!limitsDependOnCredential && scheme != UriScheme.ABFS) {
       return new Resolved(Optional.empty());
     }
     CoveringCredential covering = coveringCredential.get();
     if (covering instanceof CoveringCredential.Covered covered) {
+      if (scheme == UriScheme.ABFS
+          && covered.credential().getCredentialType()
+              == CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            "Locations under an azure_service_principal credential must use the abfss:// scheme.");
+      }
       return new Resolved(Optional.of(covered.credential()));
     }
     if (covering instanceof CoveringCredential.Deleted) {
-      LOGGER.warn(
-          "Skipping the cloud limit checks that depend on the storage credential for {}: it was"
-              + " deleted",
-          location);
-      return new Unresolvable();
+      if (limitsDependOnCredential) {
+        LOGGER.warn(
+            "Skipping the cloud limit checks that depend on the storage credential for {}: it was"
+                + " deleted",
+            location);
+        return new Unresolvable();
+      }
+      return new Resolved(Optional.empty());
     }
     return new Resolved(Optional.empty());
   }
@@ -347,11 +361,6 @@ public class StorageLocationValidator {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid storage location: " + location);
     }
     return uri;
-  }
-
-  private boolean limitsDependOnCredential(NormalizedURL location) {
-    return cloudCredentialVendor.limitsDependOnCredential(
-        UriScheme.fromURI(parseNamingBucket(location)));
   }
 
   private void validateLocation(

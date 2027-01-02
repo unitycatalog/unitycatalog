@@ -140,7 +140,34 @@ public class SchemaMigratorTest {
       insertCredential("existing", "'" + existing + "'", kind);
     }
 
+    // Each type stored before the step that adds azure_service_principal keeps its type and
+    // payload, write-only fields included, and that step accepts the new type.
+    UpgradeTestUtils.migrateTo(db, "36");
+    Map<String, String> byType =
+        Map.of(
+            "AWS_IAM_ROLE",
+            "{\"role_arn\":\"arn:aws:iam::123456789012:role/r\",\"external_id\":\"ext-1\"}",
+            "S3_COMPATIBLE",
+            "{\"access_key_id\":\"ak-1\",\"secret_access_key\":\"enc-s3\"}",
+            "GCP_SERVICE_ACCOUNT_KEY",
+            "{\"email\":\"sa@proj.iam.gserviceaccount.com\",\"private_key_id\":\"pk-1\","
+                + "\"private_key\":\"enc-gcp\"}");
+    for (Map.Entry<String, String> stored : byType.entrySet()) {
+      insertCredential(stored.getKey(), "'" + stored.getValue() + "'", stored.getKey(), kind);
+    }
+
     new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    for (Map.Entry<String, String> stored : byType.entrySet()) {
+      assertThat(storedCredential(stored.getKey())).isEqualTo(stored.getValue());
+    }
+    insertCredential(
+        "AZURE_SERVICE_PRINCIPAL",
+        "'{\"directory_id\":\"00000000-0000-0000-0000-000000000001\","
+            + "\"application_id\":\"00000000-0000-0000-0000-000000000002\","
+            + "\"client_secret\":\"enc-azure\"}'",
+        "AZURE_SERVICE_PRINCIPAL",
+        kind);
 
     String longerRoleArn = "arn:aws:iam::123456789012:role/" + "r".repeat(1000) + "日𝄞";
     String longer = "{\"role_arn\":\"" + longerRoleArn + "\"}";
@@ -157,6 +184,20 @@ public class SchemaMigratorTest {
                 .getSingleResult();
         assertThat(credential.getAwsIamRoleResponse().getRoleArn())
             .isEqualTo(name.equals("existing") ? existingRoleArn : longerRoleArn);
+      }
+      for (String type :
+          List.of(
+              "AWS_IAM_ROLE",
+              "S3_COMPATIBLE",
+              "GCP_SERVICE_ACCOUNT_KEY",
+              "AZURE_SERVICE_PRINCIPAL")) {
+        assertThat(
+                session
+                    .createQuery("FROM CredentialDAO WHERE name = :name", CredentialDAO.class)
+                    .setParameter("name", type)
+                    .getSingleResult()
+                    .getCredentialType())
+            .isEqualTo(CredentialDAO.CredentialType.valueOf(type));
       }
     }
   }
@@ -264,6 +305,11 @@ public class SchemaMigratorTest {
   }
 
   private void insertCredential(String name, String credentialSql, DatabaseKind kind) {
+    insertCredential(name, credentialSql, "AWS_IAM_ROLE", kind);
+  }
+
+  private void insertCredential(
+      String name, String credentialSql, String credentialType, DatabaseKind kind) {
     String id =
         kind == DatabaseKind.MYSQL
             ? "UNHEX(REPLACE(UUID(), '-', ''))"
@@ -277,7 +323,9 @@ public class SchemaMigratorTest {
             + name
             + "', 0, CURRENT_TIMESTAMP, "
             + credentialSql
-            + ", 'AWS_IAM_ROLE')");
+            + ", '"
+            + credentialType
+            + "')");
   }
 
   private String storedCredential(String name) throws SQLException {
