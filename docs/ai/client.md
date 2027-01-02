@@ -365,7 +365,7 @@ client = DatabricksFunctionClient()
 ## Caveats
 
 - **Type Annotations**: When creating functions from Python code, all parameters and return types must have type annotations.
-- **Supported Types**: Not all Python types are supported in SQL. Refer to the [Python to SQL Compatibility Matrix](usage.md#python-to-sql-compatibility-matrix) for supported types.
+- **Supported Types**: Not all Python types are supported in SQL. Refer to the [Python to SQL Compatibility Matrix](#python-to-sql-compatibility-matrix) for supported types.
 - **Docstrings**: Use Google-style or reST field-list docstrings to provide metadata for functions. This enhances function discoverability and usability in GenAI applications.
 
 ---
@@ -387,6 +387,29 @@ parsing the contents of your function definition and extracting the relevant inf
 - **docstring formatting**: In order for relevant information to be extracted from the docstring, the syntax of your docstring must match the [Google Docstring](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) conventions or use reST field lists. From reST fields, `:param`, `:parameter`, `:arg`, `:argument`, `:key` and `:keyword` are read as parameter descriptions and `:returns:` or `:return:` as the return description; `:type`, `:rtype:` and `:raises` are ignored, and so is any other field that follows a field; an unknown field before the first field stays in the description. `Epytext` and `Numpydoc` style docstrings are **not supported**.
 - **external dependencies**: There is limited library support within the function execution environment. The list of supported available libraries [can be seen here](https://docs.databricks.com/en/sql/language-manual/sql-ref-syntax-ddl-create-sql-function.html#supported-libraries-in-python-udfs) and is subject to change over time.
 - **overwriting functions**: To replace an existing function, specify the argument `replace=True` when calling `create_python_function`.
+
+#### Python to SQL Compatibility Matrix
+
+These are the common Python to SQL type mappings for `create_python_function`. Some types depend on the client, or on whether the type hint is for a parameter or the return value.
+
+| Python type hint | SQL type |
+|------------------|----------|
+| `int` | `LONG` |
+| `float` | `DOUBLE` |
+| `str` | `STRING` |
+| `bool` | `BOOLEAN` |
+| `bytes` | `BINARY` |
+| `decimal.Decimal` | `DECIMAL(38, 18)` |
+| `datetime.date` | `DATE` |
+| `datetime.datetime` | `TIMESTAMP` |
+| `datetime.timedelta` | `INTERVAL DAY TO SECOND` |
+| `unitycatalog.ai.core.types.Variant` | `VARIANT` with `DatabricksFunctionClient`. `UnitycatalogFunctionClient` rejects top-level `Variant` parameters and returns. |
+| `list[T]`, `tuple[T]` or `tuple[T, ...]` | `ARRAY<T>` |
+| `dict[str, V]` | `MAP<STRING, V>` |
+
+`T` and `V` stand for any type in the table, so collections can be nested. The `typing` forms, such as `List[T]`, work the same way. `Optional[T]`, `Union[T, None]` and `T | None` have the same SQL type as `T`. A return type hint of `None` becomes `NULL`; `None` alone is not supported for a parameter.
+
+Use `str` for the keys of a `dict`, also inside other collections. A function with another key type, such as `dict[int, float]`, can be created, but the agent toolkits cannot build a tool for it, and `execute_function` of `DatabricksFunctionClient` cannot pass such an argument. A key type cannot be `Optional`.
 
 #### Example of a Valid Function
 

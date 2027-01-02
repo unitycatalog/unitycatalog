@@ -105,7 +105,7 @@ use of this API:
 - **no variable arguments**: All arguments must be defined. `*args` and `**kwargs` are not permitted.
 - **no async functions**: The function must be a regular `def`. An `async def` function, or a `functools.wraps` wrapper around an `async def`, is not supported.
 - **type compatibility**: Not all python types are supported in SQL. Ensure that your function is using compatible types according to the
- [compatibility matrix](usage.md#python-to-sql-compatiblity-matrix).
+ [compatibility matrix](client.md#python-to-sql-compatibility-matrix).
 - **docstring verbosity and formatting**: The UC functions toolkit will read, parse, and extract important information from your docstring.
     - Docstrings must be formatted according to the [Google docstring syntax](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) (shown below) or use reST field lists (`:param x:` and `:returns:`).
     - The more descriptive the function description and argument descriptions that your docstring provides, the greater the chances are that an LLM will understand when and how to use your function.
