@@ -13,11 +13,14 @@ _RST_IGNORED_DIRECTIVE_PATTERN = re.compile(
     r"^:(?:type\s+[^:\s][^:]*|rtype|raises?(?:\s+[^:\s][^:]*)?|except(?:ion)?(?:\s+[^:\s][^:]*)?):"
 )
 _RST_FIELD_PATTERN = re.compile(r"^:[^:\s`][^:`]*:(?:\s|$)")
-# Google section headings whose bodies hold neither parameters nor the return value. `Keyword Args:`
-# and `Other Parameters:` are left out because their bodies do describe parameters.
+# Google section headings, as Sphinx Napoleon names them, whose bodies hold neither parameters nor
+# the return value.
 _GOOGLE_SKIPPED_SECTION_PATTERN = re.compile(
-    r"^(?:Examples?|Notes?|Raises|References|See Also|Todo|Warnings?|Warns|Yields?):"
+    r"^(?:Attention|Attributes|Caution|Danger|Error|Examples?|Hint|Important|Methods|Notes?|Raises?"
+    r"|Receives?|References|See Also|Tip|Todo|Warn|Warnings?|Warns|Yields?):"
 )
+# Google section headings whose bodies describe parameters, as `Args:` does.
+_GOOGLE_PARAM_SECTION_PATTERN = re.compile(r"^(?:Keyword Arg(?:ument)?s|Other Parameters):")
 
 
 @dataclass
@@ -68,6 +71,8 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {"description": [], "args": [], "returns": []}
     current_section: Optional[str] = "description"
     google_heading_indent: Optional[int] = None
+    # Indentation of the first line in the body of the current Google section.
+    google_body_indent: Optional[int] = None
     field_indent: Optional[int] = None
     # Indentation of the docstring body, as `inspect.cleandoc` computes it.
     base_indent = min((len(x) - len(x.lstrip()) for x in lines[1:] if x.strip()), default=0)
@@ -77,8 +82,15 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
         stripped_line = line.strip()
         indent = len(line) - len(line.lstrip())
         matched_section = False
+        # Inside a Google section, a heading indented like the entries of its body, or deeper, is
+        # an entry or the text of one.
+        in_google_body = (
+            google_heading_indent is not None
+            and indent > google_heading_indent
+            and (google_body_indent is None or indent >= google_body_indent)
+        )
         for title, section in section_titles.items():
-            if stripped_line.startswith(title):
+            if not in_google_body and stripped_line.startswith(title):
                 current_section = section
                 content = stripped_line[len(title) :].strip()
                 if content:
@@ -86,14 +98,17 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
                 matched_section = True
                 break
         if matched_section:
-            google_heading_indent = indent
+            google_heading_indent, google_body_indent = indent, None
             continue
         if google_heading_indent is not None:
-            # A heading indented deeper than the current one is text of an entry in its body.
-            if indent <= google_heading_indent and _GOOGLE_SKIPPED_SECTION_PATTERN.match(
-                stripped_line
-            ):
-                current_section = None
+            if not in_google_body:
+                is_param_section = _GOOGLE_PARAM_SECTION_PATTERN.match(stripped_line) is not None
+                if is_param_section or _GOOGLE_SKIPPED_SECTION_PATTERN.match(stripped_line):
+                    current_section = "args" if is_param_section else None
+                    google_heading_indent, google_body_indent = indent, None
+                    continue
+            if google_body_indent is None and stripped_line:
+                google_body_indent = indent
             if current_section is not None:
                 sections[current_section].append(line)
             continue

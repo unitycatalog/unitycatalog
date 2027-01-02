@@ -306,14 +306,27 @@ def test_parse_docstring_single_line_invalid_structured_comments():
 @pytest.mark.parametrize(
     "heading",
     [
+        "Attention",
+        "Attributes",
+        "Caution",
+        "Danger",
+        "Error",
         "Example",
         "Examples",
+        "Hint",
+        "Important",
+        "Methods",
         "Note",
         "Notes",
+        "Raise",
         "Raises",
+        "Receive",
+        "Receives",
         "References",
         "See Also",
+        "Tip",
         "Todo",
+        "Warn",
         "Warning",
         "Warnings",
         "Warns",
@@ -386,19 +399,137 @@ def test_parse_docstring_google_heading_inside_param_description():
     assert parse_docstring(docstring) == expected
 
 
-def test_parse_docstring_google_keyword_args_are_params():
-    docstring = """
+@pytest.mark.parametrize("heading", ["Keyword Args", "Keyword Arguments", "Other Parameters"])
+@pytest.mark.parametrize(
+    ("section_before", "returns"),
+    [
+        ("", None),
+        ("Note:\n        Division is exact.", None),
+        ("Raises:\n        ValueError: If b is zero.", None),
+        ("Returns:\n        The quotient.", "The quotient."),
+    ],
+)
+def test_parse_docstring_google_parameter_sections_are_params(heading, section_before, returns):
+    docstring = f"""
     Divide two numbers.
 
     Args:
         a: The dividend.
+
+    {section_before}
+
+    {heading}:
+        b: The divisor.
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={"a": "The dividend.", "b": "The divisor."},
+        returns=returns,
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_parameter_section_without_args():
+    docstring = """
+    Divide two numbers.
+
+    Returns:
+        The quotient.
 
     Keyword Args:
         b: The divisor.
     """
     expected = DocstringInfo(
         description="Divide two numbers.",
-        params={"a": "The dividend.", "b": "The divisor."},
+        params={"b": "The divisor."},
+        returns="The quotient.",
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_params_named_like_sections():
+    docstring = """
+    Send a message.
+
+    Args:
+        note: The text to send.
+        Example: A sample reply.
+        raises (bool): Whether to raise on failure.
+        Yields: The number of retries.
+        Returns: The reply address.
+
+    Note:
+        note: unused
+    """
+    expected = DocstringInfo(
+        description="Send a message.",
+        params={
+            "note": "The text to send.",
+            "Example": "A sample reply.",
+            "raises": "Whether to raise on failure.",
+            "Yields": "The number of retries.",
+            "Returns": "The reply address.",
+        },
+        returns=None,
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_nested_args_in_param_description():
+    docstring = """
+    Call a function.
+
+    Args:
+        a: The function, documented with
+            Args:
+                x: Its input.
+            Note: it must be pure.
+        b: The input.
+
+    Returns: float
+    """
+    expected = DocstringInfo(
+        description="Call a function.",
+        params={
+            "a": "The function, documented with Args: x: Its input. Note: it must be pure.",
+            "b": "The input.",
+        },
+        returns="float",
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_misindented_returns():
+    docstring = """
+    Divide two numbers.
+
+    Args:
+        a: The dividend.
+
+      Returns:
+        The quotient.
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={"a": "The dividend."},
+        returns="The quotient.",
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_example_before_args():
+    docstring = """
+    Divide two numbers.
+
+    Example:
+        divide(1, 2)
+
+    Args:
+        a: The dividend.
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers. Example: divide(1, 2)",
+        params={"a": "The dividend."},
         returns=None,
     )
     assert parse_docstring(docstring) == expected
