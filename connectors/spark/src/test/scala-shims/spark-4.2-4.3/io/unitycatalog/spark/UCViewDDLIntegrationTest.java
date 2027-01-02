@@ -16,7 +16,19 @@ import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
+import java.util.Set;
 import lombok.SneakyThrows;
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
+import org.apache.spark.sql.connector.catalog.Column;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.Table;
+import org.apache.spark.sql.connector.catalog.TableCapability;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.catalog.TableChange;
+import org.apache.spark.sql.connector.catalog.View;
+import org.apache.spark.sql.connector.catalog.ViewCatalog;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -68,29 +80,73 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .containsExactlyInAnyOrder(EMPLOYEES_TABLE_FULL_NAME, DEPARTMENTS_TABLE_FULL_NAME);
   }
 
-  /** A case-differing CTE reference is not leaked as a dependency; only the base table is kept. */
+  /**
+   * The stored dependencies are the UC tables the query reads: not a CTE, whose name can differ in
+   * case, and not the sources the server does not know, which it would reject.
+   */
   @Test
-  public void testCreateViewDerivesDependenciesWithCaseInsensitiveCte() {
-    final String DEP_SRC_TABLE_NAME = "dep_src";
-    final String DEP_SRC_TABLE_FULL_NAME =
-        CATALOG_NAME + "." + SCHEMA_NAME + "." + DEP_SRC_TABLE_NAME;
+  public void testViewDependenciesListOnlyUCTables() {
+    final String source = CATALOG_NAME + "." + SCHEMA_NAME + ".dep_src";
+    final String cteNamedTable = CATALOG_NAME + "." + SCHEMA_NAME + ".V_CTE";
+    final String sessionTable = SPARK_CATALOG + ".default.session_src";
+    final String path = testDirectoryRoot.resolve("path_src").toUri().toString();
 
+    // spark_catalog is not passed, so it is Spark's session catalog (with Delta) and not UC.
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    for (String table : List.of(source, cteNamedTable)) {
+      sql(
+          "CREATE TABLE %s (c INT) USING delta LOCATION '%s'",
+          table, testDirectoryRoot.resolve(table).toUri());
+    }
+    sql("INSERT INTO %s VALUES (1), (2), (3)", source);
+    sql("INSERT INTO %s VALUES (42)", cteNamedTable);
+    sql("USE %s.%s", CATALOG_NAME, SCHEMA_NAME);
+    String cteQuery = "WITH v_cte AS (SELECT * FROM dep_src) SELECT * FROM V_CTE";
+    sql("CREATE VIEW %s AS %s", VIEW_FULL_NAME, cteQuery);
+    assertThat(viewDependencies()).containsExactly(source);
+
+    // With case-sensitive names the same text reads the table V_CTE, not the CTE.
+    session.conf().set("spark.sql.caseSensitive", "true");
+    sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, cteQuery);
+    assertThat(viewDependencies()).containsExactlyInAnyOrder(source, cteNamedTable);
+    assertThat(viewValues()).containsExactly(42);
+
+    // A property change in a session with another setting is no replacement; ALTER VIEW AS is one.
+    session.conf().set("spark.sql.caseSensitive", "false");
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+    assertThat(viewDependencies()).containsExactlyInAnyOrder(source, cteNamedTable);
+    sql("ALTER VIEW %s AS %s", VIEW_FULL_NAME, cteQuery);
+    assertThat(viewDependencies()).containsExactly(source);
+
     sql(
-        "CREATE TABLE %s (c INT) USING delta LOCATION '%s'",
-        DEP_SRC_TABLE_FULL_NAME, testDirectoryRoot.resolve(DEP_SRC_TABLE_NAME).toUri());
-    sql(
-        "CREATE VIEW %s AS WITH v_cte AS (SELECT * FROM %s) SELECT * FROM V_CTE",
-        VIEW_FULL_NAME, DEP_SRC_TABLE_FULL_NAME);
-    assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
-        .extracting(dependency -> dependency.getTable().getTableFullName())
-        .containsExactly(DEP_SRC_TABLE_FULL_NAME);
+        "CREATE TABLE %s (c INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("session_src").toUri());
+    try {
+      sql("INSERT INTO %s VALUES (2), (3)", sessionTable);
+      session.sql("SELECT 3 AS c").write().parquet(path);
+      sql("DROP VIEW %s", VIEW_FULL_NAME);
+      sql(
+          "CREATE VIEW %s AS SELECT c FROM %s JOIN %s USING (c) JOIN parquet.`%s` USING (c)",
+          VIEW_FULL_NAME, source, sessionTable, path);
+      assertThat(viewDependencies()).containsExactly(source);
+      assertThat(viewValues()).containsExactly(3);
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
+
+    // With a non-UC catalog current, Spark reads nest.s.t in its nested namespace nest.s.
+    session.conf().set("spark.sql.catalog.ext", NestedNamespaceCatalog.class.getName());
+    sql("USE ext");
+    sql("DROP VIEW %s", VIEW_FULL_NAME);
+    sql("CREATE VIEW %s AS SELECT c FROM nest.s.t JOIN %s USING (c)", VIEW_FULL_NAME, source);
+    assertThat(viewDependencies()).containsExactly(source);
 
     // CHAR/VARCHAR views are checked here to share this test's server.
     verifyCharVarcharViews();
   }
 
   @Test
+  @SneakyThrows
   public void testCreateOrReplaceExistingViewPreservesIdentityAndRefreshesMetadata() {
     createSessionAndView();
     TableInfo before = getServerTable(VIEW_FULL_NAME);
@@ -108,6 +164,22 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
         .extracting(dependency -> dependency.getTable().getTableFullName())
         .containsExactly(EMPLOYEES_TABLE_FULL_NAME);
     assertThat(sql("SELECT employee_id FROM %s", VIEW_FULL_NAME).get(0).getInt(0)).isEqualTo(2);
+
+    // The lineage of a new definition is unknown if it names a catalog the session lacks. The old
+    // list describes the old definition, so it is cleared.
+    String unknownLineage = "SELECT id FROM not_configured.s.t";
+    ViewCatalog catalog =
+        (ViewCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+    catalog.createOrReplaceView(
+        Identifier.of(new String[] {SCHEMA_NAME}, VIEW_NAME),
+        new View.Builder()
+            .withColumns(new Column[] {Column.create("id", DataTypes.IntegerType)})
+            .withQueryText(unknownLineage)
+            .withCurrentCatalog(CATALOG_NAME)
+            .withCurrentNamespace(new String[] {SCHEMA_NAME})
+            .build());
+    assertThat(getServerTable(VIEW_FULL_NAME).getViewDefinition()).isEqualTo(unknownLineage);
+    assertThat(viewDependencies()).isEmpty();
   }
 
   @Test
@@ -157,85 +229,177 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(after.getProperties()).containsEntry("k", "v");
   }
 
-  /** Stored dependencies are not re-validated, so a dropped source does not block the change. */
+  /**
+   * Stored dependencies are not re-validated, so a dropped source does not block the change. Nor
+   * are they derived again, so they stay when {@code spark_catalog} was a UC catalog at creation
+   * and is Spark's own one when the property changes.
+   */
   @Test
   public void testAlterViewSetPropertiesAfterSourceTableIsDropped() {
+    final String sparkCatalogTable = SPARK_CATALOG + "." + SCHEMA_NAME + ".sc_src";
     createSessionAndView();
+    sql(
+        "CREATE TABLE %s (id INT) USING delta LOCATION '%s'",
+        sparkCatalogTable, testDirectoryRoot.resolve("sc_src").toUri());
+    sql(
+        "CREATE OR REPLACE VIEW %s AS SELECT id FROM %s JOIN %s USING (id)",
+        VIEW_FULL_NAME, EMPLOYEES_TABLE_NAME, sparkCatalogTable);
+    assertThat(viewDependencies())
+        .containsExactlyInAnyOrder(EMPLOYEES_TABLE_FULL_NAME, sparkCatalogTable);
     TableInfo before = getServerTable(VIEW_FULL_NAME);
     sql("DROP TABLE %s", EMPLOYEES_TABLE_FULL_NAME);
 
-    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+    for (String value : List.of("spark_catalog is UC", "spark_catalog is not UC")) {
+      sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = '%s')", VIEW_FULL_NAME, value);
 
-    TableInfo after = getServerTable(VIEW_FULL_NAME);
-    assertThat(after.getProperties()).containsEntry("k", "v");
-    assertThat(after.getViewDefinition()).isEqualTo(before.getViewDefinition());
-    assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
-    assertThat(after.getColumns()).isEqualTo(before.getColumns());
+      TableInfo after = getServerTable(VIEW_FULL_NAME);
+      assertThat(after.getProperties()).containsEntry("k", value);
+      assertThat(after.getViewDefinition()).isEqualTo(before.getViewDefinition());
+      assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+      assertThat(after.getColumns()).isEqualTo(before.getColumns());
+
+      session.stop();
+      session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    }
   }
 
   /**
    * The same query text under another schema names another table, so the replace sends the lineage
-   * derived in that schema, even though the definition is unchanged.
+   * derived in that schema, even though the definition is unchanged. Under a schema of Spark's
+   * session catalog the view has no UC lineage.
    */
   @Test
   public void testReplaceViewUnderAnotherSchemaReplacesDependencies() {
-    final String otherSchema = "replace_ctx";
-    final String otherEmployees = CATALOG_NAME + "." + otherSchema + "." + EMPLOYEES_TABLE_NAME;
-    createSessionAndView();
-    sql("CREATE SCHEMA %s.%s", CATALOG_NAME, otherSchema);
-    sql(
-        "CREATE TABLE %s (id INT) USING delta LOCATION '%s'",
-        otherEmployees,
-        testDirectoryRoot.resolve(otherSchema + "_" + EMPLOYEES_TABLE_NAME).toUri());
-    sql("INSERT INTO %s VALUES (42)", otherEmployees);
-    String query = "SELECT id FROM " + EMPLOYEES_TABLE_NAME;
-    sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, query);
-    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    final String sessionSchema = SPARK_CATALOG + ".default";
+    final String otherSchema = CATALOG_NAME + ".replace_ctx";
+    // spark_catalog is not passed, so it is Spark's session catalog (with Delta) and not UC.
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE SCHEMA %s", otherSchema);
+    List<String> schemas = List.of(sessionSchema, CATALOG_NAME + "." + SCHEMA_NAME, otherSchema);
+    try {
+      for (int i = 0; i < schemas.size(); i++) {
+        String table = schemas.get(i) + ".ctx_src";
+        sql(
+            "CREATE TABLE %s (id INT) USING parquet LOCATION '%s'",
+            table, testDirectoryRoot.resolve(table).toUri());
+        sql("INSERT INTO %s VALUES (%s)", table, i);
+      }
+      String query = "SELECT id FROM ctx_src";
+      sql("USE %s", sessionSchema);
+      sql("CREATE VIEW %s AS %s", VIEW_FULL_NAME, query);
+      TableInfo before = getServerTable(VIEW_FULL_NAME);
+      assertThat(viewDependencies()).isEmpty();
+      assertThat(viewValues()).containsExactly(0);
 
-    sql("USE %s.%s", CATALOG_NAME, otherSchema);
-    sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, query);
+      for (int i = 1; i < schemas.size(); i++) {
+        sql("USE %s", schemas.get(i));
+        sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, query);
 
-    TableInfo after = getServerTable(VIEW_FULL_NAME);
-    assertSameIdentity(before, after);
-    assertThat(after.getViewDefinition()).isEqualTo(before.getViewDefinition());
-    assertThat(after.getViewDependencies().getDependencies())
-        .extracting(dependency -> dependency.getTable().getTableFullName())
-        .containsExactly(otherEmployees);
-    assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
-        .extracting(row -> row.getInt(0))
-        .containsExactly(42);
+        TableInfo after = getServerTable(VIEW_FULL_NAME);
+        assertSameIdentity(before, after);
+        assertThat(after.getViewDefinition()).isEqualTo(before.getViewDefinition());
+        assertThat(viewDependencies()).containsExactly(schemas.get(i) + ".ctx_src");
+        assertThat(viewValues()).containsExactly(i);
+      }
+    } finally {
+      sql("DROP TABLE IF EXISTS %s.ctx_src", sessionSchema);
+    }
+  }
+
+  /** A read-only catalog with the one table {@code nest.s.t (c INT)}. */
+  public static class NestedNamespaceCatalog implements TableCatalog {
+    private String name;
+
+    @Override
+    public void initialize(String name, CaseInsensitiveStringMap options) {
+      this.name = name;
+    }
+
+    @Override
+    public String name() {
+      return name;
+    }
+
+    @Override
+    public Identifier[] listTables(String[] namespace) {
+      return new Identifier[0];
+    }
+
+    @Override
+    public Table loadTable(Identifier ident) throws NoSuchTableException {
+      if (!ident.equals(Identifier.of(new String[] {"nest", "s"}, "t"))) {
+        throw new NoSuchTableException(ident);
+      }
+      return new Table() {
+        @Override
+        public String name() {
+          return ident.toString();
+        }
+
+        @Override
+        public Column[] columns() {
+          return new Column[] {Column.create("c", DataTypes.IntegerType)};
+        }
+
+        @Override
+        public Set<TableCapability> capabilities() {
+          return Set.of(TableCapability.BATCH_READ);
+        }
+      };
+    }
+
+    @Override
+    public Table alterTable(Identifier ident, TableChange... changes) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean dropTable(Identifier ident) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void renameTable(Identifier oldIdent, Identifier newIdent) {
+      throw new UnsupportedOperationException();
+    }
   }
 
   /**
    * A REST client may set a column comment only in {@code ColumnInfo.comment}, not in {@code
-   * type_json}; a property-only change keeps it.
+   * type_json}, and saves no creation context, so the query is resolved in the view's own schema. A
+   * property-only change keeps the comment and the (empty) lineage; the same text under another
+   * schema reads another table, which is then recorded.
    */
   @Test
   @SneakyThrows
-  public void testAlterViewPropertiesKeepsColumnCommentOfRestCreatedView() {
+  public void testAlterRestCreatedView() {
     createSessionAndView();
-    String restViewFullName = CATALOG_NAME + "." + SCHEMA_NAME + ".rest_view";
-    tableOperations.createTable(
-        new CreateTable()
-            .name("rest_view")
-            .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
-            .tableType(TableType.VIEW)
-            .viewDefinition("SELECT id FROM " + EMPLOYEES_TABLE_FULL_NAME)
-            .columns(
-                List.of(
-                    new ColumnInfo()
-                        .name("id")
-                        .typeName(ColumnTypeName.INT)
-                        .typeText("int")
-                        // No comment in the metadata here.
-                        .typeJson(
-                            "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,"
-                                + "\"metadata\":{}}")
-                        .nullable(true)
-                        .position(0)
-                        .comment("employee id"))));
+    String query = "SELECT id FROM " + EMPLOYEES_TABLE_NAME;
+    // The property change saves a creation context, so the new query needs a view without one.
+    for (String name : List.of("rest_view", "rest_requeried_view")) {
+      tableOperations.createTable(
+          new CreateTable()
+              .name(name)
+              .catalogName(CATALOG_NAME)
+              .schemaName(SCHEMA_NAME)
+              .tableType(TableType.VIEW)
+              .viewDefinition(query)
+              .columns(
+                  List.of(
+                      new ColumnInfo()
+                          .name("id")
+                          .typeName(ColumnTypeName.INT)
+                          .typeText("int")
+                          // No comment in the metadata here.
+                          .typeJson(
+                              "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,"
+                                  + "\"metadata\":{}}")
+                          .nullable(true)
+                          .position(0)
+                          .comment("employee id"))));
+    }
 
+    String restViewFullName = CATALOG_NAME + "." + SCHEMA_NAME + ".rest_view";
     sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", restViewFullName);
     assertThat(getServerTable(restViewFullName).getColumns())
         .extracting(ColumnInfo::getComment)
@@ -247,6 +411,17 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(after.getColumns())
         .extracting(ColumnInfo::getComment)
         .containsExactly("employee id");
+    assertThat(viewDependencies(restViewFullName)).isEmpty();
+
+    String requeriedView = CATALOG_NAME + "." + SCHEMA_NAME + ".rest_requeried_view";
+    String otherSchema = CATALOG_NAME + ".rest_ctx";
+    String otherTable = otherSchema + "." + EMPLOYEES_TABLE_NAME;
+    sql("CREATE SCHEMA %s", otherSchema);
+    sql("CREATE TABLE %s (id INT) USING delta", otherTable);
+    sql("USE %s", otherSchema);
+    sql("ALTER VIEW %s AS %s", requeriedView, query);
+    assertThat(getServerTable(requeriedView).getViewDefinition()).isEqualTo(query);
+    assertThat(viewDependencies(requeriedView)).containsExactly(otherTable);
   }
 
   @Test
@@ -271,6 +446,22 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
 
     assertThat(sql("SELECT employee_id FROM %s", VIEW_FULL_NAME).get(0).getInt(0)).isEqualTo(1);
     assertThat(getServerTable(VIEW_FULL_NAME).getTableType()).isEqualTo(TableType.VIEW);
+  }
+
+  /** The table names in the stored dependencies of the test view. */
+  private List<String> viewDependencies() {
+    return viewDependencies(VIEW_FULL_NAME);
+  }
+
+  private List<String> viewDependencies(String fullName) {
+    return getServerTable(fullName).getViewDependencies().getDependencies().stream()
+        .map(dependency -> dependency.getTable().getTableFullName())
+        .toList();
+  }
+
+  /** The values of the test view's one INT column. */
+  private List<Integer> viewValues() {
+    return sql("SELECT * FROM %s", VIEW_FULL_NAME).stream().map(row -> row.getInt(0)).toList();
   }
 
   /** Reads CHAR/VARCHAR columns through a view Spark replaced and two REST-created views. */

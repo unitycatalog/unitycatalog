@@ -171,16 +171,33 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
-   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
-   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
-   * fails and Spark reports its "cannot replace a table with a view" error.
+   * `CREATE OR REPLACE VIEW`: replaces the view, or creates it when it is missing, as Spark's
+   * default does. Spark's property changes call [[replaceView]] instead, so the override tells the
+   * two apart when the query text is the same: a replacement always records the tables the text
+   * names now, which can differ with the session's settings and catalogs.
+   */
+  override def createOrReplaceView(ident: Identifier, view: View): View =
+    try {
+      updateExistingView(ident, view, isReplacement = true)
+    } catch {
+      case _: NoSuchViewException => createView(ident, view)
+    }
+
+  /** `ALTER VIEW`: changes properties or schema binding, or the query (`ALTER VIEW ... AS`). */
+  override def replaceView(ident: Identifier, view: View): View =
+    updateExistingView(ident, view, isReplacement = false)
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. A missing
+   * view or a non-view at `ident` is reported as `NoSuchViewException`, on which
+   * [[createOrReplaceView]] creates the view: over a table, that `createView` then fails and Spark
+   * reports its "cannot replace a table with a view" error.
    *
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
    * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
    * would keep the old one.
    */
-  override def replaceView(ident: Identifier, view: View): View = {
+  private def updateExistingView(ident: Identifier, view: View, isReplacement: Boolean): View = {
     val ct = buildCreateViewRequest(ident, view)
     val existing = getUCTableLike(ident)
       .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
@@ -196,18 +213,20 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
       .foreach(update.comment)
-    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and passes no dependencies
-    // (Spark 4.2) or the stored ones (Spark 4.3). Leave the stored definition and dependencies
-    // alone then, since the server re-checks the dependencies it is sent: a metric view's YAML has
-    // none to derive, and a plain view's may name a dropped source table.
-    // The same query text under another schema names other tables, so compare the lineage sent
-    // (Spark's, or derived from the query text) with the stored one. Null means it could not be
-    // derived, and then the stored lineage stays. So does none: a view created without lineage
-    // has nothing to compare with.
+    // The server replaces the stored dependencies whenever it is sent a definition or dependencies,
+    // and re-checks the ones it is sent. So:
+    //  - New query text: send both. If the lineage is unknown (null), this clears the stored list,
+    //    which describes the old text; the view then has no lineage, as after a create.
+    //  - Same text, but it may name other tables now (a replacement, or an `ALTER VIEW ... AS`
+    //    under another catalog, schema or SQL config): send both if the dependencies differ. If
+    //    the lineage is unknown, send neither, which keeps the stored list.
+    //  - A property change: send neither. The list derived in this session can differ from the
+    //    stored one though the view did not change, for example when `spark_catalog` was a UC
+    //    catalog at creation, and a stored dependency may have been dropped since.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    val storedDependencies = dependencyNames(existing.getViewDependencies)
-    val dependenciesChanged = ct.getViewDependencies != null && storedDependencies.nonEmpty &&
-      dependencyNames(ct.getViewDependencies) != storedDependencies
+    val dependenciesChanged = (isReplacement || resolutionChanged(existing, ct)) &&
+      ct.getViewDependencies != null &&
+      dependencyNames(ct.getViewDependencies) != dependencyNames(existing.getViewDependencies)
     if (definitionChanged || dependenciesChanged) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }
@@ -258,18 +277,26 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       .viewDefinition(view.queryText())
 
     Option(properties.get(TableCatalog.PROP_COMMENT)).foreach(ct.setComment)
-    // Spark fills `viewDependencies()` only for metric views; for a plain view we derive them from
-    // the query text:
+    // Spark fills `viewDependencies()` for metric views, with every table the view reads, so leave
+    // out those that are not UC tables of this server. For a plain view we derive them from the
+    // query text:
     //  - derived (possibly empty, e.g. `SELECT 1`) -> send the list.
     //  - derivation failed (`None`) -> leave unset (null) so the server can decide. An empty list
     //    would wrongly persist "no dependencies", making the view unreadable where lineage is
     //    validated at read time.
     val ucDeps = Option(view.viewDependencies()) match {
-      case Some(deps) => Some(toUcDependencyList(deps))
+      case Some(deps) =>
+        Some(
+          toUcDependencyList(
+            UCViewDependencies.keepTablesOnServer(tableNames(deps), self.serverUri)))
       case None =>
         UCViewDependencies
-          .derive(view.queryText(), view.currentCatalog(), view.currentNamespace().toSeq)
-          .map(ucDependencyListFromNames)
+          .derive(
+            view.queryText(),
+            view.currentCatalog(),
+            view.currentNamespace().toSeq,
+            self.serverUri)
+          .map(names => toUcDependencyList(names.map(Seq(_))))
     }
     ucDeps.foreach(ct.setViewDependencies)
     ct.setColumns(buildColumnInfos(view, convertDataTypeToTypeName).asJava)
@@ -360,9 +387,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     val schemaMode = Option(props.get(CatalogTable.VIEW_SCHEMA_MODE)).getOrElse(defaultSchemaMode)
     val queryColumnNames =
       UCViewProperties.extractQueryColumnNames(props).getOrElse(columns.map(_.name()))
-    val (currentCatalog, currentNamespace) =
-      UCViewProperties.extractCreationContext(props).getOrElse(
-        (t.getCatalogName, Array(t.getSchemaName)))
+    val (currentCatalog, currentNamespace) = creationContext(t)
     // The VIEW_SQL_CONFIG_PREFIX / VIEW_SCHEMA_MODE keys are surfaced via `withSqlConfigs` /
     // `withSchemaMode`; drop them from `props` so they don't also leak into the user-visible
     // `properties()` map and get re-persisted (double-counted) on a createView/replace round-trip.
@@ -388,22 +413,34 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   /**
-   * Converts Spark's typed `DependencyList` into the wire-format UC `DependencyList`.
-   * Only `TableDependency` is translated; the connector does not yet emit function
-   * dependencies even though the UC server can persist them. The conversion is dot-flatten
-   * lossy for identifiers with literal `.`, matching the wire format used by the UC server.
+   * The table names in Spark's typed `DependencyList`. Only `TableDependency` is translated; the
+   * connector does not yet emit function dependencies even though the UC server can persist them.
    */
-  private def toUcDependencyList(sparkDeps: DependencyList): UCDependencyList = {
-    val ucDeps = new java.util.ArrayList[UCDependency]()
-    sparkDeps.dependencies().foreach {
-      case td: TableDependency =>
-        ucDeps.add(new UCDependency()
-          .table(new UCTableDependency()
-            .tableFullName(td.nameParts().mkString("."))))
-      case _ =>
-      // Function dependencies are not emitted yet; drop.
+  private def tableNames(sparkDeps: DependencyList): Seq[Seq[String]] =
+    sparkDeps.dependencies().toSeq.collect { case td: TableDependency => td.nameParts().toSeq }
+
+  /**
+   * The catalog and schema the view's query text is resolved in: Spark's current ones when the view
+   * was created. A view stored without them, such as one created through REST, uses its own.
+   */
+  private def creationContext(t: UCTableInfo): (String, Array[String]) =
+    Option(t.getProperties)
+      .flatMap(UCViewProperties.extractCreationContext)
+      .getOrElse((t.getCatalogName, Array(t.getSchemaName)))
+
+  /**
+   * Whether `ct` resolves its query text in another way than the stored view: in another
+   * [[creationContext]] or with other SQL configs. A property change passes the stored ones back.
+   */
+  private def resolutionChanged(existing: UCTableInfo, ct: CreateTable): Boolean = {
+    val (storedCatalog, storedNamespace) = creationContext(existing)
+    val contextChanged = UCViewProperties.extractCreationContext(ct.getProperties).exists {
+      case (catalog, namespace) =>
+        catalog != storedCatalog || namespace.toSeq != storedNamespace.toSeq
     }
-    new UCDependencyList().dependencies(ucDeps)
+    val storedConfigs = Option(existing.getProperties).map(UCViewProperties.extractSqlConfigs)
+      .getOrElse(new util.HashMap[String, String]())
+    contextChanged || UCViewProperties.extractSqlConfigs(ct.getProperties) != storedConfigs
   }
 
   /** The table names a UC dependency list names, ignoring order. */
@@ -411,11 +448,15 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(deps).flatMap(d => Option(d.getDependencies)).map(_.asScala.toSet).getOrElse(Set.empty)
       .flatMap(dep => Option(dep.getTable).map(_.getTableFullName))
 
-  /** Builds a wire-format UC `DependencyList` from derived `catalog.schema.table` names. */
-  private def ucDependencyListFromNames(fullNames: Seq[String]): UCDependencyList = {
+  /**
+   * Builds a wire-format UC `DependencyList` from table names. The conversion is dot-flatten lossy
+   * for identifiers with literal `.`, matching the wire format used by the UC server.
+   */
+  private def toUcDependencyList(names: Seq[Seq[String]]): UCDependencyList = {
     val ucDeps = new java.util.ArrayList[UCDependency]()
-    fullNames.foreach { fullName =>
-      ucDeps.add(new UCDependency().table(new UCTableDependency().tableFullName(fullName)))
+    names.foreach { parts =>
+      ucDeps.add(
+        new UCDependency().table(new UCTableDependency().tableFullName(parts.mkString("."))))
     }
     new UCDependencyList().dependencies(ucDeps)
   }

@@ -47,6 +47,10 @@ trait UCSingleCatalogViewSupport extends RelationCatalog { self: UCSingleCatalog
   override def replaceView(ident: Identifier, view: View): View =
     ucProxy.replaceView(ident, view)
 
+  // Spark's default would call `replaceView`, which the proxy treats as an `ALTER VIEW`.
+  override def createOrReplaceView(ident: Identifier, view: View): View =
+    ucProxy.createOrReplaceView(ident, view)
+
   override def dropView(ident: Identifier): Boolean =
     ucProxy.dropView(ident)
 

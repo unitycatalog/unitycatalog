@@ -120,6 +120,12 @@ $$;
 To compute metrics over a query instead of a table, set `source` to a SQL statement, for example
 `source: SELECT region, cnt FROM unity.default.events WHERE region <> 'unknown'`.
 
+!!! note
+    The source must read at least one Unity Catalog table on the same server as the metric view. It
+    can also read tables of other catalogs, which Unity Catalog does not record as dependencies. With
+    only such tables, creating the metric view fails, and replacing one fails and keeps the existing
+    definition.
+
 ## List metric views
 
 A metric view appears on the **view** surface via `SHOW VIEWS`:

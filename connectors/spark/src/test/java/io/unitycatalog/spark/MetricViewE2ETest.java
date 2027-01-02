@@ -62,8 +62,13 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
 
   /** {@code CREATE VIEW ... WITH METRICS LANGUAGE YAML AS $$...$$} against the UC v2 catalog. */
   private void createMetricView(String name) {
+    createMetricView("CREATE VIEW", name, tbl("events"));
+  }
+
+  private void createMetricView(String create, String name, String source) {
     sql(
-        "CREATE VIEW %s\n"
+        create
+            + " %s\n"
             + "WITH METRICS\n"
             + "LANGUAGE YAML\n"
             + "AS\n"
@@ -77,12 +82,14 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
             + "  - name: cnt_sum\n"
             + "    expr: sum(cnt)\n"
             + "$$",
-        tbl(name), tbl("events"));
+        tbl(name),
+        source);
   }
 
   @Test
   public void testMetricViewOperations() throws Exception {
-    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    // spark_catalog is not passed, so it is Spark's session catalog and not UC.
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
     createEventsSource();
 
     // CREATE VIEW ... WITH METRICS -> CreateV2MetricViewExec -> connector.createView, persisted
@@ -169,6 +176,33 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
     TableInfo withoutProperty = tablesApi.getTable(tbl("mv_e2e"), true, true, false);
     assertThat(withoutProperty.getProperties()).doesNotContainKey("team");
     assertThat(withoutProperty.getViewDependencies()).isEqualTo(after.getViewDependencies());
+
+    // Spark passes every table a metric view reads, and only the UC ones are stored. The server
+    // requires at least one, so a create without any fails, and a replace keeps the prior view.
+    String sessionTable = SPARK_CATALOG + ".default.metric_src";
+    sql(
+        "CREATE TABLE %s (region STRING, cnt INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("metric_src").toUri());
+    try {
+      String mixedSource =
+          String.format(
+              "SELECT region, e.cnt FROM %s e JOIN %s USING (region)", tbl("events"), sessionTable);
+      createMetricView("CREATE VIEW", "mv_mixed", mixedSource);
+      TableInfo mixed = tablesApi.getTable(tbl("mv_mixed"), true, true, false);
+      assertThat(mixed.getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly(tbl("events"));
+
+      String noDependency = "view_dependencies must contain at least one entry";
+      assertThatThrownBy(() -> createMetricView("CREATE VIEW", "mv_no_uc", sessionTable))
+          .hasMessageContaining(noDependency);
+      assertThat(viewNames()).contains("mv_mixed").doesNotContain("mv_no_uc");
+      assertThatThrownBy(() -> createMetricView("CREATE OR REPLACE VIEW", "mv_mixed", sessionTable))
+          .hasMessageContaining(noDependency);
+      assertThat(tablesApi.getTable(tbl("mv_mixed"), true, true, false)).isEqualTo(mixed);
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
 
     // Spark refuses ALTER TABLE ... RENAME TO on a view (analyzer) and ALTER VIEW ... RENAME TO on
     // a table (planner), before the connector is called.
