@@ -1060,7 +1060,7 @@ val generate = taskKey[Unit]("generate code from APIs")
 // Runs every project's tests on one test database. One alias per SupportedDatabase constant except
 // H2 (the default).
 def testOnDatabase(database: String): String =
-  s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; test"""
+  s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; root/Test/test"""
 addCommandAlias("testPostgres18", testOnDatabase("POSTGRES_18"))
 addCommandAlias("testMySQL8", testOnDatabase("MYSQL_8"))
 
@@ -1122,7 +1122,7 @@ addCommandAlias(
 // SupportedStorage constant except EMULATED (the default). Forked tests also inherit the shell's
 // environment, so UC_TEST_DATABASE set there selects the database as well.
 def testOnStorage(storage: String): String =
-  s"""; set every Test / envVars := Map("UC_TEST_STORAGE" -> "$storage") ; test"""
+  s"""; set every Test / envVars := Map("UC_TEST_STORAGE" -> "$storage") ; root/Test/test"""
 addCommandAlias("testMinIO", testOnStorage("MINIO"))
 addCommandAlias("testCeph", testOnStorage("CEPH"))
 addCommandAlias("testCephStaticKey", testOnStorage("CEPH_STATIC_KEY"))
