@@ -729,7 +729,8 @@ public class UCProxySuite {
    *
    * <ul>
    *   <li>Only Delta computes generated and identity columns, so a table of another format with one
-   *       fails before any call to UC, instead of making a table that never computes it.
+   *       fails before sending a create request to UC, instead of making a table that never
+   *       computes it.
    *   <li>UC REST rejects a taken table name with 400 TABLE_ALREADY_EXISTS, for example when
    *       another writer creates the table after Spark's existence check, or when a view holds the
    *       name. CREATE TABLE IF NOT EXISTS must then do nothing, and a plain CREATE TABLE must fail

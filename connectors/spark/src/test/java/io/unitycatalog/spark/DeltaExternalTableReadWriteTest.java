@@ -77,6 +77,16 @@ public class DeltaExternalTableReadWriteTest extends ExternalTableReadWriteTest 
     assertThat(session.table(fullTableName).columns()).containsExactly("a", "p", "b", "g", "i");
     assertThat(sql("SELECT * FROM %s", fullTableName))
         .containsExactly(RowFactory.create(1, 2, "x", 2, 1L));
+
+    TableSetupOptions positional =
+        new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE + "_pos");
+    String positionalName = positional.fullTableName();
+    sql(
+        "CREATE TABLE %s (a INT, p INT, b STRING) USING DELTA PARTITIONED BY (p) LOCATION '%s'",
+        positionalName, getLocation(positional));
+    sql("INSERT INTO %s VALUES (1, 2, 'x')", positionalName);
+    assertThat(sql("SELECT * FROM %s", positionalName))
+        .containsExactly(RowFactory.create(1, 2, "x"));
   }
 
   @Override
